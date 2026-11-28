@@ -733,27 +733,24 @@ impl Model {
                 log_floor: s.log_floor,
                 log_alpha: if layer.local { 0.0 } else { s.log_alpha },
             };
-            for item in steps.iter() {
-                let span = item.span;
+            let segments = steps.iter().map(|item| {
                 let state = &item.seq.visits[rank][visit.slot];
                 let candidate = verifying.then(|| state.verification.as_ref().unwrap());
-                let offset = span.offset * s.hidden;
-                let offsets = offsets.map(|base| base + offset);
-                let previous = if block_start { null() } else { workspace.hidden.at::<f32>(offset).cast_const() };
-                let residual = workspace.residual.at::<f32>(offset);
-                if let (Some(k), Some(v)) = (&layer.k_conv.dynamic, &layer.v_conv.dynamic) {
-                    device.scratch.project_attention_device(
-                        compute, &state.kv, [&layer.query, &layer.key, &layer.value, k, v], &workspace.input,
-                        offsets, &layer.bias, &layer.output, span.start(), span.len, &conv, &clip, &state.history,
-                        candidate, &weights.attention, layer.attn_conv.scale, previous, verifying, residual,
-                    )?;
-                } else {
-                    device.scratch.project_attention_device(
-                        compute, &state.kv, [&layer.query, &layer.key, &layer.value], &workspace.input,
-                        offsets, &layer.bias, &layer.output, span.start(), span.len, &conv, &clip, &state.history,
-                        candidate, &weights.attention, layer.attn_conv.scale, previous, verifying, residual,
-                    )?;
-                }
+                (item.span, &state.kv, &state.history, candidate)
+            });
+            let previous = if block_start { null() } else { workspace.hidden.ptr::<f32>().cast_const() };
+            if let (Some(k), Some(v)) = (&layer.k_conv.dynamic, &layer.v_conv.dynamic) {
+                device.scratch.project_attention_segments(
+                    compute, [&layer.query, &layer.key, &layer.value, k, v], &workspace.input, offsets, &layer.bias,
+                    &layer.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, verifying,
+                    workspace.residual.ptr(), segments,
+                )?;
+            } else {
+                device.scratch.project_attention_segments(
+                    compute, [&layer.query, &layer.key, &layer.value], &workspace.input, offsets, &layer.bias,
+                    &layer.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, verifying,
+                    workspace.residual.ptr(), segments,
+                )?;
             }
             if let Some(slot) = step.bank_slot {
                 chunk.normalize(

@@ -1,5 +1,6 @@
 #[cfg(test)]
 use super::KvDtype;
+use crate::execution::Span;
 use crate::expert_runtime::MoeEngine;
 use crate::graph::GraphCache;
 #[cfg(test)]
@@ -307,7 +308,7 @@ impl Compute {
 
     fn enqueue_projections<const N: usize>(
         &self, matrices: [&Dense; N], input: &DevBuf, offsets: [usize; 5], rows: usize,
-        verifying: bool, prefix: [usize; N],
+        decode_rows: bool, prefix: [usize; N],
     ) -> Result<[*mut u16; N]> {
         let total: usize = matrices.iter().zip(prefix).map(|(w, p)| w.rows * rows + p).sum();
         ensure!(total * 2 <= self.result.bytes(), "Inkling projection output exceeds scratch");
@@ -317,7 +318,7 @@ impl Compute {
             out += prefix[i];
             let result = self.result.at(out);
             results[i] = result;
-            if (verifying || i >= 3) && rows > 1 {
+            if (decode_rows || i >= 3) && rows > 1 {
                 matrices[i].run_decode_rows(self, input.at(offsets[i]), result, rows)?;
             } else {
                 matrices[i].run(self, input.at(offsets[i]), result, rows)?;
@@ -1100,7 +1101,30 @@ impl AttentionScratch {
         self.tensor_prefill = mode.permits_optimized();
     }
 
-    pub fn project_attention_device<const N: usize>(
+    pub fn project_attention_segments<'a, const N: usize>(
+        &self, gpu: &Compute, matrices: [&Dense; N], qkv: &DevBuf, offsets: [usize; 5],
+        bias: &Dense, output: &Dense, conv: &AttentionConv<'_>, clip: &AttentionClip<'_>,
+        attn_weights: &DevBuf, attn_scale: f32, previous: *const f32, verify: bool, residual: *mut f32,
+        mut segments: impl ExactSizeIterator<Item = (Span, &'a RingKv, &'a [DevBuf; 4], Option<&'a [DevBuf; 4]>)>,
+    ) -> Result<()> {
+        let rows = segments.len();
+        if rows == 1 {
+            let (span, kv, histories, candidate) = segments.next().unwrap();
+            return self.project_attention_device(gpu, kv, matrices, qkv, offsets, bias, output, span.start(), span.len,
+                conv, clip, histories, candidate, attn_weights, attn_scale, previous, verify, residual);
+        }
+        let projections = gpu.enqueue_projections(matrices, qkv, offsets, rows, true, [0; N])?;
+        for (span, kv, histories, _) in segments {
+            let ptrs: [_; N] = std::array::from_fn(|i| projections[i].wrapping_add(span.offset * matrices[i].rows));
+            let at = span.offset * output.rows;
+            let previous = if previous.is_null() { previous } else { previous.wrapping_add(at) };
+            self.project_decode_attention(gpu, kv, &ptrs, bias, output, span.start(), conv, clip, histories,
+                attn_weights, attn_scale, previous, residual.wrapping_add(at))?;
+        }
+        Ok(())
+    }
+
+    fn project_attention_device<const N: usize>(
         &self, gpu: &Compute, kv: &RingKv, matrices: [&Dense; N], qkv: &DevBuf, offsets: [usize; 5],
         bias: &Dense, output: &Dense, start: usize, rows: usize, conv: &AttentionConv<'_>, clip: &AttentionClip<'_>,
         histories: &[DevBuf; 4], candidate: Option<&[DevBuf; 4]>, attn_weights: &DevBuf, attn_scale: f32,
@@ -1121,12 +1145,8 @@ impl AttentionScratch {
         let slots = self.input.at::<i32>(slot_offset);
         let raw_attn = gpu.input.at::<u16>(attention_history);
         if rows == 1 {
-            self.project_tiles(gpu, kv, &projections, slots, bias, output, start, rows, conv, clip,
-                raw_attn, Some(histories), false)?;
-            return check(unsafe {
-                sys::blz_inkling_decode_attention_residual(raw_attn, previous, attn_weights.ptr(), residual,
-                    histories[2].ptr(), output.rows as i32, conv.taps as i32, history as i32, attn_scale, gpu.stream.0)
-            }, "Inkling decode attention residual");
+            return self.project_decode_attention(gpu, kv, &projections, bias, output, start, conv, clip, histories,
+                attn_weights, attn_scale, previous, residual);
         }
         for (i, &raw) in projections[1..3].iter().enumerate() {
             let full = raw.wrapping_sub(history_values);
@@ -1144,6 +1164,20 @@ impl AttentionScratch {
         }, "Inkling device attention residual")?;
         save_history(&gpu.stream, &histories[2], candidate.map(|buffers| &buffers[2]),
             gpu.input.ptr(), attention_history, rows * output.rows, (conv.taps - 1) * output.rows)
+    }
+
+    fn project_decode_attention(
+        &self, gpu: &Compute, kv: &RingKv, projections: &[*mut u16], bias: &Dense, output: &Dense, start: usize,
+        conv: &AttentionConv<'_>, clip: &AttentionClip<'_>, histories: &[DevBuf; 4],
+        attn_weights: &DevBuf, attn_scale: f32, previous: *const f32, residual: *mut f32,
+    ) -> Result<()> {
+        let raw = gpu.input.ptr::<u16>();
+        self.project_tiles(gpu, kv, projections, std::ptr::null(), bias, output, start, 1, conv, clip, raw, Some(histories), false)?;
+        let history = (conv.taps - 1).min(start);
+        check(unsafe {
+            sys::blz_inkling_decode_attention_residual(raw, previous, attn_weights.ptr(), residual,
+                histories[2].ptr(), output.rows as i32, conv.taps as i32, history as i32, attn_scale, gpu.stream.0)
+        }, "Inkling decode attention residual")
     }
 
     fn project_tiles(
