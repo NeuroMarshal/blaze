@@ -568,6 +568,25 @@ extern "C" cudaError_t blz_add(const uint16_t* a, const uint16_t* b, int64_t n, 
   return cudaGetLastError();
 }
 
+template<bool Round>
+__global__ void accumulate_f32(float* sum, const float* part, int64_t n, __nv_bfloat16* rounded) {
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += int64_t(blockDim.x) * gridDim.x) {
+    const float value = sum[i] + part[i];
+    if constexpr (Round) rounded[i] = __float2bfloat16_rn(value);
+    else sum[i] = value;
+  }
+}
+
+extern "C" cudaError_t blz_accumulate_f32(float* sum, const float* part, int64_t n, uint16_t* rounded, cudaStream_t stream) {
+  if (n == 0) return cudaSuccess;
+  const int blocks = grid_for(n, 256);
+  if (rounded)
+    accumulate_f32<true><<<blocks, 256, 0, stream>>>(sum, part, n, reinterpret_cast<__nv_bfloat16*>(rounded));
+  else
+    accumulate_f32<false><<<blocks, 256, 0, stream>>>(sum, part, n, nullptr);
+  return cudaGetLastError();
+}
+
 extern "C" cudaError_t blz_router_topk(const uint16_t* logits, int64_t ld, int tokens, int experts, int k,
                                        int renorm, int32_t* ids, float* w, cudaStream_t stream) {
   if (tokens == 0) return cudaSuccess;

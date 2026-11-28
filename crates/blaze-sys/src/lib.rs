@@ -113,6 +113,7 @@ unsafe extern "C" {
     pub fn blz_router_sigmoid_topk(logits: *const f32, bias: *const f32, tokens: c_int, experts: c_int,
         k: c_int, scale: f32, ids: *mut i32, weights: *mut f32, s: cudaStream_t) -> cudaError_t;
     pub fn blz_add(a: *const bf16, b: *const bf16, n: i64, out: *mut bf16, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_accumulate_f32(sum: *mut f32, part: *const f32, n: i64, rounded: *mut bf16, s: cudaStream_t) -> cudaError_t;
     pub fn blz_copy_row_windows(copies: *const blz_row_copy, count: c_int, start: c_int,
         rows: c_int, s: cudaStream_t) -> cudaError_t;
     pub fn blz_gdn_gate(a: *const bf16, ld_a: i64, b: *const bf16, ld_b: i64, a_log: *const bf16, dt_bias: *const bf16,

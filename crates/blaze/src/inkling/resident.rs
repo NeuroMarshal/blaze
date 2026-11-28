@@ -1,8 +1,9 @@
 use super::super::cpu;
-use super::super::cuda::{AttentionClip, AttentionConv, Compute, copy_device, save_history};
-use super::{Controller, Input, Layer, Model, Prediction, Readout, Sequence, Shape, from_bf16};
+use super::super::cuda::{AttentionClip, AttentionConv, AttentionOutput, AttentionResidual, AttentionScratch, Compute, copy_device, save_history};
+use super::{Controller, Input, Layer, Model, Prediction, Readout, RelativeAttention, Sequence, Shape, from_bf16};
 use crate::execution::{Readout as OutputRows, Span};
 use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
+use crate::kv::RingKv;
 use crate::layer_walk::LoopEntry;
 use crate::sampler::SamplingRow;
 use anyhow::{Context, Result, ensure};
@@ -15,11 +16,52 @@ struct LayerWeights {
     qkv_query: DevBuf,
     mlp_query: DevBuf,
     messages: Option<DevBuf>,
-    kv: DevBuf,
-    clip: DevBuf,
+    relative: AttentionWeights,
     attention: DevBuf,
     mlp: DevBuf,
     route_bias: DevBuf,
+}
+
+pub(super) struct AttentionWeights {
+    kv: DevBuf,
+    clip: DevBuf,
+}
+
+impl AttentionWeights {
+    pub(super) fn new(attention: &RelativeAttention) -> Result<Self> {
+        let clip: Vec<_> = attention.q_clip.iter().chain(&attention.rel_clip).copied().collect();
+        let kv: Vec<_> = attention.k_conv.taps.iter().chain(&attention.v_conv.taps).flatten().copied().collect();
+        Ok(Self { kv: DevBuf::from_slice(&kv)?, clip: DevBuf::from_slice(&clip)? })
+    }
+}
+
+impl RelativeAttention {
+    fn project<'a>(
+        &self, weights: &AttentionWeights, shape: &Shape, local: bool, scratch: &AttentionScratch, gpu: &Compute,
+        input: &DevBuf, offsets: [usize; 5], destination: AttentionOutput<'_>, decode: bool,
+        segments: impl ExactSizeIterator<Item = (Span, &'a RingKv, &'a [DevBuf; 4], Option<&'a [DevBuf; 4]>)>,
+    ) -> Result<()> {
+        let conv = AttentionConv {
+            weights: &weights.kv,
+            #[cfg(test)]
+            history: [&[], &[]],
+            #[cfg(test)]
+            dynamic: None,
+            taps: shape.conv, scale: self.k_conv.scale, clip: shape.qk_clip, eps: shape.eps,
+        };
+        let clip = AttentionClip {
+            weights: &weights.clip, relative: shape.relative,
+            threshold: shape.qk_clip, relative_threshold: shape.rel_clip,
+            log_floor: shape.log_floor, log_alpha: if local { 0.0 } else { shape.log_alpha },
+        };
+        if let (Some(k), Some(v)) = (&self.k_conv.dynamic, &self.v_conv.dynamic) {
+            scratch.project_attention_segments(gpu, [&self.query, &self.key, &self.value, k, v],
+                input, offsets, &self.bias, &self.output, &conv, &clip, destination, decode, segments)
+        } else {
+            scratch.project_attention_segments(gpu, [&self.query, &self.key, &self.value],
+                input, offsets, &self.bias, &self.output, &conv, &clip, destination, decode, segments)
+        }
+    }
 }
 
 impl LayerWeights {
@@ -35,23 +77,7 @@ impl LayerWeights {
                 .copied()
                 .collect()
         };
-        let clip: Vec<_> = layer
-            .attention
-            .q_clip
-            .iter()
-            .chain(&layer.attention.rel_clip)
-            .copied()
-            .collect();
         let taps = |kernel: &super::Conv| kernel.taps.iter().flatten().copied().collect::<Vec<_>>();
-        let kv: Vec<_> = layer
-            .attention
-            .k_conv
-            .taps
-            .iter()
-            .chain(&layer.attention.v_conv.taps)
-            .flatten()
-            .copied()
-            .collect();
         Ok(Self {
             qkv_norm: DevBuf::from_slice(&qkv_norm)?,
             mlp_norm: DevBuf::from_slice(&layer.norm_mlp)?,
@@ -64,8 +90,7 @@ impl LayerWeights {
                     DevBuf::from_slice(&c.queries.iter().flatten().copied().collect::<Vec<_>>())
                 })
                 .transpose()?,
-            kv: DevBuf::from_slice(&kv)?,
-            clip: DevBuf::from_slice(&clip)?,
+            relative: AttentionWeights::new(&layer.attention)?,
             attention: DevBuf::from_slice(&taps(&layer.attn_conv))?,
             mlp: DevBuf::from_slice(&taps(&layer.mlp_conv))?,
             route_bias: DevBuf::from_slice(&layer.route_bias)?,
@@ -248,13 +273,13 @@ impl Executor {
     }
 }
 
-pub(super) fn histories(s: &Shape, rows: usize) -> Result<[DevBuf; 4]> {
+pub(super) fn histories([key, value, attention, mlp]: [usize; 4], rows: usize) -> Result<[DevBuf; 4]> {
     let size = |width| rows * width * 2;
     Ok([
-        DevBuf::new(size(s.kv_width()))?,
-        DevBuf::new(size(s.kv_width()))?,
-        DevBuf::new(size(s.hidden))?,
-        DevBuf::new(size(s.hidden))?,
+        DevBuf::new(size(key))?,
+        DevBuf::new(size(value))?,
+        DevBuf::new(size(attention))?,
+        DevBuf::new(size(mlp))?,
     ])
 }
 
@@ -430,6 +455,52 @@ impl<'a> Step<'a> {
 }
 
 impl Model {
+    fn attention_step(
+        &self, visit: &crate::layer_walk::BoundVisit, steps: &[Step<'_>], input: &DevBuf, offsets: [usize; 5],
+        rows: usize, decode: bool, residual: AttentionResidual<'_>,
+    ) -> Result<()> {
+        let shape = &self.cfg;
+        let stage = &self.devices[visit.stage];
+        let layer = &self.layers[visit.layer];
+        let weights = &self.executor.layers[visit.layer].relative;
+        let segments = |rank: usize| steps.iter().map(move |item| {
+            let state = &item.seq.visits[rank][visit.slot];
+            let candidate = (item.readout.kind() == OutputRows::Verify).then(|| state.verification.as_ref().unwrap());
+            (item.span, &state.kv, &state.history, candidate)
+        });
+        let Some(group) = &stage.parallel else {
+            return layer.attention.project(weights, shape, layer.local, &stage.scratch, &stage.compute,
+                input, offsets, AttentionOutput::Residual(residual), decode, segments(stage.rank));
+        };
+        let elements = rows * shape.hidden;
+        let input_bytes = (elements + offsets[..3].iter().copied().max().unwrap_or(0)) * 2;
+        for peer in &group.peers {
+            peer.send_input.enqueue(&stage.compute.stream, &peer.compute.stream, &[(input, &peer.input, input_bytes)])?;
+        }
+        gpu::set_device(stage.id)?;
+        layer.attention.project(weights, shape, layer.local, &stage.scratch, &stage.compute, input, offsets,
+            AttentionOutput::Partial(group.partial.ptr()), decode, segments(stage.rank))?;
+        for peer in &group.peers {
+            let (attention, weights) = &peer.layers[&visit.layer];
+            gpu::set_device(peer.id)?;
+            attention.project(weights, shape, layer.local, &peer.scratch, &peer.compute, &peer.input, offsets,
+                AttentionOutput::Partial(peer.partial.ptr()), decode, segments(peer.rank))?;
+        }
+        for (index, peer) in group.peers.iter().enumerate() {
+            peer.receive_partial.enqueue(&peer.compute.stream, &stage.compute.stream, &[(&peer.partial, &group.incoming, elements * 4)])?;
+            let round = if index + 1 == group.peers.len() { group.rounded.ptr() } else { null_mut() };
+            check(unsafe {
+                sys::blz_accumulate_f32(group.partial.ptr(), group.incoming.ptr(), elements as i64, round, stage.compute.stream.0)
+            }, "reduce attention output projection")?;
+        }
+        for (span, _, history, candidate) in segments(stage.rank) {
+            let offset = span.offset * shape.hidden;
+            AttentionScratch::finish_attention(&stage.compute, group.rounded.at(offset), shape.hidden, shape.conv,
+                span.start(), span.len, history, candidate, residual.at(offset))?;
+        }
+        Ok(())
+    }
+
     fn commit_verified_history(&self, seq: &Sequence, consumed: usize) -> Result<()> {
         let taps = self.cfg.conv - 1;
         let history = taps.min(seq.position);
@@ -438,21 +509,27 @@ impl Model {
         if keep == 0 {
             return Ok(());
         }
-        ensure!(seq.history_copies.len() == self.devices.len(), "missing verification history tables");
-        for (device, (copies, count)) in self.devices.iter().zip(&seq.history_copies) {
-            gpu::set_device(device.id)?;
+        for rank in self.attention_ranks() {
+            let (copies, count) = seq.history_copies.get(rank.rank).context("missing verification history table")?;
+            gpu::set_device(rank.device)?;
             check(unsafe {
                 sys::blz_copy_row_windows(copies.ptr(), *count, (total - keep) as i32,
-                    keep as i32, device.compute.stream.0)
+                    keep as i32, rank.compute.stream.0)
             }, "commit verified convolution history")?;
         }
         Ok(())
     }
 
     pub(super) fn drain_resident(&self) {
-        for device in &self.devices {
-            if gpu::set_device(device.id).is_ok() {
-                let _ = device.compute.stream.sync();
+        for rank in self.attention_ranks() {
+            if gpu::set_device(rank.device).is_ok() {
+                let _ = rank.compute.stream.sync();
+            }
+        }
+        for group in self.devices.iter().filter_map(|device| device.parallel.as_ref()) {
+            for peer in &group.peers {
+                peer.send_input.drain();
+                peer.receive_partial.drain();
             }
         }
         for handoff in &self.executor.handoff {
@@ -717,45 +794,13 @@ impl Model {
             }
             offsets[3] = offsets[1];
             offsets[4] = offsets[2];
-            let attention = &layer.attention;
-            let conv = AttentionConv {
-                weights: &weights.kv,
-                #[cfg(test)]
-                history: [&[], &[]],
-                #[cfg(test)]
-                dynamic: None,
-                taps: s.conv,
-                scale: attention.k_conv.scale,
-                clip: s.qk_clip,
-                eps: s.eps,
+            let residual = AttentionResidual {
+                weights: &weights.attention,
+                scale: layer.attn_conv.scale,
+                previous: if block_start { null() } else { workspace.hidden.ptr::<f32>().cast_const() },
+                output: workspace.residual.ptr(),
             };
-            let clip = AttentionClip {
-                weights: &weights.clip,
-                relative: s.relative,
-                threshold: s.qk_clip,
-                relative_threshold: s.rel_clip,
-                log_floor: s.log_floor,
-                log_alpha: if layer.local { 0.0 } else { s.log_alpha },
-            };
-            let segments = steps.iter().map(|item| {
-                let state = &item.seq.visits[rank][visit.slot];
-                let candidate = (item.readout.kind() == OutputRows::Verify).then(|| state.verification.as_ref().unwrap());
-                (item.span, &state.kv, &state.history, candidate)
-            });
-            let previous = if block_start { null() } else { workspace.hidden.ptr::<f32>().cast_const() };
-            if let (Some(k), Some(v)) = (&attention.k_conv.dynamic, &attention.v_conv.dynamic) {
-                device.scratch.project_attention_segments(
-                    compute, [&attention.query, &attention.key, &attention.value, k, v], &workspace.input, offsets, &attention.bias,
-                    &attention.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, decode,
-                    workspace.residual.ptr(), segments,
-                )?;
-            } else {
-                device.scratch.project_attention_segments(
-                    compute, [&attention.query, &attention.key, &attention.value], &workspace.input, offsets, &attention.bias,
-                    &attention.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, decode,
-                    workspace.residual.ptr(), segments,
-                )?;
-            }
+            self.attention_step(visit, steps, &workspace.input, offsets, rows, decode, residual)?;
             if let Some(slot) = step.bank_slot {
                 chunk.normalize(
                     stream,
@@ -804,7 +849,7 @@ impl Model {
             }
             for item in steps.iter() {
                 let span = item.span;
-                let state = &item.seq.visits[rank][visit.slot];
+                let state = &item.seq.visits[device.rank][visit.slot];
                 let history = (s.conv - 1).min(span.start());
                 let offset = span.offset * s.hidden;
                 let raw = raw.wrapping_add(offset);
@@ -1007,6 +1052,24 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn rank_projection_sum_rounds_only_after_the_last_partial() -> Result<()> {
+        gpu::set_device(0)?;
+        let stream = Stream::new()?;
+        let sum = DevBuf::from_slice(&[1.0f32, -1.0])?;
+        let partial = DevBuf::from_slice(&[1.0f32 / 256.0, -1.0 / 256.0])?;
+        let rounded = DevBuf::new(2 * size_of::<u16>())?;
+        for output in [null_mut(), rounded.ptr()] {
+            check(unsafe { sys::blz_accumulate_f32(sum.ptr(), partial.ptr(), 2, output, stream.0) },
+                "accumulate rank projection")?;
+        }
+        stream.sync()?;
+        let expected = [1.0 + 1.0 / 128.0, -1.0 - 1.0 / 128.0];
+        assert_eq!(rounded.download::<u16>(2)?.into_iter().map(from_bf16).collect::<Vec<_>>(), expected);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires CUDA"]

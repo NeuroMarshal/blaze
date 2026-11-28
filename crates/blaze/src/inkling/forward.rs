@@ -15,7 +15,7 @@ use crate::prefix_cache::{PrefixCache, SnapKind};
 use crate::speculation::LookupDraft;
 use crate::weights::{Checkpoint, Dtype};
 use anyhow::{Context, Result, ensure};
-use std::{ops::Range, path::Path};
+use std::{collections::BTreeMap, ops::Range, path::Path};
 
 #[path = "resident.rs"]
 mod resident;
@@ -402,6 +402,8 @@ impl Layer {
         s: &Shape,
         id: usize,
         messages: (&[f32], &[f32]),
+        query_heads: Range<usize>,
+        kv_heads: Range<usize>,
     ) -> Result<Self> {
         let prefix = format!("{PREFIX}.layers.{id}");
         let t = |name: &str| format!("{prefix}.{name}");
@@ -433,7 +435,6 @@ impl Layer {
             None
         };
         let norm_mlp = read("mlp_norm.weight", &[s.hidden])?;
-        let (query_heads, kv_heads) = attention_shards(s.heads, s.kv_heads, 0, 1)?;
         let attention = RelativeAttention::load(ckpt, &prefix, s, local, query_heads, kv_heads)?;
         let norm_q = read(if local { "attn_norm.weight" } else { "q_input_norm.weight" }, &[s.hidden])?;
         let norm_k = if local { Vec::new() } else { read("k_input_norm.weight", &[s.hidden])? };
@@ -525,6 +526,7 @@ pub struct Options {
     pub dspark_head_vocab: usize,
     pub device: i32,
     pub gpus: usize,
+    pub tensor_ranks: usize,
     pub context: usize,
     pub max_seqs: usize,
     pub cache_rows: usize,
@@ -539,9 +541,54 @@ pub struct Options {
 
 struct Device {
     id: i32,
+    rank: usize,
+    shape: RankShape,
     compute: Compute,
     scratch: AttentionScratch,
     resident_moe: bool,
+    parallel: Option<ParallelAttention>,
+}
+
+#[derive(Clone)]
+struct RankShape {
+    query: Range<usize>,
+    kv: Range<usize>,
+    row: KvRow,
+    widths: [usize; 4],
+}
+
+struct AttentionPeer {
+    id: i32,
+    rank: usize,
+    shape: RankShape,
+    compute: Compute,
+    scratch: AttentionScratch,
+    layers: BTreeMap<usize, (RelativeAttention, resident::AttentionWeights)>,
+    input: gpu::DevBuf,
+    partial: gpu::DevBuf,
+    send_input: gpu::DeviceTransfer,
+    receive_partial: gpu::DeviceTransfer,
+}
+
+impl Drop for AttentionPeer {
+    fn drop(&mut self) {
+        let _ = gpu::set_device(self.id);
+    }
+}
+
+struct ParallelAttention {
+    partial: gpu::DevBuf,
+    incoming: gpu::DevBuf,
+    rounded: gpu::DevBuf,
+    peers: Vec<AttentionPeer>,
+}
+
+struct BoundRank<'a> {
+    stage: usize,
+    rank: usize,
+    device: i32,
+    shape: &'a RankShape,
+    compute: &'a Compute,
 }
 
 impl Drop for Device {
@@ -589,6 +636,7 @@ impl Model {
             dspark_head_vocab,
             device,
             gpus,
+            tensor_ranks,
             context,
             max_seqs,
             cache_rows,
@@ -605,10 +653,12 @@ impl Model {
         let cfg = &metadata.model;
         let loops = cfg.inkling_loop.as_ref().context("expected an Inkling 2 loop checkpoint")?;
         let visits = &cfg.walk.visits;
-        let layout = cfg.walk.pipeline(gpus, 1)?;
-        let devices_by_rank = gpu::rank_devices(device, gpus, &[])?;
-        let distinct: std::collections::HashSet<_> = devices_by_rank.iter().collect();
-        ensure!(distinct.len() == gpus, "pipeline stages require distinct devices for this execution plan");
+        let layout = cfg.walk.pipeline(gpus, tensor_ranks)?;
+        let world = gpus * tensor_ranks;
+        let rank_devices = gpu::rank_devices(device, world, &[])?;
+        let devices_by_rank: Vec<_> = (0..gpus).map(|stage| rank_devices[layout.ranks(stage).start]).collect();
+        let distinct: std::collections::HashSet<_> = rank_devices.iter().collect();
+        ensure!(distinct.len() == world, "pipeline and attention ranks require distinct devices");
         ensure!(
             (1..=2048).contains(&prefill_chunk),
             "Inkling prefill chunk must be in 1..=2048"
@@ -642,9 +692,17 @@ impl Model {
         let s = Shape::load(cfg, loops)?;
         ensure!(resident::Executor::supports(&s, cfg.layers.len()), "unsupported Inkling execution geometry");
         let placement = &layout.stage_by_layer;
-        let kv_row = KvRow::new(kv_dtype, s.kv_heads, s.dim)?;
+        let mut rank_shapes = Vec::with_capacity(world);
+        for rank in 0..world {
+            let (_, local) = layout.rank_location(rank);
+            let (query, kv) = attention_shards(s.heads, s.kv_heads, local, tensor_ranks)?;
+            let kv_width = kv.len() * s.dim;
+            let row = KvRow::new(kv_dtype, kv.len(), s.dim)?;
+            let residual_width = if local == 0 { s.hidden } else { 0 };
+            rank_shapes.push(RankShape { query, kv, row, widths: [kv_width, kv_width, residual_width, residual_width] });
+        }
         let kv_slack = prefill_attention_rows(prefill_chunk).saturating_sub(1).max(verify_limit);
-        let mut kv_budgets = vec![0usize; gpus];
+        let mut kv_budgets = vec![0usize; world];
         for visit in &walk.visits {
             let slots = if loops.is_local(visit.layer) {
                 context.min(loops.window + kv_slack)
@@ -653,10 +711,13 @@ impl Model {
             } else {
                 context
             };
-            let budget = &mut kv_budgets[visit.stage];
-            *budget = budget.checked_add(kv_row.pools(slots)?.paired_bytes()?).context("KV budget overflows")?;
+            for rank in layout.ranks(visit.stage) {
+                let budget = &mut kv_budgets[rank];
+                *budget = budget.checked_add(rank_shapes[rank].row.pools(slots)?.paired_bytes()?)
+                    .context("KV budget overflows")?;
+            }
         }
-        gpu::validate_vram(devices_by_rank.iter().copied().zip(kv_budgets.iter().copied()))?;
+        gpu::validate_vram(rank_devices.iter().copied().zip(kv_budgets.iter().copied()))?;
 
         let ckpt = Checkpoint::open(path)?;
         let embed = ckpt.info("model.llm.embed.weight")?;
@@ -669,9 +730,10 @@ impl Model {
         let kv_msg = read_float(&ckpt, "model.llm.middle_cycle_cross_pass_kv_queries", &msg_shape)?;
         let load_rank = |rank: usize| -> Result<Vec<(usize, Layer)>> {
             gpu::set_device(devices_by_rank[rank])?;
+            let shape = &rank_shapes[layout.ranks(rank).start];
             placement.iter().enumerate().filter(|(_, assigned)| **assigned == rank)
                 .map(|(id, _)| {
-                    let layer = Layer::load(&ckpt, cfg, loops, &s, id, (&q_msg, &kv_msg))?;
+                    let layer = Layer::load(&ckpt, cfg, loops, &s, id, (&q_msg, &kv_msg), shape.query.clone(), shape.kv.clone())?;
                     Ok((id, layer))
                 })
                 .collect()
@@ -734,20 +796,67 @@ impl Model {
         let executor = resident::Executor::new(&devices_by_rank, &layout, &layers, &s, prefill_chunk,
             capture, &walk, &norm_embed, &norm_final, &query_final)?;
         let mut expert_layer_start = 0;
-        for (rank, &id) in devices_by_rank.iter().enumerate() {
-            gpu::set_device(id)?;
-            let mut scratch = AttentionScratch::new(s.heads, s.kv_heads, s.extent, s.relative, prefill_chunk, s.conv)?;
+        let make_scratch = |shape: &RankShape| -> Result<AttentionScratch> {
+            let mut scratch = AttentionScratch::new(shape.query.len(), shape.kv.len(), s.extent, s.relative, prefill_chunk, s.conv)?;
             scratch.set_prefill_attention(prefill_attention);
-            let expert_layer_count = layout.layers_by_stage[rank].iter().map(|range| range.len()).sum::<usize>();
+            Ok(scratch)
+        };
+        let projection_rows = |shape: &RankShape| {
+            let query = shape.query.len() * (2 * s.dim + s.relative + 1);
+            let kv = shape.widths[0];
+            (query + 2 * (kv + shape.kv.len() * s.conv)) * prefill_chunk + 2 * kv * (s.conv - 1)
+        };
+        for (stage, &id) in devices_by_rank.iter().enumerate() {
+            let ranks = layout.ranks(stage);
+            let rank = ranks.start;
+            let shape = &rank_shapes[rank];
+            gpu::set_device(id)?;
+            let parallel = if tensor_ranks > 1 {
+                let rows = prefill_chunk * s.hidden;
+                let partial = gpu::DevBuf::new(rows * 4)?;
+                let incoming = gpu::DevBuf::new(rows * 4)?;
+                let rounded = gpu::DevBuf::new(rows * 2)?;
+                let mut peers = Vec::with_capacity(tensor_ranks - 1);
+                for peer in rank + 1..ranks.end {
+                    let peer_id = rank_devices[peer];
+                    let peer_shape = &rank_shapes[peer];
+                    let send_input = gpu::DeviceTransfer::new(id, peer_id, rows * 6)?;
+                    let receive_partial = gpu::DeviceTransfer::new(peer_id, id, rows * 4)?;
+                    gpu::set_device(peer_id)?;
+                    let peer_layers = layout.layers_by_stage[stage].iter().cloned().flatten().map(|layer| {
+                        let prefix = format!("{PREFIX}.layers.{layer}");
+                        let attention = RelativeAttention::load(&ckpt, &prefix, &s, loops.is_local(layer),
+                            peer_shape.query.clone(), peer_shape.kv.clone())?;
+                        let weights = resident::AttentionWeights::new(&attention)?;
+                        Ok((layer, (attention, weights)))
+                    }).collect::<Result<BTreeMap<_, _>>>()?;
+                    let mut compute = Compute::new(s.hidden * 2, projection_rows(peer_shape), s.hidden, prefill_chunk)?;
+                    compute.tensor_prefill = prefill_attention.permits_optimized();
+                    if !graphs {
+                        compute.disable_graphs();
+                    }
+                    peers.push(AttentionPeer {
+                        id: peer_id, rank: peer, shape: peer_shape.clone(), compute, scratch: make_scratch(peer_shape)?,
+                        layers: peer_layers, input: gpu::DevBuf::new(rows * 6)?, partial: gpu::DevBuf::new(rows * 4)?,
+                        send_input, receive_partial,
+                    });
+                }
+                gpu::set_device(id)?;
+                Some(ParallelAttention { partial, incoming, rounded, peers })
+            } else {
+                None
+            };
+            let scratch = make_scratch(shape)?;
+            let expert_layer_count = layout.layers_by_stage[stage].iter().map(|range| range.len()).sum::<usize>();
             let all_experts = expert_rg16::record_bytes(s.hidden, s.intermediate) * s.experts * expert_layer_count;
-            let vision_reserve = if rank == last_device && vision.is_some() {
+            let vision_reserve = if stage == last_device && vision.is_some() {
                 max_image_tokens * 4 * 32768
             } else {
                 0
             };
             let (free, _) = gpu::mem_info()?;
-            let draft_reserve = if draft.is_some() && rank == last_device { DraftCache::bytes(context, kv_dtype)? } else { 0 };
-            let dflash_reserve = if rank == last_device && let Some((path, config)) = draft_path.as_ref().zip(dflash_config.as_ref()) {
+            let draft_reserve = if draft.is_some() && stage == last_device { DraftCache::bytes(context, kv_dtype)? } else { 0 };
+            let dflash_reserve = if stage == last_device && let Some((path, config)) = draft_path.as_ref().zip(dflash_config.as_ref()) {
                 let extra_rows = crate::dflash::sequence_bytes(config, context, config.kv_heads)?
                     .checked_mul(max_seqs - 1).context("draft sequence pool size overflows")?;
                 crate::drafter::vram_estimate(path, 1, None)?.checked_add(extra_rows).context("draft VRAM reserve overflows")?
@@ -764,8 +873,7 @@ impl Model {
             };
             let mut compute = Compute::new(
                 (s.hidden * 2).max(s.q_width()),
-                s.vocab.saturating_mul(verify_limit + 1).max((layers[0].attention.query.rows + 2 * (s.kv_width() + s.kv_heads * s.conv)) * prefill_chunk
-                    + 2 * s.kv_width() * (s.conv - 1)),
+                s.vocab.saturating_mul(verify_limit + 1).max(projection_rows(shape)),
                 s.hidden,
                 prefill_chunk,
             )?;
@@ -781,7 +889,7 @@ impl Model {
                 threads, prefill_chunk, stream_gpu_only, all_resident, true, (s.gate_cap, s.up_cap), compute.tensor_prefill)?;
             compute.attach_expert_engine(engine);
             expert_layer_start = end;
-            devices.push(Device { id, compute, scratch, resident_moe: all_resident });
+            devices.push(Device { id, rank, shape: shape.clone(), compute, scratch, resident_moe: all_resident, parallel });
         }
         let dflash = draft_path.as_ref().zip(dflash_config).map(|(path, config)| {
             let device = &devices[last_device];
@@ -789,7 +897,7 @@ impl Model {
             super::dflash::Draft::load(path, &device.compute, device.id, ckpt.bytes("model.llm.embed.weight")?,
                 &norm_embed, s.vocab, s.unpadded_vocab, config, context, max_seqs, prefill_chunk, graphs)
         }).transpose()?;
-        let elastic_experts = gpus == 1 && expert_cache_mib == 0 && !host_kv && draft.is_none()
+        let elastic_experts = world == 1 && expert_cache_mib == 0 && !host_kv && draft.is_none()
             && draft_path.is_none() && vision.is_none();
         let cache_rows = if draft.is_some() { 0 } else { cache_rows };
         Ok(Self {
@@ -860,47 +968,60 @@ impl Model {
         }
     }
 
+    fn attention_ranks(&self) -> impl Iterator<Item = BoundRank<'_>> {
+        self.devices.iter().enumerate().flat_map(|(stage, owner)| {
+            let first = BoundRank { stage, rank: owner.rank, device: owner.id, shape: &owner.shape, compute: &owner.compute };
+            let peers = owner.parallel.iter().flat_map(|attention| attention.peers.iter()).map(move |peer| {
+                BoundRank { stage, rank: peer.rank, device: peer.id, shape: &peer.shape, compute: &peer.compute }
+            });
+            std::iter::once(first).chain(peers)
+        })
+    }
+
     fn allocate_visits(&self, capacity: usize, slack: usize, tier: KvPlacement) -> Result<Vec<Vec<VisitState>>> {
-        self.devices.iter().enumerate().map(|(stage, device)| {
-            gpu::set_device(device.id)?;
-            self.walk.on_stage(stage).map(|visit| {
+        self.attention_ranks().map(|rank| {
+            gpu::set_device(rank.device)?;
+            self.walk.on_stage(rank.stage).map(|visit| {
                 let local = self.loops.is_local(visit.layer);
                 let (slots, window) = self.visit_capacity(capacity, slack, local);
                 Ok(VisitState {
-                    kv: RingKv::new(slots, window, self.cfg.kv_heads, self.cfg.dim, tier.in_host(local), self.kv_dtype)?,
-                    history: resident::histories(&self.cfg, self.cfg.conv - 1)?,
-                    verification: (slack > 0).then(|| resident::histories(&self.cfg, self.cfg.conv + slack)).transpose()?,
+                    kv: RingKv::new(slots, window, rank.shape.kv.len(), self.cfg.dim, tier.in_host(local), self.kv_dtype)?,
+                    history: resident::histories(rank.shape.widths, self.cfg.conv - 1)?,
+                    verification: (slack > 0).then(|| resident::histories(rank.shape.widths, self.cfg.conv + slack)).transpose()?,
                 })
             }).collect()
         }).collect()
     }
 
     fn fits_sequence(&self, capacity: usize, slack: usize, tier: KvPlacement, reserve: usize) -> Result<bool> {
-        let mut bytes = vec![0usize; self.devices.len()];
+        let mut bytes = Vec::new();
         let mut host_bytes = 0usize;
         let s = &self.cfg;
-        let kv_row = KvRow::new(self.kv_dtype, s.kv_heads, s.dim)?;
-        let histories = 4 * (s.hidden + s.kv_width()) * (s.conv - 1 + if slack == 0 { 0 } else { s.conv + slack });
-        for visit in &self.walk.visits {
-            let local = self.loops.is_local(visit.layer);
-            let (slots, _) = self.visit_capacity(capacity, slack, local);
-            let budget = &mut bytes[visit.stage];
-            *budget += histories;
-            let kv_bytes = kv_row.pools(slots)?.paired_bytes()?;
-            if tier.in_host(local) {
-                host_bytes = host_bytes.saturating_add(kv_bytes);
-            } else {
-                *budget += kv_bytes;
+        let history_rows = s.conv - 1 + if slack == 0 { 0 } else { s.conv + slack };
+        for rank in self.attention_ranks() {
+            let history_bytes = 2 * rank.shape.widths.iter().sum::<usize>() * history_rows;
+            let mut budget = 0;
+            for visit in self.walk.on_stage(rank.stage) {
+                let local = self.loops.is_local(visit.layer);
+                let (slots, _) = self.visit_capacity(capacity, slack, local);
+                budget += history_bytes;
+                let kv_bytes = rank.shape.row.pools(slots)?.paired_bytes()?;
+                if tier.in_host(local) {
+                    host_bytes = host_bytes.saturating_add(kv_bytes);
+                } else {
+                    budget += kv_bytes;
+                }
             }
+            bytes.push((rank.device, budget));
         }
         if host_bytes > 0 && gpu::host_available_bytes().is_some_and(|available| available < host_bytes.saturating_add(reserve)) {
             return Ok(false);
         }
         if self.draft.is_some() && slack > 0 {
-            bytes[self.walk.output_stage()] += DraftCache::bytes(capacity, self.kv_dtype)?;
+            bytes[self.devices[self.walk.output_stage()].rank].1 += DraftCache::bytes(capacity, self.kv_dtype)?;
         }
-        for (device, bytes) in self.devices.iter().zip(bytes) {
-            gpu::set_device(device.id)?;
+        for (device, bytes) in bytes {
+            gpu::set_device(device)?;
             if gpu::mem_info()?.0 < bytes.saturating_add(reserve) {
                 return Ok(false);
             }
@@ -910,19 +1031,19 @@ impl Model {
 
     fn copy_state(&self, source: &[Vec<VisitState>], dest: &mut [Vec<VisitState>], position: usize) -> Result<()> {
         let result = (|| {
-            for (rank, device) in self.devices.iter().enumerate() {
-                gpu::set_device(device.id)?;
-                let stream = &device.compute.stream;
-                for (from, to) in source[rank].iter().zip(&mut dest[rank]) {
+            for rank in self.attention_ranks() {
+                gpu::set_device(rank.device)?;
+                let stream = &rank.compute.stream;
+                for (from, to) in source[rank.rank].iter().zip(&mut dest[rank.rank]) {
                     to.kv.copy_prefix(&from.kv, position, stream)?;
                     for (src, dst) in from.history.iter().zip(&to.history) {
                         super::cuda::copy_device::<u8>(stream, dst.ptr(), src.ptr(), src.bytes())?;
                     }
                 }
             }
-            for device in &self.devices {
-                gpu::set_device(device.id)?;
-                device.compute.stream.sync()?;
+            for rank in self.attention_ranks() {
+                gpu::set_device(rank.device)?;
+                rank.compute.stream.sync()?;
             }
             Ok(())
         })();
@@ -954,13 +1075,12 @@ impl Model {
             "sequence needs {capacity} tokens, context limit is {}",
             self.context
         );
-        let s = &self.cfg;
         let slack = self.draft_limit();
         if self.elastic_experts {
             let rows = |length: usize| self.walk.visits.iter().map(|visit| {
                 self.visit_capacity(length, slack, self.loops.is_local(visit.layer)).0
             }).sum::<usize>();
-            let bytes = KvRow::new(self.kv_dtype, s.kv_heads, s.dim)?.paired_bytes()?;
+            let bytes = self.devices[0].shape.row.paired_bytes()?;
             gpu::set_device(self.devices[0].id)?;
             self.devices[0].compute.use_idle_kv_budget(rows(capacity) * bytes, rows(self.context) * bytes)?;
         }
@@ -983,13 +1103,12 @@ impl Model {
         let visits = self.allocate_visits(capacity, slack, tier)?;
         let mut history_copies = Vec::new();
         if slack > 0 {
-            let widths = [s.kv_width(), s.kv_width(), s.hidden, s.hidden];
-            for (rank, device) in self.devices.iter().enumerate() {
-                gpu::set_device(device.id)?;
+            for rank in self.attention_ranks() {
+                gpu::set_device(rank.device)?;
                 let mut copies = Vec::new();
-                for state in &visits[rank] {
+                for state in &visits[rank.rank] {
                     let pending = state.verification.as_ref().unwrap();
-                    copies.extend(widths.iter().enumerate().map(|(i, &width)| blaze_sys::blz_row_copy {
+                    copies.extend(rank.shape.widths.iter().enumerate().filter(|&(_, &width)| width > 0).map(|(i, &width)| blaze_sys::blz_row_copy {
                         dst: state.history[i].ptr(),
                         src: pending[i].ptr(),
                         width: width as i64,

@@ -62,7 +62,11 @@ impl LaunchOptions<'_> {
             "kv_host_requested": self.kv_host,
             "graphs_requested": self.graphs,
         });
-        model.validate_tensor_parallel(self.tp)?;
+        if relative {
+            crate::layer_walk::attention_shards(model.attn.heads, model.attn.kv_heads, 0, self.tp)?;
+        } else {
+            model.validate_tensor_parallel(self.tp)?;
+        }
         model.walk.pipeline(self.pp, self.tp)?;
         let executor = match relative {
             false => {
@@ -102,6 +106,7 @@ impl LaunchOptions<'_> {
                     graphs: self.graphs,
                     device: 0,
                     gpus: self.pp,
+                    tensor_ranks: self.tp,
                     context,
                     max_seqs: self.max_seqs,
                     cache_rows: self.cache_rows,
@@ -175,7 +180,10 @@ mod tests {
         assert!(opts.draft.is_none());
         assert!(LaunchOptions { pp: 3, ..options() }.bind(looped()?).is_ok());
         assert!(LaunchOptions { pp: 4, ..options() }.bind(looped()?).is_err());
-        assert!(LaunchOptions { tp: 2, ..options() }.bind(looped()?).is_err());
+        let plan = LaunchOptions { tp: 2, ..options() }.bind(looped()?)?;
+        let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
+        assert_eq!(opts.tensor_ranks, 2);
+        assert!(LaunchOptions { tp: 3, ..options() }.bind(looped()?).is_err());
         assert!(LaunchOptions { remote_stage: true, ..options() }.bind(looped()?).is_err());
         assert!(LaunchOptions { vision: VisionMode::Cpu, ..options() }.bind(looped()?).is_err());
         assert!(LaunchOptions { yarn_factor: Some(2.0), ..options() }.bind(looped()?).is_err());

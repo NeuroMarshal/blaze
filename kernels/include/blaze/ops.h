@@ -69,6 +69,7 @@ cudaError_t blz_router_topk(const uint16_t* logits, int64_t ld, int tokens, int 
 
 /// \brief out[i] = a[i] + b[i] (bf16).
 cudaError_t blz_add(const uint16_t* a, const uint16_t* b, int64_t n, uint16_t* out, cudaStream_t stream);
+cudaError_t blz_accumulate_f32(float* sum, const float* part, int64_t n, uint16_t* rounded, cudaStream_t stream);
 
 struct blz_row_copy {
   uint16_t* dst;
