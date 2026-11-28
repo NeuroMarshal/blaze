@@ -56,6 +56,15 @@ pub(crate) struct Target<'a> {
     pub head: &'a dyn Fn(*const u16, usize, *mut u16) -> Result<()>,
 }
 
+pub(crate) fn sequence_bytes(cfg: &DFlashConfig, context: usize, kv_heads: usize) -> Result<usize> {
+    let overflow = || anyhow!("DFlash sequence storage size overflows");
+    let table = context.checked_add(cfg.block)
+        .and_then(|n| n.checked_mul(size_of::<i32>())).ok_or_else(overflow)?;
+    let kv = [cfg.layers, cfg.window, kv_heads, cfg.head_dim, 2 * size_of::<u16>()]
+        .into_iter().try_fold(1usize, usize::checked_mul).ok_or_else(overflow)?;
+    table.checked_add(kv).ok_or_else(overflow)
+}
+
 impl Model {
     fn dflash_target<'a>(&'a self, head: &'a dyn Fn(*const u16, usize, *mut u16) -> Result<()>) -> Target<'a> {
         Target {
@@ -178,6 +187,7 @@ pub struct DFlash {
     no_scales: DevBuf,
     r2t: DevBuf,
     stride: usize,
+    slots: usize,
     max_items: usize,
     heads: usize,
     kv_heads: usize,
@@ -243,12 +253,12 @@ impl DFlash {
     }
 
     pub fn load(dir: &Path, model: &Model, max_items: usize, stride: usize) -> Result<Self> {
-        Self::load_target(dir, &model.dflash_target(&|_, _, _| unreachable!()), max_items, stride,
+        Self::load_target(dir, &model.dflash_target(&|_, _, _| unreachable!()), max_items, max_items, stride,
             DFlashConfig::load(dir)?, model.opts.draft_graphs)
     }
 
     pub(crate) fn load_target(
-        dir: &Path, target: &Target<'_>, max_items: usize, stride: usize, cfg: DFlashConfig, graphs: bool,
+        dir: &Path, target: &Target<'_>, max_items: usize, slots: usize, stride: usize, cfg: DFlashConfig, graphs: bool,
     ) -> Result<Self> {
         let s = target.stream;
         let ckpt = Checkpoint::open(dir)?;
@@ -277,6 +287,10 @@ impl DFlash {
         let part = |n: usize| Cut::Rows(vec![rank * n..(rank + 1) * n]);
         let (qr, kr) = (heads * hd, kv_heads * hd);
         let w = cfg.window;
+        anyhow::ensure!(max_items > 0 && max_items <= slots, "DFlash batch exceeds its sequence pool");
+        anyhow::ensure!(slots.checked_mul(w).is_some_and(|rows| i32::try_from(rows).is_ok()),
+            "DFlash sequence pool exceeds the row index range");
+        let entries = slots.checked_mul(stride).ok_or_else(|| anyhow!("DFlash sequence table size overflows"))?;
         let mut layers = Vec::with_capacity(cfg.layers);
         for l in 0..cfg.layers {
             let p = format!("layers.{l}.");
@@ -296,12 +310,14 @@ impl DFlash {
                 down: lin(&[(format!("{p}mlp.down_proj"), Cut::Cols(rank * inter..(rank + 1) * inter))])?,
                 att_conv: conv("attention_conv")?,
                 mlp_conv: conv("mlp_conv")?,
-                k_pool: DevBuf::zeroed(max_items * w * kr * 2, s)?,
-                v_pool: DevBuf::zeroed(max_items * w * kr * 2, s)?,
+                k_pool: DevBuf::zeroed(slots * w * kr * 2, s)?,
+                v_pool: DevBuf::zeroed(slots * w * kr * 2, s)?,
             });
         }
         let freqs: Vec<f32> = (0..hd / 2).map(|i| cfg.theta.powf(-2.0 * i as f64 / hd as f64) as f32).collect();
-        let table: Vec<i32> = (0..max_items).flat_map(|r| (0..stride).map(move |p| (r * w + p % w) as i32)).collect();
+        let mut table = Vec::new();
+        table.try_reserve_exact(entries)?;
+        table.extend((0..slots).flat_map(|r| (0..stride).map(move |p| (r * w + p % w) as i32)));
         let b = |n: usize| DevBuf::zeroed(n, s);
         let nq = max_items * cfg.block;
         let ns = max_items * cfg.steps();
@@ -328,6 +344,7 @@ impl DFlash {
             no_scales: b(16)?,
             r2t: DevBuf::from_slice(&table)?,
             stride,
+            slots,
             max_items,
             heads,
             kv_heads,
@@ -429,6 +446,7 @@ impl DFlash {
         if n > self.max_items {
             bail!("DFlash draft of {n} items (max {})", self.max_items);
         }
+        anyhow::ensure!(plan.items.iter().all(|item| item.row < self.slots), "DFlash draft row is outside the sequence pool");
         // the previous call ended with a synchronization: its staging is free
         self.staged = 0;
         let steps = plan.k.min(self.cfg.steps());
@@ -476,6 +494,7 @@ impl DFlash {
 
     /// K/V of one item's context rows (its last `window` ones: no query reads further back) into every layer's ring.
     fn context(&mut self, target: &Target<'_>, it: &DraftItem) -> Result<()> {
+        anyhow::ensure!(it.row < self.slots, "DFlash context row is outside the sequence pool");
         let cfg = self.cfg.clone();
         let (c, s, lin) = (&cfg, target.stream, target.linear);
         let (h, hd) = (c.hidden, c.head_dim);

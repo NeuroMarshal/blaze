@@ -30,6 +30,7 @@ impl Draft {
         valid_vocab: usize,
         cfg: DFlashConfig,
         context: usize,
+        sequence_slots: usize,
         chunk: usize,
         graphs: bool,
     ) -> Result<Self> {
@@ -66,7 +67,7 @@ impl Draft {
         let stride = context
             .checked_add(cfg.block)
             .ok_or_else(|| anyhow::anyhow!("DFlash context overflows"))?;
-        let engine = DFlash::load_target(path, &target, 1, stride, cfg, graphs)?;
+        let engine = DFlash::load_target(path, &target, 1, sequence_slots, stride, cfg, graphs)?;
         Ok(Self {
             engine,
             linear,
@@ -88,6 +89,7 @@ impl Draft {
         &mut self,
         compute: &Compute,
         captures: [*const f32; 4],
+        row: usize,
         start: usize,
         consumed: usize,
     ) -> Result<()> {
@@ -137,7 +139,7 @@ impl Draft {
         engine.append_target(
             &target,
             &DraftItem {
-                row: 0,
+                row,
                 aux_row: 0,
                 tokens: vec![0; consumed],
                 pos0: start,
@@ -149,6 +151,7 @@ impl Draft {
         &mut self,
         compute: &Compute,
         head: &Dense,
+        row: usize,
         position: usize,
         anchor: u32,
         limit: usize,
@@ -183,7 +186,7 @@ impl Draft {
             head: &head,
         };
         let item = DraftItem {
-            row: 0,
+            row,
             aux_row: 0,
             tokens: vec![i64::from(anchor)],
             pos0: position - 1,

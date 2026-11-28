@@ -941,7 +941,7 @@ impl Model {
             Some(CapturedFeatures::Drafter(buffers)) => {
                 let pointers = std::array::from_fn(|tap| buffers[tap].device_ptr());
                 self.dflash.as_mut().unwrap().append(
-                    &device.compute, pointers, seq.position + skip_features, consumed - skip_features,
+                    &device.compute, pointers, seq.row, seq.position + skip_features, consumed - skip_features,
                 )?;
             }
             Some(CapturedFeatures::Host(buffer)) => {

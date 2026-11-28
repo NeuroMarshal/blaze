@@ -468,18 +468,72 @@ fn schedule(work: &mut impl ScheduledWork, rx: Receiver<GenRequest>, stop: &Atom
     }
 }
 
-struct RequestWorker<T, J, Begin, Advance> {
+struct RequestWorker<T, J, Prepare, Open, Advance> {
+    active: VecDeque<(usize, GenRequest, J)>,
+    prepared: Option<(GenRequest, J)>,
     state: T,
-    begin: Begin,
+    prepare: Prepare,
+    open: Open,
     advance: Advance,
-    active: Option<(GenRequest, J)>,
     waiting: VecDeque<GenRequest>,
+    free_rows: Vec<usize>,
+    wait_for_release: bool,
     stats: Arc<SchedStats>,
 }
 
-impl<T, J, Begin, Advance> ScheduledWork for RequestWorker<T, J, Begin, Advance>
+impl<T, J, Prepare, Open, Advance> RequestWorker<T, J, Prepare, Open, Advance>
 where
-    Begin: Fn(&mut T, &mut GenRequest) -> Result<J>,
+    Prepare: Fn(&mut T, &mut GenRequest) -> Result<J>,
+    Open: Fn(&mut T, &GenRequest, &mut J, usize, bool) -> Result<bool>,
+    Advance: Fn(&mut T, &mut GenRequest, &mut J, &AtomicBool, &SchedStats) -> Result<Option<Finish>>,
+{
+    fn admit(&mut self) {
+        let Some(&row) = self.free_rows.last() else { return };
+        if self.prepared.is_none() {
+            let Some(mut job) = self.waiting.pop_front() else { return };
+            if job.abandoned() {
+                job.cancel_waiting(&self.stats);
+                return;
+            }
+            match (self.prepare)(&mut self.state, &mut job) {
+                Ok(request) => self.prepared = Some((job, request)),
+                Err(err) => {
+                    job.fail(&self.stats, err);
+                    return;
+                }
+            }
+        }
+        let (job, request) = self.prepared.as_mut().unwrap();
+        if job.abandoned() {
+            job.cancel_waiting(&self.stats);
+            self.prepared = None;
+            self.wait_for_release = false;
+            return;
+        }
+        if self.wait_for_release {
+            return;
+        }
+        match (self.open)(&mut self.state, job, request, row, !self.active.is_empty()) {
+            Ok(false) => self.wait_for_release = true,
+            Ok(true) => {
+                self.free_rows.pop();
+                let (job, request) = self.prepared.take().unwrap();
+                self.stats.queue_time.observe(job.trace.received.elapsed().as_secs_f64());
+                self.active.push_back((row, job, request));
+                self.stats.running.store(self.active.len(), Ordering::Relaxed);
+            }
+            Err(err) => {
+                job.fail(&self.stats, err);
+                self.prepared = None;
+            }
+        }
+    }
+}
+
+impl<T, J, Prepare, Open, Advance> ScheduledWork for RequestWorker<T, J, Prepare, Open, Advance>
+where
+    Prepare: Fn(&mut T, &mut GenRequest) -> Result<J>,
+    Open: Fn(&mut T, &GenRequest, &mut J, usize, bool) -> Result<bool>,
     Advance: Fn(&mut T, &mut GenRequest, &mut J, &AtomicBool, &SchedStats) -> Result<Option<Finish>>,
 {
     fn waiting(&mut self) -> &mut VecDeque<GenRequest> {
@@ -487,35 +541,24 @@ where
     }
 
     fn has_active_work(&self) -> bool {
-        self.active.is_some()
+        !self.active.is_empty() || self.prepared.is_some()
     }
 
     fn tick(&mut self, stop: &AtomicBool) {
-        if self.active.is_none() {
-            let Some(mut job) = self.waiting.pop_front() else { return };
-            if job.abandoned() {
-                job.cancel_waiting(&self.stats);
+        self.admit();
+        let Some((_, job, request)) = self.active.front_mut() else { return };
+        match (self.advance)(&mut self.state, job, request, stop, &self.stats) {
+            Ok(None) => {
+                self.active.rotate_left(1);
                 return;
             }
-            self.stats.running.store(1, Ordering::Relaxed);
-            self.stats.queue_time.observe(job.trace.received.elapsed().as_secs_f64());
-            match (self.begin)(&mut self.state, &mut job) {
-                Ok(request) => self.active = Some((job, request)),
-                Err(err) => {
-                    job.fail(&self.stats, err);
-                    self.stats.running.store(0, Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
-        let (job, request) = self.active.as_mut().unwrap();
-        match (self.advance)(&mut self.state, job, request, stop, &self.stats) {
-            Ok(None) => return,
             Ok(Some(reason)) => job.finish(&self.stats, reason),
             Err(err) => job.fail(&self.stats, err),
         }
-        self.active = None;
-        self.stats.running.store(0, Ordering::Relaxed);
+        let (row, _, _) = self.active.pop_front().unwrap();
+        self.free_rows.push(row);
+        self.wait_for_release = false;
+        self.stats.running.store(self.active.len(), Ordering::Relaxed);
     }
 }
 
@@ -567,10 +610,13 @@ impl Scheduler {
 
     pub(crate) async fn start_steps<T, J>(
         max_requests: usize,
+        max_seqs: usize,
         load: impl FnOnce() -> Result<T> + Send + 'static,
-        begin: impl Fn(&mut T, &mut GenRequest) -> Result<J> + Send + 'static,
+        prepare: impl Fn(&mut T, &mut GenRequest) -> Result<J> + Send + 'static,
+        open: impl Fn(&mut T, &GenRequest, &mut J, usize, bool) -> Result<bool> + Send + 'static,
         advance: impl Fn(&mut T, &mut GenRequest, &mut J, &AtomicBool, &SchedStats) -> Result<Option<Finish>> + Send + 'static,
     ) -> Result<Self> {
+        anyhow::ensure!(max_seqs > 0, "scheduler requires a sequence slot");
         let (ready, status) = tokio::sync::oneshot::channel();
         let scheduler = Self::start_worker(max_requests, "blaze-sched", move |rx, stop, stats| {
             let state = match load() {
@@ -583,12 +629,16 @@ impl Scheduler {
             if ready.send(Ok(())).is_err() {
                 return;
             }
-            let mut worker = RequestWorker { state, begin, advance, active: None, waiting: VecDeque::new(), stats };
+            let mut worker = RequestWorker {
+                state, prepare, open, advance, active: VecDeque::new(), prepared: None,
+                waiting: VecDeque::new(), free_rows: (0..max_seqs.min(max_requests)).rev().collect(),
+                wait_for_release: false, stats,
+            };
             schedule(&mut worker, rx, &stop);
-            if let Some((job, _)) = worker.active.take() {
+            for (_, job, _) in worker.active.drain(..) {
                 job.finish(&worker.stats, Finish::Cancelled);
-                worker.stats.running.store(0, Ordering::Relaxed);
             }
+            worker.stats.running.store(0, Ordering::Relaxed);
         })?;
         status.await.map_err(|_| anyhow::anyhow!("model worker exited during startup"))??;
         Ok(scheduler)
@@ -679,11 +729,11 @@ mod scheduler_lifecycle_tests {
 
     #[tokio::test]
     async fn stepped_scheduler_reports_cancellation_and_releases_admission() -> Result<()> {
-        let scheduler = Scheduler::start_steps(2, || Ok(0), |processed, _| {
+        let scheduler = Scheduler::start_steps(2, 1, || Ok(0), |processed, _| {
             *processed += 1;
             assert_eq!(*processed, 1);
             Ok(())
-        }, |_, job, (), _, _| {
+        }, |_, _, (), _, _| Ok(true), |_, job, (), _, _| {
             if job.abandoned() {
                 return Ok(Some(Finish::Cancelled));
             }
@@ -710,10 +760,8 @@ mod scheduler_lifecycle_tests {
     #[tokio::test]
     async fn stepped_scheduler_counts_admitted_requests_waiting_to_run() -> Result<()> {
         let (release, held) = channel();
-        let scheduler = Scheduler::start_steps(2, || Ok(Some(held)), |_, job| {
+        let scheduler = Scheduler::start_steps(2, 1, || Ok(Some(held)), |_, _| Ok(()), |_, _, (), _, _| Ok(true), |gate, job, (), _, _| {
             let _ = job.events.send(GenEvent::Started { prompt_tokens: 1, cached_tokens: 0 });
-            Ok(())
-        }, |gate, _, (), _, _| {
             if let Some(gate) = gate.take() {
                 gate.recv_timeout(Duration::from_secs(2))?;
                 return Ok(None);
@@ -739,6 +787,50 @@ mod scheduler_lifecycle_tests {
         scheduler.shutdown();
         assert_eq!(scheduler.stats.waiting(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn stepped_worker_retries_admission_only_after_a_slot_is_released() {
+        #[derive(Default)]
+        struct State {
+            prepared: Vec<i64>,
+            attempts: Vec<(i64, usize, bool)>,
+            release: bool,
+        }
+        let request = |token| {
+            let (events, rx) = tokio::sync::mpsc::unbounded_channel();
+            (GenRequest::new(vec![token], SamplingParams::default(), events, Arc::new(AtomicBool::new(false))), rx)
+        };
+        let (first, _first_receiver) = request(1);
+        let (second, _second_receiver) = request(2);
+        let mut worker = RequestWorker {
+            state: State::default(),
+            prepare: |state: &mut State, job: &mut GenRequest| {
+                let token = job.tokens[0];
+                state.prepared.push(token);
+                Ok(())
+            },
+            open: |state: &mut State, job: &GenRequest, _: &mut (), row, active| {
+                state.attempts.push((job.tokens[0], row, active));
+                Ok(job.tokens[0] == 1 || !active)
+            },
+            advance: |state: &mut State, _: &mut GenRequest, _: &mut (), _: &AtomicBool, _: &SchedStats| {
+                Ok(state.release.then_some(Finish::Length))
+            },
+            active: VecDeque::new(), prepared: None, waiting: VecDeque::from([first, second]),
+            free_rows: vec![1, 0], wait_for_release: false, stats: Arc::new(SchedStats::default()),
+        };
+        let stop = AtomicBool::new(false);
+        for _ in 0..5 {
+            worker.tick(&stop);
+        }
+        assert_eq!(worker.state.attempts, [(1, 0, false), (2, 1, true)]);
+        worker.state.release = true;
+        worker.tick(&stop);
+        worker.tick(&stop);
+        assert_eq!(worker.state.prepared, [1, 2]);
+        assert_eq!(worker.state.attempts, [(1, 0, false), (2, 1, true), (2, 0, false)]);
+        assert_eq!(worker.stats.completed.load(Ordering::Relaxed), 2);
     }
 
     #[test]

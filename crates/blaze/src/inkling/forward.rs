@@ -450,6 +450,7 @@ pub(super) enum Prediction {
 
 pub struct Sequence {
     draft: Option<DraftCache>,
+    row: usize,
     position: usize,
     capacity: usize,
     visits: Vec<VisitState>,
@@ -475,6 +476,7 @@ pub struct Options {
     pub device: i32,
     pub gpus: usize,
     pub context: usize,
+    pub max_seqs: usize,
     pub cache_rows: usize,
     pub expert_cache_mib: usize,
     pub expert_threads: Option<usize>,
@@ -536,6 +538,7 @@ impl Model {
             device,
             gpus,
             context,
+            max_seqs,
             cache_rows,
             expert_cache_mib,
             expert_threads,
@@ -546,6 +549,7 @@ impl Model {
             prefill_attention,
         } = opts;
         super::validate_kv_dtype(kv_dtype)?;
+        ensure!(max_seqs > 0, "model requires a sequence slot");
         let cfg = &metadata.model;
         let loops = cfg.inkling_loop.as_ref().context("expected an Inkling 2 loop checkpoint")?;
         let visits = &cfg.walk.visits;
@@ -689,8 +693,10 @@ impl Model {
             };
             let (free, _) = gpu::mem_info()?;
             let draft_reserve = if draft.is_some() && rank == last_device { DraftCache::bytes(context, kv_dtype)? } else { 0 };
-            let dflash_reserve = if rank == last_device && let Some(path) = &draft_path {
-                crate::drafter::vram_estimate(path, 1, None)?
+            let dflash_reserve = if rank == last_device && let Some((path, config)) = draft_path.as_ref().zip(dflash_config.as_ref()) {
+                let extra_rows = crate::dflash::sequence_bytes(config, context, config.kv_heads)?
+                    .checked_mul(max_seqs - 1).context("draft sequence pool size overflows")?;
+                crate::drafter::vram_estimate(path, 1, None)?.checked_add(extra_rows).context("draft VRAM reserve overflows")?
             } else { 0 };
             let reserve = (512 << 20) + vision_reserve + draft_reserve + dflash_reserve;
             let max_experts = free.saturating_sub(kv_budgets[rank]).saturating_sub(reserve).min(all_experts);
@@ -727,7 +733,7 @@ impl Model {
             let device = &devices[last_device];
             gpu::set_device(device.id)?;
             super::dflash::Draft::load(path, &device.compute, device.id, ckpt.bytes("model.llm.embed.weight")?,
-                &norm_embed, s.vocab, s.unpadded_vocab, config, context, prefill_chunk, graphs)
+                &norm_embed, s.vocab, s.unpadded_vocab, config, context, max_seqs, prefill_chunk, graphs)
         }).transpose()?;
         let elastic_experts = gpus == 1 && expert_cache_mib == 0 && !host_kv && draft.is_none()
             && draft_path.is_none() && vision.is_none();
@@ -819,8 +825,16 @@ impl Model {
         let kv_row = KvRow::new(self.kv_dtype, s.kv_heads, s.dim)?;
         let histories = 4 * (s.hidden + s.kv_width()) * (s.conv - 1 + if slack == 0 { 0 } else { s.conv + slack });
         for visit in &self.visits {
-            let (slots, _) = self.visit_capacity(capacity, slack, self.loops.is_local(visit.layer));
-            bytes[self.placement[visit.layer]] += kv_row.pools(slots)?.paired_bytes()? + histories;
+            let local = self.loops.is_local(visit.layer);
+            let (slots, _) = self.visit_capacity(capacity, slack, local);
+            let budget = &mut bytes[self.placement[visit.layer]];
+            *budget += histories;
+            if local || !self.global_kv_host || capacity <= SHORT_KV_TOKENS {
+                *budget += kv_row.pools(slots)?.paired_bytes()?;
+            }
+        }
+        if self.draft.is_some() && slack > 0 {
+            bytes[*self.placement.last().unwrap()] += DraftCache::bytes(capacity, self.kv_dtype)?;
         }
         for (device, bytes) in self.devices.iter().zip(bytes) {
             gpu::set_device(device.id)?;
@@ -872,7 +886,7 @@ impl Model {
         Ok(())
     }
 
-    pub(super) fn sequence(&mut self, capacity: usize, tokens: &[i64]) -> Result<Sequence> {
+    pub(super) fn sequence(&mut self, capacity: usize, tokens: &[i64], row: usize, may_wait: bool) -> Result<Option<Sequence>> {
         ensure!(
             capacity > 0 && capacity <= self.context,
             "sequence needs {capacity} tokens, context limit is {}",
@@ -888,13 +902,17 @@ impl Model {
             gpu::set_device(self.devices[0].id)?;
             self.devices[0].compute.use_idle_kv_budget(rows(capacity) * bytes, rows(self.context) * bytes)?;
         }
-        self.prefixes.advance();
         let hit = self.prefixes.lookup_boundary(tokens);
-        while self.prefixes.len() != 0 && !self.fits_sequence(capacity, slack, 0)? {
+        let reserve = if may_wait { 128 << 20 } else { 0 };
+        while self.prefixes.len() != 0 && !self.fits_sequence(capacity, slack, reserve)? {
             if self.prefixes.evict(hit).is_none() {
                 self.prefixes.evict(None);
             }
         }
+        if may_wait && !self.fits_sequence(capacity, slack, reserve)? {
+            return Ok(None);
+        }
+        self.prefixes.advance();
         let visits = self.allocate_visits(capacity, slack)?;
         let mut history_copies = Vec::new();
         if slack > 0 {
@@ -918,6 +936,7 @@ impl Model {
         }
         let mut sequence = Sequence {
             draft: self.draft.as_ref().map(|_| DraftCache::new(capacity, self.kv_dtype)).transpose()?,
+            row,
             position: 0,
             capacity,
             visits,
@@ -928,7 +947,7 @@ impl Model {
             sequence.position = prefix.position;
             self.prefixes.touch(hit, true);
         }
-        Ok(sequence)
+        Ok(Some(sequence))
     }
 
     fn embedding(&self, token: u32) -> Result<Vec<f32>> {
@@ -964,7 +983,7 @@ impl Model {
         if let Some(draft) = &mut self.dflash {
             let device = &self.devices[*self.placement.last().unwrap()];
             gpu::set_device(device.id)?;
-            return draft.propose(&device.compute, &self.head, seq.position, anchor, limit);
+            return draft.propose(&device.compute, &self.head, seq.row, seq.position, anchor, limit);
         }
         let x = self.embedding(anchor)?;
         let device = &mut self.devices[*self.placement.last().unwrap()];

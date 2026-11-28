@@ -70,7 +70,6 @@ impl LaunchOptions<'_> {
                 Executor::Layered
             }
             Some(_) => {
-                ensure!(self.max_seqs == 1, "this checkpoint supports --max-seqs 1");
                 ensure!(!self.remote_stage, "this checkpoint requires local pipeline stages");
                 ensure!(self.vision != VisionMode::Cpu, "this checkpoint requires --vision gpu, auto or off");
                 ensure!(self.yarn_factor.is_none_or(|factor| factor == 1.0),
@@ -91,6 +90,7 @@ impl LaunchOptions<'_> {
                     device: 0,
                     gpus: self.pp,
                     context,
+                    max_seqs: self.max_seqs,
                     cache_rows: self.cache_rows,
                     expert_cache_mib: 0,
                     expert_threads: Some(self.expert_threads),
