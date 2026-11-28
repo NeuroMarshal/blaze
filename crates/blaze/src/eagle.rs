@@ -255,13 +255,17 @@ impl Draft {
         let lin = |mods: &[(&str, Cut)]| Linear::load(&ckpt, &quant, &mods.iter().map(|(n, c)| (n.to_string(), c.clone())).collect::<Vec<_>>(), s);
         let fc_norm = if cfg.fc_norm { (0..3).map(|i| vec(&format!("fc_norm.{i}.weight"))).collect::<Result<_>>()? } else { Vec::new() };
         let (r, world) = (model.tp.rank, model.tp.world);
-        if cfg.heads % world != 0 || cfg.kv_heads % world != 0 || cfg.inter % world != 0 || cfg.vocab % world != 0 {
-            bail!("draft: heads / KV heads / MLP rows / vocabulary do not split {world} ways");
-        }
-        let shard = cfg.vocab / world;
-        let (heads, kv_heads, inter) = (cfg.heads / world, cfg.kv_heads / world, cfg.inter / world);
-        let part = |n: usize| Cut::Rows(vec![r * n..(r + 1) * n]);
-        let (qr, kr) = (heads * hd, kv_heads * hd);
+        use crate::layer_walk::{tensor_channels, tensor_slice};
+        let split = |axis, width| tensor_slice(axis, width, r, world);
+        let query = split("EAGLE query heads", cfg.heads)?;
+        let kv = split("EAGLE KV heads", cfg.kv_heads)?;
+        let mlp = split("EAGLE MLP rows", cfg.inter)?;
+        let vocab = split("EAGLE vocabulary", cfg.vocab)?;
+        let shard = vocab.len();
+        let (heads, kv_heads, inter) = (query.len(), kv.len(), mlp.len());
+        let query_channels = tensor_channels(&query, hd);
+        let kv_channels = tensor_channels(&kv, hd);
+        let rows = |range: &std::ops::Range<usize>| Cut::Rows(vec![range.clone()]);
         let freqs: Vec<f32> = (0..hd / 2).map(|i| cfg.theta.powf(-2.0 * i as f64 / hd as f64) as f32).collect();
         // ring slot of position p of row r: r * window + p % window
         let w = cfg.window;
@@ -311,15 +315,15 @@ impl Draft {
             post_ln: vec("layers.0.post_attention_layernorm.weight")?,
             norm: vec("norm.weight")?,
             qkv: lin(&[
-                ("layers.0.self_attn.q_proj", part(qr)),
-                ("layers.0.self_attn.k_proj", part(kr)),
-                ("layers.0.self_attn.v_proj", part(kr)),
+                ("layers.0.self_attn.q_proj", rows(&query_channels)),
+                ("layers.0.self_attn.k_proj", rows(&kv_channels)),
+                ("layers.0.self_attn.v_proj", rows(&kv_channels)),
             ])?,
-            o: lin(&[("layers.0.self_attn.o_proj", Cut::Cols(r * qr..(r + 1) * qr))])?,
-            gu: lin(&[("layers.0.mlp.gate_proj", part(inter)), ("layers.0.mlp.up_proj", part(inter))])?,
-            down: lin(&[("layers.0.mlp.down_proj", Cut::Cols(r * inter..(r + 1) * inter))])?,
+            o: lin(&[("layers.0.self_attn.o_proj", Cut::Cols(query_channels))])?,
+            gu: lin(&[("layers.0.mlp.gate_proj", rows(&mlp)), ("layers.0.mlp.up_proj", rows(&mlp))])?,
+            down: lin(&[("layers.0.mlp.down_proj", Cut::Cols(mlp))])?,
             lr_down: lin(&[("efficient_lm_head_down_proj", Cut::All)])?,
-            lr_head: lin(&[("efficient_lm_head", part(shard))])?,
+            lr_head: lin(&[("efficient_lm_head", rows(&vocab))])?,
             lm_shard: {
                 let bytes = shard * h * 2;
                 let (mut free, mut total) = (0usize, 0usize);
@@ -332,7 +336,7 @@ impl Draft {
                     let b = DevBuf::zeroed(bytes, s)?;
                     check(
                         unsafe {
-                            sys::cudaMemcpy(b.ptr(), lm_head.host_ptr().cast::<u8>().add(r * bytes).cast(), bytes, sys::MEMCPY_H2D)
+                            sys::cudaMemcpy(b.ptr(), lm_head.host_ptr().cast::<u8>().add(vocab.start * h * 2).cast(), bytes, sys::MEMCPY_H2D)
                         },
                         "draft LM head shard",
                     )?;
@@ -341,7 +345,7 @@ impl Draft {
                     None
                 }
             },
-            vocab_off: r * shard,
+            vocab_off: vocab.start,
             shard,
             pairs: b(world * max_items * tk.max(1) * c * 8)?,
             lm_head,

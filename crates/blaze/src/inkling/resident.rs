@@ -449,8 +449,11 @@ impl Model {
         skip_features: usize,
     ) -> Result<Option<Prediction>> {
         let s = &self.cfg;
-        let rows = input.len();
-        crate::execution::span_end(seq.position, rows, seq.capacity)?;
+        let span = crate::execution::Span {
+            offset: 0, len: input.len(), row: seq.row,
+            kv_len: crate::execution::span_end(seq.position, input.len(), seq.capacity)?,
+        };
+        let rows = span.len;
         ensure!(rows <= self.prefill_chunk, "chunk exceeds the prefill workspace");
         let readout_kind = readout.kind();
         let verifying = readout_kind == crate::execution::Readout::Verify;
@@ -460,7 +463,7 @@ impl Model {
         );
         let chunk = Chunk {
             rows,
-            start: seq.position,
+            start: span.start(),
             width: s.hidden,
             eps: s.eps,
         };
@@ -941,7 +944,7 @@ impl Model {
             Some(CapturedFeatures::Drafter(buffers)) => {
                 let pointers = std::array::from_fn(|tap| buffers[tap].device_ptr());
                 self.dflash.as_mut().unwrap().append(
-                    &device.compute, pointers, seq.row, seq.position + skip_features, consumed - skip_features,
+                    &device.compute, pointers, span.row, span.start() + skip_features, consumed - skip_features,
                 )?;
             }
             Some(CapturedFeatures::Host(buffer)) => {

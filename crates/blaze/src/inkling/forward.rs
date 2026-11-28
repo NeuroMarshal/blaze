@@ -779,17 +779,13 @@ impl Model {
         if self.devices[0].compute.tensor_prefill { self.prefill_chunk.clamp(32, 256) } else { 1 }
     }
 
-    pub(super) fn prefix_boundary(&self, prompt_len: usize) -> usize {
+    pub(super) fn prefix_boundary(&self, layout: &crate::execution::PrefillLayout) -> usize {
         if !self.prefixes.enabled() {
             return 0;
         }
-        let common = crate::execution::full_prefill_rows(
-            prompt_len, self.prefill_chunk, self.prefill_wide_min(), super::cuda::PREFILL_ATTENTION_ROWS,
-        );
         // Leave a row for readout, or enough rows to refill the draft window.
         let remaining = self.dflash.as_ref().map_or(1, |draft| draft.window().max(1));
-        let usable = prompt_len.saturating_sub(remaining);
-        common.min(usable / self.prefill_chunk * self.prefill_chunk)
+        layout.cache_boundary(remaining)
     }
 
     pub(super) fn cached_prefixes(&self) -> usize {

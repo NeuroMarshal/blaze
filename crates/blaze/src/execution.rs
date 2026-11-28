@@ -7,6 +7,20 @@ pub(crate) enum Readout {
     Verify,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Span {
+    pub offset: usize,
+    pub len: usize,
+    pub kv_len: usize,
+    pub row: usize,
+}
+
+impl Span {
+    pub(crate) fn start(self) -> usize {
+        self.kv_len - self.len
+    }
+}
+
 pub(crate) fn span_end(position: usize, rows: usize, context: usize) -> Result<usize> {
     ensure!(rows > 0, "execution span must contain at least one row");
     let end = position.checked_add(rows).context("execution position overflows")?;
@@ -41,6 +55,11 @@ impl PrefillLayout {
             start.saturating_add(self.tail_rows).min(self.len)
         }
     }
+
+    pub(crate) fn cache_boundary(&self, remaining: usize) -> usize {
+        let usable = self.len.saturating_sub(remaining).min(self.split);
+        usable / self.wide_rows * self.wide_rows
+    }
 }
 
 fn prefill_split(len: usize, max_rows: usize, min_rows: usize, alignment: usize) -> (usize, usize) {
@@ -53,10 +72,6 @@ fn prefill_split(len: usize, max_rows: usize, min_rows: usize, alignment: usize)
         }
     }
     (len, max_rows)
-}
-
-pub(crate) fn full_prefill_rows(len: usize, max_rows: usize, min_rows: usize, alignment: usize) -> usize {
-    prefill_split(len, max_rows, min_rows, alignment).0 / max_rows * max_rows
 }
 
 #[cfg(test)]
@@ -81,9 +96,11 @@ mod tests {
         assert!(chunks.into_iter().flatten().eq(&prompt));
         assert_eq!(prefill_chunks(&prompt[..42], 2048, 256, 16).next(), Some(&prompt[..42]));
         assert!(prefill_chunks(&prompt, 2048, 1, 1).eq(prompt.chunks(2048)));
-        assert_eq!(full_prefill_rows(16_387, 2048, 256, 16), 14_336);
-        assert_eq!(full_prefill_rows(16_384, 2048, 256, 16), 16_384);
         let layout = PrefillLayout::new(prompt.len(), 2048, 256, 16);
+        assert_eq!(layout.cache_boundary(1), 14_336);
+        let aligned = PrefillLayout::new(16_384, 2048, 256, 16);
+        assert_eq!(aligned.cache_boundary(1), 14_336);
+        assert_eq!(aligned.cache_boundary(4097), 10_240);
         assert_eq!(layout.end(4096), 6144);
         assert_eq!(layout.end(14_336), 15_376);
         assert_eq!(layout.end(15_376), prompt.len());

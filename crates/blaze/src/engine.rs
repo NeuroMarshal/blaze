@@ -1,10 +1,10 @@
 //! GPU rank workers own model shards, step staging buffers and CUDA graphs.
 //! The engine coordinates sequence rows, KV slots and step commands.
 
-use crate::execution::{Readout, prefill_chunks, span_end};
+use crate::execution::{Readout, Span, prefill_chunks, span_end};
 use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{self, HostMapped, check};
-use crate::model::{Model, Options, Span, Tp};
+use crate::model::{Model, Options, Tp};
 use crate::prefix_cache::{PrefixCache, PrefixHit, SnapKind};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use blaze_sys as sys;
@@ -861,7 +861,7 @@ impl Engine {
         ensure!(world > 0, "execution requires a rank");
         let stages = opts.pp_stages.max(1);
         let tp = if stages > 1 { opts.pp_tp.max(1) } else { world };
-        metadata.model.validate_tensor_parallel(tp)?;
+        let shards = metadata.model.tensor_shards(0, tp)?;
         ensure!(stages.checked_mul(tp) == Some(world), "--pp {stages} with --tp {tp} does not match the {world}-rank world");
         ensure!(stages == 1 || tp <= 16, "--tp {tp} inside a pipeline stage: at most 16 ranks read a link");
         ensure!(opts.pp_remote.is_empty() || (opts.pp_remote.len() == 1 && stages > 1 && tp == 1 && opts.pp_remote[0].0 == world - 1),
@@ -872,11 +872,11 @@ impl Engine {
         let cfg = &metadata.model;
         let layout = cfg.walk.pipeline(stages, tp)?;
         if opts.kv_auto.is_none() && !(opts.kv_host && cfg.qsa.is_some()) {
-            let row = crate::kv::KvRow::new(opts.kv_dtype, cfg.attn.kv_heads / tp, cfg.attn.head_dim)?;
+            let row = crate::kv::KvRow::new(opts.kv_dtype, shards.kv.len(), cfg.attn.head_dim)?;
             let per_layer = row.pools(opts.max_tokens)?.paired_bytes()?;
             let mut requirements = Vec::with_capacity(world);
             for (stage, layers) in layout.layers_by_stage.iter().enumerate() {
-                let full = cfg.layers[layers[0].clone()].iter().filter(|&&kind| kind == crate::config::LayerKind::Full).count();
+                let full = cfg.layers[layers[0].clone()].iter().filter(|kind| kind.uses_kv()).count();
                 let bytes = full.checked_mul(per_layer).context("pipeline KV budget overflows")?;
                 for rank in layout.ranks(stage) {
                     if !opts.pp_remote.iter().any(|(remote, _)| *remote == rank) {
@@ -1300,8 +1300,9 @@ impl Engine {
             let kv_len = seq.len() + t.len();
             m.sparse |= kv_len > self.info.qsa_budget;
             let offset = m.tokens.len();
-            m.spans.push(Span { offset, len: t.len(), kv_len, row: seq.row });
-            let start = seq.len();
+            let span = Span { offset, len: t.len(), kv_len, row: seq.row };
+            m.spans.push(span);
+            let start = span.start();
             if let Some(mm) = &seq.mm {
                 m.segs.extend(mm.segments(start, t.len(), offset));
             }

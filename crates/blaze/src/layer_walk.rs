@@ -197,6 +197,17 @@ impl PipelineLayout {
     }
 }
 
+pub(crate) fn tensor_slice(axis: &str, width: usize, rank: usize, ranks: usize) -> Result<Range<usize>> {
+    ensure!(rank < ranks, "tensor rank {rank} is outside a {ranks}-rank group");
+    ensure!(width.is_multiple_of(ranks), "{axis} ({width}) does not split {ranks} ways");
+    let per_rank = width / ranks;
+    Ok(rank * per_rank..(rank + 1) * per_rank)
+}
+
+pub(crate) fn tensor_channels(groups: &Range<usize>, width: usize) -> Range<usize> {
+    groups.start * width..groups.end * width
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +252,20 @@ mod tests {
         assert_eq!(sharded.rank_location(3), (1, 1));
         assert_eq!(sharded.visit_handoffs(&layered.visits).1, [(0, 1), (1, 2)]);
         assert!(layered.pipeline(3, usize::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn tensor_slices_keep_packed_channels_aligned() -> Result<()> {
+        let query = tensor_slice("query heads", 24, 1, 3)?;
+        let kv = tensor_slice("KV heads", 6, 1, 3)?;
+        assert_eq!(query, 8..16);
+        assert_eq!(tensor_channels(&query, 2 * 128), 2048..4096);
+        assert_eq!(tensor_channels(&kv, 128), 256..512);
+        assert_eq!(tensor_slice("unused", 0, 1, 3)?, 0..0);
+        assert!(tensor_slice("KV heads", 6, 1, 4).is_err());
+        assert!(tensor_slice("query heads", 24, 3, 3).is_err());
+        assert!(tensor_slice("query heads", 24, 0, 0).is_err());
         Ok(())
     }
 

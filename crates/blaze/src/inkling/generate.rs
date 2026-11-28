@@ -103,13 +103,13 @@ impl GenerationState {
         ensure!(max_tokens > 0 && !prompt.is_empty(), "prompt and generation budget must be non-empty");
         let capacity = prompt.len().checked_add(max_tokens).context("context budget overflows")?;
         let start = Instant::now();
-        let limit = model.prefix_boundary(prompt.len());
+        let layout = PrefillLayout::new(prompt.len(), model.prefill_chunk(), model.prefill_wide_min(),
+            super::cuda::PREFILL_ATTENTION_ROWS);
+        let limit = model.prefix_boundary(&layout);
         let keys: Vec<_> = prompt[..limit].iter().enumerate().map(|(position, row)| match row {
             Input::Token(id) => i64::from(*id),
             Input::Image(embedding) => crate::mm::image_embedding_key(embedding, position),
         }).collect();
-        let layout = PrefillLayout::new(prompt.len(), model.prefill_chunk(), model.prefill_wide_min(),
-            super::cuda::PREFILL_ATTENTION_ROWS);
         let Some(seq) = model.sequence(capacity, &keys, row, may_wait)? else { return Ok(None) };
         let cached_tokens = seq.len();
         Ok(Some(Self {

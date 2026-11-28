@@ -238,9 +238,11 @@ impl Mtp {
         }
         let s = &model.stream;
         let (r, world) = (model.tp.rank, model.tp.world);
-        if cfg.heads % world != 0 || cfg.kv_heads % world != 0 || inter % world != 0 {
-            bail!("MTP: heads / KV heads / MLP rows do not split {world} ways");
-        }
+        use crate::layer_walk::{tensor_channels, tensor_slice};
+        let split = |axis, width| tensor_slice(axis, width, r, world);
+        let query = split("MTP query heads", cfg.heads)?;
+        let kv = split("MTP KV heads", cfg.kv_heads)?;
+        let mlp = split("MTP MLP rows", inter)?;
         if hyper && world > 1 {
             bail!("MTP head of a hyper-connection model with tensor parallelism: not supported");
         }
@@ -267,8 +269,9 @@ impl Mtp {
         // experts are the expert engine's): no quantization rules
         let quant = QuantConfig::from_model_config(&serde_json::json!({}), None)?;
         let lin = |mods: Vec<(&str, Cut)>| Linear::load(&ckpt, &quant, &mods.into_iter().map(|(n, c)| (n.to_string(), c)).collect::<Vec<_>>(), s);
-        let part = |n: usize| Cut::Rows(vec![r * n..(r + 1) * n]);
-        let (heads, kv_heads, inter_r) = (cfg.heads / world, cfg.kv_heads / world, inter / world);
+        let rows = |range| Cut::Rows(vec![range]);
+        let (heads, kv_heads, inter_r) = (query.len(), kv.len(), mlp.len());
+        let kv_channels = tensor_channels(&kv, hd);
         let (qd, kvd) = (heads * hd, kv_heads * hd);
         let ldq = 2 * qd + 2 * kvd;
         let b = |n: usize| DevBuf::zeroed(n, s);
@@ -358,8 +361,8 @@ impl Mtp {
                 post_ln: vec("mtp.layers.0.post_attention_layernorm.weight", h)?,
                 norm: vec("mtp.norm.weight", h)?,
                 fc: lin(vec![("mtp.fc", Cut::All)])?,
-                gu: lin(vec![("mtp.layers.0.mlp.gate_proj", part(inter_r)), ("mtp.layers.0.mlp.up_proj", part(inter_r))])?,
-                down: lin(vec![("mtp.layers.0.mlp.down_proj", Cut::Cols(r * inter_r..(r + 1) * inter_r))])?,
+                gu: lin(vec![("mtp.layers.0.mlp.gate_proj", rows(mlp.clone())), ("mtp.layers.0.mlp.up_proj", rows(mlp.clone()))])?,
+                down: lin(vec![("mtp.layers.0.mlp.down_proj", Cut::Cols(mlp))])?,
                 inter: inter_r,
                 emb: b(ROWS * h * 2)?,
                 cat: b(ROWS * 2 * h * 2)?,
@@ -385,11 +388,11 @@ impl Mtp {
             q_norm: vec("mtp.layers.0.self_attn.q_norm.weight", hd)?,
             k_norm: vec("mtp.layers.0.self_attn.k_norm.weight", hd)?,
             qkv: lin(vec![
-                ("mtp.layers.0.self_attn.q_proj", part(2 * qd)),
-                ("mtp.layers.0.self_attn.k_proj", part(kvd)),
-                ("mtp.layers.0.self_attn.v_proj", part(kvd)),
+                ("mtp.layers.0.self_attn.q_proj", rows(tensor_channels(&query, 2 * hd))),
+                ("mtp.layers.0.self_attn.k_proj", rows(kv_channels.clone())),
+                ("mtp.layers.0.self_attn.v_proj", rows(kv_channels)),
             ])?,
-            o: lin(vec![("mtp.layers.0.self_attn.o_proj", Cut::Cols(r * qd..(r + 1) * qd))])?,
+            o: lin(vec![("mtp.layers.0.self_attn.o_proj", Cut::Cols(tensor_channels(&query, hd)))])?,
             heads,
             kv_heads,
             ar: if world > 1 { model.tp.ar } else { std::ptr::null_mut() },

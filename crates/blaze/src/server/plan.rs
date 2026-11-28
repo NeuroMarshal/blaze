@@ -48,8 +48,9 @@ impl LaunchOptions<'_> {
             "unknown --spec-method {}", self.speculation);
         ensure!(!matches!(self.speculation, "draft" | "eagle" | "dflash") || self.draft.is_some(),
             "--spec-method {} needs --draft-model", self.speculation);
+        let relative = model.relative_attention();
         let mut effective = json!({
-            "kind": if model.inkling_loop.is_some() { "looped" } else { "layered" },
+            "kind": if relative { "looped" } else { "layered" },
             "architecture": model.architecture,
             "tensor_parallel": self.tp,
             "pipeline_stages": self.pp,
@@ -61,15 +62,15 @@ impl LaunchOptions<'_> {
         });
         model.validate_tensor_parallel(self.tp)?;
         model.walk.pipeline(self.pp, self.tp)?;
-        let executor = match &model.inkling_loop {
-            None => {
+        let executor = match relative {
+            false => {
                 let mut configured = model.clone();
                 configured.configure_context(self.yarn_factor, self.context)?;
                 effective["context"] = json!(configured.max_positions);
                 effective["drafter"] = json!(self.draft.filter(|_| self.speculation != "none"));
                 Executor::Layered
             }
-            Some(_) => {
+            true => {
                 ensure!(!self.remote_stage, "this checkpoint requires local pipeline stages");
                 ensure!(self.vision != VisionMode::Cpu, "this checkpoint requires --vision gpu, auto or off");
                 ensure!(self.yarn_factor.is_none_or(|factor| factor == 1.0),
@@ -133,6 +134,11 @@ mod tests {
         });
         let layered = CheckpointMetadata::from_json(json!({"model_type": "qwen3_5", "text_config": text}))?;
         let looped = || CheckpointMetadata::from_json(json!({"model_type": "inkling2_loop", "text_config": text}));
+        assert!(!layered.model.relative_attention());
+        assert!(looped()?.model.relative_attention());
+        let mut invalid = text.clone();
+        invalid["layer_types"] = json!(["attention", "linear_attention", "attention", "attention"]);
+        assert!(CheckpointMetadata::from_json(json!({"model_type": "inkling2_loop", "text_config": invalid})).is_err());
         let plan = LaunchOptions { tp: 2, pp: 1, ..options() }.bind(layered)?;
         assert!(matches!(plan.executor, Executor::Layered));
         assert_eq!(plan.effective["context"], 8192);

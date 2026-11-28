@@ -1,6 +1,6 @@
 //! `blaze inspect`: what a checkpoint contains and how blaze reads it (architecture, layers, formats per module).
 
-use crate::config::{LayerKind, MlpConfig, ModelConfig};
+use crate::config::{MlpConfig, ModelConfig};
 use crate::quant::{ActQuant, QuantConfig};
 use crate::weights::Checkpoint;
 use anyhow::Result;
@@ -30,7 +30,7 @@ pub fn run(dir: &Path) -> Result<()> {
 
     let full = cfg.full_layers();
     println!("{} ({}), {} tensors in {} files", dir.display(), cfg.architecture, ckpt.tensors.len(), ckpt.files.len());
-    println!("execution: {}", if cfg.inkling_loop.is_some() { "looped" } else { "layered" });
+    println!("execution: {}", if cfg.relative_attention() { "looped" } else { "layered" });
     println!(
         "hidden {}, {} layers ({} softmax attention, {} linear attention), vocab {}, max positions {}",
         cfg.hidden,
@@ -99,7 +99,7 @@ pub fn run(dir: &Path) -> Result<()> {
     for f in failures.iter().take(10) {
         println!("  unresolved: {f}");
     }
-    let layer_kinds: String = cfg.layers.iter().map(|k| if *k == LayerKind::Full { 'F' } else { 'l' }).collect();
+    let layer_kinds: String = cfg.layers.iter().map(|k| if k.uses_kv() { 'F' } else { 'l' }).collect();
     println!("\nlayers: {layer_kinds}");
     Ok(())
 }

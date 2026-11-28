@@ -45,11 +45,6 @@ pub struct Dims {
     pub vocab: usize,
 }
 
-fn part(total: usize, rank: usize, world: usize) -> Range<usize> {
-    let n = total / world;
-    rank * n..(rank + 1) * n
-}
-
 /// Split-K output rows must fit both attention workspaces, including diagnostic overrides.
 fn bounded_mha_splits(requested: usize, rows: usize, parts_per_split: usize, capacity: usize) -> Result<usize> {
     ensure!((1..=64).contains(&requested), "attention splits must be in 1..=64");
@@ -195,14 +190,38 @@ impl Drop for PleTable {
 }
 
 pub struct Layer {
-    kind: LayerKind,
+    mixer: Mixer,
     mix: Mixing,
     ple: Option<Ple>,
-    attn: Option<Attn>,
-    gdn: Option<Gdn>,
     mlp: Mlp,
     /// Index among the softmax-attention layers (KV pool) or among the GDN layers (state).
     slot: usize,
+}
+
+enum Mixer {
+    Attention(Attn),
+    Gdn(Gdn),
+}
+
+impl Mixer {
+    fn projections(&self) -> [&Linear; 2] {
+        match self {
+            Self::Attention(attn) => [&attn.qkv, &attn.o],
+            Self::Gdn(gdn) => [&gdn.in_proj, &gdn.out],
+        }
+    }
+}
+
+impl Layer {
+    fn projections(&self) -> impl Iterator<Item = &Linear> {
+        let mlp = match &self.mlp {
+            Mlp::Dense { gu, down } => [Some(gu), Some(down), None],
+            Mlp::Moe { gate, shared_gu, shared_down, .. } => [Some(gate), Some(shared_gu), Some(shared_down)],
+        };
+        self.mixer.projections().into_iter()
+            .chain(self.ple.iter().flat_map(|ple| [&ple.key, &ple.value]))
+            .chain(mlp.into_iter().flatten())
+    }
 }
 
 pub use crate::expert_runtime::MoeEngine;
@@ -636,15 +655,7 @@ const QSA_SCORE_ROWS: usize = 128;
 /// Rows of one sparse-attention call (a long prefill chunk goes in groups: smaller split-K partials).
 const SPARSE_ROWS: usize = 1024;
 
-/// One sequence of a step: `len` tokens at `offset` in the step's token list (decode sequences first, len 1).
-#[derive(Clone, Copy, Debug)]
-pub struct Span {
-    pub offset: usize,
-    pub len: usize,
-    /// the sequence's KV length after the span and its row of the KV table
-    pub kv_len: usize,
-    pub row: usize,
-}
+pub use crate::execution::Span;
 
 /// --kv-host: what reads a KV pool kept in host memory. Decode and verify rows gather their selected slots through a
 /// device row cache per softmax layer into `compact` (row r * QSA_TABLE_STRIDE + j, GATHER_ROWS rows at a time, read
@@ -947,8 +958,8 @@ impl Model {
     /// The token embedding of a checkpoint as a pinned host table (shared by every rank; the GPUs read the rows
     /// they need over PCIe instead of keeping 1-2.5 GB in VRAM).
     pub(crate) fn load_embedding(dir: &Path, cfg: &ModelConfig) -> Result<HostMapped> {
-        if cfg.inkling_loop.is_some() {
-            bail!("This embedding loader does not support recurrent residuals. Use blaze serve --model <PATH>.");
+        if cfg.relative_attention() {
+            bail!("This loader does not support the checkpoint's relative attention. Use blaze serve --model <PATH>.");
         }
         let ckpt = Checkpoint::open(dir)?;
         let name = format!("{}embed_tokens.weight", ckpt.text_prefix());
@@ -976,7 +987,8 @@ impl Model {
         let s = &stream;
         let p = ckpt.text_prefix();
         let (r, w) = (tp.rank, tp.world);
-        cfg.validate_tensor_parallel(w)?;
+        let shards = cfg.tensor_shards(r, w)?;
+        use crate::layer_walk::tensor_channels;
         // VRAM taken by each part of the load (free memory before and after), printed at the end
         let mut vram: Vec<(&str, f64)> = Vec::new();
         let mut free_at = crate::gpu::mem_info()?.0;
@@ -987,21 +999,16 @@ impl Model {
             free_at = f;
             Ok(())
         };
-        let inter = match cfg.mlp {
-            MlpConfig::Dense { intermediate } => intermediate,
-            MlpConfig::Moe { shared_intermediate, .. } => shared_intermediate,
-        };
-        let (gk, gv) = cfg.gdn.as_ref().map_or((0, 0), |g| (g.k_heads, g.v_heads));
         if opts.pp.is_some() && opts.mtp_window > 0 {
             bail!("pipeline stages with the MTP head: not supported yet");
         }
         let dims = Dims {
-            heads: cfg.attn.heads / w,
-            kv_heads: cfg.attn.kv_heads / w,
-            k_heads: gk / w,
-            v_heads: gv / w,
-            inter: inter / w,
-            vocab: cfg.vocab / w,
+            heads: shards.query.len(),
+            kv_heads: shards.kv.len(),
+            k_heads: shards.gdn_keys.len(),
+            v_heads: shards.gdn_values.len(),
+            inter: shards.intermediate.len(),
+            vocab: shards.vocab.len(),
         };
         let all = |name: String| (name, Cut::All);
         let rows = |name: String, ranges: Vec<Range<usize>>| (name, if w == 1 { Cut::All } else { Cut::Rows(ranges) });
@@ -1024,18 +1031,16 @@ impl Model {
         };
         for visit in cfg.walk.visits.iter().filter(|visit| held.contains(&visit.layer)) {
             let i = visit.layer;
-            let kind = cfg.layers[i];
             let l = format!("{p}layers.{i}.");
-            let (attn, gdn, slot) = match kind {
+            let (mixer, slot) = match cfg.layers[i] {
                 LayerKind::Full => {
                     let a = format!("{l}self_attn.");
                     // q_proj rows per head: [query D | gate D]
-                    let qr = part(cfg.attn.heads, r, w);
-                    let kvr = part(cfg.attn.kv_heads, r, w);
+                    let kv = tensor_channels(&shards.kv, hd);
                     let mut mods = vec![
-                        rows(format!("{a}q_proj"), vec![qr.start * 2 * hd..qr.end * 2 * hd]),
-                        rows(format!("{a}k_proj"), vec![kvr.start * hd..kvr.end * hd]),
-                        rows(format!("{a}v_proj"), vec![kvr.start * hd..kvr.end * hd]),
+                        rows(format!("{a}q_proj"), vec![tensor_channels(&shards.query, 2 * hd)]),
+                        rows(format!("{a}k_proj"), vec![kv.clone()]),
+                        rows(format!("{a}v_proj"), vec![kv]),
                     ];
                     if cfg.qsa.is_some() {
                         mods.push(all(format!("{a}indexer.index_qk_proj")));
@@ -1051,31 +1056,33 @@ impl Model {
                     };
                     let attn = Attn {
                         qkv,
-                        o: Linear::load(&ckpt, &quant, &[cols(format!("{a}o_proj"), qr.start * hd..qr.end * hd)], s)?,
+                        o: Linear::load(&ckpt, &quant, &[cols(format!("{a}o_proj"), tensor_channels(&shards.query, hd))], s)?,
                         q_norm: load_vec(&ckpt, &format!("{a}q_norm.weight"))?,
                         k_norm: load_vec(&ckpt, &format!("{a}k_norm.weight"))?,
                         index,
                     };
                     n_full += 1;
-                    (Some(attn), None, n_full - 1)
+                    (Mixer::Attention(attn), n_full - 1)
                 }
                 LayerKind::Linear => {
                     let gc = cfg.gdn.as_ref().unwrap();
                     let g = format!("{l}linear_attn.");
                     let key_dim = gc.k_heads * gc.k_dim;
-                    let (kr, vr) = (part(gc.k_heads, r, w), part(gc.v_heads, r, w));
+                    let vr = &shards.gdn_values;
+                    let k = tensor_channels(&shards.gdn_keys, gc.k_dim);
+                    let v = tensor_channels(vr, gc.v_dim);
                     // conv channels / in_proj_qkv rows: [q (key heads) | k (key heads) | v (value heads)]
                     let qkv_rows = vec![
-                        kr.start * gc.k_dim..kr.end * gc.k_dim,
-                        key_dim + kr.start * gc.k_dim..key_dim + kr.end * gc.k_dim,
-                        2 * key_dim + vr.start * gc.v_dim..2 * key_dim + vr.end * gc.v_dim,
+                        k.clone(),
+                        key_dim + k.start..key_dim + k.end,
+                        2 * key_dim + v.start..2 * key_dim + v.end,
                     ];
                     let in_proj = Linear::load(
                         &ckpt,
                         &quant,
                         &[
                             rows(format!("{g}in_proj_qkv"), qkv_rows.clone()),
-                            rows(format!("{g}in_proj_z"), vec![vr.start * gc.v_dim..vr.end * gc.v_dim]),
+                            rows(format!("{g}in_proj_z"), vec![v.clone()]),
                             rows(format!("{g}in_proj_b"), vec![vr.clone()]),
                             rows(format!("{g}in_proj_a"), vec![vr.clone()]),
                         ],
@@ -1086,15 +1093,16 @@ impl Model {
                     in_proj.a16 = opts.prefill_a16 == PrefillA16::State;
                     let gdn = Gdn {
                         in_proj,
-                        out: Linear::load(&ckpt, &quant, &[cols(format!("{g}out_proj"), vr.start * gc.v_dim..vr.end * gc.v_dim)], s)?,
+                        out: Linear::load(&ckpt, &quant, &[cols(format!("{g}out_proj"), v)], s)?,
                         conv_w: load_rows(&ckpt, &format!("{g}conv1d.weight"), cut(qkv_rows).as_deref())?,
                         a_log: load_rows(&ckpt, &format!("{g}A_log"), cut(vec![vr.clone()]).as_deref())?,
                         dt_bias: load_rows(&ckpt, &format!("{g}dt_bias"), cut(vec![vr.clone()]).as_deref())?,
                         norm: load_vec(&ckpt, &format!("{g}norm.weight"))?,
                     };
                     n_gdn += 1;
-                    (None, Some(gdn), n_gdn - 1)
+                    (Mixer::Gdn(gdn), n_gdn - 1)
                 }
+                LayerKind::Relative => bail!("relative attention needs the recurrent execution plan"),
             };
             let m = format!("{l}mlp.");
             let mlp = match &cfg.mlp {
@@ -1116,8 +1124,8 @@ impl Model {
                         has_shared_gate,
                     }
                 }
-                MlpConfig::Dense { intermediate } => {
-                    let ir = part(*intermediate, r, w);
+                MlpConfig::Dense { .. } => {
+                    let ir = shards.intermediate.clone();
                     Mlp::Dense {
                         gu: Linear::load(
                             &ckpt,
@@ -1169,11 +1177,9 @@ impl Model {
                 _ => None,
             };
             layers.push(Layer {
-                kind,
+                mixer,
                 mix,
                 ple,
-                attn,
-                gdn,
                 mlp,
                 slot,
             });
@@ -1189,7 +1195,7 @@ impl Model {
         let lm_head = if opts.pp.as_ref().is_some_and(|p| p.stage + 1 < p.stages) {
             Linear::empty(cfg.vocab, cfg.hidden)
         } else {
-            Linear::load(&ckpt, &quant, &[rows(lm_name, vec![part(cfg.vocab, r, w)])], s)?
+            Linear::load(&ckpt, &quant, &[rows(lm_name, vec![shards.vocab])], s)?
         };
 
         let (freqs, rope_scale) = inv_freq(&cfg);
@@ -1339,21 +1345,7 @@ impl Model {
         // Scratch NVFP4 weights are widened into for prefill GEMMs.
         let mut scratch_elems = lm_head.scratch_elems();
         for l in &layers {
-            let mut lins: Vec<&Linear> = Vec::new();
-            if let Some(a) = &l.attn {
-                lins.extend([&a.qkv, &a.o]);
-            }
-            if let Some(g) = &l.gdn {
-                lins.extend([&g.in_proj, &g.out]);
-            }
-            if let Some(pl) = &l.ple {
-                lins.extend([&pl.key, &pl.value]);
-            }
-            match &l.mlp {
-                Mlp::Moe { gate, shared_gu, shared_down, .. } => lins.extend([gate, shared_gu, shared_down]),
-                Mlp::Dense { gu, down } => lins.extend([gu, down]),
-            }
-            scratch_elems = scratch_elems.max(lins.iter().map(|l| l.scratch_elems()).max().unwrap_or(0));
+            scratch_elems = scratch_elems.max(l.projections().map(Linear::scratch_elems).max().unwrap_or(0));
         }
         let scratch = DevBuf::new(scratch_elems.max(1) * 2)?;
         let mut gemm = null_mut();
@@ -1479,21 +1471,7 @@ impl Model {
         // the tensor-core GEMVs' launches for this device and these shapes (cached; measured once per new shape)
         let mut weights = model.lm_head.tune_weights();
         for l in &model.layers {
-            let mut lins: Vec<&Linear> = Vec::new();
-            if let Some(a) = &l.attn {
-                lins.extend([&a.qkv, &a.o]);
-            }
-            if let Some(g) = &l.gdn {
-                lins.extend([&g.in_proj, &g.out]);
-            }
-            if let Some(pl) = &l.ple {
-                lins.extend([&pl.key, &pl.value]);
-            }
-            match &l.mlp {
-                Mlp::Moe { gate, shared_gu, shared_down, .. } => lins.extend([gate, shared_gu, shared_down]),
-                Mlp::Dense { gu, down } => lins.extend([gu, down]),
-            }
-            for lin in lins {
+            for lin in l.projections() {
                 weights.extend(lin.tune_weights());
             }
         }
@@ -1538,10 +1516,9 @@ impl Model {
             if model.opts.prefill_a16 != PrefillA16::None {
                 let (mut on, mut all) = (0, 0);
                 for l in &model.layers {
-                    for lin in [l.attn.as_ref().map(|a| &a.qkv), l.gdn.as_ref().map(|g| &g.in_proj)].into_iter().flatten() {
-                        all += lin.a16 as usize;
-                        on += lin.a16_applies() as usize;
-                    }
+                    let [input, _] = l.mixer.projections();
+                    all += input.a16 as usize;
+                    on += input.a16_applies() as usize;
                 }
                 rows.push(("--prefill-a16".into(), format!("{on} of {all} projections on the W4A16 GEMM (the others' scales leave FP16: W4A4)")));
             }
@@ -1693,7 +1670,7 @@ impl Model {
         self.opts.max_tokens = tokens;
         self.kv.clear();
         self.qsa_comp.clear();
-        let n_full = self.layers.iter().filter(|l| l.attn.is_some()).count();
+        let n_full = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attention(_))).count();
         let (kv, qsa_comp) = alloc_kv(&self.opts, &self.cfg, kv_row, n_full, s)?;
         self.kv = kv;
         self.qsa_comp = qsa_comp;
@@ -1798,12 +1775,7 @@ impl Model {
         let h = cfg.hidden;
         let mut proj_cols = 0;
         for l in layers {
-            if let Some(a) = &l.attn {
-                proj_cols = proj_cols.max(a.qkv.n);
-            }
-            if let Some(g) = &l.gdn {
-                proj_cols = proj_cols.max(g.in_proj.n);
-            }
+            proj_cols = proj_cols.max(l.mixer.projections()[0].n);
             match &l.mlp {
                 Mlp::Moe { gate, shared_gu, .. } => proj_cols = proj_cols.max(gate.n).max(shared_gu.n),
                 Mlp::Dense { gu, .. } => proj_cols = proj_cols.max(gu.n),
@@ -2340,11 +2312,18 @@ impl Model {
                 )?;
             }
             lap(4)?;
-            match layer.kind {
-                LayerKind::Full => self.attention(layer, t, spans, sparse, verify, tree)?,
-                LayerKind::Linear => self.gdn(layer, t, n, verify, tree)?,
-            }
-            lap(if matches!(layer.kind, LayerKind::Full) { 1 } else { 2 })?;
+            let phase = match &layer.mixer {
+                Mixer::Attention(attn) => {
+                    self.attention(attn, layer.slot, t, spans, sparse, verify, tree)?;
+                    1
+                }
+                Mixer::Gdn(gdn) => {
+                    self.gdn(gdn, layer.slot, t, n, verify, tree)?;
+                    2
+                }
+            };
+            self.prefetch_mlp(layer, t)?;
+            lap(phase)?;
             match &layer.mix {
                 Mixing::Norm { post, .. } => self.reduce_norm(post, t)?,
                 Mixing::Hyper { attn, mlp } => {
@@ -2486,8 +2465,7 @@ impl Model {
 
     /// The first linear layer of layer `li` (what the next layer reads first).
     fn first_linear(&self, li: usize) -> Option<&Linear> {
-        let l = self.layers.get(li)?;
-        l.attn.as_ref().map(|a| &a.qkv).or(l.gdn.as_ref().map(|g| &g.in_proj))
+        self.layers.get(li).map(|layer| layer.mixer.projections()[0])
     }
 
     /// In-place sum of `elems` bf16 values over the tensor-parallel group (nothing with one rank).
@@ -2705,8 +2683,8 @@ impl Model {
 
     /// QSA of a softmax layer: index queries and compressed keys of the step (always, so later steps can select), then
     /// with `sparse` the KV slots every row attends to, in the selection table (rows 0..t, counts per row).
-    fn qsa_index(&self, layer: &Layer, t: usize, spans: &[Span], sparse: bool, verify: bool) -> Result<()> {
-        let (a, q) = (layer.attn.as_ref().unwrap(), self.cfg.qsa.as_ref().unwrap());
+    fn qsa_index(&self, a: &Attn, slot: usize, t: usize, spans: &[Span], sparse: bool, verify: bool) -> Result<()> {
+        let q = self.cfg.qsa.as_ref().unwrap();
         let (qn, kn) = a.index.as_ref().unwrap();
         let (cfg, w, s, m) = (&self.cfg, &self.work, &self.stream, &self.meta);
         let (heads, kvh, hd) = (self.dims.heads, self.dims.kv_heads, cfg.attn.head_dim);
@@ -2721,8 +2699,8 @@ impl Model {
             },
             "qsa index q",
         )?;
-        let (comp, ring) = (&self.qsa_comp[layer.slot], &self.qsa_ring[layer.slot]);
-        if verify && let Some(rec) = self.qsa_record.get(layer.slot) {
+        let (comp, ring) = (&self.qsa_comp[slot], &self.qsa_ring[slot]);
+        if verify && let Some(rec) = self.qsa_record.get(slot) {
             // raw index keys of the verify rows, for the commit to rebuild the ring
             let kcol = col + q.heads * q.head_dim;
             check(
@@ -2793,8 +2771,7 @@ impl Model {
         Ok(())
     }
 
-    fn attention(&self, layer: &Layer, t: usize, spans: &[Span], sparse: bool, verify: bool, tree: bool) -> Result<()> {
-        let a = layer.attn.as_ref().unwrap();
+    fn attention(&self, a: &Attn, slot: usize, t: usize, spans: &[Span], sparse: bool, verify: bool, tree: bool) -> Result<()> {
         let (cfg, w, s, m) = (&self.cfg, &self.work, &self.stream, &self.meta);
         let (heads, kvh, hd) = (self.dims.heads, self.dims.kv_heads, cfg.attn.head_dim);
         let ld = a.qkv.n;
@@ -2825,8 +2802,8 @@ impl Model {
         }
         // BLAZE_DUMP: Q after norm and RoPE, the projection row with K (normed, RoPE) and V as they reach the cache
         // (scripts/kv_quant_study.py)
-        self.dump(&format!("q_{}", layer.slot), w.q.ptr(), t, heads * hd)?;
-        self.dump(&format!("proj_{}", layer.slot), w.proj.ptr(), t, ld)?;
+        self.dump(&format!("q_{}", slot), w.q.ptr(), t, heads * hd)?;
+        self.dump(&format!("proj_{}", slot), w.proj.ptr(), t, ld)?;
         if let Some(dir) = std::env::var_os("BLAZE_DUMP") {
             let meta = format!("{{\"heads\": {heads}, \"kv_heads\": {kvh}, \"head_dim\": {hd}, \"ld\": {ld}, \"k_offset\": {}, \
                                 \"v_offset\": {}, \"layers\": {}}}\n", heads * 2 * hd, heads * 2 * hd + kvh * hd, self.kv.len());
@@ -2839,7 +2816,7 @@ impl Model {
                 "rotate q, k, v",
             )?;
         }
-        let pool = &self.kv[layer.slot];
+        let pool = &self.kv[slot];
         let kvd = self.opts.kv_dtype;
         unsafe {
             kv::store(
@@ -2852,7 +2829,7 @@ impl Model {
             // the rewritten slots' cached rows are stale
             check(
                 unsafe {
-                    sys::blz_nvfp4_row_cache_invalidate(h.cache(layer.slot), sys::blz_index_ptr { ptr: self.meta_ptr::<i64>(m.locs).cast(), kind: sys::BLZ_I64 },
+                    sys::blz_nvfp4_row_cache_invalidate(h.cache(slot), sys::blz_index_ptr { ptr: self.meta_ptr::<i64>(m.locs).cast(), kind: sys::BLZ_I64 },
                                                         t as i64, s.0)
                 },
                 "row cache invalidate",
@@ -2880,7 +2857,7 @@ impl Model {
         };
         let sparse = (sparse || self.host_kv.is_some() || forced) && self.cfg.qsa.is_some();
         if self.cfg.qsa.is_some() {
-            self.qsa_index(layer, t, spans, sparse, verify)?;
+            self.qsa_index(a, slot, t, spans, sparse, verify)?;
         }
         if sparse {
             // every row attends to its selected slots: the selection table is a KV table of one-row "sequences"
@@ -2935,7 +2912,7 @@ impl Model {
                     let no_cache = sys::blz_nvfp4_row_cache { tag: null_mut(), k_data: null_mut(), v_data: null_mut(), k_scale: null_mut(), v_scale: null_mut(), lines: 0 };
                     // BLAZE_KV_HOST_NOCACHE / BLAZE_KV_HOST_STAGE_ALL (checks): gathers without the row cache, every span staged
                     let dbg = |k: &str| std::env::var_os(k).is_some();
-                    let cache = if dbg("BLAZE_KV_HOST_NOCACHE") { no_cache } else { h.cache(layer.slot) };
+                    let cache = if dbg("BLAZE_KV_HOST_NOCACHE") { no_cache } else { h.cache(slot) };
                     let stage_all = dbg("BLAZE_KV_HOST_STAGE_ALL");
                     for (i, sp) in spans.iter().enumerate() {
                         if (sp.len > 1 && !verify) || stage_all {
@@ -2974,7 +2951,7 @@ impl Model {
             }
             self.attn_gate(t)?;
             a.o.run(&self.lin, w.attn.ptr(), heads * hd, t, w.x.ptr(), cfg.hidden, s)?;
-            return self.prefetch_mlp(layer, t);
+            return Ok(());
         }
         // Decode spans (len 1, first) in one call; every prefill span on its own (its own q_len).
         let n_decode = spans.iter().take_while(|sp| sp.len == 1).count();
@@ -3091,10 +3068,10 @@ impl Model {
             }
         }
         // (in the cache's rotated basis under --kv-rotate)
-        self.dump(&format!("attn_core_{}", layer.slot), w.attn.ptr(), t, heads * hd)?;
+        self.dump(&format!("attn_core_{}", slot), w.attn.ptr(), t, heads * hd)?;
         self.attn_gate(t)?;
         a.o.run(&self.lin, w.attn.ptr(), heads * hd, t, w.x.ptr(), cfg.hidden, s)?;
-        self.prefetch_mlp(layer, t)
+        Ok(())
     }
 
     /// The output gate of `t` attention rows: attn *= sigmoid(gate), after the rotation back from the cache's basis
@@ -3369,7 +3346,7 @@ impl Model {
         let seq_start: *const i32 = self.commit_meta.at(k * 4);
         let slots: *const i32 = self.commit_meta.at(k * 4 + 2);
         for layer in &self.layers {
-            let Some(g) = &layer.gdn else { continue };
+            let Mixer::Gdn(g) = &layer.mixer else { continue };
             let [qkv, gg, beta] = &self.records[layer.slot];
             check(
                 unsafe {
@@ -3390,8 +3367,7 @@ impl Model {
         Ok(())
     }
 
-    fn gdn(&self, layer: &Layer, t: usize, seqs: usize, verify: bool, tree: bool) -> Result<()> {
-        let g = layer.gdn.as_ref().unwrap();
+    fn gdn(&self, g: &Gdn, slot: usize, t: usize, seqs: usize, verify: bool, tree: bool) -> Result<()> {
         let gc = self.cfg.gdn.as_ref().unwrap();
         let (cfg, w, s) = (&self.cfg, &self.work, &self.stream);
         let ld = g.in_proj.n;
@@ -3408,7 +3384,7 @@ impl Model {
         // a verify records its inputs for the commit's replay: the convolution copies its input rows, the gate writes
         // g and beta straight into the records (the recurrence reads them there)
         let (rec_qkv, g_out, beta_out): (*mut u16, *mut f32, *mut f32) = if verify {
-            let [rq, rg, rb] = &self.records[layer.slot];
+            let [rq, rg, rb] = &self.records[slot];
             (rq.ptr(), rg.ptr(), rb.ptr())
         } else {
             (null_mut(), w.g.ptr(), w.beta.ptr())
@@ -3418,7 +3394,7 @@ impl Model {
                 unsafe {
                     sys::blz_gdn_conv_tree(w.proj.ptr(), ld as i64, self.meta_ptr(m.tree_parent), self.meta_ptr(m.seq_start),
                                            self.meta_ptr(m.seq_slots), seqs as c_int, channels as c_int, gc.conv_kernel as c_int,
-                                           g.conv_w.ptr(), self.conv_state[layer.slot].ptr(), w.conv.ptr(), rec_qkv, s.0)
+                                           g.conv_w.ptr(), self.conv_state[slot].ptr(), w.conv.ptr(), rec_qkv, s.0)
                 },
                 "gdn_conv tree",
             )?;
@@ -3426,7 +3402,7 @@ impl Model {
             check(
                 unsafe {
                     sys::blz_gdn_conv_rec(w.proj.ptr(), ld as i64, self.meta_ptr(m.seq_start), self.meta_ptr(m.seq_slots), seqs as c_int,
-                                          channels as c_int, gc.conv_kernel as c_int, g.conv_w.ptr(), self.conv_state[layer.slot].ptr(),
+                                          channels as c_int, gc.conv_kernel as c_int, g.conv_w.ptr(), self.conv_state[slot].ptr(),
                                           w.conv.ptr(), write, rec_qkv, s.0)
                 },
                 "gdn_conv",
@@ -3445,7 +3421,7 @@ impl Model {
                 unsafe {
                     sys::blz_gdn_recurrent_tree(w.conv.ptr(), g_out, beta_out, self.meta_ptr(m.tree_prog), self.meta_ptr(m.seq_start),
                                                 self.meta_ptr(m.seq_slots), seqs as c_int, kh as c_int, vh as c_int, gc.k_dim as c_int,
-                                                gc.v_dim as c_int, self.rec_state[layer.slot].ptr(), scratch.ptr(),
+                                                gc.v_dim as c_int, self.rec_state[slot].ptr(), scratch.ptr(),
                                                 self.opts.tree_levels as c_int, w.core.ptr(), s.0)
                 },
                 "gdn_recurrent tree",
@@ -3455,7 +3431,7 @@ impl Model {
                 unsafe {
                     sys::blz_gdn_recurrent_ex(w.conv.ptr(), g_out, beta_out, self.meta_ptr(m.seq_start), self.meta_ptr(m.seq_slots),
                                               seqs as c_int, t as c_int, kh as c_int, vh as c_int, gc.k_dim as c_int, gc.v_dim as c_int,
-                                              self.rec_state[layer.slot].ptr(), w.core.ptr(), write, s.0)
+                                              self.rec_state[slot].ptr(), w.core.ptr(), write, s.0)
                 },
                 "gdn_recurrent",
             )?;
@@ -3468,7 +3444,7 @@ impl Model {
             "gated_rmsnorm",
         )?;
         g.out.run(&self.lin, w.core_normed.ptr(), vh * gc.v_dim, t, w.x.ptr(), cfg.hidden, s)?;
-        self.prefetch_mlp(layer, t)
+        Ok(())
     }
 
     fn mlp(&self, li: usize, layer: &Layer, t: usize) -> Result<()> {

@@ -3,6 +3,7 @@
 
 use crate::gpu::{DevBuf, HostMapped, Stream, check};
 use crate::graph::GraphCache;
+use crate::layer_walk::{tensor_channels, tensor_slice};
 use crate::linear::{Cut, LinCtx, Linear};
 use crate::model::Model;
 use crate::quant::QuantConfig;
@@ -270,10 +271,10 @@ impl DFlash {
             bail!("DFlash: head dim {hd}, vocabulary {}, hidden {h} (128, the target's {} and {})", cfg.vocab, target.vocab, target.hidden);
         }
         let (rank, world) = (target.rank, target.world);
-        if cfg.heads % world != 0 || cfg.kv_heads % world != 0 || cfg.inter % world != 0 {
-            bail!("DFlash: heads / KV heads / MLP rows do not split {world} ways");
-        }
-        let (heads, kv_heads, inter) = (cfg.heads / world, cfg.kv_heads / world, cfg.inter / world);
+        let query = tensor_slice("DFlash query heads", cfg.heads, rank, world)?;
+        let kv = tensor_slice("DFlash KV heads", cfg.kv_heads, rank, world)?;
+        let mlp = tensor_slice("DFlash MLP rows", cfg.inter, rank, world)?;
+        let (heads, kv_heads, inter) = (query.len(), kv.len(), mlp.len());
         let vec = |name: &str| -> Result<DevBuf> {
             let t = ckpt.info(name)?;
             if t.dtype != Dtype::Bf16 {
@@ -284,7 +285,9 @@ impl DFlash {
             Ok(b)
         };
         let lin = |mods: &[(String, Cut)]| Linear::load(&ckpt, &quant, mods, s);
-        let part = |n: usize| Cut::Rows(vec![rank * n..(rank + 1) * n]);
+        let query_channels = tensor_channels(&query, hd);
+        let kv_channels = tensor_channels(&kv, hd);
+        let rows = |range: &std::ops::Range<usize>| Cut::Rows(vec![range.clone()]);
         let (qr, kr) = (heads * hd, kv_heads * hd);
         let w = cfg.window;
         anyhow::ensure!(max_items > 0 && max_items <= slots, "DFlash batch exceeds its sequence pool");
@@ -301,13 +304,14 @@ impl DFlash {
             layers.push(Layer {
                 input_ln: vec(&format!("{p}input_layernorm.weight"))?,
                 post_ln: vec(&format!("{p}post_attention_layernorm.weight"))?,
-                qkv: lin(&[(format!("{a}q_proj"), part(qr)), (format!("{a}k_proj"), part(kr)), (format!("{a}v_proj"), part(kr))])?,
-                kv: lin(&[(format!("{a}k_proj"), part(kr)), (format!("{a}v_proj"), part(kr))])?,
+                qkv: lin(&[(format!("{a}q_proj"), rows(&query_channels)), (format!("{a}k_proj"), rows(&kv_channels)),
+                           (format!("{a}v_proj"), rows(&kv_channels))])?,
+                kv: lin(&[(format!("{a}k_proj"), rows(&kv_channels)), (format!("{a}v_proj"), rows(&kv_channels))])?,
                 q_norm: vec(&format!("{a}q_norm.weight"))?,
                 k_norm: vec(&format!("{a}k_norm.weight"))?,
-                o: lin(&[(format!("{a}o_proj"), Cut::Cols(rank * qr..(rank + 1) * qr))])?,
-                gu: lin(&[(format!("{p}mlp.gate_proj"), part(inter)), (format!("{p}mlp.up_proj"), part(inter))])?,
-                down: lin(&[(format!("{p}mlp.down_proj"), Cut::Cols(rank * inter..(rank + 1) * inter))])?,
+                o: lin(&[(format!("{a}o_proj"), Cut::Cols(query_channels.clone()))])?,
+                gu: lin(&[(format!("{p}mlp.gate_proj"), rows(&mlp)), (format!("{p}mlp.up_proj"), rows(&mlp))])?,
+                down: lin(&[(format!("{p}mlp.down_proj"), Cut::Cols(mlp.clone()))])?,
                 att_conv: conv("attention_conv")?,
                 mlp_conv: conv("mlp_conv")?,
                 k_pool: DevBuf::zeroed(slots * w * kr * 2, s)?,

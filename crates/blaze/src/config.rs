@@ -2,7 +2,7 @@
 //! `raw`; shapes that the config leaves implicit (e.g. the gated attention output) are taken from the weights.
 
 use anyhow::{Context, Result, anyhow, bail};
-use crate::layer_walk::LayerWalk;
+use crate::layer_walk::{LayerWalk, tensor_slice};
 use serde_json::Value;
 use std::ops::Range;
 use std::path::Path;
@@ -13,6 +13,13 @@ pub enum LayerKind {
     Full,
     /// Gated DeltaNet linear attention with a recurrent state.
     Linear,
+    Relative,
+}
+
+impl LayerKind {
+    pub(crate) fn uses_kv(self) -> bool {
+        matches!(self, Self::Full | Self::Relative)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +209,15 @@ pub struct CheckpointMetadata {
     pub(crate) root: Value,
 }
 
+pub(crate) struct TensorShards {
+    pub(crate) query: Range<usize>,
+    pub(crate) kv: Range<usize>,
+    pub(crate) gdn_keys: Range<usize>,
+    pub(crate) gdn_values: Range<usize>,
+    pub(crate) intermediate: Range<usize>,
+    pub(crate) vocab: Range<usize>,
+}
+
 impl CheckpointMetadata {
     pub fn load(dir: &Path) -> Result<Self> {
         Self::from_json(ModelConfig::read_json(dir)?)
@@ -223,23 +239,30 @@ fn need(v: &Value, key: &str) -> Result<usize> {
 
 impl ModelConfig {
     pub(crate) fn validate_tensor_parallel(&self, ranks: usize) -> Result<()> {
-        anyhow::ensure!(ranks > 0, "tensor parallelism requires a rank");
-        if ranks == 1 {
-            return Ok(());
+        self.tensor_shards(0, ranks).map(|_| ())
+    }
+
+    pub(crate) fn tensor_shards(&self, rank: usize, ranks: usize) -> Result<TensorShards> {
+        if ranks > 1 {
+            anyhow::ensure!(self.inkling_loop.is_none(), "tensor parallelism of recurrent residual mixing is not supported yet");
+            anyhow::ensure!(!matches!(self.mlp, MlpConfig::Moe { .. }), "tensor parallelism of routed experts is not supported yet");
+            anyhow::ensure!(self.qsa.is_none(), "tensor parallelism of QSA is not supported yet");
+            anyhow::ensure!(self.hc.is_none(), "tensor parallelism of hyper-connections is not supported yet");
         }
-        anyhow::ensure!(self.inkling_loop.is_none(), "tensor parallelism of recurrent residual mixing is not supported yet");
-        anyhow::ensure!(!matches!(self.mlp, MlpConfig::Moe { .. }), "tensor parallelism of MoE models is not supported yet");
-        anyhow::ensure!(self.qsa.is_none(), "tensor parallelism of QSA models is not supported yet");
-        anyhow::ensure!(self.hc.is_none(), "tensor parallelism of hyper-connection models is not supported yet");
         let (keys, values) = self.gdn.as_ref().map_or((0, 0), |gdn| (gdn.k_heads, gdn.v_heads));
-        let MlpConfig::Dense { intermediate } = self.mlp else { unreachable!() };
-        for (axis, width) in [
-            ("attention heads", self.attn.heads), ("KV heads", self.attn.kv_heads),
-            ("GDN key heads", keys), ("GDN value heads", values), ("MLP rows", intermediate), ("vocabulary", self.vocab),
-        ] {
-            anyhow::ensure!(width.is_multiple_of(ranks), "{axis} ({width}) do not split {ranks} ways");
-        }
-        Ok(())
+        let intermediate = match self.mlp {
+            MlpConfig::Dense { intermediate } => intermediate,
+            MlpConfig::Moe { shared_intermediate, .. } => shared_intermediate,
+        };
+        let split = |axis, size| tensor_slice(axis, size, rank, ranks);
+        Ok(TensorShards {
+            query: split("attention heads", self.attn.heads)?,
+            kv: split("KV heads", self.attn.kv_heads)?,
+            gdn_keys: split("GDN key heads", keys)?,
+            gdn_values: split("GDN value heads", values)?,
+            intermediate: split("MLP rows", intermediate)?,
+            vocab: split("vocabulary", self.vocab)?,
+        })
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
@@ -274,24 +297,27 @@ impl ModelConfig {
         let hidden = need(&t, "hidden_size")?;
         let n = need(&t, "num_hidden_layers")?;
         let inkling_loop = (layout == CheckpointLayout::Inkling2Loop).then(|| InklingLoop::parse(&t, n)).transpose()?;
+        let softmax = if inkling_loop.is_some() { LayerKind::Relative } else { LayerKind::Full };
         let layers = match t.get("layer_types").and_then(Value::as_array) {
             Some(kinds) => kinds
                 .iter()
                 .map(|k| match k.as_str() {
                     // Qwen4-Exp names its softmax layers by their sparse indexer (QsaConfig)
-                    Some("full_attention" | "attention" | "qwen_sparse_attention") => Ok(LayerKind::Full),
+                    Some("full_attention" | "attention" | "qwen_sparse_attention") => Ok(softmax),
                     Some("linear_attention") => Ok(LayerKind::Linear),
                     other => Err(anyhow!("config: unknown layer type {other:?}")),
                 })
                 .collect::<Result<Vec<_>>>()?,
             None => match usize_of(&t, "full_attention_interval").filter(|&n| n > 0) {
-                Some(every) => (0..n).map(|i| if (i + 1) % every == 0 { LayerKind::Full } else { LayerKind::Linear }).collect(),
-                None => vec![LayerKind::Full; n],
+                Some(every) => (0..n).map(|i| if (i + 1) % every == 0 { softmax } else { LayerKind::Linear }).collect(),
+                None => vec![softmax; n],
             },
         };
         if layers.len() != n {
             bail!("config: {} layer types for {n} layers", layers.len());
         }
+        anyhow::ensure!(inkling_loop.is_none() || layers.iter().all(|&kind| kind == LayerKind::Relative),
+            "recurrent residual mixing requires relative attention at each visit");
         let walk = LayerWalk::new(n, inkling_loop.as_ref().map(|repeated| (repeated.core.clone(), repeated.passes)))?;
         let heads = need(&t, "num_attention_heads")?;
         anyhow::ensure!(heads > 0, "config: num_attention_heads must be positive");
@@ -436,7 +462,11 @@ impl ModelConfig {
     }
 
     pub fn full_layers(&self) -> usize {
-        self.layers.iter().filter(|k| **k == LayerKind::Full).count()
+        self.layers.iter().filter(|kind| kind.uses_kv()).count()
+    }
+
+    pub(crate) fn relative_attention(&self) -> bool {
+        self.layers.contains(&LayerKind::Relative)
     }
 }
 
