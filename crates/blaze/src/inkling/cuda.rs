@@ -941,18 +941,6 @@ impl Compute {
         true
     }
 
-    pub(super) fn sample_device_rows(&self, head: &Dense, input: *const u16, vocab: usize, rows: usize,
-        sample: &super::forward::SampleRow<'_>, cap: f32,
-    ) -> Result<Option<Vec<u32>>> {
-        if !sample.params.uses_device_sampling() || !self.reserve_sampling(vocab, rows) {
-            return Ok(None);
-        }
-        let sampler = self.sampler.borrow();
-        let sampler = sampler.as_ref().unwrap();
-        self.enqueue_device_scores(head, input, vocab, rows)?;
-        unsafe { sampler.sample(self.result.ptr(), rows, sample.params, sample.rng, cap, &self.stream) }.map(Some)
-    }
-
     pub(super) fn sample_device_programs(&self, head: &Dense, input: *const u16, vocab: usize,
         programs: &[crate::sampler::SamplingRow], cap: f32,
     ) -> Result<Vec<u32>> {

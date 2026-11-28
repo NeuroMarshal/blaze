@@ -881,11 +881,7 @@ impl Model {
             )?;
             features.capture(stream, 3, w.current.at(skip_values), feature_values, values)?;
         }
-        if batch {
-            self.read_batch(steps, chunk, w, device, has_readout)?;
-        } else {
-            steps[0].result = self.read_sequence(&mut steps[0].readout, chunk, w, device)?;
-        }
+        self.read_outputs(steps, chunk, w, device, has_readout)?;
         if let Some(features) = features {
             for item in steps.iter_mut() {
                 let span = item.span;
@@ -926,7 +922,7 @@ impl Model {
         Ok(())
     }
 
-    fn read_batch(&self, steps: &mut [Step<'_>], chunk: Chunk, w: &Workspace, device: &super::Device, has_readout: bool) -> Result<()> {
+    fn read_outputs(&self, steps: &mut [Step<'_>], chunk: Chunk, w: &Workspace, device: &super::Device, has_readout: bool) -> Result<()> {
         let stream = &device.compute.stream;
         if !has_readout {
             return stream.sync();
@@ -945,15 +941,38 @@ impl Model {
                 offset += range.len();
             }
         }
+        let s = &self.cfg;
+        let cpu_draft = match &steps[0].readout { Readout::Verify { draft, .. } => Some(*draft), _ => None };
+        if let [item] = steps
+            && let Some(sample) = item.sample()
+            && (!sample.params.uses_device_sampling() || !device.compute.reserve_sampling(s.unpadded_vocab, rows))
+        {
+            let scores = device.compute.read_device_scores(&self.head, w.input.ptr(), s.unpadded_vocab, rows)?;
+            let mut logits = Vec::with_capacity(s.unpadded_vocab);
+            let mut picks = scores.chunks_exact(s.unpadded_vocab).map(|row| {
+                logits.clear();
+                logits.extend(row.iter().copied().map(from_bf16));
+                cpu::softcap(&mut logits, s.logit_cap);
+                super::super::generate::draw(&logits, sample.params, sample.rng)
+            });
+            let result = if let Some(draft) = cpu_draft {
+                let (kept, next) = crate::speculation::match_picks(draft, picks);
+                Prediction::Verified(kept, next)
+            } else {
+                Prediction::Token(picks.next().unwrap())
+            };
+            item.result = Some(result);
+            return Ok(());
+        }
         let mut programs = Vec::<SamplingRow>::new();
         for item in steps.iter_mut() {
             let rows = item.span.output_rows(item.readout.kind()).len();
             if let Some(sample) = item.sample() {
-                programs.extend((0..rows).map(|index| sample.params.row(sample.rng.lookahead(index))));
+                let mut rng = sample.rng.clone();
+                programs.extend((0..rows).map(|_| sample.params.row(rng.next_f32())));
             }
         }
         ensure!(programs.is_empty() || programs.len() == rows, "GPU batch mixes greedy and sampled output rows");
-        let s = &self.cfg;
         let picks = if programs.is_empty() {
             device.compute.read_device_picks(&self.head, w.input.ptr(), s.unpadded_vocab, rows)?
         } else {
@@ -980,82 +999,6 @@ impl Model {
         Ok(())
     }
 
-    fn read_sequence(&self, readout: &mut Readout<'_>, chunk: Chunk, w: &Workspace, device: &super::Device) -> Result<Option<Prediction>> {
-        let s = &self.cfg;
-        let stream = &device.compute.stream;
-        let rows = chunk.rows;
-        let norm = self.executor.norm_final.ptr();
-        Ok(Some(match readout {
-            Readout::None => {
-                stream.sync()?;
-                return Ok(None);
-            }
-            Readout::Verify { draft, sample } => {
-                chunk.normalize(
-                    stream,
-                    w.mixed.ptr(),
-                    norm,
-                    null_mut(),
-                    w.input.ptr(),
-                )?;
-                let (kept, next) = if let Some(sample) = sample {
-                    if let Some(picks) = device.compute.sample_device_rows(
-                        &self.head, w.input.ptr(), s.unpadded_vocab, rows, sample, s.logit_cap,
-                    )? {
-                        let result = crate::speculation::match_picks(draft, picks);
-                        for _ in 0..=result.0 {
-                            sample.rng.next_f32();
-                        }
-                        result
-                    } else {
-                        let scores = device.compute.read_device_scores(
-                            &self.head, w.input.ptr(), s.unpadded_vocab, rows,
-                        )?;
-                        let mut logits = Vec::with_capacity(s.unpadded_vocab);
-                        let picks = scores.chunks_exact(s.unpadded_vocab).map(|row| {
-                            logits.clear();
-                            logits.extend(row.iter().copied().map(from_bf16));
-                            cpu::softcap(&mut logits, s.logit_cap);
-                            super::super::generate::draw(&logits, sample.params, sample.rng)
-                        });
-                        crate::speculation::match_picks(draft, picks)
-                    }
-                } else {
-                    let picks = device.compute.read_device_picks(
-                        &self.head, w.input.ptr(), s.unpadded_vocab, rows,
-                    )?;
-                    crate::speculation::match_picks(draft, picks)
-                };
-                Prediction::Verified(kept, next)
-            }
-            Readout::Greedy | Readout::Sample(_) => {
-                let last = Chunk { rows: 1, ..chunk };
-                last.normalize(
-                    stream,
-                    w.mixed.at(chunk.values() - s.hidden),
-                    norm,
-                    null_mut(),
-                    w.input.ptr(),
-                )?;
-                let id = if let Readout::Sample(sample) = readout {
-                    if let Some(picks) = device.compute.sample_device_rows(
-                        &self.head, w.input.ptr(), s.unpadded_vocab, 1, sample, s.logit_cap,
-                    )? {
-                        sample.rng.next_f32();
-                        picks[0]
-                    } else {
-                        let scores = device.compute.read_device_scores(&self.head, w.input.ptr(), s.unpadded_vocab, 1)?;
-                        let mut logits: Vec<_> = scores.into_iter().map(from_bf16).collect();
-                        cpu::softcap(&mut logits, s.logit_cap);
-                        super::super::generate::draw(&logits, sample.params, sample.rng)
-                    }
-                } else {
-                    device.compute.read_device_picks(&self.head, w.input.ptr(), s.unpadded_vocab, 1)?[0]
-                };
-                Prediction::Token(id)
-            }
-        }))
-    }
 }
 
 #[cfg(test)]

@@ -255,6 +255,7 @@ impl DeviceSampler {
     }
 
     /// The input must hold all vocabulary rows on the device of the stream.
+    #[cfg(test)]
     pub(crate) unsafe fn sample(
         &self, input: *const u16, rows: usize, params: &SamplingParams, rng: &Rng, cap: f32, stream: &Stream,
     ) -> Result<Vec<u32>> {
