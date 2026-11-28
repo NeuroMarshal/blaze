@@ -140,9 +140,13 @@ mod tests {
             "loop_config": {"core_start": 1, "core_end": 3, "num_passes": 2, "gate_rank": 32},
             "sliding_window_size": 256, "local_layer_ids": [0, 2]
         });
-        let layered = CheckpointMetadata::from_json(json!({"model_type": "qwen3_5", "text_config": text}))?;
+        let mut fixed = text.clone();
+        fixed["loop_config"].as_object_mut().unwrap().remove("gate_rank");
+        let layered = CheckpointMetadata::from_json(json!({"model_type": "qwen3_5", "text_config": fixed}))?;
         let looped = || CheckpointMetadata::from_json(json!({"model_type": "inkling2_loop", "text_config": text}));
         assert!(!layered.model.relative_attention());
+        assert_eq!(layered.model.walk.visits.len(), 6);
+        assert_eq!(layered.model.walk.pipeline(2, 2)?.layers_by_stage, [vec![0..1], vec![1..4]]);
         assert!(looped()?.model.relative_attention());
         let mut invalid = text.clone();
         invalid["layer_types"] = json!(["attention", "linear_attention", "attention", "attention"]);

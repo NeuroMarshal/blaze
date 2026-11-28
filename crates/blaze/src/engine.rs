@@ -859,7 +859,7 @@ impl Engine {
             let per_layer = row.pools(opts.max_tokens)?.paired_bytes()?;
             let mut requirements = Vec::with_capacity(world);
             for (stage, layers) in layout.layers_by_stage.iter().enumerate() {
-                let full = cfg.layers[layers[0].clone()].iter().filter(|kind| kind.uses_kv()).count();
+                let full = cfg.walk.stage_visits(layers[0].clone()).filter(|(_, v)| cfg.layers[v.layer].uses_kv()).count();
                 let bytes = full.checked_mul(per_layer).context("pipeline KV budget overflows")?;
                 for rank in layout.ranks(stage) {
                     if !opts.pp_remote.iter().any(|(remote, _)| *remote == rank) {

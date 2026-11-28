@@ -51,6 +51,9 @@ pub fn run(dir: &Path) -> Result<()> {
             println!("  {packing:?}: {matrices} stacked expert matrices");
         }
     } else {
+        if cfg.walk.visits.len() != cfg.layers.len() {
+            println!("execution: {} layer visits with shared weights", cfg.walk.visits.len());
+        }
         println!(
             "attention: {} q heads, {} kv heads, head dim {}, rotary dim {} (theta {}, {:?})",
             cfg.attn.heads, cfg.attn.kv_heads, cfg.attn.head_dim, cfg.rope.rotary_dim, cfg.rope.theta, cfg.rope.scaling

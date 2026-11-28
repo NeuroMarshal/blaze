@@ -186,8 +186,13 @@ pub struct Layer {
     mix: Mixing,
     ple: Option<Ple>,
     mlp: Mlp,
-    /// Index among the softmax-attention layers (KV pool) or among the GDN layers (state).
+}
+
+struct Visit {
+    layer: usize,
     slot: usize,
+    capture: Option<usize>,
+    first: bool,
 }
 
 enum Mixer {
@@ -813,6 +818,7 @@ pub struct Model {
     pub dims: Dims,
     pub tp: Tp,
     layers: Vec<Layer>,
+    visits: Vec<Visit>,
     /// the global index of `layers[0]` (pipeline stages hold a range of the layers), and the stage's hand-off
     /// counters (device: steps sent, steps received)
     layer0: usize,
@@ -1007,7 +1013,6 @@ impl Model {
         let cols = |name: String, range: Range<usize>| (name, if w == 1 { Cut::All } else { Cut::Cols(range) });
 
         let mut layers = Vec::with_capacity(cfg.layers.len());
-        let (mut n_full, mut n_gdn) = (0, 0);
         let hd = cfg.attn.head_dim;
         // a pipeline stage loads its own layers; the KV pools and GDN states follow them
         let held = opts.pp.as_ref().map_or(0..cfg.layers.len(), |p| p.layers.clone());
@@ -1021,10 +1026,9 @@ impl Model {
         } else {
             Stage::none()
         };
-        for visit in cfg.walk.visits.iter().filter(|visit| held.contains(&visit.layer)) {
-            let i = visit.layer;
+        for i in held.clone() {
             let l = format!("{p}layers.{i}.");
-            let (mixer, slot) = match cfg.layers[i] {
+            let mixer = match cfg.layers[i] {
                 LayerKind::Full => {
                     let a = format!("{l}self_attn.");
                     // q_proj rows per head: [query D | gate D]
@@ -1053,8 +1057,7 @@ impl Model {
                         k_norm: load_vec(&ckpt, &format!("{a}k_norm.weight"))?,
                         index,
                     };
-                    n_full += 1;
-                    (Mixer::Attention(attn), n_full - 1)
+                    Mixer::Attention(attn)
                 }
                 LayerKind::Linear => {
                     let gc = cfg.gdn.as_ref().unwrap();
@@ -1091,8 +1094,7 @@ impl Model {
                         dt_bias: load_rows(&ckpt, &format!("{g}dt_bias"), cut(vec![vr.clone()]).as_deref())?,
                         norm: load_vec(&ckpt, &format!("{g}norm.weight"))?,
                     };
-                    n_gdn += 1;
-                    (Mixer::Gdn(gdn), n_gdn - 1)
+                    Mixer::Gdn(gdn)
                 }
                 LayerKind::Relative => bail!("relative attention needs the recurrent execution plan"),
             };
@@ -1173,10 +1175,24 @@ impl Model {
                 mix,
                 ple,
                 mlp,
-                slot,
             });
             backbone.progress((i + 1 - layer0) as f64);
         }
+        let (mut n_full, mut n_gdn) = (0, 0);
+        let visits: Vec<_> = cfg.walk.stage_visits(held.clone()).map(|(index, visit)| {
+            let count = match cfg.layers[visit.layer] {
+                LayerKind::Full => &mut n_full,
+                LayerKind::Linear => &mut n_gdn,
+                LayerKind::Relative => unreachable!(),
+            };
+            let slot = *count;
+            *count += 1;
+            Visit {
+                layer: visit.layer - layer0, slot,
+                capture: opts.capture_layers.iter().position(|&layer| layer == index),
+                first: index == 0,
+            }
+        }).collect();
         let final_mix = if cfg.hc.is_some() {
             FinalMix::Hyper(load_hc(&ckpt, &format!("{p}hyper_connection_mixer."))?)
         } else {
@@ -1194,7 +1210,7 @@ impl Model {
         let mrope_comp = DevBuf::from_slice(&mrope_components(&cfg.rope))?;
         let inv_freq = DevBuf::from_slice(&freqs)?;
         mark("weights (no routed experts)", s)?;
-        backbone.done(format!("{} layers, {n_full} softmax + {n_gdn} GDN, and the LM head", held.len()));
+        backbone.done(format!("{} layers, {n_full} softmax + {n_gdn} GDN visits, and the LM head", held.len()));
         let buffers = if r == 0 { logging::stage("KV cache, recurrent states, activation buffers") } else { Stage::none() };
 
         // KV pools for every softmax layer, GDN states for every linear layer, this rank's heads.
@@ -1393,6 +1409,7 @@ impl Model {
             dims,
             tp,
             layers,
+            visits,
             layer0,
             pp: match opts.pp.clone() {
                 Some(p) => Some((p, DevBuf::zeroed(16, s)?)),
@@ -1659,7 +1676,7 @@ impl Model {
         self.opts.max_tokens = tokens;
         self.kv.clear();
         self.qsa_comp.clear();
-        let n_full = self.layers.iter().filter(|l| matches!(l.mixer, Mixer::Attention(_))).count();
+        let n_full = self.visits.iter().filter(|v| matches!(self.layers[v.layer].mixer, Mixer::Attention(_))).count();
         let (kv, qsa_comp) = alloc_kv(&self.opts, &self.cfg, kv_row, n_full, s)?;
         self.kv = kv;
         self.qsa_comp = qsa_comp;
@@ -2262,9 +2279,11 @@ impl Model {
         let t_all = std::time::Instant::now();
         self.ple_request(t, n, verify)?;
         lap(0)?;
-        for (li, layer) in self.layers.iter().enumerate() {
+        for (vi, visit) in self.visits.iter().enumerate() {
+            let li = visit.layer;
+            let layer = &self.layers[li];
             // the model's first layer (a later pipeline stage's first one continues the residual stream)
-            let first = self.layer0 + li == 0;
+            let first = visit.first;
             match &layer.mix {
                 Mixing::Norm { input, .. } => {
                     if first {
@@ -2289,7 +2308,7 @@ impl Model {
                     self.dump(&format!("l{li}_attn_in"), w.normed.ptr(), t, h)?;
                 }
             }
-            if let Some(ci) = self.opts.capture_layers.iter().position(|&c| c == li) {
+            if let Some(ci) = visit.capture {
                 let aux = self.aux.as_ref().unwrap();
                 let ncap = self.opts.capture_layers.len();
                 check(
@@ -2303,11 +2322,11 @@ impl Model {
             lap(4)?;
             let phase = match &layer.mixer {
                 Mixer::Attention(attn) => {
-                    self.attention(attn, layer.slot, t, spans, sparse, verify, tree)?;
+                    self.attention(attn, visit.slot, t, spans, sparse, verify, tree)?;
                     1
                 }
                 Mixer::Gdn(gdn) => {
-                    self.gdn(gdn, layer.slot, t, n, verify, tree)?;
+                    self.gdn(gdn, visit.slot, t, n, verify, tree)?;
                     2
                 }
             };
@@ -2323,7 +2342,7 @@ impl Model {
                 }
             }
             lap(4)?;
-            self.mlp(li, layer, t)?;
+            self.mlp(vi, layer, t)?;
             lap(3)?;
             if let Mixing::Hyper { mlp, .. } = &layer.mix {
                 self.dump(&format!("l{li}_mlp_out"), w.x.ptr(), t, h)?;
@@ -2440,11 +2459,6 @@ impl Model {
             stream_after(&self.stream, &self.pf_stream, &self.pf_join)?;
         }
         Ok(())
-    }
-
-    /// The first linear layer of layer `li` (what the next layer reads first).
-    fn first_linear(&self, li: usize) -> Option<&Linear> {
-        self.layers.get(li).map(|layer| layer.mixer.projections()[0])
     }
 
     /// In-place sum of `elems` bf16 values over the tensor-parallel group (nothing with one rank).
@@ -3322,20 +3336,21 @@ impl Model {
         let channels = 2 * kh * gc.k_dim + vh * gc.v_dim;
         let seq_start: *const i32 = self.commit_meta.at(k * 4);
         let slots: *const i32 = self.commit_meta.at(k * 4 + 2);
-        for layer in &self.layers {
-            let Mixer::Gdn(g) = &layer.mixer else { continue };
-            let [qkv, gg, beta] = &self.records[layer.slot];
+        for visit in &self.visits {
+            let Mixer::Gdn(g) = &self.layers[visit.layer].mixer else { continue };
+            let slot = visit.slot;
+            let [qkv, gg, beta] = &self.records[slot];
             check(
                 unsafe {
                     sys::blz_gdn_conv_ex(qkv.ptr(), channels as i64, seq_start, slots, 1, channels as c_int, gc.conv_kernel as c_int,
-                                         g.conv_w.ptr(), self.conv_state[layer.slot].ptr(), w.conv.ptr(), 1, s.0)
+                                         g.conv_w.ptr(), self.conv_state[slot].ptr(), w.conv.ptr(), 1, s.0)
                 },
                 "commit conv",
             )?;
             check(
                 unsafe {
                     sys::blz_gdn_recurrent_ex(w.conv.ptr(), gg.ptr(), beta.ptr(), seq_start, slots, 1, 0, kh as c_int, vh as c_int,
-                                              gc.k_dim as c_int, gc.v_dim as c_int, self.rec_state[layer.slot].ptr(), w.core.ptr(), 1,
+                                              gc.k_dim as c_int, gc.v_dim as c_int, self.rec_state[slot].ptr(), w.core.ptr(), 1,
                                               s.0)
                 },
                 "commit recurrent",
@@ -3424,7 +3439,7 @@ impl Model {
         Ok(())
     }
 
-    fn mlp(&self, li: usize, layer: &Layer, t: usize) -> Result<()> {
+    fn mlp(&self, vi: usize, layer: &Layer, t: usize) -> Result<()> {
         let (cfg, w, s) = (&self.cfg, &self.work, &self.stream);
         let h = cfg.hidden;
         match &layer.mlp {
@@ -3438,7 +3453,7 @@ impl Model {
                     },
                     "router",
                 )?;
-                self.moe_forward(self.layer0 + li, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.moe_out.ptr())?;
+                self.moe_forward(self.layer0 + self.visits[vi].layer, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.moe_out.ptr())?;
                 // shared expert
                 let gu_ld = shared_gu.n;
                 shared_gu.run(&self.lin, w.normed.ptr(), h, t, w.gu.ptr(), gu_ld, s)?;
@@ -3473,8 +3488,8 @@ impl Model {
                     "silu_mul",
                 )?;
                 down.run(&self.lin, w.shared_act.ptr(), inter, t, w.x.ptr(), h, s)?;
-                if let Some(next) = self.first_linear(li + 1) {
-                    self.prefetch(next, t)?;
+                if let Some(next) = self.visits.get(vi + 1) {
+                    self.prefetch(self.layers[next.layer].mixer.projections()[0], t)?;
                 }
                 Ok(())
             }

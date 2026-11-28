@@ -12,6 +12,7 @@ pub(crate) struct LayerWalk {
     pub(crate) visits: Vec<LayerVisit>,
     layers: usize,
     co_located: Option<Range<usize>>,
+    ordered_stages: bool,
 }
 
 impl LayerWalk {
@@ -21,11 +22,20 @@ impl LayerWalk {
             Some((range, passes)) => (repeated_layers(layers, range.clone(), passes)?, Some(range)),
             None => ((0..layers).map(|layer| LayerVisit { layer, pass: 0 }).collect(), None),
         };
-        Ok(Self { visits, layers, co_located })
+        Ok(Self { visits, layers, co_located, ordered_stages: false })
+    }
+
+    pub(crate) fn ordered_stages(mut self) -> Self {
+        self.ordered_stages = true;
+        self
+    }
+
+    pub(crate) fn stage_visits(&self, layers: Range<usize>) -> impl Iterator<Item = (usize, LayerVisit)> + '_ {
+        self.visits.iter().copied().enumerate().filter(move |(_, visit)| layers.contains(&visit.layer))
     }
 
     pub(crate) fn pipeline(&self, stages: usize, tp: usize) -> Result<PipelineLayout> {
-        PipelineLayout::new(self.layers, stages, tp, self.co_located.clone())
+        PipelineLayout::new(self.layers, stages, tp, self.co_located.clone(), self.ordered_stages)
     }
 }
 
@@ -130,7 +140,7 @@ pub(crate) fn capture_visits(targets: &[usize], visits: usize) -> Result<[usize;
     Ok([a, b, c])
 }
 
-fn pipeline_ranges(layers: usize, stages: usize, co_located: Option<Range<usize>>) -> Result<Vec<Vec<Range<usize>>>> {
+fn pipeline_ranges(layers: usize, stages: usize, co_located: Option<Range<usize>>, ordered: bool) -> Result<Vec<Vec<Range<usize>>>> {
     ensure!(stages > 0 && layers >= stages, "{layers} layers for {stages} pipeline stages");
     let even = |layer_count: usize, parts: usize| {
         (0..parts).map(move |stage| stage * layer_count / parts..(stage + 1) * layer_count / parts)
@@ -142,6 +152,10 @@ fn pipeline_ranges(layers: usize, stages: usize, co_located: Option<Range<usize>
         }
         let outside = layers - group.len();
         ensure!(outside >= stages - 1, "{outside} layers outside the co-located range {group:?} for {} pipeline stages", stages - 1);
+        if ordered {
+            let expand = |boundary| if boundary <= group.start { boundary } else { boundary + group.len() - 1 };
+            return Ok(even(outside + 1, stages).map(|range| vec![expand(range.start)..expand(range.end)]).collect());
+        }
         let mut ranges = Vec::with_capacity(stages);
         for range in even(outside, stages - 1) {
             let before = range.start..range.end.min(group.start);
@@ -161,9 +175,9 @@ pub(crate) struct PipelineLayout {
 }
 
 impl PipelineLayout {
-    fn new(layers: usize, stages: usize, tp: usize, co_located: Option<Range<usize>>) -> Result<Self> {
+    fn new(layers: usize, stages: usize, tp: usize, co_located: Option<Range<usize>>, ordered: bool) -> Result<Self> {
         ensure!(tp > 0 && stages.checked_mul(tp).is_some(), "invalid {stages}-stage pipeline with {tp} tensor ranks per stage");
-        let layers_by_stage = pipeline_ranges(layers, stages, co_located)?;
+        let layers_by_stage = pipeline_ranges(layers, stages, co_located, ordered)?;
         let mut stage_by_layer = vec![0; layers];
         for (stage, ranges) in layers_by_stage.iter().enumerate() {
             for range in ranges {
@@ -224,10 +238,11 @@ mod tests {
 
     #[test]
     fn pipeline_keeps_repeated_layers_together() -> Result<()> {
-        assert_eq!(pipeline_ranges(10, 3, None)?, [vec![0..3], vec![3..6], vec![6..10]]);
-        assert_eq!(pipeline_ranges(24, 2, Some(6..18))?, [vec![6..18], vec![0..6, 18..24]]);
-        assert!(pipeline_ranges(24, 2, Some(0..24)).is_err());
-        assert!(pipeline_ranges(24, 1, Some(24..25)).is_err());
+        assert_eq!(pipeline_ranges(10, 3, None, false)?, [vec![0..3], vec![3..6], vec![6..10]]);
+        assert_eq!(pipeline_ranges(24, 2, Some(6..18), false)?, [vec![6..18], vec![0..6, 18..24]]);
+        assert_eq!(pipeline_ranges(24, 2, Some(6..18), true)?, [vec![0..6], vec![6..24]]);
+        assert!(pipeline_ranges(24, 2, Some(0..24), false).is_err());
+        assert!(pipeline_ranges(24, 1, Some(24..25), false).is_err());
         Ok(())
     }
 

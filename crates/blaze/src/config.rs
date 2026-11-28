@@ -1,7 +1,7 @@
 //! The model's own `config.json`, read into what the graph builder needs. Unknown fields stay reachable through
 //! `raw`; shapes that the config leaves implicit (e.g. the gated attention output) are taken from the weights.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use crate::layer_walk::{LayerWalk, tensor_slice};
 use serde_json::Value;
 use std::ops::Range;
@@ -318,7 +318,17 @@ impl ModelConfig {
         }
         anyhow::ensure!(inkling_loop.is_none() || layers.iter().all(|&kind| kind == LayerKind::Relative),
             "recurrent residual mixing requires relative attention at each visit");
-        let walk = LayerWalk::new(n, inkling_loop.as_ref().map(|repeated| (repeated.core.clone(), repeated.passes)))?;
+        let walk = if let Some(repeated) = &inkling_loop {
+            LayerWalk::new(n, Some((repeated.core.clone(), repeated.passes)))?
+        } else {
+            let repeat = t.get("loop_config").filter(|v| !v.is_null()).map(|v| -> Result<_> {
+                let fields = v.as_object().context("loop_config must be an object")?;
+                ensure!(fields.keys().all(|key| matches!(key.as_str(), "core_start" | "core_end" | "num_passes")),
+                    "this checkpoint layout supports a fixed repeated core without custom loop state");
+                Ok((need(v, "core_start")?..need(v, "core_end")?, need(v, "num_passes")?))
+            }).transpose()?;
+            LayerWalk::new(n, repeat)?.ordered_stages()
+        };
         let heads = need(&t, "num_attention_heads")?;
         anyhow::ensure!(heads > 0, "config: num_attention_heads must be positive");
         let attn = AttnConfig {
@@ -381,6 +391,10 @@ impl ModelConfig {
             }),
             _ => None,
         };
+        if let Some(ple) = &ple {
+            ensure!(walk.visits.iter().all(|visit| visit.pass == 0 || !ple.layers.contains(&visit.layer)),
+                "a repeated PLE layer needs separate n-gram and convolution state per visit");
+        }
         let qsa = usize_of(&t, "indexer_n_heads").map(|heads| -> Result<QsaConfig> {
             let (budget, ratio) = (need(&t, "indexer_budget")?, need(&t, "indexer_compress_ratio")?);
             // a select row holds up to (budget / ratio) * ratio + ratio - 1 slots (blz_qsa_select: top blocks of
