@@ -1,3 +1,6 @@
+pub(crate) mod paged;
+pub(crate) mod relative;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum PrefillAttention {
     #[default]

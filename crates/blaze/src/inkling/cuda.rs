@@ -1,5 +1,6 @@
 #[cfg(test)]
 use super::KvDtype;
+use crate::attention::relative::{MAX_TILES, RelativeAttention, RelativeRows};
 use crate::execution::Span;
 use crate::expert_runtime::MoeEngine;
 use crate::graph::GraphCache;
@@ -1021,7 +1022,6 @@ pub(super) fn to_bf16(x: f32) -> u16 {
 }
 
 const HEAD_DIM: usize = 128;
-const MAX_TILES: usize = 256;
 
 // A power-of-two global scale keeps the E4M3 step usable for small blocks while covering
 // both the model's clipped K heads and its RMS-normalized V heads.
@@ -1350,30 +1350,27 @@ impl AttentionScratch {
         }, "Inkling prefill KV convolution")
     }
 
-    fn attend_tile(
-        &self, gpu: &Compute, kv: &RingKv, [q, gate, sink, relative]: [*const u16; 4], bias: &Dense,
-        pos: usize, count: usize, verify: bool, attended: *mut u16,
-    ) -> Result<()> {
-        bias.run(gpu, relative, self.relative.ptr(), count * self.heads)?;
-        let [keys, values, ks, vs] = kv.pointers(0);
-        check(unsafe {
-            sys::blz_inkling_prefill_attention(q, keys, values, ks, vs, self.relative.ptr(), sink, gate,
-                attended, self.tiles.ptr(), self.heads as i32, self.kv_heads as i32,
-                kv.capacity() as i32, kv.window() as i32, pos as i32, bias.rows as i32, count as i32,
-                KV_GLOBAL_SCALE, i32::from(self.tensor_prefill && !verify && !kv.is_host()), gpu.stream.0)
-        }, "Inkling causal prefill attention")
+    fn relative_attention<'a>(&self, gpu: &'a Compute, kv: &'a RingKv, extent: usize) -> RelativeAttention<'a> {
+        RelativeAttention {
+            stream: &gpu.stream, kv, heads: self.heads, kv_heads: self.kv_heads,
+            extent, scale: KV_GLOBAL_SCALE, partial: self.tiles.ptr(),
+        }
     }
 
-    fn attend_one(&self, gpu: &Compute, kv: &RingKv, [q, gate, sink, relative]: [*const u16; 4],
+    fn attend_tile(
+        &self, gpu: &Compute, kv: &RingKv, [query, gate, sink, relative]: [*const u16; 4], bias: &Dense,
+        pos: usize, count: usize, verify: bool, output: *mut u16,
+    ) -> Result<()> {
+        bias.run(gpu, relative, self.relative.ptr(), count * self.heads)?;
+        let rows = RelativeRows { query, gate, sink, bias: self.relative.ptr(), output };
+        unsafe { self.relative_attention(gpu, kv, bias.rows).prefill(rows, pos, count, self.tensor_prefill && !verify) }
+    }
+
+    fn attend_one(&self, gpu: &Compute, kv: &RingKv, [query, gate, sink, relative]: [*const u16; 4],
         bias: &Dense, position: usize) -> Result<()> {
         bias.run(gpu, relative, self.relative.ptr(), self.heads)?;
-        let tiles = kv.window().min(position + 1).div_ceil(64).clamp(1, MAX_TILES);
-        let [keys, values, key_scales, value_scales] = kv.pointers(0);
-        check(unsafe {
-            sys::blz_inkling_attention(q, keys, values, key_scales, value_scales, self.relative.ptr(), sink, gate,
-                self.attended.ptr(), self.tiles.ptr(), self.heads as i32, self.kv_heads as i32, kv.capacity() as i32,
-                kv.window() as i32, position as i32, bias.rows as i32, tiles as i32, KV_GLOBAL_SCALE, gpu.stream.0)
-        }, "Inkling relative attention")
+        let rows = RelativeRows { query, gate, sink, bias: self.relative.ptr(), output: self.attended.ptr() };
+        unsafe { self.relative_attention(gpu, kv, bias.rows).decode(rows, position) }
     }
 
     #[cfg(test)]

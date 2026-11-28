@@ -1,6 +1,7 @@
 //! Model graphs with Gated DeltaNet, softmax attention and dense or MoE MLPs.
 //! Projections with a shared input are stacked at load time.
 
+use crate::attention::paged::{Pages, PagedAttention, PagedStep, PREFILL_KERNEL_ROWS, QueryGroup};
 use crate::config::{QSA_TABLE_STRIDE, LayerKind, MlpConfig, ModelConfig, RopeScaling};
 use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{Collective, DevBuf, Event, HostMapped, Stream, check, stream_after};
@@ -298,7 +299,6 @@ pub struct PpRank {
 
 /// Prefill spans of at least this many rows take the FlashAttention-2 kernel (shorter ones, verify and decode the split
 /// decode kernel: a few query tiles cannot fill the GPU without splitting the context).
-const PREFILL_KERNEL_ROWS: usize = 64;
 
 /// Bytes of a pipeline link's header (the flag) before its rows.
 pub const PP_LINK_HEADER: usize = 256;
@@ -2828,6 +2828,10 @@ impl Model {
             dim: hd as c_int,
             format: kvd.format(),
         };
+        let attention = PagedAttention {
+            stream: s, query: w.q.ptr(), output: w.attn.ptr(), heads, dim: hd,
+            partial_output: w.partial_o.ptr(), partial_stats: w.partial_ml.ptr(),
+        };
         // KV in host memory: every row selects (below the budget the selection is every visible token, as dense)
         // BLAZE_QSA_SPARSE_ALWAYS (check): 1 every step, decode / prefill only steps without / with a prefill span
         let sparse = if self.cfg.qsa.is_some() {
@@ -2856,33 +2860,13 @@ impl Model {
                     Some(requested) => self.attn_splits(n, 1, false, Some(requested))?,
                     None => self.attn_splits(n, 1, false, None)?.min(16),
                 };
-                check(
-                    unsafe {
-                        sys::blz_nvfp4_mha_decode(
-                            w.q.at::<u16>(r0 * heads * hd).cast(),
-                            (heads * hd) as i64,
-                            hd as i64,
-                            heads as c_int,
-                            pv,
-                            tab,
-                            QSA_TABLE_STRIDE as i64,
-                            sys::blz_index_ptr { ptr: rows.ptr::<i32>().cast(), kind: sys::BLZ_I32 },
-                            sys::blz_index_ptr { ptr: counts.at::<i32>(r0).cast(), kind: sys::BLZ_I32 },
-                            n as c_int,
-                            1,
-                            splits as c_int,
-                            1.0 / (hd as f32).sqrt(),
-                            w.partial_o.ptr(),
-                            w.partial_ml.ptr(),
-                            sys::BLZ_BF16,
-                            w.attn.at::<u16>(r0 * heads * hd).cast(),
-                            (heads * hd) as i64,
-                            hd as i64,
-                            s.0,
-                        )
-                    },
-                    "qsa mha",
-                )
+                let pages = Pages { pool: pv, table: tab, stride: QSA_TABLE_STRIDE };
+                let group = QueryGroup {
+                    rows: sys::blz_index_ptr { ptr: rows.ptr::<i32>().cast(), kind: sys::BLZ_I32 },
+                    lengths: sys::blz_index_ptr { ptr: counts.at::<i32>(r0).cast(), kind: sys::BLZ_I32 },
+                    sequences: n, query_len: 1, splits,
+                };
+                unsafe { attention.at(r0).split(pages, group, None) }
             };
             match &self.host_kv {
                 None => {
@@ -2938,110 +2922,17 @@ impl Model {
             a.o.run(&self.lin, w.attn.ptr(), heads * hd, t, w.x.ptr(), cfg.hidden, s)?;
             return Ok(());
         }
-        // Decode spans (len 1, first) in one call; every prefill span on its own (its own q_len).
-        let n_decode = spans.iter().take_while(|sp| sp.len == 1).count();
-        let decode = (n_decode > 0).then_some((0, n_decode, 1, 0));
-        let prefill = spans.iter().enumerate().skip(n_decode).map(|(i, sp)| (i, 1, sp.len, sp.offset));
-        let calls = decode.into_iter().chain(prefill);
-        let fa2 = self.flash_prefill && !verify && !tree;
-        for (first, count, q_len, off) in calls {
-            if fa2 && q_len >= PREFILL_KERNEL_ROWS {
-                let sp = &spans[first];
-                check(
-                    unsafe {
-                        sys::blz_nvfp4_mha_prefill(
-                            w.q.at::<u16>(off * heads * hd).cast(),
-                            (heads * hd) as i64,
-                            hd as i64,
-                            heads as c_int,
-                            view,
-                            self.req_to_token.ptr(),
-                            self.ctx_stride() as i64,
-                            sp.row as i64,
-                            sp.kv_len as c_int,
-                            q_len as c_int,
-                            1.0 / (hd as f32).sqrt(),
-                            self.attn_f16 as c_int,
-                            sys::BLZ_BF16,
-                            w.attn.at::<u16>(off * heads * hd).cast(),
-                            (heads * hd) as i64,
-                            hd as i64,
-                            s.0,
-                        )
-                    },
-                    "mha prefill",
-                )?;
-                continue;
-            }
-            let splits = self.attn_splits(count, q_len, tree && q_len > 1, None)?;
-            if tree && q_len > 1 {
-                // a tree verify span: each row sees its ancestors among the span's rows
-                check(
-                    unsafe {
-                        sys::blz_nvfp4_mha_tree(
-                            w.q.at::<u16>(off * heads * hd).cast(),
-                            (heads * hd) as i64,
-                            hd as i64,
-                            heads as c_int,
-                            view,
-                            self.req_to_token.ptr(),
-                            self.ctx_stride() as i64,
-                            sys::blz_index_ptr { ptr: self.meta_ptr::<i32>(m.req_idx + first * 4).cast(), kind: sys::BLZ_I32 },
-                            sys::blz_index_ptr { ptr: self.meta_ptr::<i32>(m.kv_lens + first * 4).cast(), kind: sys::BLZ_I32 },
-                            count as c_int,
-                            q_len as c_int,
-                            splits as c_int,
-                            1.0 / (hd as f32).sqrt(),
-                            self.meta_ptr::<u64>(m.tree_mask + off * 8),
-                            w.partial_o.ptr(),
-                            w.partial_ml.ptr(),
-                            sys::BLZ_BF16,
-                            w.attn.at::<u16>(off * heads * hd).cast(),
-                            (heads * hd) as i64,
-                            hd as i64,
-                            s.0,
-                        )
-                    },
-                    "mha tree",
-                )?;
-                continue;
-            }
-            // the kernel measured for this length (attn_tune.rs); the model's mode again after the call
-            let tuned = self.attn_policy.get(q_len).copied().flatten();
-            if let Some(c) = tuned {
-                unsafe { sys::blz_mha_set_verify(c.mode) };
-            }
-            check(
-                unsafe {
-                    sys::blz_nvfp4_mha_decode(
-                        w.q.at::<u16>(off * heads * hd).cast(),
-                        (heads * hd) as i64,
-                        hd as i64,
-                        heads as c_int,
-                        view,
-                        self.req_to_token.ptr(),
-                        self.ctx_stride() as i64,
-                        sys::blz_index_ptr { ptr: self.meta_ptr::<i32>(m.req_idx + first * 4).cast(), kind: sys::BLZ_I32 },
-                        sys::blz_index_ptr { ptr: self.meta_ptr::<i32>(m.kv_lens + first * 4).cast(), kind: sys::BLZ_I32 },
-                        count as c_int,
-                        q_len as c_int,
-                        splits as c_int,
-                        1.0 / (hd as f32).sqrt(),
-                        w.partial_o.ptr(),
-                        w.partial_ml.ptr(),
-                        sys::BLZ_BF16,
-                        w.attn.at::<u16>(off * heads * hd).cast(),
-                        (heads * hd) as i64,
-                        hd as i64,
-                        s.0,
-                    )
-                },
-                "mha",
-            )?;
-            if tuned.is_some() {
-                unsafe { sys::blz_mha_set_verify(self.verify_mode) };
-            }
-        }
+        let step = PagedStep {
+            pages: Pages { pool: view, table: self.req_to_token.ptr(), stride: self.ctx_stride() },
+            request_ids: self.meta_ptr(m.req_idx), lengths: self.meta_ptr(m.kv_lens),
+            tree_mask: tree.then(|| self.meta_ptr::<u64>(m.tree_mask).cast_const()),
+            flash_prefill: self.flash_prefill && !verify, fp16_accumulate: self.attn_f16,
+            verify_mode: self.verify_mode,
+        };
+        unsafe {
+            attention.run(step, spans, |count, rows, tree| self.attn_splits(count, rows, tree, None),
+                |rows| self.attn_policy.get(rows).copied().flatten().map(|choice| choice.mode))
+        }?;
         // (in the cache's rotated basis under --kv-rotate)
         self.dump(&format!("attn_core_{}", slot), w.attn.ptr(), t, heads * hd)?;
         self.attn_gate(t)?;
@@ -3132,19 +3023,18 @@ impl Model {
                     if bounded_mha_splits(splits, q, parts, cap)? != splits {
                         continue;
                     }
+                    let attention = PagedAttention {
+                        stream: s, query: w.q.ptr(), output: w.attn.ptr(), heads, dim: hd,
+                        partial_output: w.partial_o.ptr(), partial_stats: w.partial_ml.ptr(),
+                    };
+                    let pages = Pages { pool: view, table: d_r2t.ptr(), stride: ctx };
                     let run = || {
-                        check(
-                            unsafe {
-                                sys::blz_nvfp4_mha_decode(
-                                    w.q.ptr(), (heads * hd) as i64, hd as i64, heads as c_int, view, d_r2t.ptr(), ctx as i64,
-                                    sys::blz_index_ptr { ptr: d_req.ptr(), kind: sys::BLZ_I32 },
-                                    sys::blz_index_ptr { ptr: d_len.ptr(), kind: sys::BLZ_I32 },
-                                    1, q as c_int, splits as c_int, 1.0 / (hd as f32).sqrt(), w.partial_o.ptr(),
-                                    w.partial_ml.ptr(), sys::BLZ_BF16, w.attn.ptr(), (heads * hd) as i64, hd as i64, s.0,
-                                )
-                            },
-                            "attention tuning",
-                        )
+                        let group = QueryGroup {
+                            rows: sys::blz_index_ptr { ptr: d_req.ptr(), kind: sys::BLZ_I32 },
+                            lengths: sys::blz_index_ptr { ptr: d_len.ptr(), kind: sys::BLZ_I32 },
+                            sequences: 1, query_len: q, splits,
+                        };
+                        unsafe { attention.split(pages, group, None) }
                     };
                     run()?;
                     timer.start(s)?;
