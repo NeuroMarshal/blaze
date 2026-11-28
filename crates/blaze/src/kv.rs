@@ -90,6 +90,14 @@ impl KvRow {
     pub(crate) fn paired_bytes(self) -> Result<usize> {
         self.codes.checked_add(self.scales).and_then(|n| n.checked_mul(2)).context("K/V storage size overflows")
     }
+
+    pub(crate) fn offsets(self, capacity: usize, slot: usize) -> [usize; 4] {
+        let code_pool = capacity * self.codes;
+        let scale_pool = capacity * self.scales;
+        let codes = slot * self.codes;
+        let scales = slot * self.scales;
+        [codes, code_pool + codes, 2 * code_pool + scales, 2 * code_pool + scale_pool + scales]
+    }
 }
 
 #[inline]

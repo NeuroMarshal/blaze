@@ -1011,37 +1011,35 @@ impl Kv {
     }
 
     pub(super) fn pointers(&self, slot: usize) -> [*mut u8; 4] {
-        let code_pool = self.capacity * self.row.codes;
-        let scale_pool = self.capacity * self.row.scales;
-        let codes = slot * self.row.codes;
-        let scales = slot * self.row.scales;
-        let [ks, vs] = if scale_pool == 0 {
-            [null_mut(); 2]
-        } else {
-            [self.storage.at(2 * code_pool + scales), self.storage.at(2 * code_pool + scale_pool + scales)]
-        };
+        let [k, v, ks, vs] = self.row.offsets(self.capacity, slot);
+        let scales = self.row.scales != 0;
         [
-            self.storage.at(codes),
-            self.storage.at(code_pool + codes),
-            ks,
-            vs,
+            self.storage.at(k),
+            self.storage.at(v),
+            if scales { self.storage.at(ks) } else { null_mut() },
+            if scales { self.storage.at(vs) } else { null_mut() },
         ]
     }
 
-    pub(super) fn copy_prefix(&self, source: &Self, position: usize, stream: &Stream) -> Result<()> {
+    pub(super) fn copy_prefix(&mut self, source: &Self, position: usize, stream: &Stream) -> Result<()> {
         ensure!(self.dtype == source.dtype && self.heads == source.heads, "KV cache layouts differ");
         let rows = position.min(self.window).min(source.window);
         let mut first = position - rows;
-        while first < position {
-            let (src, dst) = (first % source.capacity, first % self.capacity);
-            let count = (position - first).min(source.capacity - src).min(self.capacity - dst);
-            let widths = [self.row.codes, self.row.codes, self.row.scales, self.row.scales];
-            for ((dst, src), width) in self.pointers(dst).into_iter().zip(source.pointers(src)).zip(widths) {
-                copy_device(stream, dst, src, count * width)?;
+        let destination_capacity = self.capacity;
+        let row = self.row;
+        let widths = [row.codes, row.codes, row.scales, row.scales];
+        let ranges = std::iter::from_fn(|| {
+            if first == position {
+                return None;
             }
+            let (src, dst) = (first % source.capacity, first % destination_capacity);
+            let count = (position - first).min(source.capacity - src).min(destination_capacity - dst);
             first += count;
-        }
-        Ok(())
+            let destination = row.offsets(destination_capacity, dst);
+            Some(row.offsets(source.capacity, src).into_iter().zip(destination).zip(widths)
+                .map(move |((src, dst), width)| (src, dst, count * width)))
+        }).flatten();
+        self.storage.copy_regions(&source.storage, ranges, stream)
     }
 
     fn store(
@@ -1516,31 +1514,37 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA"]
     fn prefix_copy_preserves_wrapped_kv_and_scale_planes() -> Result<()> {
+        let stream = Stream::new()?;
         for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
-            let stream = Stream::new()?;
-            let source = Kv::new(5, 4, 1, false, dtype)?;
-            let restored = Kv::new(7, 4, 1, false, dtype)?;
-            let widths = [source.row.codes, source.row.codes, source.row.scales, source.row.scales];
-            let mut offset = 0;
+            let row = KvRow::new(dtype, 1, HEAD_DIM)?;
+            let widths = [row.codes, row.codes, row.scales, row.scales];
+            let mut data = Vec::new();
             for (plane, width) in widths.into_iter().enumerate() {
-                for slot in 0..source.capacity {
-                    let value = (plane * 16 + slot + 1) as u8;
-                    source.storage.upload_at(offset + slot * width, &vec![value; width])?;
+                for slot in 0..5 {
+                    data.resize(data.len() + width, (plane * 16 + slot + 1) as u8);
                 }
-                offset += source.capacity * width;
             }
-            restored.storage.zero(&stream)?;
-            restored.copy_prefix(&source, 17, &stream)?;
-            stream.sync()?;
-            let values = restored.storage.download::<u8>(restored.storage.bytes())?;
-            let mut offset = 0;
-            for (plane, width) in widths.into_iter().enumerate() {
-                for slot in 0..restored.capacity {
-                    let expected = (13..17).find(|pos| pos % 7 == slot)
-                        .map_or(0, |pos| (plane * 16 + pos % 5 + 1) as u8);
-                    assert!(values[offset + slot * width..][..width].iter().all(|&x| x == expected));
+            let seed = DevBuf::from_slice(&data)?;
+            for (from_host, to_host) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut source = Kv::new(5, 4, 1, from_host, dtype)?;
+                let mut restored = Kv::new(7, 4, 1, to_host, dtype)?;
+                let mut result = DevBuf::new(restored.storage.bytes())?;
+                source.storage.copy_regions(&seed, [(0, 0, seed.bytes())], &stream)?;
+                if !to_host {
+                    restored.storage.zero(&stream)?;
                 }
-                offset += restored.capacity * width;
+                restored.copy_prefix(&source, 17, &stream)?;
+                result.copy_regions(&restored.storage, [(0, 0, restored.storage.bytes())], &stream)?;
+                stream.sync()?;
+                let values = result.download::<u8>(result.bytes())?;
+                for slot in 0..restored.capacity {
+                    let offsets = row.offsets(restored.capacity, slot);
+                    for (plane, (offset, width)) in offsets.into_iter().zip(widths).enumerate() {
+                        let expected = (13..17).find(|pos| pos % 7 == slot)
+                            .map_or(0, |pos| (plane * 16 + pos % 5 + 1) as u8);
+                        assert!(values[offset..][..width].iter().all(|&x| x == expected));
+                    }
+                }
             }
         }
         Ok(())

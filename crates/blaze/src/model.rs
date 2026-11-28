@@ -1642,10 +1642,7 @@ impl Model {
         if host {
             // pools in pinned RAM: every live sequence at full length, within an eighth of the available RAM (the
             // experts' pinned copies take the most of it)
-            let avail = std::fs::read_to_string("/proc/meminfo")
-                .ok()
-                .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<usize>().ok())
-                .map_or(16usize << 30, |kib| kib << 10);
+            let avail = crate::gpu::host_available_bytes().unwrap_or(16usize << 30);
             tokens = tokens.min(self.opts.max_seqs.max(1) * positions).min(avail / 8 / pool_bytes.max(1));
         } else if moe {
             // every GiB of expert slots speeds up every token, KV beyond the contexts in use none: MOE_AUTO_CONTEXT

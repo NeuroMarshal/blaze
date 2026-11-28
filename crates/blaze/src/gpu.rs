@@ -91,6 +91,13 @@ pub fn mem_info() -> Result<(usize, usize)> {
     Ok((free, total))
 }
 
+pub(crate) fn host_available_bytes() -> Option<usize> {
+    let stats = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib: usize = stats.lines().find(|line| line.starts_with("MemAvailable:"))?
+        .split_whitespace().nth(1)?.parse().ok()?;
+    kib.checked_mul(1024)
+}
+
 /// L2 cache size of GPU 0 in bytes.
 pub fn l2_bytes() -> Option<usize> {
     let mut v = 0;
@@ -360,6 +367,35 @@ impl DevBuf {
 
     pub fn zero(&self, s: &Stream) -> Result<()> {
         check(unsafe { sys::cudaMemsetAsync(self.ptr, 0, self.bytes, s.0) }, "cudaMemsetAsync")
+    }
+
+    pub(crate) fn copy_regions(
+        &mut self, src: &Self, regions: impl IntoIterator<Item = (usize, usize, usize)>, stream: &Stream,
+    ) -> Result<()> {
+        let (from, to, kind) = match (src.is_host(), self.is_host()) {
+            (true, true) => {
+                stream.sync()?;
+                (src.host, self.host, None)
+            }
+            (true, false) => (src.host, self.ptr, Some(sys::MEMCPY_H2D)),
+            (false, true) => (src.ptr, self.host, Some(sys::MEMCPY_D2H)),
+            (false, false) => (src.ptr, self.ptr, Some(sys::MEMCPY_D2D)),
+        };
+        for (source, destination, bytes) in regions {
+            if bytes == 0 {
+                continue;
+            }
+            anyhow::ensure!(source.checked_add(bytes).is_some_and(|end| end <= src.bytes)
+                && destination.checked_add(bytes).is_some_and(|end| end <= self.bytes), "copy exceeds buffer");
+            let from = from.cast::<u8>().wrapping_add(source);
+            let to = to.cast::<u8>().wrapping_add(destination);
+            if let Some(kind) = kind {
+                check(unsafe { sys::cudaMemcpyAsync(to.cast(), from.cast(), bytes, kind, stream.0) }, "copy buffer region")?;
+            } else {
+                unsafe { std::ptr::copy(from, to, bytes) };
+            }
+        }
+        Ok(())
     }
 }
 

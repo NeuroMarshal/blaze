@@ -20,6 +20,19 @@ mod resident;
 const PREFIX: &str = "model.llm";
 const SHORT_KV_TOKENS: usize = 8192;
 
+#[derive(Clone, Copy)]
+enum KvPlacement {
+    Device,
+    GlobalHost,
+    Host,
+}
+
+impl KvPlacement {
+    fn in_host(self, local: bool) -> bool {
+        matches!(self, Self::Host) || !local && matches!(self, Self::GlobalHost)
+    }
+}
+
 struct Shape {
     hidden: usize,
     heads: usize,
@@ -737,7 +750,7 @@ impl Model {
         }).transpose()?;
         let elastic_experts = gpus == 1 && expert_cache_mib == 0 && !host_kv && draft.is_none()
             && draft_path.is_none() && vision.is_none();
-        let cache_rows = if host_kv || draft.is_some() { 0 } else { cache_rows };
+        let cache_rows = if draft.is_some() { 0 } else { cache_rows };
         Ok(Self {
             executor,
             draft,
@@ -801,22 +814,22 @@ impl Model {
         }
     }
 
-    fn allocate_visits(&self, capacity: usize, slack: usize) -> Result<Vec<VisitState>> {
+    fn allocate_visits(&self, capacity: usize, slack: usize, tier: KvPlacement) -> Result<Vec<VisitState>> {
         self.visits.iter().map(|visit| {
             gpu::set_device(self.devices[self.placement[visit.layer]].id)?;
             let local = self.loops.is_local(visit.layer);
             let (slots, window) = self.visit_capacity(capacity, slack, local);
             Ok(VisitState {
-                kv: Kv::new(slots, window, self.cfg.kv_heads,
-                    !local && self.global_kv_host && capacity > SHORT_KV_TOKENS, self.kv_dtype)?,
+                kv: Kv::new(slots, window, self.cfg.kv_heads, tier.in_host(local), self.kv_dtype)?,
                 history: resident::histories(&self.cfg, self.cfg.conv - 1)?,
                 verification: (slack > 0).then(|| resident::histories(&self.cfg, self.cfg.conv + slack)).transpose()?,
             })
         }).collect()
     }
 
-    fn fits_sequence(&self, capacity: usize, slack: usize, reserve: usize) -> Result<bool> {
+    fn fits_sequence(&self, capacity: usize, slack: usize, tier: KvPlacement, reserve: usize) -> Result<bool> {
         let mut bytes = vec![0usize; self.devices.len()];
+        let mut host_bytes = 0usize;
         let s = &self.cfg;
         let kv_row = KvRow::new(self.kv_dtype, s.kv_heads, s.dim)?;
         let histories = 4 * (s.hidden + s.kv_width()) * (s.conv - 1 + if slack == 0 { 0 } else { s.conv + slack });
@@ -825,9 +838,15 @@ impl Model {
             let (slots, _) = self.visit_capacity(capacity, slack, local);
             let budget = &mut bytes[self.placement[visit.layer]];
             *budget += histories;
-            if local || !self.global_kv_host || capacity <= SHORT_KV_TOKENS {
-                *budget += kv_row.pools(slots)?.paired_bytes()?;
+            let kv_bytes = kv_row.pools(slots)?.paired_bytes()?;
+            if tier.in_host(local) {
+                host_bytes = host_bytes.saturating_add(kv_bytes);
+            } else {
+                *budget += kv_bytes;
             }
+        }
+        if host_bytes > 0 && gpu::host_available_bytes().is_some_and(|available| available < host_bytes.saturating_add(reserve)) {
+            return Ok(false);
         }
         if self.draft.is_some() && slack > 0 {
             bytes[*self.placement.last().unwrap()] += DraftCache::bytes(capacity, self.kv_dtype)?;
@@ -841,12 +860,12 @@ impl Model {
         Ok(true)
     }
 
-    fn copy_state(&self, source: &[VisitState], dest: &[VisitState], position: usize) -> Result<()> {
+    fn copy_state(&self, source: &[VisitState], dest: &mut [VisitState], position: usize) -> Result<()> {
         let result = (|| {
             for (rank, device) in self.devices.iter().enumerate() {
                 gpu::set_device(device.id)?;
                 let stream = &device.compute.stream;
-                for ((visit, from), to) in self.visits.iter().zip(source).zip(dest) {
+                for ((visit, from), to) in self.visits.iter().zip(source).zip(dest.iter_mut()) {
                     if self.placement[visit.layer] != rank {
                         continue;
                     }
@@ -874,9 +893,11 @@ impl Model {
             return Ok(());
         };
         drop(evicted);
-        if self.fits_sequence(seq.position, 0, 256 << 20)? {
-            let visits = self.allocate_visits(seq.position, 0)?;
-            self.copy_state(&seq.visits, &visits, seq.position)?;
+        let (tier, reserve) = if self.global_kv_host { (KvPlacement::Host, 128 << 20) }
+            else { (KvPlacement::Device, 256 << 20) };
+        if self.fits_sequence(seq.position, 0, tier, reserve)? {
+            let mut visits = self.allocate_visits(seq.position, 0, tier)?;
+            self.copy_state(&seq.visits, &mut visits, seq.position)?;
             self.prefixes.insert(insertion, tokens.to_vec(), Prefix { position: seq.position, visits }, SnapKind::Prompt);
         }
         Ok(())
@@ -899,17 +920,22 @@ impl Model {
             self.devices[0].compute.use_idle_kv_budget(rows(capacity) * bytes, rows(self.context) * bytes)?;
         }
         let hit = self.prefixes.lookup_boundary(tokens);
+        let host_kv = self.global_kv_host && capacity > SHORT_KV_TOKENS;
+        let tier = if host_kv { KvPlacement::GlobalHost } else { KvPlacement::Device };
         let reserve = if may_wait { 128 << 20 } else { 0 };
-        while self.prefixes.len() != 0 && !self.fits_sequence(capacity, slack, reserve)? {
+        while self.prefixes.len() != 0 && !self.fits_sequence(capacity, slack, tier, reserve)? {
             if self.prefixes.evict(hit).is_none() {
                 self.prefixes.evict(None);
             }
         }
-        if may_wait && !self.fits_sequence(capacity, slack, reserve)? {
-            return Ok(None);
+        if (may_wait || host_kv) && !self.fits_sequence(capacity, slack, tier, reserve)? {
+            if may_wait {
+                return Ok(None);
+            }
+            anyhow::bail!("sequence KV state exceeds available GPU or host memory");
         }
         self.prefixes.advance();
-        let visits = self.allocate_visits(capacity, slack)?;
+        let visits = self.allocate_visits(capacity, slack, tier)?;
         let mut history_copies = Vec::new();
         if slack > 0 {
             let widths = [s.kv_width(), s.kv_width(), s.hidden, s.hidden];
@@ -939,7 +965,7 @@ impl Model {
             history_copies,
         };
         if let Some(hit) = hit && let Some(prefix) = self.prefixes.get(hit) {
-            self.copy_state(&prefix.visits, &sequence.visits, prefix.position)?;
+            self.copy_state(&prefix.visits, &mut sequence.visits, prefix.position)?;
             sequence.position = prefix.position;
             self.prefixes.touch(hit, true);
         }
