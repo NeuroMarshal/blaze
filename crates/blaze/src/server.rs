@@ -411,7 +411,7 @@ async fn metrics(State(st): State<Arc<AppState>>) -> Response {
         ("blaze_requests_preempted_total", "counter", "Requests that gave their KV pages up and resumed later", s.preempted.load(Ordering::Relaxed) as f64),
         ("blaze_requests_open", "gauge", "Generations open on the HTTP side", m.open.load(Ordering::Relaxed) as f64),
         ("blaze_requests_running", "gauge", "Requests prefilling or decoding", s.running.load(Ordering::Relaxed) as f64),
-        ("blaze_requests_waiting", "gauge", "Requests waiting for a free row or KV room", s.waiting.load(Ordering::Relaxed) as f64),
+        ("blaze_requests_waiting", "gauge", "Requests waiting for a free row or KV room", s.waiting() as f64),
     ];
     let mut out = String::new();
     for (name, kind, help, v) in rows {

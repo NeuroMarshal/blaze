@@ -521,14 +521,18 @@ pub struct SchedStats {
     pub decode_step: crate::telemetry::Histogram,
     /// requests prefilling or decoding
     pub running: AtomicUsize,
-    /// requests admitted by nobody yet
-    pub waiting: AtomicUsize,
     /// requests dropped because their client was gone
     pub cancelled: AtomicU64,
     /// requests ended early because the KV pool could not hold them
     pub kv_full: AtomicU64,
     /// requests that gave their KV pages up and resumed later (the pool was full)
     pub preempted: AtomicU64,
+}
+
+impl SchedStats {
+    pub(crate) fn waiting(&self) -> usize {
+        self.outstanding.load(Ordering::Relaxed).saturating_sub(self.running.load(Ordering::Relaxed))
+    }
 }
 
 /// Handle of the scheduler thread.
@@ -985,6 +989,37 @@ mod scheduler_lifecycle_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn serial_scheduler_counts_admitted_requests_waiting_to_run() -> Result<()> {
+        let (release, held) = channel();
+        let scheduler = Scheduler::start_serial(2, || Ok(Some(held)), |gate, job, _, _| {
+            let _ = job.events.send(GenEvent::Started { prompt_tokens: 1, cached_tokens: 0 });
+            if let Some(gate) = gate.take() {
+                gate.recv_timeout(Duration::from_secs(2))?;
+            }
+            Ok(Finish::Stop)
+        }).await?;
+        let (events, mut running) = tokio::sync::mpsc::unbounded_channel();
+        let job = GenRequest::new(vec![1], SamplingParams::default(), events, Arc::new(AtomicBool::new(false)));
+        assert!(scheduler.submit(job).is_ok());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), running.recv()).await?,
+            Some(GenEvent::Started { .. })
+        ));
+        let (events, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+        let job = GenRequest::new(vec![2], SamplingParams::default(), events, Arc::new(AtomicBool::new(false)));
+        assert!(scheduler.submit(job).is_ok());
+        assert_eq!(scheduler.stats.waiting(), 1);
+        release.send(())?;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), waiting.recv()).await?,
+            Some(GenEvent::Started { .. })
+        ));
+        scheduler.shutdown();
+        assert_eq!(scheduler.stats.waiting(), 0);
+        Ok(())
+    }
+
     #[test]
     fn shutdown_closes_and_joins_worker_and_releases_admission() {
         let (tx, rx) = channel();
@@ -1205,7 +1240,6 @@ impl Loop {
 
     fn publish_stats(&self) {
         self.stats.running.store(self.active.len(), Ordering::Relaxed);
-        self.stats.waiting.store(self.waiting.len() + self.preempted.len(), Ordering::Relaxed);
         self.stats.kv_pages_free.store(self.engine.free_page_count(), Ordering::Relaxed);
         self.stats.kv_pages_total.store(self.engine.info.max_tokens / self.engine.info.page.max(1), Ordering::Relaxed);
         self.stats.cache_entries.store(self.cache.len(), Ordering::Relaxed);
@@ -1213,8 +1247,6 @@ impl Loop {
         self.stats.spec_emitted.store(self.spec_stats.1 as u64, Ordering::Relaxed);
     }
 
-    /// Requests whose client is gone (cancel flag set, event channel closed) leave at once, also while they wait or
-    /// read a long prompt; decoding requests are checked after every token in `emit`.
     fn reap_cancelled(&mut self) {
         let mut n = 0;
         self.waiting.retain(|r| {
@@ -1227,7 +1259,7 @@ impl Loop {
         });
         let mut i = 0;
         while i < self.active.len() {
-            if self.active[i].pending.is_none() && self.active[i].req.abandoned() {
+            if self.active[i].req.abandoned() {
                 let a = self.active.swap_remove(i);
                 self.retire_as(a,Finish::Cancelled,false);
             } else {
@@ -2160,8 +2192,7 @@ impl Loop {
         while let Some(a) = self.preempted.front() {
             if a.req.abandoned() {
                 let a = self.preempted.pop_front().unwrap();
-                let _ = a.req.events.send(GenEvent::Done(Finish::Cancelled));
-                self.stats.cancelled.fetch_add(1, Ordering::Relaxed);
+                a.req.cancel_waiting(&self.stats);
                 self.health.cur.cancelled += 1;
                 continue;
             }
