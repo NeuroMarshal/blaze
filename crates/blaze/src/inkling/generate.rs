@@ -14,6 +14,7 @@ pub struct Generation {
     pub stop: bool,
     pub prompt_elapsed: std::time::Duration,
     pub decode_elapsed: std::time::Duration,
+    cached_tokens: usize,
 }
 
 pub enum Input {
@@ -69,7 +70,7 @@ pub fn generate(
     cancelled: impl Fn() -> bool,
     publish: impl FnMut(u32) -> bool,
 ) -> Result<Generation> {
-    generate_until(model, prompt, max_tokens, sampling, |id| text.eos.contains(&id), cancelled, publish)?
+    generate_until(model, prompt, max_tokens, sampling, |id| text.eos.contains(&id), cancelled, |_| {}, publish)?
         .context("request cancelled")
 }
 
@@ -80,6 +81,7 @@ fn generate_until(
     sampling: &SamplingParams,
     is_stop: impl Fn(u32) -> bool,
     cancelled: impl Fn() -> bool,
+    started: impl FnOnce(usize),
     mut publish: impl FnMut(u32) -> bool,
 ) -> Result<Option<Generation>> {
     ensure!(
@@ -91,19 +93,35 @@ fn generate_until(
     if cancelled() {
         return Ok(None);
     }
-    let mut seq = model.sequence(capacity)?;
+    let limit = model.prefix_boundary(prompt.len());
+    let keys: Vec<_> = prompt[..limit].iter().enumerate().map(|(position, row)| match row {
+        Input::Token(id) => i64::from(*id),
+        Input::Image(embedding) => crate::mm::image_embedding_key(embedding, position),
+    }).collect();
+    let chunk_size = model.prefill_chunk();
+    let lookup = limit.min(prompt.len() - 1);
+    let mut seq = model.sequence(capacity, &keys[..lookup])?;
+    let cached_tokens = seq.len();
+    started(cached_tokens);
     let mut prediction = None;
     let mut rng = sampling.seed.map_or_else(Rng::from_time, Rng::new);
-    let chunk_size = model.prefill_chunk();
     let mut chunks = crate::execution::prefill_chunks(prompt, chunk_size, model.prefill_wide_min(),
         super::cuda::PREFILL_ATTENTION_ROWS).peekable();
+    let mut fed = 0;
     while let Some(chunk) = chunks.next() {
+        fed += chunk.len();
+        if fed <= cached_tokens {
+            continue;
+        }
         if cancelled() {
             return Ok(None);
         }
         let readout = if chunks.peek().is_none() { Readout::next(sampling, &mut rng) } else { Readout::None };
         if let Some(out) = model.prefill(&mut seq, chunk, prompt.len(), readout)? {
             prediction = Some(out);
+        }
+        if fed == limit && let Err(err) = model.remember_prefix(&seq, &keys) {
+            crate::eprintln!("prefix cache: {err:#}");
         }
     }
     let prompt_elapsed = start.elapsed();
@@ -162,6 +180,7 @@ fn generate_until(
         stop,
         prompt_elapsed,
         decode_elapsed: start.elapsed(),
+        cached_tokens,
     }))
 }
 
@@ -250,9 +269,12 @@ fn run_job(model: &mut Model, text: &Text, job: &mut GenRequest, stop: &AtomicBo
         timing.record(Instant::now(), job.trace.received, stats);
         job.events.send(GenEvent::Token(id as i32, None)).is_ok()
     };
-    let _ = job.events.send(GenEvent::Started { prompt_tokens: input.len(), cached_tokens: 0 });
     let Some(result) = generate_until(
-        model, &input, budget, &job.params, |id| job.stop_ids.contains(&(id as i32)), cancelled, &mut publish,
+        model, &input, budget, &job.params, |id| job.stop_ids.contains(&(id as i32)), cancelled,
+        |cached_tokens| {
+            let _ = job.events.send(GenEvent::Started { prompt_tokens: input.len(), cached_tokens });
+        },
+        &mut publish,
     )? else {
         return Ok(Finish::Cancelled);
     };
@@ -260,15 +282,18 @@ fn run_job(model: &mut Model, text: &Text, job: &mut GenRequest, stop: &AtomicBo
         publish(token);
     }
     stats.prompt_tokens.fetch_add(input.len() as u64, Ordering::Relaxed);
-    stats.prefill_tokens.fetch_add(input.len() as u64, Ordering::Relaxed);
+    let prefilled = input.len() - result.cached_tokens;
+    stats.prefill_tokens.fetch_add(prefilled as u64, Ordering::Relaxed);
+    stats.cached_tokens.fetch_add(result.cached_tokens as u64, Ordering::Relaxed);
+    stats.cache_entries.store(model.cached_prefixes(), Ordering::Relaxed);
     stats.generation_tokens.fetch_add(result.ids.len() as u64, Ordering::Relaxed);
     stats.prefill_micros.fetch_add(result.prompt_elapsed.as_micros() as u64, Ordering::Relaxed);
     stats.decode_micros.fetch_add(result.decode_elapsed.as_micros() as u64, Ordering::Relaxed);
     stats.prefill_step.observe(result.prompt_elapsed.as_secs_f64());
     crate::eprintln!(
-        "Inkling {} prompt tokens in {:.3}s, {} generated tokens in {:.3}s, {} CPU expert routes",
-        input.len(), result.prompt_elapsed.as_secs_f64(), result.ids.len(), result.decode_elapsed.as_secs_f64(),
-        model.cpu_expert_routes() - cpu_before
+        "Inkling {prefilled} prompt tokens in {:.3}s, {} generated tokens in {:.3}s, {} CPU expert routes, {} prompt tokens cached",
+        result.prompt_elapsed.as_secs_f64(), result.ids.len(), result.decode_elapsed.as_secs_f64(),
+        model.cpu_expert_routes() - cpu_before, result.cached_tokens
     );
     Ok(if result.stop { Finish::Stop } else if cancelled() { Finish::Cancelled } else { Finish::Length })
 }

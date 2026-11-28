@@ -13,6 +13,7 @@ pub struct LaunchOptions<'a> {
     pub pp: usize,
     pub remote_stage: bool,
     pub max_seqs: usize,
+    pub cache_rows: usize,
     pub context: Option<usize>,
     pub yarn_factor: Option<f64>,
     pub chunk: usize,
@@ -91,6 +92,7 @@ impl LaunchOptions<'_> {
                     device: 0,
                     gpus: self.pp,
                     context,
+                    cache_rows: self.cache_rows,
                     expert_cache_mib: 0,
                     expert_threads: Some(self.expert_threads),
                     host_kv: self.kv_host,
@@ -114,7 +116,8 @@ mod tests {
 
     fn options() -> LaunchOptions<'static> {
         LaunchOptions {
-            graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, context: Some(8192), yarn_factor: None, chunk: 1024,
+            graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, cache_rows: 4,
+            context: Some(8192), yarn_factor: None, chunk: 1024,
             kv_dtype: KvDtype::Nvfp4FourOverSix, kv_host: false, attention: PrefillAttention::Auto,
             expert_threads: 8, draft: Some(Path::new("draft")), speculation: "auto", vision: VisionMode::Off,
         }
@@ -139,6 +142,7 @@ mod tests {
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.gpus, 2);
         assert_eq!(opts.context, 8192);
+        assert_eq!(opts.cache_rows, 4);
         assert_eq!(opts.kv_dtype, crate::inkling::KvDtype::Nvfp4FourOverSix);
         assert_eq!(opts.prefill_attention, PrefillAttention::Auto);
         assert!(opts.draft.is_none());

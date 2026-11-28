@@ -1,8 +1,8 @@
 //! Continuous batching with chunked prefill and recurrent-state prefix snapshots.
 //! Cached prefixes share KV pages; only the remaining prompt tokens are computed.
 
-use crate::engine::{Engine, Penalty, Seq, Snapshot};
-use crate::prefix_cache::{PrefixCache, PrefixHit, SnapKind};
+use crate::engine::{Engine, Penalty, Seq};
+use crate::prefix_cache::SnapKind;
 use crate::sampler::{Rng, SamplingParams, sample};
 use crate::suffix::{SuffixConfig, SuffixIndex};
 use anyhow::Result;
@@ -349,8 +349,6 @@ pub struct SchedConfig {
     pub step_tokens: usize,
     /// n-gram speculative decoding: draft tokens per verify (0: off; the engine needs max_verify >= this + 1)
     pub spec_tokens: usize,
-    /// keep a snapshot of every prompt (and of every finished conversation) for later requests
-    pub prompt_cache: bool,
     /// cut or skip drafts by the measured cost of a verify against a decode step (else always verify the full draft)
     pub spec_adaptive: bool,
     /// with the engine's drafter: suffix-decoding drafts of up to this many tokens replace the drafter's where the
@@ -464,7 +462,6 @@ impl Drop for SchedulerLifecycle {
 
 impl Scheduler {
     pub fn start(engine: Engine, cfg: SchedConfig) -> Self {
-        let cache = PrefixCache::new(if cfg.prompt_cache { engine.info.cache_rows } else { 0 });
         Self::start_worker(cfg.max_requests, "blaze-sched", move |rx, loop_stop, loop_stats| {
                 let mut s = Loop {
                     engine,
@@ -473,7 +470,6 @@ impl Scheduler {
                     stop: loop_stop,
                     waiting: VecDeque::new(),
                     active: Vec::new(),
-                    cache,
                     pen_turn: 0,
                     pen_split_logged: false,
                     spec_stats: (0, 0),
@@ -772,7 +768,6 @@ struct Loop {
     stop: Arc<AtomicBool>,
     waiting: VecDeque<GenRequest>,
     active: Vec<Active>,
-    cache: PrefixCache<Snapshot>,
     /// steps whose logit edits overflowed the engine's table rotate the requests that go first
     pen_turn: usize,
     pen_split_logged: bool,
@@ -888,7 +883,7 @@ impl Loop {
 
     fn health_tick(&mut self) {
         let total = self.engine.info.max_tokens / self.engine.info.page.max(1);
-        self.health.tick(self.active.len(), self.waiting.len() + self.preempted.len(), (self.engine.free_page_count(), total), self.cache.len(),
+        self.health.tick(self.active.len(), self.waiting.len() + self.preempted.len(), (self.engine.free_page_count(), total), self.engine.cached_prefixes(),
                          self.spec_stats);
     }
 
@@ -896,7 +891,7 @@ impl Loop {
         self.stats.running.store(self.active.len(), Ordering::Relaxed);
         self.stats.kv_pages_free.store(self.engine.free_page_count(), Ordering::Relaxed);
         self.stats.kv_pages_total.store(self.engine.info.max_tokens / self.engine.info.page.max(1), Ordering::Relaxed);
-        self.stats.cache_entries.store(self.cache.len(), Ordering::Relaxed);
+        self.stats.cache_entries.store(self.engine.cached_prefixes(), Ordering::Relaxed);
         self.stats.spec_rounds.store(self.spec_stats.0 as u64, Ordering::Relaxed);
         self.stats.spec_emitted.store(self.spec_stats.1 as u64, Ordering::Relaxed);
     }
@@ -925,15 +920,6 @@ impl Loop {
         }
     }
 
-    fn open_sequence(&mut self, hit: Option<PrefixHit>, refresh_worth: bool) -> Result<Seq> {
-        if let Some(hit) = hit
-            && let Some(seq) = self.cache.restore(&mut self.engine, hit, refresh_worth)?
-        {
-            return Ok(seq);
-        }
-        self.engine.open()
-    }
-
     fn admit(&mut self) {
         if !self.resume_preempted() {
             return;
@@ -958,7 +944,7 @@ impl Loop {
                 )));
                 continue;
             }
-            let hit = self.cache.lookup(&req.tokens);
+            let hit = self.engine.prefix(&req.tokens);
             let cached = hit.map_or(0, |hit| hit.tokens);
             // KV room for the rest of the prompt next to what the admitted requests still read (their prompts) and
             // a verify of each decoding one: evict cached prefixes (not the one we are about to use) if needed
@@ -969,7 +955,7 @@ impl Loop {
                 .map(|a| (if a.pending.is_some() { self.engine.info.max_verify.max(1) } else { a.req.tokens.len() - a.fed }) + page)
                 .sum();
             let need = req.tokens.len() - cached + 16 + reserved;
-            while self.engine.free_slots() < need && self.cache.evict(&mut self.engine, hit) {}
+            while self.engine.free_slots() < need && self.engine.evict_prefix(hit) {}
             if self.engine.free_slots() < need && !self.active.is_empty() {
                 return; // wait for running requests to free their slots
             }
@@ -986,8 +972,7 @@ impl Loop {
                 continue;
             }
             let req = self.waiting.pop_front().unwrap();
-            self.cache.advance();
-            let opened = self.open_sequence(hit, true);
+            let opened = self.engine.open_cached(hit, true);
             let seq = match opened {
                 Ok(s) => s,
                 Err(e) => {
@@ -1163,7 +1148,7 @@ impl Loop {
         if a.generated.len() == 1 {
             // the prompt has just been read: its state is a prefix of the next turn
             let tokens = a.req.tokens.clone();
-            self.cache.remember(&mut self.engine, &a.seq, tokens, SnapKind::Prompt, false).unwrap_or_else(log_snapshot_error);
+            self.engine.cache_prefix(&a.seq, tokens, SnapKind::Prompt, false).unwrap_or_else(log_snapshot_error);
         }
         (pick, None)
     }
@@ -1672,7 +1657,7 @@ impl Loop {
         if reason != Finish::Cancelled && keep {
             let mut tokens = a.req.tokens[..a.orig_len].to_vec();
             tokens.extend(a.generated[..a.generated.len().saturating_sub(1)].iter().map(|&t| t as i64));
-            self.cache.remember(&mut self.engine, &a.seq, tokens, SnapKind::Finish, false).unwrap_or_else(log_snapshot_error);
+            self.engine.cache_prefix(&a.seq, tokens, SnapKind::Finish, false).unwrap_or_else(log_snapshot_error);
         }
         a.req.finish(&self.stats, reason);
         self.keep_output(&a);
@@ -1687,7 +1672,7 @@ impl Loop {
     /// Free KV pages for `pages` more, prompt-cache snapshots evicted (least worth first) as needed.
     fn make_room(&mut self, pages: usize) -> bool {
         while self.engine.free_page_count() < pages {
-            if !self.cache.evict(&mut self.engine, None) {
+            if !self.engine.evict_prefix(None) {
                 return false;
             }
         }
@@ -1760,7 +1745,7 @@ impl Loop {
                 return false;
             }
             let token_len=a.req.tokens.len();
-            let hit = self.cache.lookup(&a.req.tokens);
+            let hit = self.engine.prefix(&a.req.tokens);
             let cached = hit.map_or(0, |hit| hit.tokens);
             let page = self.engine.info.page;
             let reserved: usize = self
@@ -1769,7 +1754,7 @@ impl Loop {
                 .map(|x| (if x.pending.is_some() { self.engine.info.max_verify.max(1) } else { x.req.tokens.len() - x.fed }) + page)
                 .sum();
             let need = token_len - cached + 16 + reserved + self.engine.info.max_verify.max(1);
-            while self.engine.free_slots() < need && self.cache.evict(&mut self.engine, hit) {}
+            while self.engine.free_slots() < need && self.engine.evict_prefix(hit) {}
             if self.engine.free_slots() < need {
                 if !self.active.is_empty() {
                     return false; // the running requests free pages first
@@ -1790,7 +1775,7 @@ impl Loop {
                 }
             }
             let mut a = self.preempted.pop_front().unwrap();
-            let opened = self.open_sequence(hit, false);
+            let opened = self.engine.open_cached(hit, false);
             match opened {
                 Ok(mut seq) => {
                     seq.mm = a.req.mm.clone();
@@ -1846,7 +1831,7 @@ impl Loop {
         if let Some(i) = prefill.filter(|_| budget > 0) {
             let a = &self.active[i];
             chunk_len = (a.req.tokens.len() - a.fed).min(budget).min(self.engine.info.max_chunk);
-            if self.cfg.prompt_cache
+            if self.engine.info.cache_rows > 0
                 && let Some(&p) = a.points.front()
             {
                 chunk_len = chunk_len.min(p - a.fed);
@@ -2016,7 +2001,7 @@ impl Loop {
                     a.points.pop_front();
                     let tokens = a.req.tokens[..a.fed].to_vec();
                     let uncached_branch = a.cached == 0;
-                    self.cache.remember(&mut self.engine, &a.seq, tokens, SnapKind::Point, uncached_branch).unwrap_or_else(log_snapshot_error);
+                    self.engine.cache_prefix(&a.seq, tokens, SnapKind::Point, uncached_branch).unwrap_or_else(log_snapshot_error);
                 }
                 let a = &mut self.active[i];
                 if a.fed < a.req.tokens.len() {

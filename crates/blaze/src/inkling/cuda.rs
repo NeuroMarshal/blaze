@@ -1028,6 +1028,22 @@ impl Kv {
         ]
     }
 
+    pub(super) fn copy_prefix(&self, source: &Self, position: usize, stream: &Stream) -> Result<()> {
+        ensure!(self.dtype == source.dtype && self.heads == source.heads, "KV cache layouts differ");
+        let rows = position.min(self.window).min(source.window);
+        let mut first = position - rows;
+        while first < position {
+            let (src, dst) = (first % source.capacity, first % self.capacity);
+            let count = (position - first).min(source.capacity - src).min(self.capacity - dst);
+            let widths = [self.row.codes, self.row.codes, self.row.scales, self.row.scales];
+            for ((dst, src), width) in self.pointers(dst).into_iter().zip(source.pointers(src)).zip(widths) {
+                copy_device(stream, dst, src, count * width)?;
+            }
+            first += count;
+        }
+        Ok(())
+    }
+
     fn store(
         &self,
         position: usize,
@@ -1496,6 +1512,39 @@ pub(super) fn save_history(stream: &Stream, committed: &DevBuf, pending: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn prefix_copy_preserves_wrapped_kv_and_scale_planes() -> Result<()> {
+        for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
+            let stream = Stream::new()?;
+            let source = Kv::new(5, 4, 1, false, dtype)?;
+            let restored = Kv::new(7, 4, 1, false, dtype)?;
+            let widths = [source.row.codes, source.row.codes, source.row.scales, source.row.scales];
+            let mut offset = 0;
+            for (plane, width) in widths.into_iter().enumerate() {
+                for slot in 0..source.capacity {
+                    let value = (plane * 16 + slot + 1) as u8;
+                    source.storage.upload_at(offset + slot * width, &vec![value; width])?;
+                }
+                offset += source.capacity * width;
+            }
+            restored.storage.zero(&stream)?;
+            restored.copy_prefix(&source, 17, &stream)?;
+            stream.sync()?;
+            let values = restored.storage.download::<u8>(restored.storage.bytes())?;
+            let mut offset = 0;
+            for (plane, width) in widths.into_iter().enumerate() {
+                for slot in 0..restored.capacity {
+                    let expected = (13..17).find(|pos| pos % 7 == slot)
+                        .map_or(0, |pos| (plane * 16 + pos % 5 + 1) as u8);
+                    assert!(values[offset + slot * width..][..width].iter().all(|&x| x == expected));
+                }
+                offset += restored.capacity * width;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a CUDA GPU"]

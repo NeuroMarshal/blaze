@@ -9,6 +9,7 @@ use crate::expert_rg16;
 use crate::expert_runtime::MoeEngine;
 use crate::gpu;
 use crate::kv::KvRow;
+use crate::prefix_cache::{PrefixCache, SnapKind};
 use crate::weights::{Checkpoint, Dtype};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
@@ -455,6 +456,11 @@ pub struct Sequence {
     history_copies: Vec<(gpu::DevBuf, i32)>,
 }
 
+struct Prefix {
+    position: usize,
+    visits: Vec<VisitState>,
+}
+
 impl Sequence {
     pub fn len(&self) -> usize {
         self.position
@@ -469,6 +475,7 @@ pub struct Options {
     pub device: i32,
     pub gpus: usize,
     pub context: usize,
+    pub cache_rows: usize,
     pub expert_cache_mib: usize,
     pub expert_threads: Option<usize>,
     pub host_kv: bool,
@@ -511,6 +518,7 @@ pub struct Model {
     elastic_experts: bool,
     vision: Option<Vision>,
     prefill_chunk: usize,
+    prefixes: PrefixCache<Prefix>,
 }
 
 impl Model {
@@ -527,6 +535,7 @@ impl Model {
             device,
             gpus,
             context,
+            cache_rows,
             expert_cache_mib,
             expert_threads,
             host_kv,
@@ -722,6 +731,7 @@ impl Model {
         }).transpose()?;
         let elastic_experts = gpus == 1 && expert_cache_mib == 0 && !host_kv && draft.is_none()
             && draft_path.is_none() && vision.is_none();
+        let cache_rows = if host_kv || draft.is_some() { 0 } else { cache_rows };
         Ok(Self {
             executor,
             draft,
@@ -742,6 +752,7 @@ impl Model {
             elastic_experts,
             vision,
             prefill_chunk,
+            prefixes: PrefixCache::new(cache_rows),
         })
     }
 
@@ -761,7 +772,105 @@ impl Model {
         if self.devices[0].compute.tensor_prefill { self.prefill_chunk.clamp(32, 256) } else { 1 }
     }
 
-    pub fn sequence(&self, capacity: usize) -> Result<Sequence> {
+    pub(super) fn prefix_boundary(&self, prompt_len: usize) -> usize {
+        if !self.prefixes.enabled() {
+            return 0;
+        }
+        let common = crate::execution::full_prefill_rows(
+            prompt_len, self.prefill_chunk, self.prefill_wide_min(), super::cuda::PREFILL_ATTENTION_ROWS,
+        );
+        // Prefill repopulates the full draft window after the restored target state.
+        let usable = self.dflash.as_ref().map_or(prompt_len, |draft| prompt_len.saturating_sub(draft.window()));
+        common.min(usable / self.prefill_chunk * self.prefill_chunk)
+    }
+
+    pub(super) fn cached_prefixes(&self) -> usize {
+        self.prefixes.len()
+    }
+
+    fn visit_capacity(&self, capacity: usize, slack: usize, local: bool) -> (usize, usize) {
+        if local {
+            let padding = (prefill_attention_rows(self.prefill_chunk) - 1).max(slack);
+            (capacity.min(self.loops.window + padding), capacity.min(self.loops.window))
+        } else {
+            (capacity, capacity)
+        }
+    }
+
+    fn allocate_visits(&self, capacity: usize, slack: usize) -> Result<Vec<VisitState>> {
+        self.loops.visits.iter().map(|visit| {
+            gpu::set_device(self.devices[self.placement[visit.layer]].id)?;
+            let local = self.loops.is_local(visit.layer);
+            let (slots, window) = self.visit_capacity(capacity, slack, local);
+            Ok(VisitState {
+                kv: Kv::new(slots, window, self.cfg.kv_heads,
+                    !local && self.global_kv_host && capacity > SHORT_KV_TOKENS, self.kv_dtype)?,
+                history: resident::histories(&self.cfg, self.cfg.conv - 1)?,
+                verification: (slack > 0).then(|| resident::histories(&self.cfg, self.cfg.conv + slack)).transpose()?,
+            })
+        }).collect()
+    }
+
+    fn fits_sequence(&self, capacity: usize, slack: usize, reserve: usize) -> Result<bool> {
+        let mut bytes = [0usize; 2];
+        let s = &self.cfg;
+        let kv_row = KvRow::new(self.kv_dtype, s.kv_heads, s.dim)?;
+        let histories = 4 * (s.hidden + s.kv_width()) * (s.conv - 1 + if slack == 0 { 0 } else { s.conv + slack });
+        for visit in &self.loops.visits {
+            let (slots, _) = self.visit_capacity(capacity, slack, self.loops.is_local(visit.layer));
+            bytes[self.placement[visit.layer]] += kv_row.pools(slots)?.paired_bytes()? + histories;
+        }
+        for (device, bytes) in self.devices.iter().zip(bytes) {
+            gpu::set_device(device.id)?;
+            if gpu::mem_info()?.0 < bytes.saturating_add(reserve) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn copy_state(&self, source: &[VisitState], dest: &[VisitState], position: usize) -> Result<()> {
+        let result = (|| {
+            for (rank, device) in self.devices.iter().enumerate() {
+                gpu::set_device(device.id)?;
+                let stream = &device.compute.stream;
+                for ((visit, from), to) in self.loops.visits.iter().zip(source).zip(dest) {
+                    if self.placement[visit.layer] != rank {
+                        continue;
+                    }
+                    to.kv.copy_prefix(&from.kv, position, stream)?;
+                    for (src, dst) in from.history.iter().zip(&to.history) {
+                        super::cuda::copy_device::<u8>(stream, dst.ptr(), src.ptr(), src.bytes())?;
+                    }
+                }
+            }
+            for device in &self.devices {
+                gpu::set_device(device.id)?;
+                device.compute.stream.sync()?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.drain_resident();
+        }
+        result
+    }
+
+    pub(super) fn remember_prefix(&mut self, seq: &Sequence, tokens: &[i64]) -> Result<()> {
+        ensure!(seq.position == tokens.len(), "prefix does not match committed sequence position");
+        let Some((insertion, evicted)) = self.prefixes.prepare_insert(tokens, SnapKind::Prompt, false) else {
+            return Ok(());
+        };
+        drop(evicted);
+        if self.fits_sequence(seq.position, 0, 256 << 20)? {
+            let visits = self.allocate_visits(seq.position, 0)?;
+            self.copy_state(&seq.visits, &visits, seq.position)?;
+            self.prefixes.insert(insertion, tokens.to_vec(), Prefix { position: seq.position, visits }, SnapKind::Prompt);
+        }
+        Ok(())
+    }
+
+    pub(super) fn sequence(&mut self, capacity: usize, tokens: &[i64]) -> Result<Sequence> {
         ensure!(
             capacity > 0 && capacity <= self.context,
             "sequence needs {capacity} tokens, context limit is {}",
@@ -769,35 +878,22 @@ impl Model {
         );
         let s = &self.cfg;
         let slack = self.draft_limit();
-        let kv_slack = (prefill_attention_rows(self.prefill_chunk) - 1).max(slack);
         if self.elastic_experts {
             let rows = |length: usize| self.loops.visits.iter().map(|visit| {
-                if self.loops.is_local(visit.layer) { length.min(self.loops.window + kv_slack) } else { length }
+                self.visit_capacity(length, slack, self.loops.is_local(visit.layer)).0
             }).sum::<usize>();
             let bytes = KvRow::new(self.kv_dtype, s.kv_heads, s.dim)?.paired_bytes()?;
             gpu::set_device(self.devices[0].id)?;
             self.devices[0].compute.use_idle_kv_budget(rows(capacity) * bytes, rows(self.context) * bytes)?;
         }
-        let visits = self
-            .loops
-            .visits
-            .iter()
-            .map(|visit| {
-                gpu::set_device(self.devices[self.placement[visit.layer]].id)?;
-                let local = self.loops.is_local(visit.layer);
-                Ok(VisitState {
-                    kv: Kv::new(
-                        if local { capacity.min(self.loops.window + kv_slack) } else { capacity },
-                        if local { capacity.min(self.loops.window) } else { capacity },
-                        s.kv_heads,
-                        !local && self.global_kv_host && capacity > SHORT_KV_TOKENS,
-                        self.kv_dtype,
-                    )?,
-                    history: resident::histories(s, s.conv - 1)?,
-                    verification: (slack > 0).then(|| resident::histories(s, s.conv + slack)).transpose()?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        self.prefixes.advance();
+        let hit = self.prefixes.lookup_boundary(tokens);
+        while self.prefixes.len() != 0 && !self.fits_sequence(capacity, slack, 0)? {
+            if self.prefixes.evict(hit).is_none() {
+                self.prefixes.evict(None);
+            }
+        }
+        let visits = self.allocate_visits(capacity, slack)?;
         let mut history_copies = Vec::new();
         if slack > 0 {
             let widths = [s.kv_width(), s.kv_width(), s.hidden, s.hidden];
@@ -818,13 +914,19 @@ impl Model {
                 history_copies.push((gpu::DevBuf::from_slice(&copies)?, copies.len() as i32));
             }
         }
-        Ok(Sequence {
+        let mut sequence = Sequence {
             draft: self.draft.as_ref().map(|_| DraftCache::new(capacity, self.kv_dtype)).transpose()?,
             position: 0,
             capacity,
             visits,
             history_copies,
-        })
+        };
+        if let Some(hit) = hit && let Some(prefix) = self.prefixes.get(hit) {
+            self.copy_state(&prefix.visits, &sequence.visits, prefix.position)?;
+            sequence.position = prefix.position;
+            self.prefixes.touch(hit, true);
+        }
+        Ok(sequence)
     }
 
     fn embedding(&self, token: u32) -> Result<Vec<f32>> {

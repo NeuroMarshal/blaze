@@ -417,7 +417,7 @@ impl Model {
         Ok(())
     }
 
-    fn drain_resident(&self) {
+    pub(super) fn drain_resident(&self) {
         for (rank, device) in self.devices.iter().enumerate() {
             if gpu::set_device(device.id).is_ok() {
                 let _ = device.compute.stream.sync();

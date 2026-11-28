@@ -1,4 +1,3 @@
-use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -109,26 +108,15 @@ impl SnapStats {
     }
 }
 
-pub(crate) trait SnapshotBackend {
-    type Sequence;
-    type Snapshot;
-
-    /// Returns the committed position if the sequence can be snapshotted here.
-    fn snapshot_position(&self, sequence: &Self::Sequence) -> Option<usize>;
-
-    /// Returns `None` when the pool has no free snapshot resources.
-    fn capture(&mut self, sequence: &Self::Sequence) -> Result<Option<Self::Snapshot>>;
-
-    /// Opens independent sequence state at the snapshot's committed position.
-    fn restore(&mut self, snapshot: &Self::Snapshot) -> Result<Self::Sequence>;
-
-    fn release(&mut self, snapshot: Self::Snapshot);
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct PrefixHit {
     id: u64,
     pub(crate) tokens: usize,
+}
+
+pub(crate) struct Insertion {
+    evicted: Option<(SnapKind, f64)>,
+    forced: bool,
 }
 
 pub(crate) struct PrefixCache<S> {
@@ -167,13 +155,20 @@ impl<S> PrefixCache<S> {
         self.index.find(tokens, false)
     }
 
-    pub(crate) fn restore<B: SnapshotBackend<Snapshot = S>>(
-        &mut self, backend: &mut B, hit: PrefixHit, refresh_worth: bool,
-    ) -> Result<Option<B::Sequence>> {
-        let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == hit.id) else {
-            return Ok(None);
-        };
-        let sequence = backend.restore(&entry.snap)?;
+    pub(crate) fn enabled(&self) -> bool {
+        self.rows != 0
+    }
+
+    pub(crate) fn lookup_boundary(&self, tokens: &[i64]) -> Option<PrefixHit> {
+        self.index.find(tokens, true)
+    }
+
+    pub(crate) fn get(&self, hit: PrefixHit) -> Option<&S> {
+        self.entries.iter().find(|entry| entry.id == hit.id).map(|entry| &entry.snap)
+    }
+
+    pub(crate) fn touch(&mut self, hit: PrefixHit, refresh_worth: bool) {
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == hit.id) else { return };
         entry.last_use_epoch = self.epoch;
         if refresh_worth {
             if !entry.hit {
@@ -182,44 +177,38 @@ impl<S> PrefixCache<S> {
             }
             entry.worth = self.inflation + entry.tokens.len() as f64 * self.stats.useful(entry.kind);
         }
-        Ok(Some(sequence))
     }
 
-    pub(crate) fn evict<B: SnapshotBackend<Snapshot = S>>(
-        &mut self, backend: &mut B, keep: Option<PrefixHit>,
-    ) -> bool {
-        let Some(index) = eviction_index(&self.entries, keep.map(|hit| hit.id)) else { return false };
-        self.remove(backend, index);
-        true
+    pub(crate) fn evict(&mut self, keep: Option<PrefixHit>) -> Option<S> {
+        let index = eviction_index(&self.entries, keep.map(|hit| hit.id))?;
+        Some(self.remove(index).snap)
     }
 
-    fn remove<B: SnapshotBackend<Snapshot = S>>(&mut self, backend: &mut B, index: usize) -> (SnapKind, f64) {
+    fn remove(&mut self, index: usize) -> CacheEntry<S> {
         let entry = self.entries.swap_remove(index);
         self.index.remove(&entry.tokens, 0);
         self.inflation = self.inflation.max(entry.worth);
-        backend.release(entry.snap);
-        (entry.kind, entry.worth)
+        entry
     }
 
-    pub(crate) fn remember<B: SnapshotBackend<Snapshot = S>>(
-        &mut self, backend: &mut B, sequence: &B::Sequence, tokens: Vec<i64>, kind: SnapKind, uncached_branch: bool,
-    ) -> Result<()> {
-        if self.rows == 0 || tokens.is_empty() || backend.snapshot_position(sequence) != Some(tokens.len())
-            || self.index.find(&tokens, true).is_some_and(|hit| hit.tokens == tokens.len())
+    pub(crate) fn prepare_insert(
+        &mut self, tokens: &[i64], kind: SnapKind, uncached_branch: bool,
+    ) -> Option<(Insertion, Option<S>)> {
+        if self.rows == 0 || tokens.is_empty()
+            || self.index.find(tokens, true).is_some_and(|hit| hit.tokens == tokens.len())
         {
-            return Ok(());
+            return None;
         }
-        let mut snapshot = if self.len() < self.rows { backend.capture(sequence)? } else { None };
-        let mut evicted = None;
-        let mut forced_point_admission = false;
-        if snapshot.is_none() {
+        let mut insertion = Insertion { evicted: None, forced: false };
+        let mut released = None;
+        if self.len() == self.rows {
             let Some((index, forced)) = cache_admission_victim(&self.entries, kind, uncached_branch, self.epoch, self.rows) else {
                 crate::logging::event(crate::logging::Level::Debug, "cache.decision", serde_json::json!({
                     "action":"bypass", "kind":kind.name(), "tokens":tokens.len(), "reason":"no eligible victim",
                     "point_entries":self.entries.iter().filter(|e|e.kind==SnapKind::Point).count(),
                     "cache_epoch":self.epoch, "cache_rows":self.rows
                 }));
-                return Ok(());
+                return None;
             };
             let victim = &self.entries[index];
             let candidate = self.inflation + tokens.len() as f64 * self.stats.useful(kind);
@@ -230,13 +219,17 @@ impl<S> PrefixCache<S> {
                     "reason":"lower worth", "cache_epoch":self.epoch,
                     "victim_last_use_epoch":victim.last_use_epoch, "cache_rows":self.rows
                 }));
-                return Ok(());
+                return None;
             }
-            forced_point_admission = forced;
-            evicted = Some(self.remove(backend, index));
-            snapshot = backend.capture(sequence)?;
+            insertion.forced = forced;
+            let removed = self.remove(index);
+            insertion.evicted = Some((removed.kind, removed.worth));
+            released = Some(removed.snap);
         }
-        let Some(snap) = snapshot else { return Ok(()) };
+        Some((insertion, released))
+    }
+
+    pub(crate) fn insert(&mut self, insertion: Insertion, tokens: Vec<i64>, snap: S, kind: SnapKind) {
         let worth = self.inflation + tokens.len() as f64 * self.stats.useful(kind);
         let id = self.next_id;
         self.next_id += 1;
@@ -248,11 +241,10 @@ impl<S> PrefixCache<S> {
         crate::logging::event(crate::logging::Level::Debug, "cache.decision", serde_json::json!({
             "action":"admit", "kind":kind.name(), "tokens":len,
             "worth":worth, "inflation":self.inflation,
-            "point_anchor_override":forced_point_admission,
+            "point_anchor_override":insertion.forced,
             "cache_epoch":self.epoch, "cache_rows":self.rows,
-            "evicted_kind":evicted.map(|(k, _)|k.name()), "evicted_worth":evicted.map(|(_, w)|w)
+            "evicted_kind":insertion.evicted.map(|(kind, _)| kind.name()), "evicted_worth":insertion.evicted.map(|(_, worth)| worth)
         }));
-        Ok(())
     }
 }
 
@@ -336,41 +328,16 @@ impl RadixNode {
 mod tests {
     use super::*;
 
-    #[derive(Default)]
-    struct TestBackend {
-        releases: Vec<Vec<i64>>,
-    }
-
-    impl SnapshotBackend for TestBackend {
-        type Sequence = Vec<i64>;
-        type Snapshot = Vec<i64>;
-
-        fn snapshot_position(&self, sequence: &Vec<i64>) -> Option<usize> {
-            sequence.len().is_multiple_of(2).then_some(sequence.len())
-        }
-
-        fn capture(&mut self, sequence: &Vec<i64>) -> Result<Option<Vec<i64>>> {
-            Ok(Some(sequence.clone()))
-        }
-
-        fn restore(&mut self, snapshot: &Vec<i64>) -> Result<Vec<i64>> {
-            Ok(snapshot.clone())
-        }
-
-        fn release(&mut self, snapshot: Vec<i64>) {
-            self.releases.push(snapshot);
-        }
-    }
-
     #[test]
-    fn radix_branches_fork_committed_state_and_keep_the_protected_prefix() -> Result<()> {
-        let mut backend = TestBackend::default();
+    fn radix_branches_keep_the_protected_prefix() {
         let mut cache = PrefixCache::new(3);
         let prefix = vec![1, 2];
         let left = vec![1, 2, 3, 4];
         let right = vec![1, 2, 7, 8];
         for key in [&left, &right, &prefix] {
-            cache.remember(&mut backend, key, key.clone(), SnapKind::Prompt, false)?;
+            let (insertion, evicted) = cache.prepare_insert(key, SnapKind::Prompt, false).unwrap();
+            assert!(evicted.is_none());
+            cache.insert(insertion, key.clone(), key.clone(), SnapKind::Prompt);
         }
         assert_eq!(cache.lookup(&prefix).map(|hit| hit.tokens), None);
         assert_eq!(cache.lookup(&left).map(|hit| hit.tokens), Some(2));
@@ -378,35 +345,28 @@ mod tests {
         assert!(cache.lookup(&[1, 9, 9]).is_none());
         let left_hit = cache.lookup(&[1, 2, 3, 4, 9]).unwrap();
         let right_hit = cache.lookup(&[1, 2, 7, 8, 9]).unwrap();
-        let mut first = cache.restore(&mut backend, left_hit, true)?.unwrap();
-        first.push(12);
-        assert_eq!(cache.restore(&mut backend, left_hit, true)?, Some(left.clone()));
-        assert_eq!(cache.restore(&mut backend, right_hit, true)?, Some(right.clone()));
-        assert!(cache.evict(&mut backend, Some(left_hit)));
-        assert!(cache.evict(&mut backend, Some(left_hit)));
-        assert!(!cache.evict(&mut backend, Some(left_hit)));
-        assert!(cache.restore(&mut backend, right_hit, true)?.is_none());
+        cache.touch(left_hit, true);
+        cache.touch(right_hit, true);
+        assert_eq!(cache.get(left_hit), Some(&left));
+        assert_eq!(cache.get(right_hit), Some(&right));
+        assert_eq!(cache.evict(Some(left_hit)), Some(prefix));
+        assert_eq!(cache.evict(Some(left_hit)), Some(right));
+        assert!(cache.evict(Some(left_hit)).is_none());
+        assert!(cache.get(right_hit).is_none());
         assert!(cache.lookup(&[1, 2, 7, 8, 9]).is_none());
         assert_eq!(cache.lookup(&[1, 2, 3, 4, 9]).map(|hit| hit.tokens), Some(4));
-        assert_eq!(backend.releases, [prefix, right]);
-        assert!(cache.evict(&mut backend, None));
+        assert_eq!(cache.evict(None), Some(left));
         assert!(cache.index.children.is_empty());
-        Ok(())
     }
 
     #[test]
-    fn rejects_incomplete_or_duplicate_snapshots_before_evicting() -> Result<()> {
-        let mut backend = TestBackend::default();
+    fn rejects_duplicate_snapshots_before_evicting() {
         let mut cache = PrefixCache::new(1);
         let saved = vec![1, 2];
-        cache.remember(&mut backend, &saved, saved.clone(), SnapKind::Prompt, false)?;
-        cache.remember(&mut backend, &saved, saved.clone(), SnapKind::Point, false)?;
-        let partial = vec![1, 2, 3];
-        cache.remember(&mut backend, &partial, partial.clone(), SnapKind::Point, true)?;
-        cache.remember(&mut backend, &saved, partial, SnapKind::Point, true)?;
-        assert!(backend.releases.is_empty());
+        let (insertion, _) = cache.prepare_insert(&saved, SnapKind::Prompt, false).unwrap();
+        cache.insert(insertion, saved.clone(), (), SnapKind::Prompt);
+        assert!(cache.prepare_insert(&saved, SnapKind::Point, true).is_none());
         assert_eq!(cache.lookup(&[1, 2, 3, 4]).map(|hit| hit.tokens), Some(2));
-        Ok(())
     }
 
     fn key_id(key: &str) -> i64 {

@@ -103,12 +103,23 @@ impl MmInput {
         for im in &self.images {
             for i in 0..im.tokens() {
                 if let Some(t) = tokens.get_mut(im.start + i) {
-                    let h = im.hash.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).rotate_left(17).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-                    *t = ((h >> 2) | 1 << 62) as i64;
+                    *t = image_row_key(im.hash, i);
                 }
             }
         }
     }
+}
+
+pub(crate) fn image_row_key(hash: u64, row: usize) -> i64 {
+    let h = hash.wrapping_add((row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .rotate_left(17).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    ((h >> 2) | 1 << 62) as i64
+}
+
+pub(crate) fn image_embedding_key(embedding: &[u16], position: usize) -> i64 {
+    // Each initialized BF16 word contributes two bytes to the key.
+    let bytes = unsafe { std::slice::from_raw_parts(embedding.as_ptr().cast(), std::mem::size_of_val(embedding)) };
+    image_row_key(hash_bytes(bytes), position)
 }
 
 /// Is `id` a prefix-cache key of an image row (see `MmInput::keyed`) rather than a vocabulary id?

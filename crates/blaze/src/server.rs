@@ -5,7 +5,7 @@ mod chat;
 mod completions;
 mod media;
 mod inkling;
-pub use inkling::{Config as InklingConfig, serve as serve_inkling};
+pub use inkling::{Config as LoopedConfig, serve as serve_looped};
 mod embeddings;
 mod messages;
 mod responses;
@@ -361,19 +361,27 @@ async fn serve_with(early: Early, sched: Scheduler, model_dir: &std::path::Path,
             &format!("\u{2714} ready in {} · http://{host}/v1 · model {} · context {max_context}",
                      crate::logging::dur(started.elapsed().as_secs_f64()), state.cfg.served_name), &rows);
     }
-    tokio::select! {
-        result = &mut serving => result??,
-        _ = signal.wait_for(|stop| *stop) => {
-            crate::logging::event(crate::logging::Level::Info, "server.shutdown", json!({"message":"draining active HTTP requests"}));
-            let _ = stop.send(());
-            match tokio::time::timeout(state.cfg.shutdown_timeout, &mut serving).await {
-                Ok(result) => result??,
-                Err(_) => crate::logging::event(crate::logging::Level::Warn,"server.shutdown_timeout",
-                    json!({"active_http":state.metrics.http_active.load(Ordering::Relaxed),"drain_seconds":state.cfg.shutdown_timeout.as_secs_f64()})),
+    let result = async {
+        tokio::select! {
+            result = &mut serving => result??,
+            _ = signal.wait_for(|stop| *stop) => {
+                crate::logging::event(crate::logging::Level::Info, "server.shutdown", json!({"message":"draining active HTTP requests"}));
+                let _ = stop.send(());
+                match tokio::time::timeout(state.cfg.shutdown_timeout, &mut serving).await {
+                    Ok(result) => result??,
+                    Err(_) => crate::logging::event(crate::logging::Level::Warn,"server.shutdown_timeout",
+                        json!({"active_http":state.metrics.http_active.load(Ordering::Relaxed),"drain_seconds":state.cfg.shutdown_timeout.as_secs_f64()})),
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    }.await;
+    let stopping = std::time::Instant::now();
+    crate::logging::event(crate::logging::Level::Info, "engine.stopping", json!({"message":"joining scheduler and GPU workers"}));
+    let scheduler = state.sched.clone();
+    tokio::task::spawn_blocking(move || scheduler.shutdown()).await?;
+    crate::logging::event(crate::logging::Level::Info, "engine.stopped", json!({"elapsed_ms":stopping.elapsed().as_secs_f64()*1000.0}));
+    result
 }
 
 async fn version() -> Json<Value> {

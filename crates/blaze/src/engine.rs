@@ -5,7 +5,7 @@ use crate::execution::{Readout, prefill_chunks, span_end};
 use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{self, HostMapped, check};
 use crate::model::{Model, Options, Span, Tp};
-use crate::prefix_cache::SnapshotBackend;
+use crate::prefix_cache::{PrefixCache, PrefixHit, SnapKind};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use blaze_sys as sys;
 use std::collections::{HashMap, HashSet};
@@ -548,19 +548,9 @@ impl Info {
 
 /// A cached prefix: the recurrent state after its tokens (state row `row`, outside the live rows) and the KV slots of
 /// its positions (shared with the sequences started from it).
-pub struct Snapshot {
-    pub row: usize,
-    pub slots: Vec<u32>,
-}
-
-impl Snapshot {
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
+struct Snapshot {
+    row: usize,
+    slots: Vec<u32>,
 }
 
 /// Logit edits of one sampled item: per token, logit' = (logit > 0 ? logit * a : logit * b) + c (repetition penalty,
@@ -601,6 +591,7 @@ pub struct Engine {
     page_refs: Vec<u32>,
     free_rows: Vec<usize>,
     free_cache_rows: Vec<usize>,
+    prefixes: PrefixCache<Snapshot>,
     /// commands sent ahead of the next broadcast
     deferred: std::cell::RefCell<Vec<Deferred>>,
     /// the rank whose replies count (the last pipeline stage: it holds the head) and the shards of the head's vocabulary
@@ -734,27 +725,6 @@ struct DedicatedContext(sys::CUcontext);
 impl Drop for DedicatedContext {
     fn drop(&mut self) {
         unsafe { sys::cuCtxDestroy(self.0) };
-    }
-}
-
-impl SnapshotBackend for Engine {
-    type Sequence = Seq;
-    type Snapshot = Snapshot;
-
-    fn snapshot_position(&self, sequence: &Seq) -> Option<usize> {
-        sequence.len().is_multiple_of(self.info.page).then(|| sequence.len())
-    }
-
-    fn capture(&mut self, sequence: &Seq) -> Result<Option<Snapshot>> {
-        self.snapshot(sequence)
-    }
-
-    fn restore(&mut self, snapshot: &Snapshot) -> Result<Seq> {
-        self.open_from(Some(snapshot))
-    }
-
-    fn release(&mut self, snapshot: Snapshot) {
-        self.release(snapshot);
     }
 }
 
@@ -1081,6 +1051,7 @@ impl Engine {
             page_refs: vec![0; info.max_tokens / info.page],
             free_rows: (0..info.max_seqs).rev().collect(),
             free_cache_rows: (info.max_seqs..info.max_seqs + info.cache_rows).rev().collect(),
+            prefixes: PrefixCache::new(info.cache_rows),
             deferred: Default::default(),
             watch,
             info,
@@ -1188,31 +1159,49 @@ impl Engine {
     }
 
     pub fn open(&mut self) -> Result<Seq> {
-        self.open_from(None)
+        self.open_cached(None, false)
     }
 
-    /// A new sequence, empty or continuing a cached prefix (its state copied, its KV slots shared).
-    pub fn open_from(&mut self, prefix: Option<&Snapshot>) -> Result<Seq> {
+    pub(crate) fn prefix(&self, tokens: &[i64]) -> Option<PrefixHit> {
+        self.prefixes.lookup(tokens)
+    }
+
+    pub(crate) fn cached_prefixes(&self) -> usize {
+        self.prefixes.len()
+    }
+
+    pub(crate) fn evict_prefix(&mut self, keep: Option<PrefixHit>) -> bool {
+        let Some(snapshot) = self.prefixes.evict(keep) else { return false };
+        self.release_snapshot(snapshot);
+        true
+    }
+
+    pub(crate) fn open_cached(&mut self, hit: Option<PrefixHit>, new_request: bool) -> Result<Seq> {
+        if new_request {
+            self.prefixes.advance();
+        }
         let Some(row) = self.free_rows.pop() else { bail!("no free sequence row (max_seqs {})", self.info.max_seqs) };
-        let opened = (|| match prefix {
-            None => {
-                self.broadcast(|| Cmd::Reset(row))?;
-                Ok(Seq { row, slots: Vec::new(), mm: None })
-            }
+        let prefix = hit.and_then(|hit| self.prefixes.get(hit));
+        let prepared = (|| match prefix {
+            None => self.broadcast(|| Cmd::Reset(row)),
             Some(snap) => {
                 self.broadcast(|| Cmd::CopyState(snap.row, row))?;
                 let slots: Arc<Vec<i32>> = Arc::new(snap.slots.iter().map(|&s| s as i32).collect());
-                self.broadcast(|| Cmd::SetKvRow(row, slots.clone()))?;
-                for pg in self.pages_of(&snap.slots) {
-                    self.page_refs[pg as usize] += 1;
-                }
-                Ok(Seq { row, slots: snap.slots.clone(), mm: None })
+                self.broadcast(|| Cmd::SetKvRow(row, slots.clone()))
             }
         })();
-        if opened.is_err() {
+        if let Err(err) = prepared {
             self.free_rows.push(row);
+            return Err(err);
         }
-        opened
+        let slots = prefix.map_or_else(Vec::new, |snap| snap.slots.clone());
+        for &slot in slots.iter().step_by(self.info.page) {
+            self.page_refs[slot as usize / self.info.page] += 1;
+        }
+        if prefix.is_some() && let Some(hit) = hit {
+            self.prefixes.touch(hit, new_request);
+        }
+        Ok(Seq { row, slots, mm: None })
     }
 
     pub fn close(&mut self, seq: Seq) {
@@ -1223,13 +1212,17 @@ impl Engine {
         self.free_rows.push(seq.row);
     }
 
-    /// Keep the state after all tokens of `seq` (they must end on a page boundary) as a prefix-cache entry; None when
-    /// every cache row is taken or the length is not page-aligned.
-    pub fn snapshot(&mut self, seq: &Seq) -> Result<Option<Snapshot>> {
-        if seq.len() % self.info.page != 0 {
-            return Ok(None);
+    pub(crate) fn cache_prefix(&mut self, seq: &Seq, tokens: Vec<i64>, kind: SnapKind, uncached_branch: bool) -> Result<()> {
+        if tokens.len() != seq.len() || !seq.len().is_multiple_of(self.info.page)
+            || self.last_verify.iter().any(|span| span.row == seq.row)
+        {
+            return Ok(());
         }
-        let Some(row) = self.free_cache_rows.pop() else { return Ok(None) };
+        let Some((insertion, evicted)) = self.prefixes.prepare_insert(&tokens, kind, uncached_branch) else { return Ok(()) };
+        if let Some(snapshot) = evicted {
+            self.release_snapshot(snapshot);
+        }
+        let row = self.free_cache_rows.pop().context("missing prefix cache state row")?;
         if let Err(err) = self.broadcast(|| Cmd::CopyState(seq.row, row)) {
             self.free_cache_rows.push(row);
             return Err(err);
@@ -1237,10 +1230,11 @@ impl Engine {
         for pg in self.pages_of(&seq.slots) {
             self.page_refs[pg as usize] += 1;
         }
-        Ok(Some(Snapshot { row, slots: seq.slots.clone() }))
+        self.prefixes.insert(insertion, tokens, Snapshot { row, slots: seq.slots.clone() }, kind);
+        Ok(())
     }
 
-    pub fn release(&mut self, snap: Snapshot) {
+    fn release_snapshot(&mut self, snap: Snapshot) {
         for pg in self.pages_of(&snap.slots).into_iter().rev() {
             self.unref(pg);
         }
@@ -1836,7 +1830,7 @@ fn tree_program(parent: &[i32], row0: usize, levels: usize) -> Result<Vec<i32>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{CommitRows, Engine, Info, Readout, Seq, StepMeta, Watch, cut_parts, graph_key};
+    use super::{CommitRows, Engine, Info, PrefixCache, Readout, Seq, StepMeta, Watch, cut_parts, graph_key};
 
     #[test]
     fn sampled_graphs_distinguish_lse_requirement() {
@@ -1886,7 +1880,7 @@ mod tests {
     fn malformed_step_and_commit_leave_the_entire_batch_unchanged() {
         let mut engine = Engine {
             workers: Vec::new(), last_verify: Vec::new(), free_pages: vec![3, 2, 1, 0],
-            page_refs: vec![0; 4], free_rows: Vec::new(), free_cache_rows: Vec::new(),
+            page_refs: vec![0; 4], free_rows: Vec::new(), free_cache_rows: Vec::new(), prefixes: PrefixCache::new(0),
             deferred: Default::default(), lead: 0, watch: Watch::new(0, Vec::new(), 0), pp_chunk: 0,
             info: Info { max_tokens: 16, max_seqs: 2, max_chunk: 8, ctx_stride: 8, vocab: 32,
                 cache_rows: 0, page: 4, qsa_budget: usize::MAX, draft_window: 0, tree_levels: 1,

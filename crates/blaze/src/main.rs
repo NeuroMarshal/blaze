@@ -176,6 +176,10 @@ struct EngineArgs {
 }
 
 impl EngineArgs {
+    fn cache_rows(&self) -> usize {
+        if self.disable_prefix_caching { 0 } else { self.prompt_cache_slots }
+    }
+
     fn validate(&self) -> Result<()> {
         anyhow::ensure!(self.tp > 0 && self.pp > 0 && self.max_seqs > 0 && self.chunk > 0,
                         "--tp, --pp, --max-seqs and --chunk must be positive");
@@ -317,7 +321,7 @@ impl EngineArgs {
                 l2_prefetch_mib: self.l2_prefetch_mib.unwrap_or_else(|| blaze::gpu::l2_bytes().map_or(4, |b| (b / 12 + (1 << 19)) >> 20)),
                 full_logits,
                 capture_layers: Vec::new(),
-                cache_rows: if self.disable_prefix_caching { 0 } else { self.prompt_cache_slots },
+                cache_rows: self.cache_rows(),
                 ple_threads: self.ple_threads,
                 ple_cache_gib: self.ple_cache_gib,
                 max_verify: self.spec_defaults()?.0,
@@ -656,7 +660,7 @@ fn startup_summary(engine: &EngineArgs, service: &blaze::service::ServiceArgs, s
                                          if engine.kv_host { "in pinned host RAM" } else { "in VRAM" })),
         ("batching".to_string(), format!("{} sequence{} · prefill chunk {} · step {} tokens · prefix cache {} snapshots",
                                          engine.max_seqs, if engine.max_seqs == 1 { "" } else { "s" }, engine.chunk, step_tokens,
-                                         if engine.disable_prefix_caching { 0 } else { engine.prompt_cache_slots })),
+                                         engine.cache_rows())),
         ("speculation".to_string(), spec_method.to_string()),
     ];
     if engine.expert_gpu1_gib > 0.0 || engine.expert_defer >= 0 || !engine.expert_cores.is_empty() {
@@ -697,7 +701,7 @@ fn main() -> Result<()> {
                 }))?
             };
             let mut engine = blaze::inkling::Model::load(&model, blaze::inkling::Options {
-                graphs: true, device, gpus, context, expert_cache_mib, expert_threads, host_kv, kv_dtype: kv_cache_dtype, prefill_attention, draft, dspark_tokens, dspark_head_vocab, prefill_chunk, max_image_tokens: if images.is_empty() { 0 } else { 1024 },
+                graphs: true, device, gpus, context, cache_rows: 0, expert_cache_mib, expert_threads, host_kv, kv_dtype: kv_cache_dtype, prefill_attention, draft, dspark_tokens, dspark_head_vocab, prefill_chunk, max_image_tokens: if images.is_empty() { 0 } else { 1024 },
             })?;
             let ids = blaze::inkling::tokenize_prompt(&engine, &text, &rendered, &images)?;
             let params = blaze::sampler::SamplingParams { temperature, seed, ..Default::default() };
@@ -979,6 +983,7 @@ fn main() -> Result<()> {
                 pp: engine.pp,
                 remote_stage: !engine.pp_remote.is_empty(),
                 max_seqs: engine.max_seqs,
+                cache_rows: engine.cache_rows(),
                 context: engine.max_model_len,
                 yarn_factor: engine.yarn_factor,
                 chunk: engine.chunk,
@@ -1010,7 +1015,6 @@ fn main() -> Result<()> {
                 engine.draft_tree_width = Some(0);
                 engine.suffix_assist = Some(0);
             }
-            if engine.disable_prefix_caching { engine.prompt_cache_slots = 0; }
             let api_keys = service.keys()?;
             let name = served_model_name
                 .unwrap_or_else(|| engine.model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
@@ -1035,17 +1039,6 @@ fn main() -> Result<()> {
             };
             let media_domains = allowed_media_domains.split(',').map(str::trim)
                 .filter(|domain| !domain.is_empty()).map(str::to_owned).collect();
-            if let blaze::server::Executor::Looped(options) = plan.executor {
-                let media = blaze::server::MmConfig::new(
-                    None, Default::default(), if limit_mm_per_prompt.is_empty() { 4 } else {
-                        blaze::server::parse_limit(&limit_mm_per_prompt).map_err(|err| anyhow::anyhow!(err))?
-                    }, 0, std::time::Duration::from_secs(image_fetch_timeout), image_fetch_max_mib << 20, media_domains,
-                );
-                let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
-                return runtime.block_on(blaze::server::serve_inkling(blaze::server::InklingConfig {
-                    path: engine.model, options, checkpoint: plan.checkpoint, service: cfg, queue: service.max_queued_requests, media,
-                }));
-            }
             if spec_method == "mtp" {
                 // the checkpoint's own MTP head drafts chains
                 if engine.mtp_window == 0 {
@@ -1061,10 +1054,20 @@ fn main() -> Result<()> {
                     anyhow::bail!("--spec-method mtp uses the target's own head: no --draft-model");
                 }
             }
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
             // the API's port first: a port in use fails now, not after minutes of load, and until the model is ready every
             // request gets 503 with the load's progress
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
             let early = rt.block_on(blaze::server::listen(&cfg.host, cfg.port))?;
+            if let blaze::server::Executor::Looped(options) = plan.executor {
+                let media = blaze::server::MmConfig::new(
+                    None, Default::default(), if limit_mm_per_prompt.is_empty() { 4 } else {
+                        blaze::server::parse_limit(&limit_mm_per_prompt).map_err(|err| anyhow::anyhow!(err))?
+                    }, 0, std::time::Duration::from_secs(image_fetch_timeout), image_fetch_max_mib << 20, media_domains,
+                );
+                return rt.block_on(blaze::server::serve_looped(early, blaze::server::LoopedConfig {
+                    path: engine.model, options, checkpoint: plan.checkpoint, service: cfg, queue: service.max_queued_requests, media,
+                }));
+            }
             let st = blaze::logging::stage("tokenizer and chat template");
             let text = blaze::text::Text::load(&engine.model)?;
             let vocab = plan.checkpoint.model.vocab;
@@ -1129,7 +1132,6 @@ fn main() -> Result<()> {
                     step_tokens,
                     max_requests: service.max_queued_requests,
                     spec_tokens: spec_ngram.unwrap_or(engine.spec_defaults()?.2),
-                    prompt_cache: engine.prompt_cache_slots > 0,
                     spec_adaptive: !spec_fixed,
                     suffix_assist: if drafter && e_tree_width <= 1 { engine.assist().min(e_max_verify.saturating_sub(1)) } else { 0 },
                     draft_cands: engine.mtp_head_cands.unwrap_or(0) > 0 && engine.mtp_window > 0,
@@ -1161,15 +1163,7 @@ fn main() -> Result<()> {
                     }
                 }
             };
-            let shutdown = sched.clone();
-            let result = rt.block_on(blaze::server::serve(early, sched, &engine.model, text, grammars, cfg, max_context, vocab, mm));
-            // Join the scheduler (which joins rank workers) before the runtime and process begin teardown. It stops
-            // admitting work immediately and waits only for an in-flight engine step and GPU resource destruction.
-            let stopping = Instant::now();
-            blaze::logging::event(blaze::logging::Level::Info, "engine.stopping", serde_json::json!({"message":"joining scheduler and GPU workers"}));
-            shutdown.shutdown();
-            blaze::logging::event(blaze::logging::Level::Info, "engine.stopped", serde_json::json!({"elapsed_ms":stopping.elapsed().as_secs_f64()*1000.0}));
-            result
+            rt.block_on(blaze::server::serve(early, sched, &engine.model, text, grammars, cfg, max_context, vocab, mm))
         }
         Command::Generate { engine, prompt, prompt_file, max_tokens, logits } => {
             let prompt = match prompt_file {
