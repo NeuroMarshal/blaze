@@ -22,9 +22,11 @@ pub enum Stage {
 #[serde(transparent)]
 pub struct SamplingPipeline(pub Vec<Stage>);
 
+const DEFAULT_STAGES: [Stage; 6] = [Stage::Penalties, Stage::LogitBias, Stage::Temperature, Stage::TopK, Stage::TopP, Stage::MinP];
+
 impl Default for SamplingPipeline {
     fn default() -> Self {
-        Self(vec![Stage::Penalties, Stage::LogitBias, Stage::Temperature, Stage::TopK, Stage::TopP, Stage::MinP])
+        Self(DEFAULT_STAGES.to_vec())
     }
 }
 
@@ -187,6 +189,10 @@ impl SamplingParams {
             || self.min_tokens > 0
             || !self.bad_words.is_empty()
     }
+
+    pub(crate) fn uses_device_sampling(&self) -> bool {
+        self.samplers.0 == DEFAULT_STAGES && (self.top_k > 0 || self.top_p < 1.0 || self.min_p > 0.0)
+    }
 }
 
 #[derive(Clone)]
@@ -252,11 +258,17 @@ impl DeviceSampler {
     pub(crate) unsafe fn sample(
         &self, input: *const u16, rows: usize, params: &SamplingParams, rng: &Rng, cap: f32, stream: &Stream,
     ) -> Result<Vec<u32>> {
-        ensure!((1..=self.capacity).contains(&rows), "sampling rows exceed scratch");
         let programs: Vec<_> = (0..rows).map(|i| params.row(rng.lookahead(i))).collect();
-        let bounded = programs[0].bounded();
+        unsafe { self.sample_programs(input, &programs, cap, stream) }
+    }
+
+    pub(crate) unsafe fn sample_programs(&self, input: *const u16, programs: &[SamplingRow], cap: f32, stream: &Stream) -> Result<Vec<u32>> {
+        let rows = programs.len();
+        ensure!((1..=self.capacity).contains(&rows), "sampling rows exceed scratch");
+        let bounded = programs.iter().all(SamplingRow::bounded);
+        let execution = programs.iter().fold(u32::from(bounded) << 24, |flags, row| flags | row.execution());
         let values = (sys::BLZ_TOPK_MAX + 2) * 2;
-        self.programs.upload_async(&programs, stream)?;
+        self.programs.upload_async(programs, stream)?;
         let queued = (|| {
             check(unsafe {
                 sys::blz_sampling_pack_softcap(input, self.vocab as i32, rows as i32, cap,
@@ -265,7 +277,7 @@ impl DeviceSampler {
             check(unsafe {
                 sys::blz_sampling_run(self.logits.ptr(), rows as i32, self.vocab as i32, self.vocab as i32,
                     std::ptr::null(), self.programs.ptr(), std::ptr::null(), std::ptr::null(), self.offsets.ptr(),
-                    std::ptr::null(), self.masks.ptr(), 0, programs[0].execution() | (u32::from(bounded) << 24),
+                    std::ptr::null(), self.masks.ptr(), 0, execution,
                     false, self.workspace.ptr(), self.workspace.bytes(), self.results.ptr(), stream.0)
             }, "device sampling")?;
             check(unsafe {
@@ -432,6 +444,19 @@ mod tests {
                 }).unwrap_or(choices.last().unwrap().0);
                 assert_eq!(token as usize, expected);
             }
+        }
+        let params: Vec<_> = (0..rows).map(|i| SamplingParams {
+            temperature: 0.65 + i as f32 * 0.1,
+            top_k: if i % 2 == 0 { 7 } else { -1 },
+            top_p: 0.88,
+            ..Default::default()
+        }).collect();
+        let rngs: Vec<_> = (0..rows).map(|i| Rng::new(128 + i as u64)).collect();
+        let programs: Vec<_> = params.iter().zip(&rngs).map(|(p, rng)| p.row(rng.lookahead(0))).collect();
+        let batched = unsafe { sampler.sample_programs(dev.ptr(), &programs, cap, &stream) }?;
+        for (i, &token) in batched.iter().enumerate() {
+            let solo = unsafe { sampler.sample(dev.at(i * vocab), 1, &params[i], &rngs[i], cap, &stream) }?;
+            assert_eq!(token, solo[0]);
         }
         Ok(())
     }

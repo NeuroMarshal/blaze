@@ -930,22 +930,35 @@ impl Compute {
         (self.result.bytes() / (vocab * size_of::<u16>())).min(self.next_id.bytes() / size_of::<i32>())
     }
 
+    pub(super) fn reserve_sampling(&self, vocab: usize, rows: usize) -> bool {
+        let mut sampler = self.sampler.borrow_mut();
+        if sampler.as_ref().is_some_and(|sampler| sampler.fits(vocab, rows)) {
+            return true;
+        }
+        let Ok(new) = crate::sampler::DeviceSampler::new(vocab, rows.max(8)) else { return false };
+        *sampler = Some(new);
+        true
+    }
+
     pub(super) fn sample_device_rows(&self, head: &Dense, input: *const u16, vocab: usize, rows: usize,
         sample: &super::forward::SampleRow<'_>, cap: f32,
     ) -> Result<Option<Vec<u32>>> {
-        let params = sample.params;
-        if params.samplers != crate::sampler::SamplingPipeline::default()
-            || (params.top_k <= 0 && params.top_p == 1.0 && params.min_p == 0.0)
-        {
+        if !sample.params.uses_device_sampling() || !self.reserve_sampling(vocab, rows) {
             return Ok(None);
         }
-        let mut sampler = self.sampler.borrow_mut();
-        if sampler.as_ref().is_none_or(|sampler| !sampler.fits(vocab, rows)) {
-            *sampler = crate::sampler::DeviceSampler::new(vocab, rows.max(8)).ok();
-        }
-        let Some(sampler) = sampler.as_ref() else { return Ok(None); };
+        let sampler = self.sampler.borrow();
+        let sampler = sampler.as_ref().unwrap();
         self.enqueue_device_scores(head, input, vocab, rows)?;
         unsafe { sampler.sample(self.result.ptr(), rows, sample.params, sample.rng, cap, &self.stream) }.map(Some)
+    }
+
+    pub(super) fn sample_device_programs(&self, head: &Dense, input: *const u16, vocab: usize,
+        programs: &[crate::sampler::SamplingRow], cap: f32,
+    ) -> Result<Vec<u32>> {
+        let sampler = self.sampler.borrow();
+        let sampler = sampler.as_ref().filter(|sampler| sampler.fits(vocab, programs.len())).context("sampling workspace was not reserved")?;
+        self.enqueue_device_scores(head, input, vocab, programs.len())?;
+        unsafe { sampler.sample_programs(self.result.ptr(), programs, cap, &self.stream) }
     }
 
     pub fn read_device_scores(&self, head: &Dense, input: *const u16, vocab: usize, rows: usize) -> Result<Vec<u16>> {

@@ -4,6 +4,7 @@ use super::{Controller, Input, Layer, Model, Prediction, Readout, Sequence, Shap
 use crate::execution::Span;
 use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
 use crate::layer_walk::LoopEntry;
+use crate::sampler::SamplingRow;
 use anyhow::{Context, Result, ensure};
 use blaze_sys as sys;
 use std::ptr::{null, null_mut};
@@ -447,19 +448,19 @@ impl Model {
         skip_features: usize,
     ) -> Result<Option<Prediction>> {
         let mut step = Step::new(0, seq, input)?;
-        let result = self.enqueue_forward(std::slice::from_mut(&mut step), readout, skip_features);
+        let result = self.enqueue_forward(std::slice::from_mut(&mut step), readout, skip_features, &[]);
         if result.is_err() {
             self.drain_resident();
         }
         result.map(|_| step.result)
     }
 
-    pub(in crate::inkling) fn decode_batch(&mut self, requests: &mut [(&mut Sequence, u32)]) -> Result<Vec<u32>> {
+    pub(in crate::inkling) fn decode_batch(&mut self, requests: &mut [(&mut Sequence, u32)], programs: &[SamplingRow]) -> Result<Vec<u32>> {
         let inputs: Vec<_> = requests.iter().map(|(_, token)| Input::Token(*token)).collect();
         let mut steps = requests.iter_mut().zip(&inputs).enumerate().map(|(offset, ((seq, _), input))| {
             Step::new(offset, seq, std::slice::from_ref(input))
         }).collect::<Result<Vec<_>>>()?;
-        if let Err(err) = self.enqueue_forward(&mut steps, Readout::Greedy, 0) {
+        if let Err(err) = self.enqueue_forward(&mut steps, Readout::Greedy, 0, programs) {
             self.drain_resident();
             return Err(err);
         }
@@ -476,11 +477,18 @@ impl Model {
         self.devices[self.walk.output_stage()].compute.readout_rows(self.cfg.unpadded_vocab)
     }
 
+    pub(in crate::inkling) fn reserve_sampling(&self, rows: usize) -> Result<bool> {
+        let device = &self.devices[self.walk.output_stage()];
+        gpu::set_device(device.id)?;
+        Ok(device.compute.reserve_sampling(self.cfg.unpadded_vocab, rows))
+    }
+
     fn enqueue_forward(
         &mut self,
         steps: &mut [Step<'_>],
         readout: Readout,
         skip_features: usize,
+        programs: &[SamplingRow],
     ) -> Result<()> {
         let s = &self.cfg;
         let rows = steps.iter().map(|step| step.span.len).sum();
@@ -859,7 +867,11 @@ impl Model {
         }
         if batch {
             chunk.normalize(stream, w.mixed.ptr(), executor.norm_final.ptr(), null_mut(), w.input.ptr())?;
-            let picks = device.compute.read_device_picks(&self.head, w.input.ptr(), s.unpadded_vocab, rows)?;
+            let picks = if programs.is_empty() {
+                device.compute.read_device_picks(&self.head, w.input.ptr(), s.unpadded_vocab, rows)?
+            } else {
+                device.compute.sample_device_programs(&self.head, w.input.ptr(), s.unpadded_vocab, programs, s.logit_cap)?
+            };
             for (item, id) in steps.iter_mut().zip(picks) {
                 item.result = Some(Prediction::Token(id));
                 item.seq.position = item.span.kv_len;

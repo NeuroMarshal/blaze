@@ -348,14 +348,29 @@ fn advance_decode_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>
     if stop.load(Ordering::Relaxed) {
         return (0, Ok(()));
     }
+    let greedy = jobs[0].1.params.greedy();
     let count = jobs.iter().take(model.decode_rows()).take_while(|(_, job, work)| {
         let state = work.generation.as_ref().unwrap();
-        job.params.greedy() && !job.abandoned() && state.ids.len() + 1 < state.max_tokens
+        job.params.greedy() == greedy && (greedy || job.params.uses_device_sampling())
+            && !job.abandoned() && state.ids.len() + 1 < state.max_tokens
             && state.pending.is_some_and(|id| !job.stop_ids.contains(&(id as i32)))
     }).count();
     if count < 2 {
         return (0, Ok(()));
     }
+    let programs = if greedy {
+        Vec::new()
+    } else {
+        match model.reserve_sampling(count) {
+            Ok(true) => {}
+            Ok(false) => return (0, Ok(())),
+            Err(err) => return (count, Err(err)),
+        }
+        jobs.iter().take(count).map(|(_, job, work)| {
+            let rng = &work.generation.as_ref().unwrap().rng;
+            job.params.row(rng.lookahead(0))
+        }).collect()
+    };
     let t0 = Instant::now();
     let before = model.cpu_expert_routes();
     let mut requests: Vec<_> = jobs.iter_mut().take(count).map(|(_, job, work)| {
@@ -366,14 +381,18 @@ fn advance_decode_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>
         let _ = job.events.send(GenEvent::Token(anchor as i32, None));
         (&mut state.seq, anchor)
     }).collect();
-    let picks = match model.decode_batch(&mut requests) {
+    let picks = match model.decode_batch(&mut requests, &programs) {
         Ok(picks) => picks,
         Err(err) => return (count, Err(err)),
     };
     let elapsed = t0.elapsed();
     let routes = model.cpu_expert_routes() - before;
     for (i, ((_, _, work), next)) in jobs.iter_mut().zip(picks).enumerate() {
-        work.generation.as_mut().unwrap().pending = Some(next);
+        let state = work.generation.as_mut().unwrap();
+        state.pending = Some(next);
+        if !greedy {
+            state.rng.next_f32();
+        }
         work.cpu_routes += routes / count as u64 + u64::from((i as u64) < routes % count as u64);
         work.batched = true;
     }
