@@ -2,7 +2,7 @@
 //! `raw`; shapes that the config leaves implicit (e.g. the gated attention output) are taken from the weights.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use crate::layer_walk::{LayerWalk, tensor_slice};
+use crate::layer_walk::{LayerWalk, attention_shards, tensor_slice};
 use serde_json::Value;
 use std::ops::Range;
 use std::path::Path;
@@ -255,9 +255,9 @@ impl ModelConfig {
             MlpConfig::Moe { shared_intermediate, .. } => shared_intermediate,
         };
         let split = |axis, size| tensor_slice(axis, size, rank, ranks);
+        let (query, kv) = attention_shards(self.attn.heads, self.attn.kv_heads, rank, ranks)?;
         Ok(TensorShards {
-            query: split("attention heads", self.attn.heads)?,
-            kv: split("KV heads", self.attn.kv_heads)?,
+            query, kv,
             gdn_keys: split("GDN key heads", keys)?,
             gdn_values: split("GDN value heads", values)?,
             intermediate: split("MLP rows", intermediate)?,

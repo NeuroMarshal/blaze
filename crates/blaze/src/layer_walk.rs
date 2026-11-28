@@ -268,6 +268,20 @@ pub(crate) fn tensor_slice(axis: &str, width: usize, rank: usize, ranks: usize) 
     Ok(rank * per_rank..(rank + 1) * per_rank)
 }
 
+pub(crate) fn attention_shards(heads: usize, kv_heads: usize, rank: usize, ranks: usize) -> Result<(Range<usize>, Range<usize>)> {
+    ensure!(kv_heads > 0 && heads >= kv_heads && heads.is_multiple_of(kv_heads),
+        "{heads} query heads cannot form equal groups for {kv_heads} KV heads");
+    let query = tensor_slice("attention heads", heads, rank, ranks)?;
+    let kv = if kv_heads >= ranks {
+        tensor_slice("KV heads", kv_heads, rank, ranks)?
+    } else {
+        ensure!(ranks.is_multiple_of(kv_heads), "{kv_heads} KV heads cannot replicate evenly across {ranks} ranks");
+        let head = rank / (ranks / kv_heads);
+        head..head + 1
+    };
+    Ok((query, kv))
+}
+
 pub(crate) fn tensor_channels(groups: &Range<usize>, width: usize) -> Range<usize> {
     groups.start * width..groups.end * width
 }
@@ -330,6 +344,22 @@ mod tests {
             assert_eq!((visit.layer, visit.slot, visit.capture, visit.handoff), (2, slot, capture, handoff));
         }
         assert_eq!(plan.on_stage(1).map(|visit| visit.slot).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn attention_shards_preserve_the_global_query_to_kv_mapping() -> Result<()> {
+        for (heads, kv_heads, ranks) in [(24, 6, 3), (24, 2, 4), (8, 1, 8)] {
+            for rank in 0..ranks {
+                let (query, kv) = attention_shards(heads, kv_heads, rank, ranks)?;
+                for (local, global) in query.clone().enumerate() {
+                    assert_eq!(kv.start + local / (query.len() / kv.len()), global / (heads / kv_heads));
+                }
+            }
+        }
+        assert!(attention_shards(24, 3, 4, 6).is_ok());
+        assert!(attention_shards(24, 3, 2, 4).is_err());
+        assert!(attention_shards(8, 0, 0, 1).is_err());
         Ok(())
     }
 

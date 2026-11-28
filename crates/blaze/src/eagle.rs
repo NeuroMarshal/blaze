@@ -255,10 +255,9 @@ impl Draft {
         let lin = |mods: &[(&str, Cut)]| Linear::load(&ckpt, &quant, &mods.iter().map(|(n, c)| (n.to_string(), c.clone())).collect::<Vec<_>>(), s);
         let fc_norm = if cfg.fc_norm { (0..3).map(|i| vec(&format!("fc_norm.{i}.weight"))).collect::<Result<_>>()? } else { Vec::new() };
         let (r, world) = (model.tp.rank, model.tp.world);
-        use crate::layer_walk::{tensor_channels, tensor_slice};
+        use crate::layer_walk::{attention_shards, tensor_channels, tensor_slice};
         let split = |axis, width| tensor_slice(axis, width, r, world);
-        let query = split("EAGLE query heads", cfg.heads)?;
-        let kv = split("EAGLE KV heads", cfg.kv_heads)?;
+        let (query, kv) = attention_shards(cfg.heads, cfg.kv_heads, r, world)?;
         let mlp = split("EAGLE MLP rows", cfg.inter)?;
         let vocab = split("EAGLE vocabulary", cfg.vocab)?;
         let shard = vocab.len();

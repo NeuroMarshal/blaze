@@ -3,7 +3,7 @@
 
 use crate::gpu::{Collective, DevBuf, HostMapped, Stream, check};
 use crate::graph::GraphCache;
-use crate::layer_walk::{tensor_channels, tensor_slice};
+use crate::layer_walk::{attention_shards, tensor_channels, tensor_slice};
 use crate::linear::{Cut, LinCtx, Linear};
 use crate::model::Model;
 use crate::quant::QuantConfig;
@@ -271,8 +271,7 @@ impl DFlash {
             bail!("DFlash: head dim {hd}, vocabulary {}, hidden {h} (128, the target's {} and {})", cfg.vocab, target.vocab, target.hidden);
         }
         let (rank, world) = (target.rank, target.world);
-        let query = tensor_slice("DFlash query heads", cfg.heads, rank, world)?;
-        let kv = tensor_slice("DFlash KV heads", cfg.kv_heads, rank, world)?;
+        let (query, kv) = attention_shards(cfg.heads, cfg.kv_heads, rank, world)?;
         let mlp = tensor_slice("DFlash MLP rows", cfg.inter, rank, world)?;
         let (heads, kv_heads, inter) = (query.len(), kv.len(), mlp.len());
         let vec = |name: &str| -> Result<DevBuf> {

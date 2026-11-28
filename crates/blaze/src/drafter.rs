@@ -38,6 +38,12 @@ pub fn kind(dir: &Path) -> Result<Kind> {
 pub fn vram_estimate(dir: &Path, world: usize, head_vram: Option<bool>) -> Result<usize> {
     let ckpt = crate::weights::Checkpoint::open(dir)?;
     let world = world.max(1);
+    let kind = kind(dir)?;
+    let kv_heads = match kind {
+        Kind::Eagle => DraftConfig::load(dir)?.kv_heads,
+        Kind::DFlash => DFlashConfig::load(dir)?.kv_heads,
+    };
+    let kv_parts = world.min(kv_heads).max(1);
     // modules every rank holds whole (Cut::All in eagle.rs / dflash.rs)
     let whole = ["fc.", "efficient_lm_head_down_proj", "kernel_projection", "candidate_selector", "norm"];
     let mut bytes = 0usize;
@@ -45,9 +51,12 @@ pub fn vram_estimate(dir: &Path, world: usize, head_vram: Option<bool>) -> Resul
         if name.contains("embed_tokens") || name == "lm_head.weight" {
             continue;
         }
-        bytes += if whole.iter().any(|w| name.contains(w)) { t.bytes() } else { t.bytes().div_ceil(world) };
+        let parts = if whole.iter().any(|w| name.contains(w)) { 1 }
+            else if name.contains(".k_proj.") || name.contains(".v_proj.") { kv_parts }
+            else { world };
+        bytes += t.bytes().div_ceil(parts);
     }
-    if matches!(kind(dir)?, Kind::Eagle) && head_vram != Some(false)
+    if matches!(kind, Kind::Eagle) && head_vram != Some(false)
         && let Some(lm) = ckpt.get("lm_head.weight")
     {
         bytes += lm.bytes().div_ceil(world);

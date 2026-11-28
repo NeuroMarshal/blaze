@@ -182,11 +182,16 @@ unsafe impl Send for Mtp {}
 pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize, max_items: usize, head_vocab: usize) -> Result<usize> {
     let ckpt = Checkpoint::open(mtp.unwrap_or(dir))?;
     let world = world.max(1);
+    let cfg = crate::config::ModelConfig::load(dir)?;
+    let kv_parts = world.min(cfg.attn.kv_heads).max(1);
     let mut bytes = 0usize;
     for (name, t) in &ckpt.tensors {
         if name.starts_with("mtp.") && !name.contains(".mlp.experts.") {
             // fc and the norms are on every rank, the layer's projections split
-            bytes += if name == "mtp.fc.weight" || name.contains("norm") { t.bytes() } else { t.bytes().div_ceil(world) };
+            let parts = if name == "mtp.fc.weight" || name.contains("norm") { 1 }
+                else if name.contains(".k_proj.") || name.contains(".v_proj.") { kv_parts }
+                else { world };
+            bytes += t.bytes().div_ceil(parts);
         }
     }
     if head_vocab > 0
@@ -194,7 +199,6 @@ pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize
     {
         bytes += lm.bytes() / lm.shape[0].max(1) * head_vocab.div_ceil(world);
     }
-    let cfg = crate::config::ModelConfig::load(dir)?;
     let kv = cfg.attn.kv_heads.div_ceil(world) * cfg.attn.head_dim * 2;
     let h = cfg.hidden;
     // two BF16 pools, the metadata and the work buffers of ROWS rows (about 14 hidden-wide buffers, the qkv and MLP ones;
@@ -238,10 +242,9 @@ impl Mtp {
         }
         let s = &model.stream;
         let (r, world) = (model.tp.rank, model.tp.world);
-        use crate::layer_walk::{tensor_channels, tensor_slice};
+        use crate::layer_walk::{attention_shards, tensor_channels, tensor_slice};
         let split = |axis, width| tensor_slice(axis, width, r, world);
-        let query = split("MTP query heads", cfg.heads)?;
-        let kv = split("MTP KV heads", cfg.kv_heads)?;
+        let (query, kv) = attention_shards(cfg.heads, cfg.kv_heads, r, world)?;
         let mlp = split("MTP MLP rows", inter)?;
         if hyper && world > 1 {
             bail!("MTP head of a hyper-connection model with tensor parallelism: not supported");
