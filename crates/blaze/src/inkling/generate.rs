@@ -1,5 +1,6 @@
 use super::{Model, Options};
 use super::forward::{Prediction, Readout};
+use crate::execution::PrefillLayout;
 use crate::sampler::{Rng, SamplingParams};
 use crate::text::Text;
 use anyhow::{Context, Result, ensure};
@@ -7,7 +8,7 @@ use crate::sched::{Finish, GenEvent, GenRequest, SchedStats, Scheduler, TokenTim
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct Generation {
     pub ids: Vec<u32>,
@@ -68,119 +69,135 @@ pub fn generate(
     max_tokens: usize,
     sampling: &SamplingParams,
     cancelled: impl Fn() -> bool,
-    publish: impl FnMut(u32) -> bool,
+    mut publish: impl FnMut(u32) -> bool,
 ) -> Result<Generation> {
-    generate_until(model, prompt, max_tokens, sampling, |id| text.eos.contains(&id), cancelled, |_| {}, publish)?
-        .context("request cancelled")
+    ensure!(!cancelled(), "request cancelled");
+    let mut state = GenerationState::new(model, prompt, max_tokens, sampling)?;
+    while state.advance(model, prompt, sampling, |id| text.eos.contains(&id), &cancelled, &mut publish)? {}
+    state.result(model).context("request cancelled")
 }
 
-fn generate_until(
-    model: &mut Model,
-    prompt: &[Input],
+struct GenerationState {
+    seq: super::Sequence,
+    layout: PrefillLayout,
+    keys: Vec<i64>,
+    cached_tokens: usize,
     max_tokens: usize,
-    sampling: &SamplingParams,
-    is_stop: impl Fn(u32) -> bool,
-    cancelled: impl Fn() -> bool,
-    started: impl FnOnce(usize),
-    mut publish: impl FnMut(u32) -> bool,
-) -> Result<Option<Generation>> {
-    ensure!(
-        max_tokens > 0 && !prompt.is_empty(),
-        "prompt and generation budget must be non-empty"
-    );
-    let capacity = prompt.len().checked_add(max_tokens).context("context budget overflows")?;
-    let start = Instant::now();
-    if cancelled() {
-        return Ok(None);
+    pending: Option<u32>,
+    rng: Rng,
+    ids: Vec<u32>,
+    stopped: bool,
+    start: Instant,
+    prompt_elapsed: Option<Duration>,
+    draft_time: Duration,
+    verify_time: Duration,
+    drafted: usize,
+    accepted: usize,
+}
+
+impl GenerationState {
+    fn new(model: &mut Model, prompt: &[Input], max_tokens: usize, sampling: &SamplingParams) -> Result<Self> {
+        ensure!(max_tokens > 0 && !prompt.is_empty(), "prompt and generation budget must be non-empty");
+        let capacity = prompt.len().checked_add(max_tokens).context("context budget overflows")?;
+        let start = Instant::now();
+        let limit = model.prefix_boundary(prompt.len());
+        let keys: Vec<_> = prompt[..limit].iter().enumerate().map(|(position, row)| match row {
+            Input::Token(id) => i64::from(*id),
+            Input::Image(embedding) => crate::mm::image_embedding_key(embedding, position),
+        }).collect();
+        let layout = PrefillLayout::new(prompt.len(), model.prefill_chunk(), model.prefill_wide_min(),
+            super::cuda::PREFILL_ATTENTION_ROWS);
+        let seq = model.sequence(capacity, &keys)?;
+        let cached_tokens = seq.len();
+        Ok(Self {
+            seq, layout, keys, cached_tokens, max_tokens,
+            pending: None, rng: sampling.seed.map_or_else(Rng::from_time, Rng::new), ids: Vec::new(),
+            stopped: false, start, prompt_elapsed: None, draft_time: Duration::ZERO, verify_time: Duration::ZERO,
+            drafted: 0, accepted: 0,
+        })
     }
-    let limit = model.prefix_boundary(prompt.len());
-    let keys: Vec<_> = prompt[..limit].iter().enumerate().map(|(position, row)| match row {
-        Input::Token(id) => i64::from(*id),
-        Input::Image(embedding) => crate::mm::image_embedding_key(embedding, position),
-    }).collect();
-    let chunk_size = model.prefill_chunk();
-    let mut seq = model.sequence(capacity, &keys)?;
-    let cached_tokens = seq.len();
-    started(cached_tokens);
-    let mut prediction = None;
-    let mut rng = sampling.seed.map_or_else(Rng::from_time, Rng::new);
-    let mut chunks = crate::execution::prefill_chunks(prompt, chunk_size, model.prefill_wide_min(),
-        super::cuda::PREFILL_ATTENTION_ROWS).peekable();
-    let mut fed = 0;
-    while let Some(chunk) = chunks.next() {
-        fed += chunk.len();
-        if fed <= cached_tokens {
-            continue;
-        }
+
+    fn advance(
+        &mut self, model: &mut Model, prompt: &[Input], sampling: &SamplingParams,
+        is_stop: impl Fn(u32) -> bool, cancelled: impl Fn() -> bool, mut publish: impl FnMut(u32) -> bool,
+    ) -> Result<bool> {
         if cancelled() {
-            return Ok(None);
+            return Ok(false);
         }
-        let readout = if chunks.peek().is_none() { Readout::next(sampling, &mut rng) } else { Readout::None };
-        if let Some(out) = model.prefill(&mut seq, chunk, prompt.len(), readout)? {
-            prediction = Some(out);
-        }
-        if fed == limit && let Err(err) = model.remember_prefix(&seq, &keys) {
-            crate::eprintln!("prefix cache: {err:#}");
-        }
-    }
-    let prompt_elapsed = start.elapsed();
-    let start = Instant::now();
-    let mut ids = Vec::new();
-    let mut stop = false;
-    let mut drafted = 0;
-    let mut accepted = 0;
-    let mut draft_time = std::time::Duration::ZERO;
-    let mut verify_time = std::time::Duration::ZERO;
-    'decode: while ids.len() < max_tokens && !cancelled() {
-        let id = match prediction.as_ref().context("Inkling generated no prediction")? {
-            Prediction::Token(id) => *id,
-            Prediction::Verified(_, _) => anyhow::bail!("unexpected Inkling speculative verdict"),
-        };
-        ids.push(id);
-        if is_stop(id) {
-            stop = true;
-            break;
-        }
-        if !publish(id) {
-            break;
-        }
-        let remaining = max_tokens - ids.len();
-        if remaining == 0 { break; }
-        let limit = model.draft_limit().min(remaining);
-        if limit > 0 {
-            let t = Instant::now();
-            let draft = model.draft_tokens(&seq, id, limit)?;
-            draft_time += t.elapsed();
-            let t = Instant::now();
-            let sample = (!sampling.greedy()).then_some(super::forward::SampleRow { params: sampling, rng: &mut rng });
-            let (kept, next) = model.verify(&mut seq, id, &draft, sample)?;
-            verify_time += t.elapsed();
-            accepted += kept;
-            drafted += draft.len();
-            for &token in &draft[..kept] {
-                if cancelled() {
-                    break 'decode;
-                }
-                ids.push(token);
-                if is_stop(token) { stop = true; break 'decode; }
-                if !publish(token) { break 'decode; }
+        if self.prompt_elapsed.is_none() {
+            let start = self.seq.len();
+            let end = self.layout.end(start);
+            let last = end == prompt.len();
+            let readout = if last { Readout::next(sampling, &mut self.rng) } else { Readout::None };
+            let out = model.prefill(&mut self.seq, &prompt[start..end], prompt.len(), readout)?;
+            if end == self.keys.len() && let Err(err) = model.remember_prefix(&self.seq, &self.keys) {
+                crate::eprintln!("prefix cache: {err:#}");
             }
-            prediction = Some(Prediction::Token(next));
-        } else {
-            prediction = model.forward(&mut seq, id, Readout::next(sampling, &mut rng))?;
+            if last {
+                self.pending = Some(predicted_token(out)?);
+                self.prompt_elapsed = Some(self.start.elapsed());
+                self.start = Instant::now();
+            }
+            return Ok(true);
         }
+
+        let anchor = self.pending.take().context("generation step has no prediction")?;
+        if !self.emit(anchor, &is_stop, &mut publish) {
+            return Ok(false);
+        }
+        let remaining = self.max_tokens - self.ids.len();
+        if remaining == 0 {
+            return Ok(false);
+        }
+        let limit = model.draft_limit().min(remaining);
+        if limit == 0 {
+            self.pending = Some(predicted_token(model.forward(&mut self.seq, anchor, Readout::next(sampling, &mut self.rng))?)?);
+            return Ok(true);
+        }
+
+        let start = Instant::now();
+        let draft = model.draft_tokens(&self.seq, anchor, limit)?;
+        self.draft_time += start.elapsed();
+        let start = Instant::now();
+        let sample = (!sampling.greedy()).then_some(super::forward::SampleRow { params: sampling, rng: &mut self.rng });
+        let (kept, next) = model.verify(&mut self.seq, anchor, &draft, sample)?;
+        self.verify_time += start.elapsed();
+        self.accepted += kept;
+        self.drafted += draft.len();
+        for &token in &draft[..kept] {
+            if cancelled() || !self.emit(token, &is_stop, &mut publish) {
+                return Ok(false);
+            }
+        }
+        self.pending = Some(next);
+        Ok(self.ids.len() < self.max_tokens)
     }
-    if drafted > 0 {
-        crate::eprintln!("{} proposed in {:.3}s, verified in {:.3}s; accepted {accepted} / {drafted} draft tokens",
-            model.draft_name(), draft_time.as_secs_f64(), verify_time.as_secs_f64());
+
+    fn emit(&mut self, token: u32, is_stop: &impl Fn(u32) -> bool, publish: &mut impl FnMut(u32) -> bool) -> bool {
+        self.ids.push(token);
+        self.stopped = is_stop(token);
+        !self.stopped && publish(token)
     }
-    Ok(Some(Generation {
-        ids,
-        stop,
-        prompt_elapsed,
-        decode_elapsed: start.elapsed(),
-        cached_tokens,
-    }))
+
+    fn result(self, model: &Model) -> Option<Generation> {
+        let prompt_elapsed = self.prompt_elapsed?;
+        if self.drafted > 0 {
+            crate::eprintln!("{} proposed in {:.3}s, verified in {:.3}s; accepted {} / {} draft tokens", model.draft_name(),
+                self.draft_time.as_secs_f64(), self.verify_time.as_secs_f64(), self.accepted, self.drafted);
+        }
+        Some(Generation {
+            ids: self.ids, stop: self.stopped, prompt_elapsed, decode_elapsed: self.start.elapsed(),
+            cached_tokens: self.cached_tokens,
+        })
+    }
+}
+
+fn predicted_token(out: Option<Prediction>) -> Result<u32> {
+    match out {
+        Some(Prediction::Token(id)) => Ok(id),
+        Some(Prediction::Verified(_, _)) => anyhow::bail!("unexpected speculative verdict"),
+        None => anyhow::bail!("generation step returned no prediction"),
+    }
 }
 
 pub(super) fn draw(logits: &[f32], p: &SamplingParams, rng: &mut Rng) -> u32 {
@@ -243,7 +260,7 @@ pub(super) fn draw(logits: &[f32], p: &SamplingParams, rng: &mut Rng) -> u32 {
 pub(crate) async fn start_worker(
     path: PathBuf, options: Options, metadata: crate::config::CheckpointMetadata, text: Arc<Text>, queue: usize,
 ) -> Result<Scheduler> {
-    Scheduler::start_serial(
+    Scheduler::start_steps(
         queue,
         move || {
             let stage = crate::logging::stage("model weights and CUDA buffers");
@@ -251,37 +268,57 @@ pub(crate) async fn start_worker(
             stage.done("ready");
             Ok(model)
         },
-        move |model, job, stop, stats| run_job(model, &text, job, stop, stats),
+        move |model, job| start_job(model, &text, job),
+        advance_job,
     ).await
 }
 
-fn run_job(model: &mut Model, text: &Text, job: &mut GenRequest, stop: &AtomicBool, stats: &SchedStats) -> Result<Finish> {
+struct ActiveRequest {
+    input: Vec<Input>,
+    generation: Option<GenerationState>,
+    cpu_before: u64,
+    timing: TokenTiming,
+}
+
+fn start_job(model: &mut Model, text: &Text, job: &mut GenRequest) -> Result<ActiveRequest> {
     ensure!(!job.embed && job.constraint.is_none() && job.think.is_none() && job.params.logprobs.is_none(),
         "generation option is unavailable for this model");
     let ids = std::mem::take(&mut job.tokens).into_iter().map(u32::try_from).collect::<std::result::Result<_, _>>()?;
     let input = inputs_from_tokens(model, text, ids, &job.images)?;
-    let budget = job.max_tokens.min(model.context().saturating_sub(input.len()));
-    let cpu_before = model.cpu_expert_routes();
+    Ok(ActiveRequest { input, generation: None, cpu_before: model.cpu_expert_routes(), timing: TokenTiming::default() })
+}
+
+fn advance_job(
+    model: &mut Model, job: &mut GenRequest, work: &mut ActiveRequest, stop: &AtomicBool, stats: &SchedStats,
+) -> Result<Option<Finish>> {
     let cancelled = || stop.load(Ordering::Relaxed) || job.abandoned();
-    let mut timing = TokenTiming::default();
+    let prompt_tokens = work.input.len();
+    if work.generation.is_none() {
+        if cancelled() {
+            return Ok(Some(Finish::Cancelled));
+        }
+        let budget = job.max_tokens.min(model.context().saturating_sub(prompt_tokens));
+        let state = GenerationState::new(model, &work.input, budget, &job.params)?;
+        let _ = job.events.send(GenEvent::Started { prompt_tokens, cached_tokens: state.cached_tokens });
+        work.generation = Some(state);
+    }
     let mut publish = |id| {
-        timing.record(Instant::now(), job.trace.received, stats);
+        work.timing.record(Instant::now(), job.trace.received, stats);
         job.events.send(GenEvent::Token(id as i32, None)).is_ok()
     };
-    let Some(result) = generate_until(
-        model, &input, budget, &job.params, |id| job.stop_ids.contains(&(id as i32)), cancelled,
-        |cached_tokens| {
-            let _ = job.events.send(GenEvent::Started { prompt_tokens: input.len(), cached_tokens });
-        },
-        &mut publish,
-    )? else {
-        return Ok(Finish::Cancelled);
+    if work.generation.as_mut().unwrap().advance(model, &work.input, &job.params,
+        |id| job.stop_ids.contains(&(id as i32)), cancelled, &mut publish)?
+    {
+        return Ok(None);
+    }
+    let Some(result) = work.generation.take().unwrap().result(model) else {
+        return Ok(Some(Finish::Cancelled));
     };
     if result.stop && let Some(&token) = result.ids.last() {
         publish(token);
     }
-    stats.prompt_tokens.fetch_add(input.len() as u64, Ordering::Relaxed);
-    let prefilled = input.len() - result.cached_tokens;
+    stats.prompt_tokens.fetch_add(prompt_tokens as u64, Ordering::Relaxed);
+    let prefilled = prompt_tokens - result.cached_tokens;
     stats.prefill_tokens.fetch_add(prefilled as u64, Ordering::Relaxed);
     stats.cached_tokens.fetch_add(result.cached_tokens as u64, Ordering::Relaxed);
     stats.cache_entries.store(model.cached_prefixes(), Ordering::Relaxed);
@@ -292,7 +329,7 @@ fn run_job(model: &mut Model, text: &Text, job: &mut GenRequest, stop: &AtomicBo
     crate::eprintln!(
         "Inkling {prefilled} prompt tokens in {:.3}s, {} generated tokens in {:.3}s, {} CPU expert routes, {} prompt tokens cached",
         result.prompt_elapsed.as_secs_f64(), result.ids.len(), result.decode_elapsed.as_secs_f64(),
-        model.cpu_expert_routes() - cpu_before, result.cached_tokens
+        model.cpu_expert_routes() - work.cpu_before, result.cached_tokens
     );
-    Ok(if result.stop { Finish::Stop } else if cancelled() { Finish::Cancelled } else { Finish::Length })
+    Ok(Some(if result.stop { Finish::Stop } else if cancelled() { Finish::Cancelled } else { Finish::Length }))
 }

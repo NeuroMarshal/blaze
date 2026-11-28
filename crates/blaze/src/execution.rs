@@ -17,8 +17,30 @@ pub(crate) fn span_end(position: usize, rows: usize, context: usize) -> Result<u
 pub(crate) fn prefill_chunks<T>(
     prompt: &[T], max_rows: usize, min_rows: usize, alignment: usize,
 ) -> impl Iterator<Item = &[T]> {
-    let (split, last_size) = prefill_split(prompt.len(), max_rows, min_rows, alignment);
-    prompt[..split].chunks(max_rows).chain(prompt[split..].chunks(last_size))
+    let layout = PrefillLayout::new(prompt.len(), max_rows, min_rows, alignment);
+    prompt[..layout.split].chunks(max_rows).chain(prompt[layout.split..].chunks(layout.tail_rows))
+}
+
+pub(crate) struct PrefillLayout {
+    len: usize,
+    split: usize,
+    wide_rows: usize,
+    tail_rows: usize,
+}
+
+impl PrefillLayout {
+    pub(crate) fn new(len: usize, wide_rows: usize, min_rows: usize, alignment: usize) -> Self {
+        let (split, tail_rows) = prefill_split(len, wide_rows, min_rows, alignment);
+        Self { len, split, wide_rows, tail_rows }
+    }
+
+    pub(crate) fn end(&self, start: usize) -> usize {
+        if start < self.split {
+            start.saturating_add(self.wide_rows).min(self.split)
+        } else {
+            start.saturating_add(self.tail_rows).min(self.len)
+        }
+    }
 }
 
 fn prefill_split(len: usize, max_rows: usize, min_rows: usize, alignment: usize) -> (usize, usize) {
@@ -61,5 +83,9 @@ mod tests {
         assert!(prefill_chunks(&prompt, 2048, 1, 1).eq(prompt.chunks(2048)));
         assert_eq!(full_prefill_rows(16_387, 2048, 256, 16), 14_336);
         assert_eq!(full_prefill_rows(16_384, 2048, 256, 16), 16_384);
+        let layout = PrefillLayout::new(prompt.len(), 2048, 256, 16);
+        assert_eq!(layout.end(4096), 6144);
+        assert_eq!(layout.end(14_336), 15_376);
+        assert_eq!(layout.end(15_376), prompt.len());
     }
 }

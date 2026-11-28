@@ -442,6 +442,83 @@ struct SchedulerLifecycle {
     stop: Arc<AtomicBool>,
 }
 
+trait ScheduledWork {
+    fn waiting(&mut self) -> &mut VecDeque<GenRequest>;
+    fn has_active_work(&self) -> bool;
+    fn idle(&mut self) {}
+    fn tick(&mut self, stop: &AtomicBool);
+}
+
+fn schedule(work: &mut impl ScheduledWork, rx: Receiver<GenRequest>, stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        if !work.has_active_work() && work.waiting().is_empty() {
+            work.idle();
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(job) => work.waiting().push_back(job),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        while let Ok(job) = rx.try_recv() {
+            work.waiting().push_back(job);
+        }
+        if !stop.load(Ordering::Acquire) {
+            work.tick(stop);
+        }
+    }
+}
+
+struct RequestWorker<T, J, Begin, Advance> {
+    state: T,
+    begin: Begin,
+    advance: Advance,
+    active: Option<(GenRequest, J)>,
+    waiting: VecDeque<GenRequest>,
+    stats: Arc<SchedStats>,
+}
+
+impl<T, J, Begin, Advance> ScheduledWork for RequestWorker<T, J, Begin, Advance>
+where
+    Begin: Fn(&mut T, &mut GenRequest) -> Result<J>,
+    Advance: Fn(&mut T, &mut GenRequest, &mut J, &AtomicBool, &SchedStats) -> Result<Option<Finish>>,
+{
+    fn waiting(&mut self) -> &mut VecDeque<GenRequest> {
+        &mut self.waiting
+    }
+
+    fn has_active_work(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn tick(&mut self, stop: &AtomicBool) {
+        if self.active.is_none() {
+            let Some(mut job) = self.waiting.pop_front() else { return };
+            if job.abandoned() {
+                job.cancel_waiting(&self.stats);
+                return;
+            }
+            self.stats.running.store(1, Ordering::Relaxed);
+            self.stats.queue_time.observe(job.trace.received.elapsed().as_secs_f64());
+            match (self.begin)(&mut self.state, &mut job) {
+                Ok(request) => self.active = Some((job, request)),
+                Err(err) => {
+                    job.fail(&self.stats, err);
+                    self.stats.running.store(0, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+        let (job, request) = self.active.as_mut().unwrap();
+        match (self.advance)(&mut self.state, job, request, stop, &self.stats) {
+            Ok(None) => return,
+            Ok(Some(reason)) => job.finish(&self.stats, reason),
+            Err(err) => job.fail(&self.stats, err),
+        }
+        self.active = None;
+        self.stats.running.store(0, Ordering::Relaxed);
+    }
+}
+
 impl SchedulerLifecycle {
     fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
@@ -466,8 +543,6 @@ impl Scheduler {
                 let mut s = Loop {
                     engine,
                     cfg,
-                    rx,
-                    stop: loop_stop,
                     waiting: VecDeque::new(),
                     active: Vec::new(),
                     pen_turn: 0,
@@ -485,19 +560,20 @@ impl Scheduler {
                     health: crate::health::Health::from_env(),
                     preempted: VecDeque::new(),
                 };
-                s.run();
+                schedule(&mut s, rx, &loop_stop);
             })
             .expect("scheduler thread")
     }
 
-    pub(crate) async fn start_serial<T>(
+    pub(crate) async fn start_steps<T, J>(
         max_requests: usize,
         load: impl FnOnce() -> Result<T> + Send + 'static,
-        run: impl Fn(&mut T, &mut GenRequest, &AtomicBool, &SchedStats) -> Result<Finish> + Send + 'static,
+        begin: impl Fn(&mut T, &mut GenRequest) -> Result<J> + Send + 'static,
+        advance: impl Fn(&mut T, &mut GenRequest, &mut J, &AtomicBool, &SchedStats) -> Result<Option<Finish>> + Send + 'static,
     ) -> Result<Self> {
         let (ready, status) = tokio::sync::oneshot::channel();
         let scheduler = Self::start_worker(max_requests, "blaze-sched", move |rx, stop, stats| {
-            let mut state = match load() {
+            let state = match load() {
                 Ok(state) => state,
                 Err(err) => {
                     let _ = ready.send(Err(err));
@@ -507,25 +583,11 @@ impl Scheduler {
             if ready.send(Ok(())).is_err() {
                 return;
             }
-            for mut job in rx {
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                if job.abandoned() {
-                    job.cancel_waiting(&stats);
-                    continue;
-                }
-                stats.running.store(1, Ordering::Relaxed);
-                stats.queue_time.observe(job.trace.received.elapsed().as_secs_f64());
-                match run(&mut state, &mut job, &stop, &stats) {
-                    Ok(reason) => job.finish(&stats, reason),
-                    Err(err) => {
-                        stats.errors.fetch_add(1, Ordering::Relaxed);
-                        let _ = job.events.send(GenEvent::Error(format!("{err:#}")));
-                        crate::eprintln!("generation failed: {err:#}");
-                    }
-                }
-                stats.running.store(0, Ordering::Relaxed);
+            let mut worker = RequestWorker { state, begin, advance, active: None, waiting: VecDeque::new(), stats };
+            schedule(&mut worker, rx, &stop);
+            if let Some((job, _)) = worker.active.take() {
+                job.finish(&worker.stats, Finish::Cancelled);
+                worker.stats.running.store(0, Ordering::Relaxed);
             }
         })?;
         status.await.map_err(|_| anyhow::anyhow!("model worker exited during startup"))??;
@@ -616,12 +678,17 @@ mod scheduler_lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn serial_scheduler_reports_cancellation_and_releases_admission() -> Result<()> {
-        let scheduler = Scheduler::start_serial(2, || Ok(0), |processed, job, _, _| {
+    async fn stepped_scheduler_reports_cancellation_and_releases_admission() -> Result<()> {
+        let scheduler = Scheduler::start_steps(2, || Ok(0), |processed, _| {
             *processed += 1;
             assert_eq!(*processed, 1);
+            Ok(())
+        }, |_, job, (), _, _| {
+            if job.abandoned() {
+                return Ok(Some(Finish::Cancelled));
+            }
             job.cancel.store(true, Ordering::Relaxed);
-            Ok(Finish::Cancelled)
+            Ok(None)
         }).await?;
         for cancelled in [true, false] {
             let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -641,14 +708,17 @@ mod scheduler_lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn serial_scheduler_counts_admitted_requests_waiting_to_run() -> Result<()> {
+    async fn stepped_scheduler_counts_admitted_requests_waiting_to_run() -> Result<()> {
         let (release, held) = channel();
-        let scheduler = Scheduler::start_serial(2, || Ok(Some(held)), |gate, job, _, _| {
+        let scheduler = Scheduler::start_steps(2, || Ok(Some(held)), |_, job| {
             let _ = job.events.send(GenEvent::Started { prompt_tokens: 1, cached_tokens: 0 });
+            Ok(())
+        }, |gate, _, (), _, _| {
             if let Some(gate) = gate.take() {
                 gate.recv_timeout(Duration::from_secs(2))?;
+                return Ok(None);
             }
-            Ok(Finish::Stop)
+            Ok(Some(Finish::Stop))
         }).await?;
         let (events, mut running) = tokio::sync::mpsc::unbounded_channel();
         let job = GenRequest::new(vec![1], SamplingParams::default(), events, Arc::new(AtomicBool::new(false)));
@@ -735,6 +805,12 @@ impl GenRequest {
         let _ = self.events.send(GenEvent::Done(reason));
     }
 
+    fn fail(&self, stats: &SchedStats, err: anyhow::Error) {
+        stats.errors.fetch_add(1, Ordering::Relaxed);
+        let _ = self.events.send(GenEvent::Error(format!("{err:#}")));
+        crate::eprintln!("generation failed: {err:#}");
+    }
+
     pub fn new(tokens: Vec<i64>, params: SamplingParams, events: UnboundedSender<GenEvent>, cancel: Arc<AtomicBool>) -> Self {
         Self { trace: crate::logging::request_trace(0), permit: None, tokens, params, max_tokens: 1,
             stop_ids: Vec::new(), cache_points: Vec::new(), think: None, constraint: None, mm: None, images: Vec::new(),
@@ -764,8 +840,6 @@ impl TokenTiming {
 struct Loop {
     engine: Engine,
     cfg: SchedConfig,
-    rx: Receiver<GenRequest>,
-    stop: Arc<AtomicBool>,
     waiting: VecDeque<GenRequest>,
     active: Vec<Active>,
     /// steps whose logit edits overflowed the engine's table rotate the requests that go first
@@ -796,85 +870,69 @@ fn log_snapshot_error(err: anyhow::Error) {
     eprintln!("blaze: snapshot failed: {err:#}");
 }
 
-impl Loop {
-    fn run(&mut self) {
-        loop {
-            if self.stop.load(Ordering::Acquire) {
-                return;
-            }
-            // intake: block while idle, poll while busy
-            if self.active.is_empty() && self.waiting.is_empty() && self.preempted.is_empty() {
-                self.publish_stats();
-                self.health_tick();
-                match self.rx.recv_timeout(Duration::from_secs(5)) {
-                    Ok(r) => self.waiting.push_back(r),
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-            }
-            loop {
-                match self.rx.recv_timeout(Duration::ZERO) {
-                    Ok(r) => self.waiting.push_back(r),
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        if self.active.is_empty() && self.waiting.is_empty() && self.preempted.is_empty() {
-                            return;
-                        }
-                        break;
-                    }
-                }
-            }
-            if self.stop.load(Ordering::Acquire) {
-                return;
-            }
-            self.reap_cancelled();
-            if self.stop.load(Ordering::Acquire) {
-                return;
-            }
-            self.admit();
-            self.publish_stats();
-            if self.stop.load(Ordering::Acquire) {
-                return;
-            }
-            if self.active.is_empty() {
-                // nothing admissible yet (KV full): wait for a finish or a new request
-                std::thread::sleep(Duration::from_millis(2));
-                continue;
-            }
-            let shape = self.step_shape();
-            let t0 = Instant::now();
-            let tokens0 = self.stats.generation_tokens.load(Ordering::Relaxed);
-            let r = self.step();
-            let secs = t0.elapsed().as_secs_f64();
-            self.health.step(secs, shape);
-            if shape.prefilling > 0 {
-                self.stats.prefill_step.observe(secs);
-                self.stats.prefill_micros.fetch_add((secs * 1e6) as u64, Ordering::Relaxed);
-            } else {
-                self.stats.decode_step.observe(secs);
-                self.stats.decode_micros.fetch_add((secs * 1e6) as u64, Ordering::Relaxed);
-                self.health.cur.decode_secs += secs;
-                self.health.cur.decode_tokens += self.stats.generation_tokens.load(Ordering::Relaxed)-tokens0;
-            }
-            if crate::logging::enabled(crate::logging::Level::Debug) {
-                crate::logging::event(crate::logging::Level::Debug, "scheduler.step", serde_json::json!({
-                    "shape":shape.to_string(), "elapsed_ms":secs*1e3,"emitted":self.stats.generation_tokens.load(Ordering::Relaxed)-tokens0,
-                    "kv_pages_free":self.engine.free_page_count(),"waiting":self.waiting.len(),
-                    "requests":self.active.iter().map(|a|serde_json::json!({"id":a.req.trace.id,"choice":a.req.trace.choice,"prefill":a.fed,"prompt":a.req.tokens.len(),"output":a.generated.len()})).collect::<Vec<_>>() }));
-            }
-            if let Err(e) = r {
-                eprintln!("blaze: step failed ({shape}; KV {} pages free): {e:#}", self.engine.free_page_count());
-                self.health.cur.errors += self.active.len() as u64;
-                self.stats.errors.fetch_add(self.active.len() as u64, Ordering::Relaxed);
-                for a in self.active.drain(..) {
-                    let _ = a.req.events.send(GenEvent::Error(format!("{e:#}")));
-                    self.engine.close(a.seq);
-                }
-            }
-            self.health_tick();
-        }
+impl ScheduledWork for Loop {
+    fn waiting(&mut self) -> &mut VecDeque<GenRequest> {
+        &mut self.waiting
     }
 
+    fn has_active_work(&self) -> bool {
+        !self.active.is_empty() || !self.preempted.is_empty()
+    }
+
+    fn idle(&mut self) {
+        self.publish_stats();
+        self.health_tick();
+    }
+
+    fn tick(&mut self, stop: &AtomicBool) {
+        self.reap_cancelled();
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        self.admit();
+        self.publish_stats();
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        if self.active.is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+            return;
+        }
+        let shape = self.step_shape();
+        let t0 = Instant::now();
+        let tokens0 = self.stats.generation_tokens.load(Ordering::Relaxed);
+        let r = self.step();
+        let secs = t0.elapsed().as_secs_f64();
+        self.health.step(secs, shape);
+        if shape.prefilling > 0 {
+            self.stats.prefill_step.observe(secs);
+            self.stats.prefill_micros.fetch_add((secs * 1e6) as u64, Ordering::Relaxed);
+        } else {
+            self.stats.decode_step.observe(secs);
+            self.stats.decode_micros.fetch_add((secs * 1e6) as u64, Ordering::Relaxed);
+            self.health.cur.decode_secs += secs;
+            self.health.cur.decode_tokens += self.stats.generation_tokens.load(Ordering::Relaxed)-tokens0;
+        }
+        if crate::logging::enabled(crate::logging::Level::Debug) {
+            crate::logging::event(crate::logging::Level::Debug, "scheduler.step", serde_json::json!({
+                "shape":shape.to_string(), "elapsed_ms":secs*1e3,"emitted":self.stats.generation_tokens.load(Ordering::Relaxed)-tokens0,
+                "kv_pages_free":self.engine.free_page_count(),"waiting":self.waiting.len(),
+                "requests":self.active.iter().map(|a|serde_json::json!({"id":a.req.trace.id,"choice":a.req.trace.choice,"prefill":a.fed,"prompt":a.req.tokens.len(),"output":a.generated.len()})).collect::<Vec<_>>() }));
+        }
+        if let Err(e) = r {
+            eprintln!("blaze: step failed ({shape}; KV {} pages free): {e:#}", self.engine.free_page_count());
+            self.health.cur.errors += self.active.len() as u64;
+            self.stats.errors.fetch_add(self.active.len() as u64, Ordering::Relaxed);
+            for a in self.active.drain(..) {
+                let _ = a.req.events.send(GenEvent::Error(format!("{e:#}")));
+                self.engine.close(a.seq);
+            }
+        }
+        self.health_tick();
+    }
+}
+
+impl Loop {
     fn step_shape(&self) -> crate::health::StepShape {
         let decoding = self.active.iter().filter(|a| a.pending.is_some()).count();
         let prefill = self.active.iter().find(|a| a.pending.is_none()).map(|a| (a.fed, a.req.tokens.len()));
