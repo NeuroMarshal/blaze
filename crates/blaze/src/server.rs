@@ -5,7 +5,7 @@ mod chat;
 mod completions;
 mod media;
 mod inkling;
-pub use inkling::{Config as LoopedConfig, serve as serve_looped};
+pub use inkling::prepare_looped;
 mod embeddings;
 mod messages;
 mod responses;
@@ -248,11 +248,20 @@ fn loading(req: &Request, started: std::time::Instant) -> Response {
     r
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn serve(early: Early, sched: Scheduler, model_dir: &std::path::Path, text: Text, grammars: Option<Grammars>, cfg: ServeConfig,
-                   max_context: usize, vocab: usize, mm: MmConfig) -> Result<()> {
-    let adapters = RequestAdapters { token_chat: None, embeddings: true };
-    serve_with(early, sched, model_dir, Arc::new(text), grammars, cfg, max_context, vocab, mm, adapters).await
+pub struct ServingModel {
+    sched: Scheduler,
+    text: Arc<Text>,
+    grammars: Option<Grammars>,
+    max_context: usize,
+    vocab: usize,
+    mm: MmConfig,
+    adapters: RequestAdapters,
+}
+
+impl ServingModel {
+    pub fn new(sched: Scheduler, text: Arc<Text>, grammars: Option<Grammars>, max_context: usize, vocab: usize, mm: MmConfig) -> Self {
+        Self { sched, text, grammars, max_context, vocab, mm, adapters: RequestAdapters { token_chat: None, embeddings: true } }
+    }
 }
 
 struct RequestAdapters {
@@ -260,8 +269,8 @@ struct RequestAdapters {
     embeddings: bool,
 }
 
-async fn serve_with(early: Early, sched: Scheduler, model_dir: &std::path::Path, text: Arc<Text>, grammars: Option<Grammars>, cfg: ServeConfig,
-                   max_context: usize, vocab: usize, mm: MmConfig, adapters: RequestAdapters) -> Result<()> {
+pub async fn serve(early: Early, model_dir: &std::path::Path, cfg: ServeConfig, loaded: ServingModel) -> Result<()> {
+    let ServingModel { sched, text, grammars, max_context, vocab, mm, adapters } = loaded;
     let template = model_dir.join("chat_template.jinja");
     let config = model_dir.join("tokenizer_config.json");
     let formatter = adapters.token_chat.is_none().then(|| blaze_chat::load_chat_formatter(
