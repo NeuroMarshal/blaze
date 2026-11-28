@@ -106,12 +106,10 @@ impl Workspace {
     }
 }
 
-const FEATURE_VISITS: [usize; 3] = [5, 23, 41];
-
 pub(super) enum CapturePlacement {
     None,
-    Host,
-    Drafter,
+    Host([usize; 3]),
+    Drafter([usize; 3]),
 }
 
 enum FeatureBuffer {
@@ -161,6 +159,7 @@ pub(super) struct Executor {
     handoff: Vec<DeviceTransfer>,
     staging: HostMapped,
     features: Option<CapturedFeatures>,
+    capture_slots: Vec<Option<usize>>,
     norm_embed: DevBuf,
     norm_final: DevBuf,
     query_final: DevBuf,
@@ -214,10 +213,16 @@ impl Executor {
         let final_rank = *placement.last().unwrap();
         gpu::set_device(first_device + final_rank as i32)?;
         let feature_bytes = chunk * s.hidden * size_of::<f32>();
+        let mut capture_slots = vec![None; visits.len()];
+        if let CapturePlacement::Host(taps) | CapturePlacement::Drafter(taps) = &capture {
+            for (slot, &visit) in taps.iter().enumerate() {
+                capture_slots[visit] = Some(slot);
+            }
+        }
         let features = match capture {
             CapturePlacement::None => None,
-            CapturePlacement::Host => Some(CapturedFeatures::Host(HostMapped::new(4 * feature_bytes)?)),
-            CapturePlacement::Drafter => {
+            CapturePlacement::Host(_) => Some(CapturedFeatures::Host(HostMapped::new(4 * feature_bytes)?)),
+            CapturePlacement::Drafter([first, middle, last]) => {
                 let tap = |visit: usize| -> Result<FeatureBuffer> {
                     if placement[visits[visit].layer] == final_rank {
                         Ok(FeatureBuffer::Local(DevBuf::new(feature_bytes)?))
@@ -225,7 +230,6 @@ impl Executor {
                         Ok(FeatureBuffer::Remote(HostMapped::new(feature_bytes)?))
                     }
                 };
-                let [first, middle, last] = FEATURE_VISITS;
                 let final_output = FeatureBuffer::Local(DevBuf::new(feature_bytes)?);
                 Some(CapturedFeatures::Drafter([tap(first)?, tap(middle)?, tap(last)?, final_output]))
             }
@@ -236,6 +240,7 @@ impl Executor {
             handoff,
             staging: HostMapped::new(chunk * (2 * s.hidden + 1))?,
             features,
+            capture_slots,
             norm_embed,
             norm_final: DevBuf::from_slice(norm_final)?,
             query_final: DevBuf::from_slice(query_final)?,
@@ -552,7 +557,7 @@ impl Model {
             let histories = &state.history;
             let candidate = verifying.then(|| state.verification.as_ref().unwrap());
             if let Some(features) = features
-                && let Some(tap) = FEATURE_VISITS.iter().position(|&tap| tap == index)
+                && let Some(tap) = executor.capture_slots[index]
             {
                 features.capture(
                     stream, tap, workspace.hidden.at(skip_values), feature_values, values,

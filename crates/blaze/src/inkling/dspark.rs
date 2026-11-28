@@ -126,8 +126,7 @@ impl Draft {
             );
         }
         ensure!(
-            cfg["target_layer_ids"] == serde_json::json!([5, 23, 41, 48])
-                && cfg["local_layer_ids"] == serde_json::json!([0, 2])
+            cfg["local_layer_ids"] == serde_json::json!([0, 2])
                 && cfg["markov_head_type"] == "rnn_hidden"
                 && cfg["rope_theta"].as_f64() == Some(1e6)
                 && cfg["rms_norm_eps"].as_f64() == Some(1e-6),

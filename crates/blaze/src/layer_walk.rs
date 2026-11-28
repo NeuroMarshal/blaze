@@ -98,6 +98,16 @@ pub(crate) fn repeated_layers(
     Ok(visits)
 }
 
+pub(crate) fn capture_visits(targets: &[usize], visits: usize) -> Result<[usize; 3]> {
+    let &[a, b, c, final_output] = targets else {
+        anyhow::bail!("draft features require three visits and the final readout");
+    };
+    ensure!(final_output == visits && [a, b, c].iter().all(|&tap| tap < visits),
+        "draft feature visits exceed the target's {visits}-visit layout");
+    ensure!(a != b && a != c && b != c, "draft feature visits must be distinct");
+    Ok([a, b, c])
+}
+
 pub(crate) fn pipeline_ranges(
     layers: usize, stages: usize, co_located: Option<Range<usize>>,
 ) -> Result<Vec<Vec<Range<usize>>>> {
@@ -114,6 +124,16 @@ pub(crate) fn pipeline_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_visits_preserve_feature_order_from_the_checkpoint() -> Result<()> {
+        assert_eq!(capture_visits(&[5, 23, 41, 48], 48)?, [5, 23, 41]);
+        assert_eq!(capture_visits(&[10, 1, 4, 12], 12)?, [10, 1, 4]);
+        assert!(capture_visits(&[10, 1, 1, 12], 12).is_err());
+        assert!(capture_visits(&[12, 1, 4, 12], 12).is_err());
+        assert!(capture_visits(&[10, 1, 4, 11], 12).is_err());
+        Ok(())
+    }
 
     #[test]
     fn pipeline_keeps_repeated_layers_together() -> Result<()> {

@@ -243,11 +243,10 @@ impl DFlash {
     }
 
     pub fn load(dir: &Path, model: &Model, max_items: usize, stride: usize) -> Result<Self> {
-        Self::load_target(dir, &model.dflash_target(&|_, _, _| unreachable!()), max_items, stride)
+        Self::load_target(dir, &model.dflash_target(&|_, _, _| unreachable!()), max_items, stride, DFlashConfig::load(dir)?)
     }
 
-    pub(crate) fn load_target(dir: &Path, target: &Target<'_>, max_items: usize, stride: usize) -> Result<Self> {
-        let cfg = DFlashConfig::load(dir)?;
+    pub(crate) fn load_target(dir: &Path, target: &Target<'_>, max_items: usize, stride: usize, cfg: DFlashConfig) -> Result<Self> {
         let s = target.stream;
         let ckpt = Checkpoint::open(dir)?;
         let root: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;

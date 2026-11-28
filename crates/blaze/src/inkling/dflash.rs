@@ -28,15 +28,10 @@ impl Draft {
         norm: &[f32],
         vocab: usize,
         valid_vocab: usize,
-        visits: usize,
+        cfg: DFlashConfig,
         context: usize,
         chunk: usize,
     ) -> Result<Self> {
-        let cfg = DFlashConfig::load(path)?;
-        ensure!(
-            cfg.target_layers == [5, 23, 41, visits] && visits == 48 && cfg.block == 8,
-            "DFlash checkpoint needs the Inkling 48-visit feature layout"
-        );
         let hidden = norm.len();
         ensure!(
             embed.len() == vocab * hidden * 2
@@ -70,7 +65,7 @@ impl Draft {
         let stride = context
             .checked_add(cfg.block)
             .ok_or_else(|| anyhow::anyhow!("DFlash context overflows"))?;
-        let engine = DFlash::load_target(path, &target, 1, stride)?;
+        let engine = DFlash::load_target(path, &target, 1, stride, cfg)?;
         Ok(Self {
             engine,
             linear,

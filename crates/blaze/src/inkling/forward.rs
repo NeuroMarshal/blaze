@@ -537,6 +537,18 @@ impl Model {
         let verify_limit = if draft_path.is_some() { 4 } else { dspark_tokens };
         let cfg = ModelConfig::from_json(&root)?;
         let loops = cfg.inkling_loop.as_ref().context("expected an Inkling 2 loop checkpoint")?;
+        let dflash_config = draft_path.as_deref().map(crate::dflash::DFlashConfig::load).transpose()?;
+        let capture = if let Some(dflash) = &dflash_config {
+            ensure!(dflash.block == 8, "this target requires DFlash blocks of eight tokens");
+            let visits = crate::layer_walk::capture_visits(&dflash.target_layers, loops.visits.len())?;
+            resident::CapturePlacement::Drafter(visits)
+        } else if dspark_tokens > 0 {
+            let targets: [usize; 4] = serde_json::from_value(root["mtp_config"]["target_layer_ids"].clone())
+                .context("DSpark target_layer_ids")?;
+            resident::CapturePlacement::Host(crate::layer_walk::capture_visits(&targets, loops.visits.len())?)
+        } else {
+            resident::CapturePlacement::None
+        };
         ensure!(
             context > 1 && context <= cfg.max_positions && context < i32::MAX as usize,
             "context must be within 2..={}",
@@ -618,13 +630,6 @@ impl Model {
         let norm_final = read_float(&ckpt, "model.llm.norm.weight", &[s.hidden])?;
         let query_final = read_float(&ckpt, "model.llm.attn_res.output_query", &[s.hidden])?;
         let residual_walk = crate::layer_walk::residual_visits(&loops.visits, loops.core.start, s.block)?;
-        let capture = if draft_path.is_some() {
-            resident::CapturePlacement::Drafter
-        } else if draft.is_some() {
-            resident::CapturePlacement::Host
-        } else {
-            resident::CapturePlacement::None
-        };
         let executor = resident::Executor::new(device, gpus, &placement, &layers, &s, prefill_chunk,
             capture, &loops.visits, &norm_embed, &norm_final, &query_final)?;
         let mut expert_layer_start = 0;
@@ -688,11 +693,11 @@ impl Model {
             expert_layer_start = end;
             devices.push(Device { id, compute, scratch, resident_moe: all_resident });
         }
-        let dflash = draft_path.as_ref().map(|path| {
+        let dflash = draft_path.as_ref().zip(dflash_config).map(|(path, config)| {
             let device = &devices[last_device];
             gpu::set_device(device.id)?;
             super::dflash::Draft::load(path, &device.compute, device.id, ckpt.bytes("model.llm.embed.weight")?,
-                &norm_embed, s.vocab, s.unpadded_vocab, loops.visits.len(), context, prefill_chunk)
+                &norm_embed, s.vocab, s.unpadded_vocab, config, context, prefill_chunk)
         }).transpose()?;
         let elastic_experts = gpus == 1 && expert_cache_mib == 0 && !host_kv && draft.is_none()
             && draft_path.is_none() && vision.is_none();
