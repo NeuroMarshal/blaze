@@ -40,7 +40,7 @@ impl MoeEngine {
     }
 
     pub(crate) fn packed(
-        directory: &Path, layers: Range<usize>, device: i32, budget: usize, top_k: usize,
+        directory: &Path, layers: Range<usize>, device: i32, budget: usize, secondary: Option<(i32, usize)>, top_k: usize,
         threads: usize, chunk: usize, stream_gpu_only: bool, all_resident: bool, device_routes: bool, caps: (f32, f32),
         tensor_prefill: bool,
     ) -> Result<Self> {
@@ -57,14 +57,15 @@ impl MoeEngine {
         let device_routes = i32::from(device_routes);
         let options = CString::new(format!("layers={}-{},wide_tokens={chunk},wide_min_tokens={wide_min},wide_a8={wide_a8},wide_fp4={wide_fp4},resident_fast={resident_fast},device_routes={device_routes}",
             layers.start, layers.end))?;
+        let (gpu1, gpu1_bytes) = secondary.unwrap_or((-1, 0));
         unsafe {
             Self::create(sys::blz_moe_engine_config {
                 model_dir: model_dir.as_ptr(),
                 topk: top_k as i32,
                 gpu0: device,
-                gpu1: -1,
+                gpu1,
                 gpu0_gib: budget as f64 / (1u64 << 30) as f64,
-                gpu1_gib: 0.0,
+                gpu1_gib: gpu1_bytes as f64 / (1u64 << 30) as f64,
                 ram_gib: -1.0,
                 cpu_threads: threads as i32,
                 cpu_cores: std::ptr::null(),

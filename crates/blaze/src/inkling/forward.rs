@@ -848,7 +848,8 @@ impl Model {
             };
             let scratch = make_scratch(shape)?;
             let expert_layer_count = layout.layers_by_stage[stage].iter().map(|range| range.len()).sum::<usize>();
-            let all_experts = expert_rg16::record_bytes(s.hidden, s.intermediate) * s.experts * expert_layer_count;
+            let expert_stride = expert_rg16::record_bytes(s.hidden, s.intermediate);
+            let all_experts = expert_stride * s.experts * expert_layer_count;
             let vision_reserve = if stage == last_device && vision.is_some() {
                 max_image_tokens * 4 * 32768
             } else {
@@ -862,15 +863,30 @@ impl Model {
                 crate::drafter::vram_estimate(path, 1, None)?.checked_add(extra_rows).context("draft VRAM reserve overflows")?
             } else { 0 };
             let reserve = (512 << 20) + vision_reserve + draft_reserve + dflash_reserve;
-            let max_experts = free.saturating_sub(kv_budgets[rank]).saturating_sub(reserve).min(all_experts);
-            let expert_bytes = if expert_cache_mib == 0 {
-                max_experts
+            let stage_budget = if expert_cache_mib == 0 {
+                all_experts
             } else {
                 expert_cache_mib
                     .checked_mul(1 << 20)
                     .context("expert cache budget overflows")?
-                    .min(max_experts)
+                    .min(all_experts)
             };
+            let expert_bytes = free.saturating_sub(kv_budgets[rank]).saturating_sub(reserve).min(stage_budget)
+                / expert_stride * expert_stride;
+            let missing = stage_budget - expert_bytes;
+            let mut secondary = None;
+            if missing >= expert_stride && let Some(group) = &parallel {
+                for peer in &group.peers {
+                    gpu::set_device(peer.id)?;
+                    let free = gpu::mem_info()?.0;
+                    let bytes = free.saturating_sub(kv_budgets[peer.rank]).saturating_sub(512 << 20).min(missing)
+                        / expert_stride * expert_stride;
+                    if bytes > secondary.map_or(0, |(_, reserved)| reserved) {
+                        secondary = Some((peer.id, bytes));
+                    }
+                }
+                gpu::set_device(id)?;
+            }
             let mut compute = Compute::new(
                 (s.hidden * 2).max(s.q_width()),
                 s.vocab.saturating_mul(verify_limit + 1).max(projection_rows(shape)),
@@ -883,13 +899,15 @@ impl Model {
             }
             let end = expert_layer_start + expert_layer_count;
             let threads = cpu_threads.div_ceil(gpus);
-            let all_resident = expert_bytes >= all_experts;
+            let all_resident = expert_bytes + secondary.map_or(0, |(_, reserved)| reserved) >= all_experts;
             let stream_gpu_only = expert_threads.is_none() && !all_resident;
-            let engine = MoeEngine::packed(&store, expert_layer_start..end, id, expert_bytes, s.top_k,
+            let engine = MoeEngine::packed(&store, expert_layer_start..end, id, expert_bytes, secondary, s.top_k,
                 threads, prefill_chunk, stream_gpu_only, all_resident, true, (s.gate_cap, s.up_cap), compute.tensor_prefill)?;
             compute.attach_expert_engine(engine);
             expert_layer_start = end;
-            devices.push(Device { id, rank, shape: shape.clone(), compute, scratch, resident_moe: all_resident, parallel });
+            devices.push(Device {
+                id, rank, shape: shape.clone(), compute, scratch, resident_moe: all_resident && secondary.is_none(), parallel,
+            });
         }
         let dflash = draft_path.as_ref().zip(dflash_config).map(|(path, config)| {
             let device = &devices[last_device];
