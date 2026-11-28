@@ -883,6 +883,7 @@ pub struct Model {
     num_sms: usize,
     /// prefill attention accumulates in FP16 (Options::attn_f16_acc resolved for this GPU)
     attn_f16: bool,
+    flash_prefill: bool,
     decode_f16: bool,
     verify_mode: c_int,
     /// The verify kernel and splits of each query length of one request measured at load (attn_tune.rs; index
@@ -1387,6 +1388,7 @@ impl Model {
         if !matches!(opts.kv_rotate, KvRotate::Off | KvRotate::Auto) && kv_rotate.is_none() && tp.rank == 0 {
             eprintln!("blaze: --kv-rotate needs dense softmax layers with a power-of-two head of 64..512: off");
         }
+        let flash_prefill = opts.prefill_attention.paged_flash(opts.kv_dtype, cfg.attn.head_dim, dims.heads, dims.kv_heads);
         let mut model = Self {
             cfg,
             dims,
@@ -1452,6 +1454,7 @@ impl Model {
             opts,
             num_sms: num_sms.max(1) as usize,
             attn_f16,
+            flash_prefill,
             decode_f16,
             attn_policy: Vec::new(),
             kv_rotate,
@@ -1477,9 +1480,7 @@ impl Model {
         let measured = model.tune_attention()?;
         if model.tp.rank == 0 {
             let (major, minor) = crate::gpu::compute_capability();
-            let fa2 = model.opts.prefill_attention.permits_optimized()
-                && model.opts.kv_dtype.format() == sys::BLZ_KV_NVFP4 && model.cfg.attn.head_dim == 256
-                && model.cfg.qsa.is_none();
+            let fa2 = model.flash_prefill && model.cfg.qsa.is_none();
             let prefill_f16 = if fa2 { model.attn_f16 } else { model.decode_f16 };
             let prefill_path = if model.cfg.qsa.is_some() { "QSA selection + split decode path" }
                 else if fa2 { "FlashAttention-2 for spans >= 64 tokens" } else { "split decode path" };
@@ -2830,17 +2831,20 @@ impl Model {
         };
         // KV in host memory: every row selects (below the budget the selection is every visible token, as dense)
         // BLAZE_QSA_SPARSE_ALWAYS (check): 1 every step, decode / prefill only steps without / with a prefill span
-        let has_prefill = !verify && spans.iter().any(|sp| sp.len > 1);
-        let forced = match std::env::var("BLAZE_QSA_SPARSE_ALWAYS").ok().as_deref() {
-            Some("decode") => !has_prefill,
-            Some("prefill") => has_prefill,
-            Some(_) => true,
-            None => false,
-        };
-        let sparse = (sparse || self.host_kv.is_some() || forced) && self.cfg.qsa.is_some();
-        if self.cfg.qsa.is_some() {
+        let sparse = if self.cfg.qsa.is_some() {
+            let has_prefill = !verify && spans.iter().any(|sp| sp.len > 1);
+            let forced = match std::env::var("BLAZE_QSA_SPARSE_ALWAYS").ok().as_deref() {
+                Some("decode") => !has_prefill,
+                Some("prefill") => has_prefill,
+                Some(_) => true,
+                None => false,
+            };
+            let sparse = sparse || self.host_kv.is_some() || forced;
             self.qsa_index(a, slot, t, spans, sparse, verify)?;
-        }
+            sparse
+        } else {
+            false
+        };
         if sparse {
             // every row attends to its selected slots: the selection table is a KV table of one-row "sequences"
             // in groups of SPARSE_ROWS rows: the split-K partials then need room for one group only
@@ -2937,20 +2941,10 @@ impl Model {
         }
         // Decode spans (len 1, first) in one call; every prefill span on its own (its own q_len).
         let n_decode = spans.iter().take_while(|sp| sp.len == 1).count();
-        let mut calls: Vec<(usize, usize, usize, usize)> = Vec::new(); // (first span, spans, q_len, token offset)
-        if n_decode > 0 {
-            calls.push((0, n_decode, 1, 0));
-        }
-        for (i, sp) in spans.iter().enumerate().skip(n_decode) {
-            calls.push((i, 1, sp.len, sp.offset));
-        }
-        // prefill spans of an NVFP4 pool: the FlashAttention-2 kernel (no split, no workspace)
-        let fa2 = !verify
-            && !tree
-            && self.opts.prefill_attention.permits_optimized()
-            && view.format == sys::BLZ_KV_NVFP4
-            && hd == 256
-            && unsafe { sys::blz_nvfp4_mha_prefill_group_ok(heads as c_int, kvh as c_int) } != 0;
+        let decode = (n_decode > 0).then_some((0, n_decode, 1, 0));
+        let prefill = spans.iter().enumerate().skip(n_decode).map(|(i, sp)| (i, 1, sp.len, sp.offset));
+        let calls = decode.into_iter().chain(prefill);
+        let fa2 = self.flash_prefill && !verify && !tree;
         for (first, count, q_len, off) in calls {
             if fa2 && q_len >= PREFILL_KERNEL_ROWS {
                 let sp = &spans[first];
