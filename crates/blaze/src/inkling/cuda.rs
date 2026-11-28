@@ -1,10 +1,11 @@
+#[cfg(test)]
 use super::KvDtype;
 use crate::expert_runtime::MoeEngine;
 use crate::graph::GraphCache;
 #[cfg(test)]
 use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{DevBuf, HostMapped, Stream, check};
-use crate::kv::{self, KvRow};
+use crate::kv::RingKv;
 use crate::matmul::{Bf16Kernel, Matmul};
 use anyhow::{Context, Result, ensure};
 use blaze_sys as sys;
@@ -986,91 +987,6 @@ const MAX_TILES: usize = 256;
 // A power-of-two global scale keeps the E4M3 step usable for small blocks while covering
 // both the model's clipped K heads and its RMS-normalized V heads.
 const KV_GLOBAL_SCALE: f32 = 1.0 / 16.0;
-pub(super) struct Kv {
-    storage: DevBuf,
-    capacity: usize,
-    window: usize,
-    heads: usize,
-    dtype: KvDtype,
-    row: KvRow,
-}
-
-impl Kv {
-    pub fn new(capacity: usize, window: usize, heads: usize, host: bool, dtype: KvDtype) -> Result<Self> {
-        let row = KvRow::new(dtype, heads, HEAD_DIM)?;
-        let bytes = row.pools(capacity)?.paired_bytes()?;
-        let alloc = if host { DevBuf::host_mapped } else { DevBuf::new };
-        Ok(Self {
-            storage: alloc(bytes)?,
-            capacity,
-            window,
-            heads,
-            dtype,
-            row,
-        })
-    }
-
-    pub(super) fn pointers(&self, slot: usize) -> [*mut u8; 4] {
-        let [k, v, ks, vs] = self.row.offsets(self.capacity, slot);
-        let scales = self.row.scales != 0;
-        [
-            self.storage.at(k),
-            self.storage.at(v),
-            if scales { self.storage.at(ks) } else { null_mut() },
-            if scales { self.storage.at(vs) } else { null_mut() },
-        ]
-    }
-
-    pub(super) fn copy_prefix(&mut self, source: &Self, position: usize, stream: &Stream) -> Result<()> {
-        ensure!(self.dtype == source.dtype && self.heads == source.heads, "KV cache layouts differ");
-        let rows = position.min(self.window).min(source.window);
-        let mut first = position - rows;
-        let destination_capacity = self.capacity;
-        let row = self.row;
-        let widths = [row.codes, row.codes, row.scales, row.scales];
-        let ranges = std::iter::from_fn(|| {
-            if first == position {
-                return None;
-            }
-            let (src, dst) = (first % source.capacity, first % destination_capacity);
-            let count = (position - first).min(source.capacity - src).min(destination_capacity - dst);
-            first += count;
-            let destination = row.offsets(destination_capacity, dst);
-            Some(row.offsets(source.capacity, src).into_iter().zip(destination).zip(widths)
-                .map(move |((src, dst), width)| (src, dst, count * width)))
-        }).flatten();
-        self.storage.copy_regions(&source.storage, ranges, stream)
-    }
-
-    fn store(
-        &self,
-        position: usize,
-        key: *const u16,
-        value: *const u16,
-        zero: &DevBuf,
-        scale: &DevBuf,
-        stream: &Stream,
-    ) -> Result<()> {
-        self.store_rows(position % self.capacity, key, value, zero.ptr(), 1, scale, stream)
-    }
-
-    fn store_rows(&self, base: usize, key: *const u16, value: *const u16, slots: *const i32,
-                  count: usize, scale: &DevBuf, stream: &Stream) -> Result<()> {
-        self.store_strided(base, key, value, self.heads * HEAD_DIM, slots, count, scale, stream)
-    }
-
-    pub(super) fn store_strided(&self, base: usize, key: *const u16, value: *const u16, stride: usize,
-        slots: *const i32, count: usize, scale: &DevBuf, stream: &Stream) -> Result<()> {
-        unsafe {
-            kv::store(
-                self.dtype, [key, value], stride,
-                sys::blz_index_ptr { ptr: slots.cast(), kind: sys::BLZ_I32 },
-                count, self.heads, HEAD_DIM, self.pointers(base), scale.ptr(), stream,
-            )
-        }
-    }
-}
-
 pub(super) const PREFILL_ATTENTION_ROWS: usize = 16;
 
 pub(super) fn prefill_attention_rows(chunk: usize) -> usize {
@@ -1168,7 +1084,7 @@ impl AttentionScratch {
     }
 
     pub fn project_attention_device<const N: usize>(
-        &self, gpu: &Compute, kv: &Kv, matrices: [&Dense; N], qkv: &DevBuf, offsets: [usize; 5],
+        &self, gpu: &Compute, kv: &RingKv, matrices: [&Dense; N], qkv: &DevBuf, offsets: [usize; 5],
         bias: &Dense, output: &Dense, start: usize, rows: usize, conv: &AttentionConv<'_>, clip: &AttentionClip<'_>,
         histories: &[DevBuf; 4], candidate: Option<&[DevBuf; 4]>, attn_weights: &DevBuf, attn_scale: f32,
         previous: *const f32, verify: bool, residual: *mut f32,
@@ -1201,7 +1117,7 @@ impl AttentionScratch {
             save_history(&gpu.stream, &histories[i], candidate.map(|buffers| &buffers[i]),
                 full, history_values, rows * width, (conv.taps - 1) * width)?;
         }
-        check(unsafe { sys::blz_inkling_kv_slots(slots, start as i32, kv.capacity as i32, rows as i32, gpu.stream.0) },
+        check(unsafe { sys::blz_inkling_kv_slots(slots, start as i32, kv.capacity() as i32, rows as i32, gpu.stream.0) },
             "Inkling device KV slots")?;
         self.project_tiles(gpu, kv, &projections, slots, bias, output, start, rows, conv, clip, raw_attn, None, verify)?;
         copy_device(&gpu.stream, gpu.input.ptr::<u16>(), histories[2].ptr(), attention_history)?;
@@ -1214,7 +1130,7 @@ impl AttentionScratch {
     }
 
     fn project_tiles(
-        &self, gpu: &Compute, kv: &Kv, projections: &[*mut u16], slots: *const i32,
+        &self, gpu: &Compute, kv: &RingKv, projections: &[*mut u16], slots: *const i32,
         bias: &Dense, output: &Dense, start: usize, rows: usize,
         conv: &AttentionConv<'_>, clip: &AttentionClip<'_>, raw_attention: *mut u16, device_history: Option<&[DevBuf; 4]>,
         verify: bool,
@@ -1260,10 +1176,10 @@ impl AttentionScratch {
         while first < rows {
             let pos = start + first;
             let max_count = (rows - first).min(self.projection_batch);
-            let max_tiles = kv.window.min(pos + max_count).div_ceil(64).clamp(1, MAX_TILES);
+            let max_tiles = kv.window().min(pos + max_count).div_ceil(64).clamp(1, MAX_TILES);
             let count = max_count.min(self.batch * MAX_TILES / max_tiles);
-            let oldest = (pos + 1).saturating_sub(kv.window);
-            ensure!(pos + count - oldest <= kv.capacity, "Inkling prefill would overwrite live KV");
+            let oldest = (pos + 1).saturating_sub(kv.window());
+            ensure!(pos + count - oldest <= kv.capacity(), "Inkling prefill would overwrite live KV");
             let filtered_at = if grouped { first * width } else {
                 self.convolve_kv(gpu, conv, projections, history, first, (conv.taps - 1).min(pos), count)?;
                 0
@@ -1317,7 +1233,7 @@ impl AttentionScratch {
     }
 
     fn attend_tile(
-        &self, gpu: &Compute, kv: &Kv, [q, gate, sink, relative]: [*const u16; 4], bias: &Dense,
+        &self, gpu: &Compute, kv: &RingKv, [q, gate, sink, relative]: [*const u16; 4], bias: &Dense,
         pos: usize, count: usize, verify: bool, attended: *mut u16,
     ) -> Result<()> {
         bias.run(gpu, relative, self.relative.ptr(), count * self.heads)?;
@@ -1325,25 +1241,25 @@ impl AttentionScratch {
         check(unsafe {
             sys::blz_inkling_prefill_attention(q, keys, values, ks, vs, self.relative.ptr(), sink, gate,
                 attended, self.tiles.ptr(), self.heads as i32, self.kv_heads as i32,
-                kv.capacity as i32, kv.window as i32, pos as i32, bias.rows as i32, count as i32,
-                KV_GLOBAL_SCALE, i32::from(self.tensor_prefill && !verify && !kv.storage.is_host()), gpu.stream.0)
+                kv.capacity() as i32, kv.window() as i32, pos as i32, bias.rows as i32, count as i32,
+                KV_GLOBAL_SCALE, i32::from(self.tensor_prefill && !verify && !kv.is_host()), gpu.stream.0)
         }, "Inkling causal prefill attention")
     }
 
-    fn attend_one(&self, gpu: &Compute, kv: &Kv, [q, gate, sink, relative]: [*const u16; 4],
+    fn attend_one(&self, gpu: &Compute, kv: &RingKv, [q, gate, sink, relative]: [*const u16; 4],
         bias: &Dense, position: usize) -> Result<()> {
         bias.run(gpu, relative, self.relative.ptr(), self.heads)?;
-        let tiles = kv.window.min(position + 1).div_ceil(64).clamp(1, MAX_TILES);
+        let tiles = kv.window().min(position + 1).div_ceil(64).clamp(1, MAX_TILES);
         let [keys, values, key_scales, value_scales] = kv.pointers(0);
         check(unsafe {
             sys::blz_inkling_attention(q, keys, values, key_scales, value_scales, self.relative.ptr(), sink, gate,
-                self.attended.ptr(), self.tiles.ptr(), self.heads as i32, self.kv_heads as i32, kv.capacity as i32,
-                kv.window as i32, position as i32, bias.rows as i32, tiles as i32, KV_GLOBAL_SCALE, gpu.stream.0)
+                self.attended.ptr(), self.tiles.ptr(), self.heads as i32, self.kv_heads as i32, kv.capacity() as i32,
+                kv.window() as i32, position as i32, bias.rows as i32, tiles as i32, KV_GLOBAL_SCALE, gpu.stream.0)
         }, "Inkling relative attention")
     }
 
     #[cfg(test)]
-    pub fn run_rows(&mut self, gpu: &mut Compute, kv: &Kv, rows: &[AttentionRow<'_>], bias: &Dense,
+    pub fn run_rows(&mut self, gpu: &mut Compute, kv: &RingKv, rows: &[AttentionRow<'_>], bias: &Dense,
                     output: &Dense, start: usize, conv: Option<AttentionConv<'_>>, verify: bool) -> Result<Vec<f32>> {
         if let [row] = rows {
             let [q, gate, sink, relative, key, value] = row.fields();
@@ -1359,8 +1275,8 @@ impl AttentionScratch {
                 let first = block * self.batch;
                 let pos = start + first;
                 let count = chunk.len();
-                let oldest = (pos + 1).saturating_sub(kv.window);
-                ensure!(pos + count - oldest <= kv.capacity, "Inkling prefill would overwrite live KV");
+                let oldest = (pos + 1).saturating_sub(kv.window());
+                ensure!(pos + count - oldest <= kv.capacity(), "Inkling prefill would overwrite live KV");
                 let base = block * self.block_bytes;
                 let staging = &mut self.staging.host_slice_mut()[base..base + self.block_bytes];
                 let mut offset: usize = 0;
@@ -1402,7 +1318,7 @@ impl AttentionScratch {
                 let slots_at = offset.next_multiple_of(16);
                 let mut offset = slots_at;
                 for p in pos..pos + count {
-                    staging[offset..offset + 4].copy_from_slice(&((p % kv.capacity) as i32).to_ne_bytes());
+                    staging[offset..offset + 4].copy_from_slice(&((p % kv.capacity()) as i32).to_ne_bytes());
                     offset += 4;
                 }
                 check(unsafe {
@@ -1437,7 +1353,7 @@ impl AttentionScratch {
     pub fn run(
         &mut self,
         gpu: &mut Compute,
-        kv: &Kv,
+        kv: &RingKv,
         q: &[u16],
         gate: &[u16],
         sink: &[u16],
@@ -1512,52 +1428,13 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn prefix_copy_preserves_wrapped_kv_and_scale_planes() -> Result<()> {
-        let stream = Stream::new()?;
-        for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
-            let row = KvRow::new(dtype, 1, HEAD_DIM)?;
-            let widths = [row.codes, row.codes, row.scales, row.scales];
-            let mut data = Vec::new();
-            for (plane, width) in widths.into_iter().enumerate() {
-                for slot in 0..5 {
-                    data.resize(data.len() + width, (plane * 16 + slot + 1) as u8);
-                }
-            }
-            let seed = DevBuf::from_slice(&data)?;
-            for (from_host, to_host) in [(false, false), (false, true), (true, false), (true, true)] {
-                let mut source = Kv::new(5, 4, 1, from_host, dtype)?;
-                let mut restored = Kv::new(7, 4, 1, to_host, dtype)?;
-                let mut result = DevBuf::new(restored.storage.bytes())?;
-                source.storage.copy_regions(&seed, [(0, 0, seed.bytes())], &stream)?;
-                if !to_host {
-                    restored.storage.zero(&stream)?;
-                }
-                restored.copy_prefix(&source, 17, &stream)?;
-                result.copy_regions(&restored.storage, [(0, 0, restored.storage.bytes())], &stream)?;
-                stream.sync()?;
-                let values = result.download::<u8>(result.bytes())?;
-                for slot in 0..restored.capacity {
-                    let offsets = row.offsets(restored.capacity, slot);
-                    for (plane, (offset, width)) in offsets.into_iter().zip(widths).enumerate() {
-                        let expected = (13..17).find(|pos| pos % 7 == slot)
-                            .map_or(0, |pos| (plane * 16 + pos % 5 + 1) as u8);
-                        assert!(values[offset..][..width].iter().all(|&x| x == expected));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     #[ignore = "requires a CUDA GPU"]
     fn tensor_prefill_matches_scalar_for_multiple_query_tiles_and_tail() -> Result<()> {
         crate::gpu::set_device(0)?;
         let stream = Stream::new()?;
         let (heads, rows, window, extent, start) = (3usize, 47usize, 192usize, 64usize, 250usize);
         let capacity = window + rows - 1;
-        let kv = Kv::new(capacity, window, 1, false, KvDtype::Nvfp4FourOverSix)?;
+        let kv = RingKv::new(capacity, window, 1, HEAD_DIM, false, KvDtype::Nvfp4FourOverSix)?;
         let values = |count: usize, salt: usize| -> Result<DevBuf> {
             let data: Vec<u16> = (0..count)
                 .map(|i| to_bf16(((i.wrapping_mul(7919).wrapping_add(i / 31 * salt) % 509) as f32 - 254.0) / 512.0))
@@ -1648,8 +1525,8 @@ mod tests {
             value: row(128, p, 19).into(),
         }).collect();
         for dtype in [KvDtype::Bf16, KvDtype::Nvfp4, KvDtype::Nvfp4FourOverSix] {
-            let serial = Kv::new(capacity, window, 1, false, dtype).unwrap();
-            let batch = Kv::new(capacity, window, 1, false, dtype).unwrap();
+            let serial = RingKv::new(capacity, window, 1, HEAD_DIM, false, dtype).unwrap();
+            let batch = RingKv::new(capacity, window, 1, HEAD_DIM, false, dtype).unwrap();
             let expected: Vec<_> = rows.iter().enumerate().flat_map(|(pos, row)| {
                 scratch.run_rows(&mut gpu, &serial, std::slice::from_ref(row), &bias, &output, pos, None, true).unwrap()
             }).collect();
@@ -1949,7 +1826,7 @@ mod tests {
             .flat_map(|dtype| [(dtype, false), (dtype, true)])
         {
             let capacity = if host { 2 } else { 5 };
-            let kv = Kv::new(capacity, 2, 1, host, dtype).unwrap();
+            let kv = RingKv::new(capacity, 2, 1, HEAD_DIM, host, dtype).unwrap();
             for (position, k, v) in [(3, 0.5, -10.0), (4, -0.125, 2.0), (5, 0.25, 5.0)] {
                 let ks: [u16; HEAD_DIM] = std::array::from_fn(|i| to_bf16(key(i, k)));
                 let vs: [u16; HEAD_DIM] = std::array::from_fn(|i| to_bf16(value(i, v)));

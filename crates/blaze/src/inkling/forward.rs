@@ -1,6 +1,6 @@
 use super::KvDtype;
 use super::dspark::{Cache as DraftCache, Draft};
-use super::cuda::{AttentionScratch, Compute, Dense, Kv, from_bf16, prefill_attention_rows, to_bf16};
+use super::cuda::{AttentionScratch, Compute, Dense, from_bf16, prefill_attention_rows, to_bf16};
 use super::generate::Input;
 use super::vision::Vision;
 use super::weights::{Experts, read_float};
@@ -8,7 +8,7 @@ use crate::config::{CheckpointMetadata, InklingLoop, MlpConfig, ModelConfig};
 use crate::expert_rg16;
 use crate::expert_runtime::MoeEngine;
 use crate::gpu;
-use crate::kv::KvRow;
+use crate::kv::{KvRow, RingKv};
 use crate::prefix_cache::{PrefixCache, SnapKind};
 use crate::speculation::LookupDraft;
 use crate::weights::{Checkpoint, Dtype};
@@ -426,7 +426,7 @@ impl Layer {
 }
 
 struct VisitState {
-    kv: Kv,
+    kv: RingKv,
     history: [gpu::DevBuf; 4],
     verification: Option<[gpu::DevBuf; 4]>,
 }
@@ -829,7 +829,7 @@ impl Model {
             let local = self.loops.is_local(visit.layer);
             let (slots, window) = self.visit_capacity(capacity, slack, local);
             Ok(VisitState {
-                kv: Kv::new(slots, window, self.cfg.kv_heads, tier.in_host(local), self.kv_dtype)?,
+                kv: RingKv::new(slots, window, self.cfg.kv_heads, self.cfg.dim, tier.in_host(local), self.kv_dtype)?,
                 history: resident::histories(&self.cfg, self.cfg.conv - 1)?,
                 verification: (slack > 0).then(|| resident::histories(&self.cfg, self.cfg.conv + slack)).transpose()?,
             })

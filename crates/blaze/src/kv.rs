@@ -1,4 +1,4 @@
-use crate::gpu::{Stream, check};
+use crate::gpu::{DevBuf, Stream, check};
 use anyhow::{Context, Result, bail, ensure};
 use blaze_sys as sys;
 use std::ffi::c_int;
@@ -100,6 +100,106 @@ impl KvRow {
     }
 }
 
+pub(crate) struct RingKv {
+    storage: DevBuf,
+    capacity: usize,
+    window: usize,
+    heads: usize,
+    dim: usize,
+    dtype: KvDtype,
+    row: KvRow,
+}
+
+impl RingKv {
+    pub(crate) fn new(capacity: usize, window: usize, heads: usize, dim: usize, host: bool, dtype: KvDtype) -> Result<Self> {
+        ensure!(window > 0 && window <= capacity, "invalid KV window {window} for capacity {capacity}");
+        let row = KvRow::new(dtype, heads, dim)?;
+        let bytes = row.pools(capacity)?.paired_bytes()?;
+        let alloc = if host { DevBuf::host_mapped } else { DevBuf::new };
+        Ok(Self {
+            storage: alloc(bytes)?,
+            capacity,
+            window,
+            heads,
+            dim,
+            dtype,
+            row,
+        })
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub(crate) fn window(&self) -> usize {
+        self.window
+    }
+
+    pub(crate) fn is_host(&self) -> bool {
+        self.storage.is_host()
+    }
+
+    pub(crate) fn pointers(&self, slot: usize) -> [*mut u8; 4] {
+        let [k, v, ks, vs] = self.row.offsets(self.capacity, slot);
+        let scales = self.row.scales != 0;
+        [
+            self.storage.at(k),
+            self.storage.at(v),
+            if scales { self.storage.at(ks) } else { std::ptr::null_mut() },
+            if scales { self.storage.at(vs) } else { std::ptr::null_mut() },
+        ]
+    }
+
+    pub(crate) fn copy_prefix(&mut self, source: &Self, position: usize, stream: &Stream) -> Result<()> {
+        ensure!(self.dtype == source.dtype && self.heads == source.heads && self.dim == source.dim, "KV cache layouts differ");
+        let rows = position.min(self.window).min(source.window);
+        let mut first = position - rows;
+        let destination_capacity = self.capacity;
+        let row = self.row;
+        let widths = [row.codes, row.codes, row.scales, row.scales];
+        let ranges = std::iter::from_fn(|| {
+            if first == position {
+                return None;
+            }
+            let (src, dst) = (first % source.capacity, first % destination_capacity);
+            let count = (position - first).min(source.capacity - src).min(destination_capacity - dst);
+            first += count;
+            let destination = row.offsets(destination_capacity, dst);
+            Some(row.offsets(source.capacity, src).into_iter().zip(destination).zip(widths)
+                .map(move |((src, dst), width)| (src, dst, count * width)))
+        }).flatten();
+        self.storage.copy_regions(&source.storage, ranges, stream)
+    }
+
+    pub(crate) fn store(
+        &self,
+        position: usize,
+        key: *const u16,
+        value: *const u16,
+        zero: &DevBuf,
+        scale: &DevBuf,
+        stream: &Stream,
+    ) -> Result<()> {
+        self.store_rows(position % self.capacity, key, value, zero.ptr(), 1, scale, stream)
+    }
+
+    pub(crate) fn store_rows(&self, base: usize, key: *const u16, value: *const u16, slots: *const i32,
+                  count: usize, scale: &DevBuf, stream: &Stream) -> Result<()> {
+        self.store_strided(base, key, value, self.heads * self.dim, slots, count, scale, stream)
+    }
+
+    pub(crate) fn store_strided(&self, base: usize, key: *const u16, value: *const u16, stride: usize,
+        slots: *const i32, count: usize, scale: &DevBuf, stream: &Stream) -> Result<()> {
+        unsafe {
+            store(
+                self.dtype, [key, value], stride,
+                sys::blz_index_ptr { ptr: slots.cast(), kind: sys::BLZ_I32 },
+                count, self.heads, self.dim, self.pointers(base), scale.ptr(), stream,
+            )
+        }
+    }
+}
+
 #[inline]
 pub(crate) unsafe fn store(
     dtype: KvDtype,
@@ -138,6 +238,46 @@ pub(crate) unsafe fn store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn prefix_copy_preserves_wrapped_kv_and_scale_planes() -> Result<()> {
+        let stream = Stream::new()?;
+        for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
+            let dim = 256;
+            let row = KvRow::new(dtype, 1, dim)?;
+            let widths = [row.codes, row.codes, row.scales, row.scales];
+            let mut data = Vec::new();
+            for (plane, width) in widths.into_iter().enumerate() {
+                for slot in 0..5 {
+                    data.resize(data.len() + width, (plane * 16 + slot + 1) as u8);
+                }
+            }
+            let seed = DevBuf::from_slice(&data)?;
+            for (from_host, to_host) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut source = RingKv::new(5, 4, 1, dim, from_host, dtype)?;
+                let mut restored = RingKv::new(7, 4, 1, dim, to_host, dtype)?;
+                let mut result = DevBuf::new(restored.storage.bytes())?;
+                source.storage.copy_regions(&seed, [(0, 0, seed.bytes())], &stream)?;
+                if !to_host {
+                    restored.storage.zero(&stream)?;
+                }
+                restored.copy_prefix(&source, 17, &stream)?;
+                result.copy_regions(&restored.storage, [(0, 0, restored.storage.bytes())], &stream)?;
+                stream.sync()?;
+                let values = result.download::<u8>(result.bytes())?;
+                for slot in 0..restored.capacity {
+                    let offsets = row.offsets(restored.capacity, slot);
+                    for (plane, (offset, width)) in offsets.into_iter().zip(widths).enumerate() {
+                        let expected = (13..17).find(|pos| pos % 7 == slot)
+                            .map_or(0, |pos| (plane * 16 + pos % 5 + 1) as u8);
+                        assert!(values[offset..][..width].iter().all(|&x| x == expected));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn kv_planes_match_kernel_layouts() -> Result<()> {

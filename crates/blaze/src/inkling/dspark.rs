@@ -1,9 +1,9 @@
 use super::KvDtype;
-use super::cuda::{Compute, Dense, Kv, from_bf16, to_bf16};
+use super::cuda::{Compute, Dense, from_bf16, to_bf16};
 use super::forward::normalized;
 use super::weights::read_float;
 use crate::gpu::{DevBuf, check};
-use crate::kv::KvRow;
+use crate::kv::{KvRow, RingKv};
 use crate::weights::Checkpoint;
 use anyhow::{Result, ensure};
 use blaze_sys as sys;
@@ -61,7 +61,7 @@ pub(super) struct Draft {
 }
 
 pub(super) struct Cache {
-    kv: Vec<Kv>,
+    kv: Vec<RingKv>,
     capacity: usize,
     conditioning: Vec<f32>,
 }
@@ -83,10 +83,11 @@ impl Cache {
     pub fn new(capacity: usize, format: KvDtype) -> Result<Self> {
         let kv = (0..3)
             .map(|i| {
-                Kv::new(
+                RingKv::new(
                     Self::slots(capacity, i),
                     Self::slots(capacity, i),
                     KV_HEADS,
+                    D,
                     false,
                     format,
                 )
