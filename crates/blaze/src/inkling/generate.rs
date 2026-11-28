@@ -99,8 +99,7 @@ fn generate_until(
         Input::Image(embedding) => crate::mm::image_embedding_key(embedding, position),
     }).collect();
     let chunk_size = model.prefill_chunk();
-    let lookup = limit.min(prompt.len() - 1);
-    let mut seq = model.sequence(capacity, &keys[..lookup])?;
+    let mut seq = model.sequence(capacity, &keys)?;
     let cached_tokens = seq.len();
     started(cached_tokens);
     let mut prediction = None;

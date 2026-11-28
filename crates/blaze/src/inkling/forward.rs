@@ -779,8 +779,9 @@ impl Model {
         let common = crate::execution::full_prefill_rows(
             prompt_len, self.prefill_chunk, self.prefill_wide_min(), super::cuda::PREFILL_ATTENTION_ROWS,
         );
-        // Prefill repopulates the full draft window after the restored target state.
-        let usable = self.dflash.as_ref().map_or(prompt_len, |draft| prompt_len.saturating_sub(draft.window()));
+        // Leave a row for readout, or enough rows to refill the draft window.
+        let remaining = self.dflash.as_ref().map_or(1, |draft| draft.window().max(1));
+        let usable = prompt_len.saturating_sub(remaining);
         common.min(usable / self.prefill_chunk * self.prefill_chunk)
     }
 
