@@ -1149,7 +1149,24 @@ impl AttentionScratch {
         }
         check(unsafe { sys::blz_inkling_kv_slots(slots, start as i32, kv.capacity() as i32, rows as i32, gpu.stream.0) },
             "Inkling device KV slots")?;
-        self.project_tiles(gpu, kv, &projections, slots, bias, output, start, rows, conv, clip, raw_attn, None, verify)?;
+        let batch_output = self.tensor_prefill && !verify && rows >= 32;
+        self.attend_tiles(gpu, kv, &projections, slots, bias, start, rows, conv, clip, None, verify, batch_output,
+            |attended, first, count| {
+                if batch_output {
+                    return output.run(gpu, attended, raw_attn, count);
+                }
+                let dst = raw_attn.wrapping_add(first * output.rows);
+                if gpu.tiled_skinny && count >= 32 && output.cols.is_multiple_of(8) {
+                    check(unsafe {
+                        sys::blz_skinny_gemm_bf16_tiled(attended, output.cols as i64, output.weight.ptr(),
+                            dst, output.rows as i64, count as i32,
+                            output.rows as i32, output.cols as i32, gpu.stream.0)
+                    }, "Inkling attention output row tiles")?;
+                    Ok(())
+                } else {
+                    output.run_decode_rows(gpu, attended, dst, count)
+                }
+            })?;
         copy_device(&gpu.stream, gpu.input.ptr::<u16>(), histories[2].ptr(), attention_history)?;
         check(unsafe {
             sys::blz_inkling_prefill_attention_residual(gpu.input.ptr(), previous, attn_weights.ptr(), residual,
@@ -1165,7 +1182,8 @@ impl AttentionScratch {
         attn_weights: &DevBuf, attn_scale: f32, previous: *const f32, residual: *mut f32,
     ) -> Result<()> {
         let raw = gpu.input.ptr::<u16>();
-        self.project_tiles(gpu, kv, projections, std::ptr::null(), bias, output, start, 1, conv, clip, raw, Some(histories), false)?;
+        self.attend_tiles(gpu, kv, projections, std::ptr::null(), bias, start, 1, conv, clip, Some(histories), false, false,
+            |attended, _, _| output.run(gpu, attended, raw, 1))?;
         let history = (conv.taps - 1).min(start);
         check(unsafe {
             sys::blz_inkling_decode_attention_residual(raw, previous, attn_weights.ptr(), residual,
@@ -1173,11 +1191,12 @@ impl AttentionScratch {
         }, "Inkling decode attention residual")
     }
 
-    fn project_tiles(
+    fn attend_tiles(
         &self, gpu: &Compute, kv: &RingKv, projections: &[*mut u16], slots: *const i32,
-        bias: &Dense, output: &Dense, start: usize, rows: usize,
-        conv: &AttentionConv<'_>, clip: &AttentionClip<'_>, raw_attention: *mut u16, device_history: Option<&[DevBuf; 4]>,
-        verify: bool,
+        bias: &Dense, start: usize, rows: usize,
+        conv: &AttentionConv<'_>, clip: &AttentionClip<'_>, device_history: Option<&[DevBuf; 4]>,
+        verify: bool, collect_rows: bool,
+        mut emit: impl FnMut(*const u16, usize, usize) -> Result<()>,
     ) -> Result<()> {
         let width = self.kv_heads * HEAD_DIM;
         let history = (conv.taps - 1).min(start);
@@ -1208,11 +1227,10 @@ impl AttentionScratch {
             kv.store(start, self.filtered.ptr(), self.filtered.at(self.filtered_rows * width),
                 &self.zero, &self.kv_scale, &gpu.stream)?;
             self.attend_one(gpu, kv, [q, gate, sink, relative], bias, start)?;
-            return output.run(gpu, self.attended.ptr(), raw_attention, 1);
+            return emit(self.attended.ptr(), 0, 1);
         }
 
         let grouped = self.filtered_rows > self.batch;
-        let batch_output = self.tensor_prefill && !verify && rows >= 32;
         if grouped {
             self.convolve_kv(gpu, conv, projections, history, 0, history, rows)?;
         }
@@ -1232,27 +1250,18 @@ impl AttentionScratch {
             let values = self.filtered.at(self.filtered_rows * width + filtered_at);
             kv.store_rows(0, keys, values, slots.wrapping_add(first), count, &self.kv_scale, &gpu.stream)?;
             let query_offset = first * self.heads * HEAD_DIM;
-            let attended = if batch_output { self.attended.at(query_offset) } else { self.attended.ptr() };
+            let attended = if collect_rows { self.attended.at(query_offset) } else { self.attended.ptr() };
             self.attend_tile(gpu, kv, [
                 q.wrapping_add(query_offset), gate.wrapping_add(query_offset), sink.wrapping_add(first * self.heads),
                 relative.wrapping_add(first * self.heads * clip.relative),
             ], bias, pos, count, verify, attended)?;
-            if !batch_output {
-                let dst = raw_attention.wrapping_add(first * output.rows);
-                if gpu.tiled_skinny && count >= 32 && output.cols.is_multiple_of(8) {
-                    check(unsafe {
-                        sys::blz_skinny_gemm_bf16_tiled(attended, output.cols as i64, output.weight.ptr(),
-                            dst, output.rows as i64, count as i32,
-                            output.rows as i32, output.cols as i32, gpu.stream.0)
-                    }, "Inkling attention output row tiles")?;
-                } else {
-                    output.run_decode_rows(gpu, attended, dst, count)?;
-                }
+            if !collect_rows {
+                emit(attended, first, count)?;
             }
             first += count;
         }
-        if batch_output {
-            output.run(gpu, self.attended.ptr(), raw_attention, rows)?;
+        if collect_rows {
+            emit(self.attended.ptr(), 0, rows)?;
         }
         Ok(())
     }
