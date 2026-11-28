@@ -255,13 +255,11 @@ impl EngineArgs {
         }.resolve(&self.model)
     }
 
-    /// `gpu0_later`: VRAM on GPU 0 the vision tower loaded after the engine would take there.
-    /// `vision_gpu`: --vision gpu, the tower's VRAM is kept from the expert slots of a model with routed experts too.
     fn load_with(
-        &self, chunk: Option<usize>, full_logits: bool, gpu0_later: usize, vision_gpu: bool,
+        &self, chunk: Option<usize>, full_logits: bool, vision_vram: usize, vision_gpu: bool,
         metadata: Option<blaze::config::CheckpointMetadata>,
     ) -> Result<blaze::engine::Engine> {
-        let (opts, world) = self.options(chunk, full_logits, gpu0_later, vision_gpu)?;
+        let (opts, world) = self.options(chunk, full_logits, vision_vram, vision_gpu)?;
         let name = self.model.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let stage = blaze::logging::stage(format!("engine: {name} on {world} GPU{}", if world > 1 { "s" } else { "" }));
         let e = match metadata {
@@ -273,7 +271,7 @@ impl EngineArgs {
     }
 
     /// The engine options of these arguments and the GPUs they take.
-    fn options(&self, chunk: Option<usize>, full_logits: bool, gpu0_later: usize, vision_gpu: bool) -> Result<(blaze::model::Options, usize)> {
+    fn options(&self, chunk: Option<usize>, full_logits: bool, vision_vram: usize, vision_gpu: bool) -> Result<(blaze::model::Options, usize)> {
         self.validate()?;
         anyhow::ensure!(chunk.is_none_or(|n|n>0), "chunk size must be positive");
         let head_vram = match self.draft_head_vram.as_str() {
@@ -328,7 +326,7 @@ impl EngineArgs {
                 max_context: self.max_model_len,
                 kv_auto,
                 later_vram,
-                vision_vram: gpu0_later,
+                vision_vram,
                 vision_gpu,
                 kv_host: self.kv_host,
                 max_chunk: chunk.unwrap_or(self.chunk),
@@ -1095,12 +1093,11 @@ fn main() -> Result<()> {
                     };
                     let e = engine.load_with(None, false, blaze::vision::vram_need(&engine.model, vision, mm_kwargs.max_pixels),
                                              vision == blaze::vision::VisionMode::Gpu, Some(plan.checkpoint))?;
-                    // after the model, so that `auto` sees the VRAM that is left; on the first GPU, whatever the tensor parallelism
-                    // (the embeddings go to every rank through host memory)
+                    // Auto checks remaining VRAM after the target model loads.
                     let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
                     let st = (vision != blaze::vision::VisionMode::Off).then(|| blaze::logging::stage(format!("vision tower ({})", format!("{vision:?}").to_lowercase())));
                     let tower =
-                        blaze::vision::Vision::load(&engine.model, vision, vision_threads.unwrap_or((cores / 2).max(4)), 0, mm_kwargs.max_pixels,
+                        blaze::vision::Vision::load(&engine.model, vision, vision_threads.unwrap_or((cores / 2).max(4)), e.input_device(), mm_kwargs.max_pixels,
                                                     blaze::vision::EncoderBatch { patches: mm_encoder_patches, images: mm_encoder_batch })?;
                     if let Some(st) = st {
                         st.done(if tower.is_some() { "" } else { "none in the checkpoint" });

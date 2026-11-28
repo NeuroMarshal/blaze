@@ -584,6 +584,7 @@ pub struct Cands {
 
 pub struct Engine {
     workers: Vec<Worker>,
+    input_device: i32,
     last_verify: Vec<VerifiedSpan>,
     /// free KV pages and the references of every page (live sequences and snapshots)
     free_pages: Vec<u32>,
@@ -834,7 +835,11 @@ fn worker_main(
 }
 
 impl Engine {
-    /// Load `dir` on GPUs 0..world (tensor parallel when world > 1).
+    pub fn input_device(&self) -> i32 {
+        self.input_device
+    }
+
+    /// Load the checkpoint on the devices assigned to its ranks.
     pub fn new(dir: &Path, opts: Options, world: usize, use_graphs: bool) -> Result<Self> {
         Self::with_metadata(dir, crate::config::CheckpointMetadata::load(dir)?, opts, world, use_graphs)
     }
@@ -865,6 +870,7 @@ impl Engine {
             opts.capture_layers = vec![usize::MAX];
         }
         let walk = Arc::new(cfg.walk.bind(&layout, &cfg.layers, &opts.capture_layers));
+        let input_device = devices[layout.ranks(walk.input_stage()).start];
         ensure!(walk.handoffs.iter().copied().eq((1..stages).map(|stage| (stage - 1, stage))),
             "pipeline transfer requires one forward edge between each consecutive stage");
         if opts.kv_auto.is_none() && !(opts.kv_host && cfg.qsa.is_some()) {
@@ -881,7 +887,7 @@ impl Engine {
             }
             gpu::validate_vram(requirements)?;
         }
-        gpu::set_device(0)?;
+        gpu::set_device(input_device)?;
         if opts.mtp_window > 0 && opts.draft.is_some() {
             bail!("--mtp-window with --draft-model: one drafter at a time");
         }
@@ -1028,6 +1034,7 @@ impl Engine {
         let lead = if stages > 1 { world - tp } else { 0 };
         let mut engine = Self {
             lead,
+            input_device,
             pp_chunk: if stages > 1 { opts_pp_chunk } else { 0 },
             workers,
             last_verify: Vec::new(),
@@ -1864,7 +1871,7 @@ mod tests {
     #[test]
     fn malformed_step_and_commit_leave_the_entire_batch_unchanged() {
         let mut engine = Engine {
-            workers: Vec::new(), last_verify: Vec::new(), free_pages: vec![3, 2, 1, 0],
+            workers: Vec::new(), input_device: 0, last_verify: Vec::new(), free_pages: vec![3, 2, 1, 0],
             page_refs: vec![0; 4], free_rows: Vec::new(), free_cache_rows: Vec::new(), prefixes: PrefixCache::new(0),
             deferred: Default::default(), lead: 0, watch: Watch::new(0, Vec::new(), 0), pp_chunk: 0,
             info: Info { max_tokens: 16, max_seqs: 2, max_chunk: 8, ctx_stride: 8, vocab: 32,

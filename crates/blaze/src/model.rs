@@ -325,7 +325,7 @@ pub struct Options {
     /// VRAM on GPU 0 the vision tower would take there: kept for it by a dense model's KV (auto); a model with routed
     /// experts gives it to the expert slots (the tower takes the GPU only when room is left, else the CPU)
     pub vision_vram: usize,
-    /// --vision gpu: the tower goes to GPU 0 whatever the room, so a model with routed experts keeps vision_vram too
+    /// Explicit GPU vision also reserves tower memory when the model has routed experts.
     pub vision_gpu: bool,
     /// QSA models: KV pools in pinned host memory, read through a device row cache (decode) and a staged prefix
     /// (prefill); their VRAM goes to expert slots
@@ -1608,6 +1608,12 @@ impl Model {
         b as usize + self.opts.max_seqs * 4 + 1
     }
 
+    fn later_vram(&self, routed: bool) -> usize {
+        let input_rank = self.tp.rank == 0 && self.pp.as_ref().is_none_or(|(p, _)| p.stage == 0);
+        let vision = if input_rank && (!routed || self.opts.vision_gpu) { self.opts.vision_vram } else { 0 };
+        self.opts.later_vram.get(self.tp.rank).copied().unwrap_or(0) + vision
+    }
+
     /// --kv-tokens auto: the KV pools from the VRAM left on this rank (KvAuto), agreed with the other ranks, and the
     /// token-sized buffers made again at that size. A model with routed experts gives the KV at most half of what is
     /// left (the experts' slots take the rest; --kv-tokens sets it exactly), capped at the contexts it can serve.
@@ -1617,12 +1623,7 @@ impl Model {
         let (free, _) = crate::gpu::mem_info()?;
         let gib = (1u64 << 30) as f64;
         let moe = matches!(self.cfg.mlp, MlpConfig::Moe { .. });
-        let later = self.opts.later_vram.get(self.tp.rank).copied().unwrap_or(0)
-            + if self.tp.rank == 0 && self.pp.as_ref().is_none_or(|(p, _)| p.stage == 0) && (!moe || self.opts.vision_gpu) {
-                self.opts.vision_vram
-            } else {
-                0
-            };
+        let later = self.later_vram(moe);
         let reserve = (self.opts.reserve_gib * gib) as usize;
         // the probe pools are given back: they count as free
         let probe: usize = self.kv.iter().flatten().map(DevBuf::owned_bytes).sum::<usize>() + self.qsa_comp.iter().map(DevBuf::bytes).sum::<usize>();
@@ -1695,9 +1696,7 @@ impl Model {
     fn start_moe(&self, dir: &Path, store: &Path, routed: Range<usize>, top_k: usize) -> Result<MoeEngine> {
         let gpu0 = crate::gpu::device()?;
         let (free, _) = crate::gpu::mem_info()?;
-        // what loads after the model (drafter, vision tower) keeps its room
-        let later = self.opts.later_vram.get(self.tp.rank).copied().unwrap_or(0)
-            + if self.tp.rank == 0 && self.opts.vision_gpu { self.opts.vision_vram } else { 0 };
+        let later = self.later_vram(true);
         let gib = ((free.saturating_sub(later)) as f64 / (1u64 << 30) as f64 - self.opts.reserve_gib).max(0.0);
         let model_dir = CString::new(store.as_os_str().as_encoded_bytes())?;
         let heat = self.opts.moe_heat.as_ref().map(|h| CString::new(h.as_bytes())).transpose()?;
