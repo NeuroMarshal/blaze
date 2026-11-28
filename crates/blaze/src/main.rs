@@ -686,7 +686,7 @@ fn main() -> Result<()> {
                 let content = if images.is_empty() { serde_json::json!(prompt) } else {
                     serde_json::json!([{"type": "image"}, {"type": "text", "text": prompt}])
                 };
-                blaze::inkling::render_chat(&model, &serde_json::json!({
+                blaze_chat::MessageTemplate::load(&model.join("chat_template.jinja"))?.render(&serde_json::json!({
                     "messages": [{"role": "user", "content": content}], "reasoning_effort": reasoning_effort,
                 }))?
             };

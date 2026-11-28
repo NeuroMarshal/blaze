@@ -30,12 +30,12 @@ pub use model_files::{resolve_model_file, resolve_tokenizer_file};
 #[cfg(feature = "parser")]
 pub use parser::{
     ChatEvent, ChatFinishReason, ChatResponseProcessor, ChatToolCallDelta, DecodedChatEvent,
-    ReasoningStreamSplitter, ToolConstraint, chat_tool_definitions, dynamo_tool_choice,
+    ReasoningStreamSplitter, TokenChatMarkers, TokenChatOutput, ToolConstraint, chat_tool_definitions, dynamo_tool_choice,
     dynamo_tool_parser_name, parse_tool_calls, split_reasoning, tool_call_stream, tool_constraint,
 };
 #[cfg(feature = "render")]
 pub use render::{
-    ChatFormatter, ChatFormatterOptions, DeepSeekV4Profile, OneOrMany, TemplateError,
+    ChatFormatter, ChatFormatterOptions, DeepSeekV4Profile, MessageTemplate, OneOrMany, TemplateError,
     ThinkingTemplates, load_chat_formatter, requested_effort, requested_thinking,
     select_chat_formatter,
 };

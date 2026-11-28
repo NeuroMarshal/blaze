@@ -207,24 +207,60 @@ pub(super) fn load_url(cfg: &MmConfig, url: &str, deadline: Instant) -> std::res
     Err("the image URL must be a data: URL (base64) or an http(s) URL".into())
 }
 
-pub(super) fn load_images(
-    cfg: &MmConfig,
-    urls: &[(String, Option<String>)],
-    deadline: Instant,
-) -> Result<Vec<Vec<u8>>, String> {
-    let mut loaded = Vec::with_capacity(urls.len());
-    for batch in urls.chunks(FETCH_PARALLEL) {
-        std::thread::scope(|scope| {
-            let reads: Vec<_> = batch.iter().map(|(url, _)| {
-                scope.spawn(move || load_url(cfg, url, deadline))
-            }).collect();
-            for read in reads {
-                loaded.push(read.join().map_err(|_| "image download failed".to_string())??);
-            }
-            Ok::<_, String>(())
-        })?;
+struct DownloadedImage {
+    bytes: Vec<u8>,
+    detail: Option<String>,
+}
+
+async fn load_for_prompt<T: Send + 'static>(
+    st: &Arc<AppState>,
+    urls: Vec<(String, Option<String>)>,
+    timeout: Duration,
+    prepare: impl FnOnce(&AppState, Vec<DownloadedImage>) -> Checked<T> + Send + 'static,
+) -> Checked<T> {
+    let st = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + timeout;
+        let mut loaded = Vec::with_capacity(urls.len());
+        for batch in urls.chunks(FETCH_PARALLEL) {
+            std::thread::scope(|scope| {
+                let reads: Vec<_> = batch.iter().map(|(url, detail)| {
+                    let cfg = &st.mm;
+                    (detail, scope.spawn(move || load_url(cfg, url, deadline)))
+                }).collect();
+                for (detail, read) in reads {
+                    let bytes = read.join().map_err(|_| "image download failed".to_string())??;
+                    loaded.push(DownloadedImage { bytes, detail: detail.clone() });
+                }
+                Ok::<_, String>(())
+            }).map_err(|err| bad_param("messages", err))?;
+        }
+        prepare(&st, loaded)
+    }).await.map_err(|err| error(StatusCode::INTERNAL_SERVER_ERROR, format!("image loading failed: {err}")))?
+}
+
+pub(super) type ImageDecoder = fn(&[u8]) -> Result<RgbImage>;
+
+pub(super) async fn decode_for_prompt(
+    st: &Arc<AppState>,
+    body: &Value,
+    decode: Option<ImageDecoder>,
+) -> Checked<Vec<RgbImage>> {
+    let urls = image_parts(body)?;
+    if urls.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(loaded)
+    let decode = decode.ok_or_else(|| bad_param("messages", "vision is disabled"))?;
+    let cfg = &st.mm;
+    if urls.len() > cfg.limit_images {
+        return Err(bad_param("messages", format!("at most {} images per request", cfg.limit_images)));
+    }
+    if cfg.allowed_domains.is_empty() && urls.iter().any(|(url, _)| !url.starts_with("data:")) {
+        return Err(bad_param("messages", "remote images require --allowed-media-domains"));
+    }
+    load_for_prompt(st, urls, cfg.fetch_timeout, move |_, images| {
+        images.iter().map(|image| decode(&image.bytes).map_err(|err| bad_param("messages", err.to_string()))).collect()
+    }).await
 }
 
 /// The images of a request body: counted against the per-prompt limit, loaded, sized. Empty for a text-only request.
@@ -250,14 +286,11 @@ pub(super) async fn gather(st: &Arc<AppState>, body: &Value) -> Checked<Vec<Part
     if base.min_pixels > base.max_pixels {
         return Err(bad_param("mm_processor_kwargs", format!("min_pixels {} is above max_pixels {}", base.min_pixels, base.max_pixels)));
     }
-    let st2 = st.clone();
-    let parts = tokio::task::spawn_blocking(move || -> Checked<Vec<Part>> {
-        let cfg = &st2.mm;
-        let deadline = Instant::now() + cfg.fetch_timeout * 4;
-        let loaded = load_images(cfg, &urls, deadline).map_err(|e| bad_param("messages", e))?;
+    load_for_prompt(st, urls, cfg.fetch_timeout * 4, move |st, loaded| {
+        let cfg = &st.mm;
         let mut parts = Vec::new();
         let mut tokens = 0usize;
-        for ((_, detail), bytes) in urls.into_iter().zip(loaded) {
+        for DownloadedImage { bytes, detail } in loaded {
             let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
                 .with_guessed_format()
                 .map_err(|e| bad_param("messages", format!("cannot read the image: {e}")))?
@@ -275,16 +308,13 @@ pub(super) async fn gather(st: &Arc<AppState>, body: &Value) -> Checked<Vec<Part
             let grid = settings.merged_grid(w as usize, h as usize).map_err(|e| bad_param("messages", e))?;
             tokens += grid.0 * grid.1;
             // the image tokens alone must fit the context: refuse before decoding
-            if tokens + 1 > st2.max_context {
-                return Err(too_long(tokens, st2.max_context));
+            if tokens + 1 > st.max_context {
+                return Err(too_long(tokens, st.max_context));
             }
             parts.push(Part { bytes, settings, grid });
         }
         Ok(parts)
-    })
-    .await
-    .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("image loading failed: {e}")))??;
-    Ok(parts)
+    }).await
 }
 
 /// Expand the template's one image placeholder per image into the rows of its tokens: the token list and the first

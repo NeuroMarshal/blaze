@@ -8,7 +8,7 @@ license = "Apache-2.0"
 [features]
 default = ["parser", "render", "tokenizer"]
 parser = ["dep:dynamo-parsers", "dep:dynamo-protocols", "dep:regex", "dep:uuid"]
-render = ["dep:dynamo-protocols", "dep:dynamo-renderer", "dep:minijinja"]
+render = ["dep:dynamo-protocols", "dep:dynamo-renderer", "dep:minijinja", "dep:regex"]
 tokenizer = ["dep:dynamo-tokenizers"]
 # OpenAI endpoints served through `/generate`.
 openai = ["dep:regex", "dep:uuid"]

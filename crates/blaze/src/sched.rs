@@ -990,6 +990,14 @@ mod scheduler_lifecycle_tests {
 }
 
 impl GenRequest {
+    pub(crate) fn cancel_requested(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || self.trace.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn abandoned(&self) -> bool {
+        self.cancel_requested() || self.events.is_closed()
+    }
+
     pub fn new(tokens: Vec<i64>, params: SamplingParams, events: UnboundedSender<GenEvent>, cancel: Arc<AtomicBool>) -> Self {
         Self { trace: crate::logging::request_trace(0), permit: None, tokens, params, max_tokens: 1,
             stop_ids: Vec::new(), cache_points: Vec::new(), think: None, constraint: None, mm: None, images: Vec::new(),
@@ -1138,10 +1146,9 @@ impl Loop {
     /// Requests whose client is gone (cancel flag set, event channel closed) leave at once, also while they wait or
     /// read a long prompt; decoding requests are checked after every token in `emit`.
     fn reap_cancelled(&mut self) {
-        let gone = |r: &GenRequest| r.cancel.load(Ordering::Relaxed) || r.trace.cancelled.load(Ordering::Relaxed) || r.events.is_closed();
         let mut n = 0;
         self.waiting.retain(|r| {
-            if !gone(r) {
+            if !r.abandoned() {
                 return true;
             }
             let _ = r.events.send(GenEvent::Done(Finish::Cancelled));
@@ -1150,7 +1157,7 @@ impl Loop {
         });
         let mut i = 0;
         while i < self.active.len() {
-            if self.active[i].pending.is_none() && gone(&self.active[i].req) {
+            if self.active[i].pending.is_none() && self.active[i].req.abandoned() {
                 let a = self.active.swap_remove(i);
                 self.retire_as(a,Finish::Cancelled,false);
             } else {
@@ -1249,7 +1256,7 @@ impl Loop {
             return;
         }
         while let Some(req) = self.waiting.front() {
-            if req.cancel.load(Ordering::Relaxed) || req.trace.cancelled.load(Ordering::Relaxed) {
+            if req.cancel_requested() {
                 let req = self.waiting.pop_front().unwrap();
                 let _ = req.events.send(GenEvent::Done(Finish::Cancelled));
                 continue;
@@ -1483,7 +1490,7 @@ impl Loop {
             eprintln!("blaze: grammar dropped: {e}");
             a.req.constraint = None;
         }
-        let cancel = a.req.cancel.load(Ordering::Relaxed) || a.req.trace.cancelled.load(Ordering::Relaxed) || a.req.events.is_closed();
+        let cancel = a.req.abandoned();
         let full = a.seq.len() + 1 >= self.engine.info.ctx_stride;
         if stop || cancel || a.generated.len() >= a.req.max_tokens || full {
             let reason = if stop {
@@ -2092,7 +2099,7 @@ impl Loop {
     /// Preempted requests back into the batch while their tokens fit (the oldest first; new requests wait for them).
     fn resume_preempted(&mut self) -> bool {
         while let Some(a) = self.preempted.front() {
-            if a.req.cancel.load(Ordering::Relaxed) || a.req.trace.cancelled.load(Ordering::Relaxed) || a.req.events.is_closed() {
+            if a.req.abandoned() {
                 let a = self.preempted.pop_front().unwrap();
                 let _ = a.req.events.send(GenEvent::Done(Finish::Cancelled));
                 self.stats.cancelled.fetch_add(1, Ordering::Relaxed);

@@ -334,8 +334,8 @@ pub(super) async fn call(st: Arc<AppState>, mut body: Value) -> ChatOut {
 }
 
 async fn run(st: Arc<AppState>, body: &mut Value) -> Checked<Response> {
-    if let Some(chat) = &st.native_chat {
-        let (events, totals) = super::inkling::chat(chat, &st, body).await?;
+    if let Some(chat) = &st.token_chat {
+        let (events, totals) = token_chat(chat, &st, body).await?;
         return respond(&st, body, 1, events, totals).await;
     }
     let prepared_at=std::time::Instant::now();
@@ -381,6 +381,92 @@ async fn run(st: Arc<AppState>, body: &mut Value) -> Checked<Response> {
     );
     let events = processor.process_stream(decoded);
     respond(&st, body, n, events, totals).await
+}
+
+pub(super) struct TokenChat {
+    pub template: Result<blaze_chat::MessageTemplate, blaze_chat::TemplateError>,
+    pub markers: Result<blaze_chat::TokenChatMarkers>,
+    pub decode_image: Option<super::media::ImageDecoder>,
+}
+
+async fn token_chat(chat: &TokenChat, st: &Arc<AppState>, body: &mut Value) -> Checked<(ChatEvents, Arc<Totals>)> {
+    if body["model"].as_str().is_some_and(|name| name != st.cfg.served_name) {
+        return Err(error(StatusCode::NOT_FOUND, "unknown model"));
+    }
+    if !body["messages"].as_array().is_some_and(|messages| !messages.is_empty()) {
+        return Err(bad_param("messages", "messages must be a nonempty array"));
+    }
+    if let Some(param) = ["stop", "stop_token_ids", "response_format", "logit_bias", "logprobs",
+        "presence_penalty", "frequency_penalty", "repetition_penalty", "bad_words", "min_tokens", "ignore_eos"]
+        .into_iter().find(|p| !body[*p].is_null())
+    {
+        return Err(bad_param(param, format!("{param} is unavailable for this model")));
+    }
+    check_ranges(st, body)?;
+    if n_of(body) != 1 {
+        return Err(bad_param("n", "this model generates one choice"));
+    }
+    if !body["tools"].is_null() && !body["tools"].is_array() {
+        return Err(bad_param("tools", "tools must be an array"));
+    }
+    match body["tool_choice"].as_str() {
+        Some("none") => body["tools"] = Value::Null,
+        Some("auto") => {}
+        _ if body["tool_choice"].is_null() => {}
+        _ => return Err(bad_param("tool_choice", "this model supports auto and none")),
+    }
+    let images = super::media::decode_for_prompt(st, body, chat.decode_image).await?;
+    let template = chat.template.as_ref().map_err(|err| bad_param("messages", err.to_string()))?;
+    let prompt = template.render(body).map_err(|err| bad_param("messages", err.to_string()))?;
+    let tokens = st.text.encode(&prompt).map_err(|err| bad_param("messages", err.to_string()))?;
+    check_fits(st, tokens.len())?;
+    let max_tokens = body.get("max_completion_tokens").filter(|v| !v.is_null()).or_else(|| body.get("max_tokens"));
+    let max_tokens = match max_tokens.filter(|v| !v.is_null()) {
+        Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0 && n < st.max_context)
+            .ok_or_else(|| bad_param("max_tokens", "generation budget must be positive and smaller than the context"))?,
+        None => st.cfg.default_max_tokens,
+    };
+    let spec = Spec::of(st, body, max_tokens, None, false)?;
+    let names: Vec<_> = body["tools"].as_array().into_iter().flatten()
+        .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned)).collect();
+    let text = st.text.clone();
+    let markers = *chat.markers.as_ref().map_err(|err| error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    let totals = Totals::new(tokens.len());
+    let (tx, rx) = unbounded_channel();
+    let mut req = GenRequest::new(tokens.into_iter().map(i64::from).collect(), spec.params.clone(), tx, Arc::new(AtomicBool::new(false)));
+    req.max_tokens = spec.max_tokens;
+    req.images = images;
+    let mut generation = submit_prepared(st, req, rx, &spec)?;
+    let counts = totals.clone();
+    let events = async_stream::stream! {
+        let mut output = blaze_chat::TokenChatOutput::new(markers, &names);
+        let mut seen = 0;
+        yield Ok(ChatEvent::Role { choice: 0 });
+        loop {
+            let event = generation.next_event().await;
+            counts.note(&generation, &mut seen);
+            match event {
+                GenEvent::Started { prompt_tokens, .. } => counts.prompt.store(prompt_tokens, Ordering::Relaxed),
+                GenEvent::Token(id, _) if !text.eos.contains(&(id as u32)) => {
+                    if let Some(delta) = output.push(id as u32, || text.token_bytes(id as u32)) {
+                        yield Ok(delta);
+                    }
+                }
+                GenEvent::Done(finish) => {
+                    if let Some(delta) = output.flush() {
+                        yield Ok(delta);
+                    }
+                    let reason = if matches!(finish, Finish::Length) { ChatFinishReason::Length } else { ChatFinishReason::Stop };
+                    yield Ok(output.finish(reason));
+                    yield Ok(ChatEvent::Usage { prompt_tokens: generation.prompt_tokens as u32, completion_tokens: generation.completion_tokens as u64 });
+                    break;
+                }
+                GenEvent::Error(message) => { yield Err(ApiError { message }); break; }
+                _ => {}
+            }
+        }
+    };
+    Ok((Box::pin(events), totals))
 }
 
 pub(super) type ChatEvents = Pin<Box<dyn Stream<Item = std::result::Result<ChatEvent, ApiError>> + Send>>;

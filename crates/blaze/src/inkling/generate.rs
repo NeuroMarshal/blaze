@@ -1,10 +1,12 @@
-use super::Model;
+use super::{Model, Options};
 use super::forward::{Prediction, Readout};
 use crate::sampler::{Rng, SamplingParams};
 use crate::text::Text;
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
-use std::path::Path;
+use crate::sched::{Finish, GenEvent, GenRequest, SchedStats, Scheduler};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub struct Generation {
@@ -56,50 +58,6 @@ fn inputs_with_images(
         ensure!(input.len() < model.context(), "prompt exceeds the model context");
     }
     Ok(input)
-}
-
-pub fn render_chat(model: &Path, body: &Value) -> Result<String> {
-    let source = std::fs::read_to_string(model.join("chat_template.jinja")).context("reading Inkling chat template")?;
-    let markers = regex::Regex::new(r"\{%(-?)\s*(?:end)?generation\s*(-?)%\}")?;
-    let source = markers.replace_all(&source, "{%$1 set _unused = none $2%}");
-    let mut env = minijinja::Environment::new();
-    env.add_filter("tojson", |value: minijinja::Value, options: minijinja::value::Kwargs| -> Result<String, minijinja::Error> {
-        let _: Option<bool> = options.get("sort_keys")?;
-        let _: Option<minijinja::Value> = options.get("separators")?;
-        options.assert_all_used()?;
-        serde_json::to_string(&value).map_err(|err| {
-            minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, err.to_string())
-        })
-    });
-    env.add_function("raise_exception", |message: String| -> Result<(), minijinja::Error> {
-        Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, message))
-    });
-    env.add_template("inkling", &source)?;
-    let mut messages = body["messages"].clone();
-    let messages = messages.as_array_mut().context("messages must be an array")?;
-    ensure!(!messages.is_empty(), "messages must not be empty");
-    for msg in messages.iter_mut() {
-        ensure!(msg.is_object(), "each chat message must be an object");
-        if msg["role"] == "developer" {
-            msg["role"] = Value::from("system");
-        }
-        if let Some(calls) = msg["tool_calls"].as_array_mut() {
-            for call in calls {
-                if let Some(args) = call["function"]["arguments"].as_str() {
-                    call["function"]["arguments"] = serde_json::from_str(args).context("tool call arguments must be JSON")?;
-                }
-            }
-        }
-    }
-    let effort = body["chat_template_kwargs"]
-        .get("reasoning_effort")
-        .filter(|value| !value.is_null())
-        .cloned()
-        .or_else(|| body.get("reasoning_effort").cloned())
-        .unwrap_or(Value::Null);
-    Ok(env.get_template("inkling")?.render(minijinja::context! {
-        messages => messages, tools => body["tools"], reasoning_effort => effort, add_generation_prompt => true,
-    })?)
 }
 
 pub fn generate(
@@ -242,4 +200,97 @@ pub(super) fn draw(logits: &[f32], p: &SamplingParams, rng: &mut Rng) -> u32 {
         }
     }
     cands[keep - 1].0 as u32
+}
+
+pub(crate) async fn start_worker(path: PathBuf, options: Options, text: Arc<Text>, queue: usize) -> Result<Scheduler> {
+    let (ready, status) = tokio::sync::oneshot::channel();
+    let sched = Scheduler::start_worker(queue, "blaze-sched", move |rx, stop, stats| {
+        let stage = crate::logging::stage("model weights and CUDA buffers");
+        let mut model = match Model::load(&path, options) {
+            Ok(model) => model,
+            Err(err) => {
+                let _ = ready.send(Err(err));
+                return;
+            }
+        };
+        stage.done("ready");
+        if ready.send(Ok(())).is_err() {
+            return;
+        }
+        for job in rx {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            if job.cancel_requested() {
+                stats.cancelled.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            stats.running.store(1, Ordering::Relaxed);
+            if let Err(err) = run_job(&mut model, &text, job, &stop, &stats) {
+                stats.errors.fetch_add(1, Ordering::Relaxed);
+                crate::eprintln!("generation failed: {err:#}");
+            }
+            stats.running.store(0, Ordering::Relaxed);
+        }
+    })?;
+    status.await.context("model worker exited during startup")??;
+    Ok(sched)
+}
+
+fn run_job(model: &mut Model, text: &Text, mut job: GenRequest, stop: &AtomicBool, stats: &SchedStats) -> Result<()> {
+    stats.queue_time.observe(job.trace.received.elapsed().as_secs_f64());
+    let mut run = || {
+        ensure!(!job.embed && job.constraint.is_none() && job.think.is_none() && job.params.logprobs.is_none(),
+            "generation option is unavailable for this model");
+        let ids = std::mem::take(&mut job.tokens).into_iter().map(u32::try_from).collect::<std::result::Result<_, _>>()?;
+        let input = inputs_from_tokens(model, text, ids, &job.images)?;
+        let budget = job.max_tokens.min(model.context().saturating_sub(input.len()));
+        let cpu_before = model.cpu_expert_routes();
+        let mut last = None;
+        let _ = job.events.send(GenEvent::Started { prompt_tokens: input.len(), cached_tokens: 0 });
+        let result = generate(
+            model, text, &input, budget, &job.params,
+            || stop.load(Ordering::Relaxed) || job.abandoned(),
+            |id| {
+                let now = Instant::now();
+                if let Some(previous) = last.replace(now) {
+                    stats.inter_token.observe(now.duration_since(previous).as_secs_f64());
+                } else {
+                    stats.ttft.observe(now.duration_since(job.trace.received).as_secs_f64());
+                }
+                job.events.send(GenEvent::Token(id as i32, None)).is_ok()
+            },
+        )?;
+        if result.stop && let Some(&eos) = result.ids.last() {
+            let _ = job.events.send(GenEvent::Token(eos as i32, None));
+        }
+        let finish = if job.abandoned() {
+            stats.cancelled.fetch_add(1, Ordering::Relaxed);
+            Finish::Cancelled
+        } else if result.stop {
+            Finish::Stop
+        } else {
+            Finish::Length
+        };
+        let _ = job.events.send(GenEvent::Done(finish));
+        stats.completed.fetch_add(1, Ordering::Relaxed);
+        stats.prompt_tokens.fetch_add(input.len() as u64, Ordering::Relaxed);
+        stats.prefill_tokens.fetch_add(input.len() as u64, Ordering::Relaxed);
+        stats.generation_tokens.fetch_add(result.ids.len() as u64, Ordering::Relaxed);
+        stats.prefill_micros.fetch_add(result.prompt_elapsed.as_micros() as u64, Ordering::Relaxed);
+        stats.decode_micros.fetch_add(result.decode_elapsed.as_micros() as u64, Ordering::Relaxed);
+        stats.prefill_step.observe(result.prompt_elapsed.as_secs_f64());
+        stats.request_time.observe(job.trace.received.elapsed().as_secs_f64());
+        crate::eprintln!(
+            "Inkling {} prompt tokens in {:.3}s, {} generated tokens in {:.3}s, {} CPU expert routes",
+            input.len(), result.prompt_elapsed.as_secs_f64(), result.ids.len(), result.decode_elapsed.as_secs_f64(),
+            model.cpu_expert_routes() - cpu_before
+        );
+        Ok(())
+    };
+    let result = run();
+    if let Err(err) = &result {
+        let _ = job.events.send(GenEvent::Error(format!("{err:#}")));
+    }
+    result
 }

@@ -81,7 +81,7 @@ struct AppState {
     sched: Scheduler,
     text: Arc<Text>,
     formatter: Option<blaze_chat::ChatFormatter>,
-    native_chat: Option<inkling::Chat>,
+    token_chat: Option<chat::TokenChat>,
     cfg: ServeConfig,
     max_context: usize,
     vocab: usize,
@@ -251,14 +251,20 @@ fn loading(req: &Request, started: std::time::Instant) -> Response {
 #[allow(clippy::too_many_arguments)]
 pub async fn serve(early: Early, sched: Scheduler, model_dir: &std::path::Path, text: Text, grammars: Option<Grammars>, cfg: ServeConfig,
                    max_context: usize, vocab: usize, mm: MmConfig) -> Result<()> {
-    serve_with(early, sched, model_dir, Arc::new(text), grammars, cfg, max_context, vocab, mm, None).await
+    let adapters = RequestAdapters { token_chat: None, embeddings: true };
+    serve_with(early, sched, model_dir, Arc::new(text), grammars, cfg, max_context, vocab, mm, adapters).await
+}
+
+struct RequestAdapters {
+    token_chat: Option<chat::TokenChat>,
+    embeddings: bool,
 }
 
 async fn serve_with(early: Early, sched: Scheduler, model_dir: &std::path::Path, text: Arc<Text>, grammars: Option<Grammars>, cfg: ServeConfig,
-                   max_context: usize, vocab: usize, mm: MmConfig, native_chat: Option<inkling::Chat>) -> Result<()> {
+                   max_context: usize, vocab: usize, mm: MmConfig, adapters: RequestAdapters) -> Result<()> {
     let template = model_dir.join("chat_template.jinja");
     let config = model_dir.join("tokenizer_config.json");
-    let formatter = native_chat.is_none().then(|| blaze_chat::load_chat_formatter(
+    let formatter = adapters.token_chat.is_none().then(|| blaze_chat::load_chat_formatter(
         config.exists().then(|| config.to_string_lossy().into_owned()).as_deref(),
         Some(&model_dir.to_string_lossy()),
         None,
@@ -280,7 +286,7 @@ async fn serve_with(early: Early, sched: Scheduler, model_dir: &std::path::Path,
         sched,
         text,
         formatter,
-        native_chat,
+        token_chat: adapters.token_chat,
         cfg,
         max_context,
         vocab,
@@ -306,7 +312,7 @@ async fn serve_with(early: Early, sched: Scheduler, model_dir: &std::path::Path,
         .route("/v1/responses/{id}", get(responses::get_one))
         .route("/tokenize", post(tokenize::tokenize))
         .route("/detokenize", post(tokenize::detokenize));
-    let app = if state.native_chat.is_none() {
+    let app = if adapters.embeddings {
         app.route("/v1/embeddings", post(embeddings::embeddings))
     } else {
         app
@@ -320,7 +326,7 @@ async fn serve_with(early: Early, sched: Scheduler, model_dir: &std::path::Path,
     let Early { app: slot, mut serving, stop, mut signal, listen, started } = early;
     let _ = slot.set(app);
     let mut endpoints = vec!["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"];
-    if state.native_chat.is_none() {
+    if adapters.embeddings {
         endpoints.push("/v1/embeddings");
     }
     if crate::logging::options().format == crate::logging::Format::Json {
@@ -334,7 +340,7 @@ async fn serve_with(early: Early, sched: Scheduler, model_dir: &std::path::Path,
             ("service".to_string(), "/health  /metrics  /server_info  /v1/models  /tokenize  /detokenize  /version".to_string()),
             ("API keys".to_string(), if state.key_hashes.is_empty() { "none: any client".to_string() } else { format!("{} accepted", state.key_hashes.len()) }),
             ("structured outputs".to_string(), if state.grammars.is_some() { "on".into() } else { "off (no grammar compiler)".into() }),
-            ("chat template".to_string(), if state.formatter.is_some() || state.native_chat.is_some() { "from the checkpoint".into() } else { "none: /v1/chat/completions disabled".into() }),
+            ("chat template".to_string(), if state.formatter.is_some() || state.token_chat.is_some() { "from the checkpoint".into() } else { "none: /v1/chat/completions disabled".into() }),
         ];
         let stages = {
             let mut f = crate::logging::finished();

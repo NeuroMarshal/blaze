@@ -23,9 +23,11 @@ use crate::ProcessorError;
 use crate::think::ReasoningOptions;
 
 mod reasoning;
+mod token_chat;
 mod tools;
 
 pub use self::reasoning::{ReasoningStreamSplitter, split_reasoning};
+pub use self::token_chat::{TokenChatMarkers, TokenChatOutput};
 pub use self::tools::{
     ToolConstraint, chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name,
     parse_tool_calls, tool_call_stream, tool_constraint,
