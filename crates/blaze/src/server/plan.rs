@@ -1,4 +1,4 @@
-use crate::config::{ExecutionKind, ModelConfig};
+use crate::config::{CheckpointMetadata, ExecutionKind};
 use crate::attention::PrefillAttention;
 use crate::kv::KvDtype;
 use crate::vision::VisionMode;
@@ -31,24 +31,25 @@ pub enum Executor {
 }
 
 pub struct LaunchPlan {
-    pub checkpoint: ModelConfig,
+    pub checkpoint: CheckpointMetadata,
     pub executor: Executor,
     pub effective: Value,
 }
 
 impl LaunchOptions<'_> {
     pub fn resolve(self, path: &Path) -> Result<LaunchPlan> {
-        self.bind(ModelConfig::load(path)?)
+        self.bind(CheckpointMetadata::load(path)?)
     }
 
-    fn bind(self, mut checkpoint: ModelConfig) -> Result<LaunchPlan> {
+    fn bind(self, checkpoint: CheckpointMetadata) -> Result<LaunchPlan> {
+        let model = &checkpoint.model;
         ensure!(matches!(self.speculation, "auto" | "none" | "ngram" | "suffix" | "draft" | "eagle" | "dflash" | "mtp"),
             "unknown --spec-method {}", self.speculation);
         ensure!(!matches!(self.speculation, "draft" | "eagle" | "dflash") || self.draft.is_some(),
             "--spec-method {} needs --draft-model", self.speculation);
         let mut effective = json!({
-            "kind": checkpoint.execution.name(),
-            "architecture": checkpoint.architecture,
+            "kind": model.execution.name(),
+            "architecture": model.architecture,
             "tensor_parallel": self.tp,
             "pipeline_stages": self.pp,
             "prefill_chunk": self.chunk,
@@ -57,11 +58,12 @@ impl LaunchOptions<'_> {
             "kv_host_requested": self.kv_host,
             "graphs_requested": self.graphs,
         });
-        let executor = match checkpoint.execution {
+        let executor = match model.execution {
             ExecutionKind::Layered => {
-                checkpoint.validate_tensor_parallel(self.tp)?;
-                checkpoint.configure_context(self.yarn_factor, self.context)?;
-                effective["context"] = json!(checkpoint.max_positions);
+                model.validate_tensor_parallel(self.tp)?;
+                let mut configured = model.clone();
+                configured.configure_context(self.yarn_factor, self.context)?;
+                effective["context"] = json!(configured.max_positions);
                 effective["drafter"] = json!(self.draft.filter(|_| self.speculation != "none"));
                 Executor::Layered
             }
@@ -76,9 +78,9 @@ impl LaunchOptions<'_> {
                 ensure!(matches!(self.speculation, "auto" | "none" | "draft" | "dflash"),
                     "this checkpoint supports DFlash2 via --draft-model");
                 let draft = self.draft.filter(|_| self.speculation != "none");
-                let context = self.context.unwrap_or(checkpoint.max_positions);
-                ensure!((2..=checkpoint.max_positions).contains(&context) && context < i32::MAX as usize,
-                    "context must be within 2..={}", checkpoint.max_positions);
+                let context = self.context.unwrap_or(model.max_positions);
+                ensure!((2..=model.max_positions).contains(&context) && context < i32::MAX as usize,
+                    "context must be within 2..={}", model.max_positions);
                 ensure!((1..=2048).contains(&self.chunk), "this checkpoint requires --chunk in 1..=2048");
                 ensure!(draft.is_none() || self.chunk >= 8, "DFlash2 needs a chunk of at least eight tokens");
                 crate::inkling::validate_kv_dtype(self.kv_dtype)?;
@@ -127,25 +129,25 @@ mod tests {
             "loop_config": {"core_start": 1, "core_end": 3, "num_passes": 2, "gate_rank": 32},
             "sliding_window_size": 256, "local_layer_ids": [0, 2]
         });
-        let layered = ModelConfig::from_json(&json!({"model_type": "qwen3_5", "text_config": text}))?;
-        let looped = ModelConfig::from_json(&json!({"model_type": "inkling2_loop", "text_config": text}))?;
+        let layered = CheckpointMetadata::from_json(json!({"model_type": "qwen3_5", "text_config": text}))?;
+        let looped = || CheckpointMetadata::from_json(json!({"model_type": "inkling2_loop", "text_config": text}));
         let plan = LaunchOptions { tp: 2, pp: 1, ..options() }.bind(layered)?;
         assert!(matches!(plan.executor, Executor::Layered));
         assert_eq!(plan.effective["context"], 8192);
 
-        let plan = LaunchOptions { speculation: "none", ..options() }.bind(looped.clone())?;
+        let plan = LaunchOptions { speculation: "none", ..options() }.bind(looped()?)?;
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.gpus, 2);
         assert_eq!(opts.context, 8192);
         assert_eq!(opts.kv_dtype, crate::inkling::KvDtype::Nvfp4FourOverSix);
         assert_eq!(opts.prefill_attention, PrefillAttention::Auto);
         assert!(opts.draft.is_none());
-        assert!(LaunchOptions { tp: 2, ..options() }.bind(looped.clone()).is_err());
-        assert!(LaunchOptions { remote_stage: true, ..options() }.bind(looped.clone()).is_err());
-        assert!(LaunchOptions { vision: VisionMode::Cpu, ..options() }.bind(looped.clone()).is_err());
-        assert!(LaunchOptions { yarn_factor: Some(2.0), ..options() }.bind(looped.clone()).is_err());
-        assert!(LaunchOptions { draft: None, speculation: "dflash", ..options() }.bind(looped.clone()).is_err());
-        assert!(LaunchOptions { kv_dtype: KvDtype::Fp8, ..options() }.bind(looped).is_err());
+        assert!(LaunchOptions { tp: 2, ..options() }.bind(looped()?).is_err());
+        assert!(LaunchOptions { remote_stage: true, ..options() }.bind(looped()?).is_err());
+        assert!(LaunchOptions { vision: VisionMode::Cpu, ..options() }.bind(looped()?).is_err());
+        assert!(LaunchOptions { yarn_factor: Some(2.0), ..options() }.bind(looped()?).is_err());
+        assert!(LaunchOptions { draft: None, speculation: "dflash", ..options() }.bind(looped()?).is_err());
+        assert!(LaunchOptions { kv_dtype: KvDtype::Fp8, ..options() }.bind(looped()?).is_err());
         Ok(())
     }
 }

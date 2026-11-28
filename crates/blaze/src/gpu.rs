@@ -50,6 +50,33 @@ pub(crate) fn rank_devices(first: i32, ranks: usize, remote: &[(usize, std::stri
     Ok(devices)
 }
 
+pub(crate) fn validate_vram(requirements: impl IntoIterator<Item = (i32, usize)>) -> Result<()> {
+    use anyhow::{Context, ensure};
+    let mut devices = std::collections::BTreeMap::<i32, usize>::new();
+    for (device, bytes) in requirements {
+        if bytes != 0 {
+            let total = devices.entry(device).or_default();
+            *total = total.checked_add(bytes).with_context(|| format!("GPU {device} memory budget overflows"))?;
+        }
+    }
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let status = unsafe { sys::cuInit(0) };
+    ensure!(status == 0, "initializing CUDA memory inventory failed ({status})");
+    for (ordinal, required) in devices {
+        let (mut device, mut capacity) = (0, 0);
+        let status = unsafe { sys::cuDeviceGet(&mut device, ordinal) };
+        ensure!(status == 0, "querying CUDA GPU {ordinal} failed ({status})");
+        let status = unsafe { sys::cuDeviceTotalMem(&mut capacity, device) };
+        ensure!(status == 0, "querying memory capacity of CUDA GPU {ordinal} failed ({status})");
+        ensure!(required <= capacity,
+            "GPU {ordinal} needs at least {} for KV, with {} total VRAM; lower the context or KV pool, use a smaller KV format or change rank placement",
+            crate::logging::bytes(required as f64), crate::logging::bytes(capacity as f64));
+    }
+    Ok(())
+}
+
 /// The current device.
 pub fn device() -> Result<i32> {
     let mut d = 0;

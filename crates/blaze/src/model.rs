@@ -946,8 +946,7 @@ fn inv_freq(cfg: &ModelConfig) -> (Vec<f32>, f32) {
 impl Model {
     /// The token embedding of a checkpoint as a pinned host table (shared by every rank; the GPUs read the rows
     /// they need over PCIe instead of keeping 1-2.5 GB in VRAM).
-    pub fn load_embedding(dir: &Path) -> Result<HostMapped> {
-        let cfg = ModelConfig::load(dir)?;
+    pub(crate) fn load_embedding(dir: &Path, cfg: &ModelConfig) -> Result<HostMapped> {
         if cfg.execution == crate::config::ExecutionKind::Looped {
             bail!("This checkpoint requires the looped executor. Use blaze serve --model <PATH>.");
         }
@@ -961,17 +960,18 @@ impl Model {
         Ok(embed)
     }
 
-    pub fn load(dir: &Path, opts: Options, tp: Tp, embed: Arc<HostMapped>) -> Result<Self> {
+    pub(crate) fn load(
+        dir: &Path, metadata: &crate::config::CheckpointMetadata, opts: Options, tp: Tp, embed: Arc<HostMapped>,
+    ) -> Result<Self> {
         let mut opts = opts;
         if opts.kv_auto.is_some() {
             opts.max_tokens = KV_PROBE_TOKENS.max(opts.max_chunk);
         }
-        let root = ModelConfig::read_json(dir)?;
-        let mut cfg = ModelConfig::from_json(&root)?;
+        let mut cfg = metadata.model.clone();
         cfg.configure_context(opts.yarn_factor, opts.max_context)?;
         let ckpt = Checkpoint::open(dir)?;
         let hf_quant = std::fs::read_to_string(dir.join("hf_quant_config.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
-        let quant = QuantConfig::from_model_config(&root, hf_quant.as_ref())?;
+        let quant = QuantConfig::from_model_config(&metadata.root, hf_quant.as_ref())?;
         let stream = Stream::new()?;
         let s = &stream;
         let p = ckpt.text_prefix();

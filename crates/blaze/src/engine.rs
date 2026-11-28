@@ -5,7 +5,7 @@ use crate::execution::{Readout, prefill_chunks, span_end};
 use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{self, HostMapped, check};
 use crate::model::{Model, Options, Span, Tp};
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use blaze_sys as sys;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -741,6 +741,7 @@ fn worker_main(
     rank: usize,
     devices: Arc<[i32]>,
     dir: PathBuf,
+    metadata: Arc<crate::config::CheckpointMetadata>,
     opts: Options,
     embed: Arc<HostMapped>,
     draft_head: Option<Arc<HostMapped>>,
@@ -756,7 +757,7 @@ fn worker_main(
         let world = devices.len();
         gpu::set_device(devices[rank])?;
         context = own_context(rank, &devices)?;
-        let cfg = crate::config::ModelConfig::load(&dir)?;
+        let cfg = &metadata.model;
         let tokens = opts.max_chunk.max(opts.max_seqs);
         // pipeline stages: the tensor-parallel group of the stage (its own all-reduce buffer)
         let (tp_rank, tp_world, group) = match &opts.pp {
@@ -783,7 +784,7 @@ fn worker_main(
             check(err, "host all-reduce buffer")?;
         }
         let draft_dir = opts.draft.clone();
-        let model = Model::load(&dir, opts, tp, embed)?;
+        let model = Model::load(&dir, &metadata, opts, tp, embed)?;
         let slots = 1 + usize::from(model.opts.pp_stages > 1 && model.opts.pp_chunk > 0);
         let staging = (0..slots).map(|_| HostMapped::new(model.meta.bytes)).collect::<Result<Vec<_>>>()?;
         let stage = |what: String| if rank == 0 { crate::logging::stage(what) } else { crate::logging::Stage::none() };
@@ -858,10 +859,17 @@ fn worker_main(
 
 impl Engine {
     /// Load `dir` on GPUs 0..world (tensor parallel when world > 1).
-    pub fn new(dir: &Path, mut opts: Options, world: usize, use_graphs: bool) -> Result<Self> {
+    pub fn new(dir: &Path, opts: Options, world: usize, use_graphs: bool) -> Result<Self> {
+        Self::with_metadata(dir, crate::config::CheckpointMetadata::load(dir)?, opts, world, use_graphs)
+    }
+
+    pub fn with_metadata(
+        dir: &Path, metadata: crate::config::CheckpointMetadata, mut opts: Options, world: usize, use_graphs: bool,
+    ) -> Result<Self> {
         ensure!(world > 0, "execution requires a rank");
         let stages = opts.pp_stages.max(1);
         let tp = if stages > 1 { opts.pp_tp.max(1) } else { world };
+        metadata.model.validate_tensor_parallel(tp)?;
         ensure!(stages.checked_mul(tp) == Some(world), "--pp {stages} with --tp {tp} does not match the {world}-rank world");
         ensure!(stages == 1 || tp <= 16, "--tp {tp} inside a pipeline stage: at most 16 ranks read a link");
         ensure!(opts.pp_remote.is_empty() || (opts.pp_remote.len() == 1 && stages > 1 && tp == 1 && opts.pp_remote[0].0 == world - 1),
@@ -869,6 +877,23 @@ impl Engine {
         ensure!(opts.pp_remote.is_empty() || opts.kv_auto.is_none(),
             "--pp-remote: give --kv-tokens (the stages on two machines must hold the same pool)");
         let devices: Arc<[i32]> = gpu::rank_devices(0, world, &opts.pp_remote)?.into();
+        let cfg = &metadata.model;
+        let ranges = crate::layer_walk::pipeline_ranges(cfg.layers.len(), stages, None)?;
+        if opts.kv_auto.is_none() && !(opts.kv_host && cfg.qsa.is_some()) {
+            let row = crate::kv::KvRow::new(opts.kv_dtype, cfg.attn.kv_heads / tp, cfg.attn.head_dim)?;
+            let per_layer = row.pools(opts.max_tokens)?.paired_bytes()?;
+            let mut requirements = Vec::with_capacity(world);
+            for (stage, layers) in ranges.iter().enumerate() {
+                let full = cfg.layers[layers[0].clone()].iter().filter(|&&kind| kind == crate::config::LayerKind::Full).count();
+                let bytes = full.checked_mul(per_layer).context("pipeline KV budget overflows")?;
+                for rank in stage * tp..(stage + 1) * tp {
+                    if !opts.pp_remote.iter().any(|(remote, _)| *remote == rank) {
+                        requirements.push((devices[rank], bytes));
+                    }
+                }
+            }
+            gpu::validate_vram(requirements)?;
+        }
         gpu::set_device(0)?;
         if let Some(d) = &opts.draft {
             // the drafter reads the target's hidden states after its aux layers
@@ -885,7 +910,7 @@ impl Engine {
             bail!("--mtp-window with --draft-model: one drafter at a time");
         }
         let st = crate::logging::stage("token embeddings → pinned host RAM");
-        let embed = Arc::new(Model::load_embedding(dir)?);
+        let embed = Arc::new(Model::load_embedding(dir, &metadata.model)?);
         st.done(crate::logging::bytes(embed.bytes() as f64));
         // the EAGLE-4 LM head as one pinned table for every rank (DFlash uses the target's head)
         let draft_head = match opts.draft.as_deref() {
@@ -901,9 +926,6 @@ impl Engine {
         let mut ranks: Vec<Option<crate::model::PpRank>> = vec![None; world];
         let mut all_links: Vec<Arc<HostMapped>> = Vec::new();
         if stages > 1 {
-            let cfg = crate::config::ModelConfig::load(dir)?;
-            let layers = cfg.layers.len();
-            let ranges = crate::layer_walk::pipeline_ranges(layers, stages, None)?;
             let width = cfg.hc.as_ref().map_or(2 * cfg.hidden, |hc| hc.count * cfg.hidden);
             let rows = opts.max_chunk.max(opts.max_seqs * opts.max_verify.max(1)).max(opts.max_seqs);
             let mut links = Vec::new();
@@ -944,6 +966,7 @@ impl Engine {
             std::thread::Builder::new().name("blaze-watchdog".into()).spawn(move || Watch::watchdog(weak))?;
         }
         let mut workers = Vec::with_capacity(world);
+        let metadata = Arc::new(metadata);
         for rank in 0..world {
             // a stage on another machine: a relay to its stage worker
             if let Some((_, addr)) = opts.pp_remote.iter().find(|(s, _)| *s == rank) {
@@ -957,9 +980,10 @@ impl Engine {
             opts.pp = ranks[rank].clone();
             let (draft_head, watch) = (draft_head.clone(), Some(watch.clone()));
             let devices = devices.clone();
+            let metadata = metadata.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("blaze-rank{rank}"))
-                .spawn(move || worker_main(rank, devices, dir, opts, embed, draft_head, use_graphs, barrier, crx, rtx, watch))?;
+                .spawn(move || worker_main(rank, devices, dir, metadata, opts, embed, draft_head, use_graphs, barrier, crx, rtx, watch))?;
             workers.push(Worker { tx: ctx, rx: rrx, handle: Some(handle) });
         }
         let mut info = None;

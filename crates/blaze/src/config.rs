@@ -217,6 +217,22 @@ pub struct ModelConfig {
     pub raw: Value,
 }
 
+pub struct CheckpointMetadata {
+    pub model: ModelConfig,
+    pub(crate) root: Value,
+}
+
+impl CheckpointMetadata {
+    pub fn load(dir: &Path) -> Result<Self> {
+        Self::from_json(ModelConfig::read_json(dir)?)
+    }
+
+    pub(crate) fn from_json(root: Value) -> Result<Self> {
+        let model = ModelConfig::from_json(&root)?;
+        Ok(Self { model, root })
+    }
+}
+
 fn usize_of(v: &Value, key: &str) -> Option<usize> {
     v.get(key).and_then(Value::as_u64).map(|x| x as usize)
 }

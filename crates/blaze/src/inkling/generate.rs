@@ -222,12 +222,14 @@ pub(super) fn draw(logits: &[f32], p: &SamplingParams, rng: &mut Rng) -> u32 {
     cands[keep - 1].0 as u32
 }
 
-pub(crate) async fn start_worker(path: PathBuf, options: Options, text: Arc<Text>, queue: usize) -> Result<Scheduler> {
+pub(crate) async fn start_worker(
+    path: PathBuf, options: Options, metadata: crate::config::CheckpointMetadata, text: Arc<Text>, queue: usize,
+) -> Result<Scheduler> {
     Scheduler::start_serial(
         queue,
         move || {
             let stage = crate::logging::stage("model weights and CUDA buffers");
-            let model = Model::load(&path, options)?;
+            let model = Model::with_metadata(&path, options, &metadata)?;
             stage.done("ready");
             Ok(model)
         },

@@ -226,16 +226,22 @@ impl EngineArgs {
     }
 
     fn load(&self, chunk: Option<usize>, full_logits: bool) -> Result<blaze::engine::Engine> {
-        self.load_with(chunk, full_logits, 0, false)
+        self.load_with(chunk, full_logits, 0, false, None)
     }
 
     /// `gpu0_later`: VRAM on GPU 0 the vision tower loaded after the engine would take there.
     /// `vision_gpu`: --vision gpu, the tower's VRAM is kept from the expert slots of a model with routed experts too.
-    fn load_with(&self, chunk: Option<usize>, full_logits: bool, gpu0_later: usize, vision_gpu: bool) -> Result<blaze::engine::Engine> {
+    fn load_with(
+        &self, chunk: Option<usize>, full_logits: bool, gpu0_later: usize, vision_gpu: bool,
+        metadata: Option<blaze::config::CheckpointMetadata>,
+    ) -> Result<blaze::engine::Engine> {
         let (opts, world) = self.options(chunk, full_logits, gpu0_later, vision_gpu)?;
         let name = self.model.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let stage = blaze::logging::stage(format!("engine: {name} on {world} GPU{}", if world > 1 { "s" } else { "" }));
-        let e = blaze::engine::Engine::new(&self.model, opts, world, !self.no_graphs)?;
+        let e = match metadata {
+            Some(metadata) => blaze::engine::Engine::with_metadata(&self.model, metadata, opts, world, !self.no_graphs)?,
+            None => blaze::engine::Engine::new(&self.model, opts, world, !self.no_graphs)?,
+        };
         stage.done(format!("KV pool {} tokens, context {}", e.info.max_tokens, e.info.ctx_stride));
         Ok(e)
     }
@@ -1037,7 +1043,7 @@ fn main() -> Result<()> {
                 );
                 let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
                 return runtime.block_on(blaze::server::serve_inkling(blaze::server::InklingConfig {
-                    path: engine.model, options, service: cfg, queue: service.max_queued_requests, media,
+                    path: engine.model, options, checkpoint: plan.checkpoint, service: cfg, queue: service.max_queued_requests, media,
                 }));
             }
             if spec_method == "mtp" {
@@ -1061,7 +1067,7 @@ fn main() -> Result<()> {
             let early = rt.block_on(blaze::server::listen(&cfg.host, cfg.port))?;
             let st = blaze::logging::stage("tokenizer and chat template");
             let text = blaze::text::Text::load(&engine.model)?;
-            let vocab = plan.checkpoint.vocab;
+            let vocab = plan.checkpoint.model.vocab;
             st.done(format!("vocabulary {vocab}, end tokens {:?}", text.eos));
             // the grammar compiler of structured outputs and forced tool calls (llguidance's token trie: about 1.5 s for a
             // 248k vocabulary) works next to the load
@@ -1078,7 +1084,7 @@ fn main() -> Result<()> {
                 None => Default::default(),
             };
             let e = engine.load_with(None, false, blaze::vision::vram_need(&engine.model, vision, mm_kwargs.max_pixels),
-                                     vision == blaze::vision::VisionMode::Gpu)?;
+                                     vision == blaze::vision::VisionMode::Gpu, Some(plan.checkpoint))?;
             // after the model, so that `auto` sees the VRAM that is left; on the first GPU, whatever the tensor parallelism
             // (the embeddings go to every rank through host memory)
             let cores = std::thread::available_parallelism().map_or(8, |n| n.get());

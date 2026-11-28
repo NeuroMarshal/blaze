@@ -606,6 +606,8 @@ pub type CUcontext = *mut c_void;
 unsafe extern "C" {
     pub fn cuInit(flags: u32) -> c_int;
     pub fn cuDeviceGet(device: *mut c_int, ordinal: c_int) -> c_int;
+    #[link_name = "cuDeviceTotalMem_v2"]
+    pub fn cuDeviceTotalMem(bytes: *mut usize, device: c_int) -> c_int;
     #[link_name = "cuCtxCreate_v2"]
     pub fn cuCtxCreate(ctx: *mut CUcontext, flags: u32, device: c_int) -> c_int;
     #[link_name = "cuCtxDestroy_v2"]

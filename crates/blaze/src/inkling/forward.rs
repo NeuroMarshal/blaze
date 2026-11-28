@@ -4,7 +4,7 @@ use super::cuda::{AttentionScratch, Compute, Dense, Kv, from_bf16, prefill_atten
 use super::generate::Input;
 use super::vision::Vision;
 use super::weights::{Experts, read_float};
-use crate::config::{InklingLoop, MlpConfig, ModelConfig};
+use crate::config::{CheckpointMetadata, InklingLoop, MlpConfig, ModelConfig};
 use crate::expert_rg16;
 use crate::expert_runtime::MoeEngine;
 use crate::gpu;
@@ -515,6 +515,10 @@ pub struct Model {
 
 impl Model {
     pub fn load(path: &Path, opts: Options) -> Result<Self> {
+        Self::with_metadata(path, opts, &CheckpointMetadata::load(path)?)
+    }
+
+    pub(super) fn with_metadata(path: &Path, opts: Options, metadata: &CheckpointMetadata) -> Result<Self> {
         let Options {
             graphs,
             draft: draft_path,
@@ -543,13 +547,13 @@ impl Model {
             (1..=2048).contains(&prefill_chunk),
             "Inkling prefill chunk must be in 1..=2048"
         );
-        let root = ModelConfig::read_json(path)?;
+        let root = &metadata.root;
         ensure!(dspark_tokens <= 7 && (dspark_tokens == 0 || dspark_tokens < prefill_chunk),
             "DSpark supports up to seven drafts and needs a prefill chunk larger than the draft count");
         ensure!(draft_path.is_none() || dspark_tokens == 0 && prefill_chunk >= 8,
             "Inkling DFlash needs a chunk of at least eight tokens and its own draft checkpoint");
         let verify_limit = if draft_path.is_some() { 4 } else { dspark_tokens };
-        let cfg = ModelConfig::from_json(&root)?;
+        let cfg = &metadata.model;
         let loops = cfg.inkling_loop.as_ref().context("expected an Inkling 2 loop checkpoint")?;
         let dflash_config = draft_path.as_deref().map(crate::dflash::DFlashConfig::load).transpose()?;
         let capture = if let Some(dflash) = &dflash_config {
@@ -568,16 +572,7 @@ impl Model {
             "context must be within 2..={}",
             cfg.max_positions
         );
-        let ckpt = Checkpoint::open(path)?;
-        let s = Shape::load(&cfg, loops)?;
-        let embed = ckpt.info("model.llm.embed.weight")?;
-        ensure!(
-            embed.dtype == Dtype::Bf16 && embed.shape == [s.vocab, s.hidden],
-            "Inkling: invalid embedding table"
-        );
-        let msg_shape = [loops.core.len() * 2, s.hidden];
-        let q_msg = read_float(&ckpt, "model.llm.middle_cycle_cross_pass_queries", &msg_shape)?;
-        let kv_msg = read_float(&ckpt, "model.llm.middle_cycle_cross_pass_kv_queries", &msg_shape)?;
+        let s = Shape::load(cfg, loops)?;
         ensure!(resident::Executor::supports(&s, cfg.layers.len()), "unsupported Inkling execution geometry");
         let ranges = crate::layer_walk::pipeline_ranges(cfg.layers.len(), gpus, Some(loops.core.clone()))?;
         let mut placement = vec![0; cfg.layers.len()];
@@ -586,11 +581,36 @@ impl Model {
                 placement[range].fill(rank);
             }
         }
+        let kv_row = KvRow::new(kv_dtype, s.kv_heads, s.dim)?;
+        let kv_slack = prefill_attention_rows(prefill_chunk).saturating_sub(1).max(verify_limit);
+        let mut kv_budgets = vec![0usize; gpus];
+        for visit in &loops.visits {
+            let slots = if loops.is_local(visit.layer) {
+                context.min(loops.window + kv_slack)
+            } else if host_kv {
+                context.min(SHORT_KV_TOKENS)
+            } else {
+                context
+            };
+            let budget = &mut kv_budgets[placement[visit.layer]];
+            *budget = budget.checked_add(kv_row.pools(slots)?.paired_bytes()?).context("KV budget overflows")?;
+        }
+        gpu::validate_vram(devices_by_rank.iter().copied().zip(kv_budgets.iter().copied()))?;
+
+        let ckpt = Checkpoint::open(path)?;
+        let embed = ckpt.info("model.llm.embed.weight")?;
+        ensure!(
+            embed.dtype == Dtype::Bf16 && embed.shape == [s.vocab, s.hidden],
+            "Inkling: invalid embedding table"
+        );
+        let msg_shape = [loops.core.len() * 2, s.hidden];
+        let q_msg = read_float(&ckpt, "model.llm.middle_cycle_cross_pass_queries", &msg_shape)?;
+        let kv_msg = read_float(&ckpt, "model.llm.middle_cycle_cross_pass_kv_queries", &msg_shape)?;
         let load_rank = |rank: usize| -> Result<Vec<(usize, Layer)>> {
             gpu::set_device(devices_by_rank[rank])?;
             placement.iter().enumerate().filter(|(_, assigned)| **assigned == rank)
                 .map(|(id, _)| {
-                    let layer = Layer::load(&ckpt, &cfg, loops, &s, id, (&q_msg, &kv_msg))?;
+                    let layer = Layer::load(&ckpt, cfg, loops, &s, id, (&q_msg, &kv_msg))?;
                     Ok((id, layer))
                 })
                 .collect()
@@ -646,29 +666,13 @@ impl Model {
         let residual_walk = crate::layer_walk::residual_visits(&loops.visits, loops.core.start, s.block)?;
         let executor = resident::Executor::new(&devices_by_rank, &placement, &layers, &s, prefill_chunk,
             capture, &loops.visits, &norm_embed, &norm_final, &query_final)?;
-        let kv_row = KvRow::new(kv_dtype, s.kv_heads, s.dim)?;
         let mut expert_layer_start = 0;
         for (rank, &id) in devices_by_rank.iter().enumerate() {
             gpu::set_device(id)?;
             let mut scratch = AttentionScratch::new(s.heads, s.kv_heads, s.extent, s.relative, prefill_chunk, s.conv)?;
             scratch.set_prefill_attention(prefill_attention);
-            let mut kv_bytes = 0usize;
             let expert_layer_count = placement.iter().filter(|&&assigned| assigned == rank).count();
             let all_experts = expert_rg16::record_bytes(s.hidden, s.intermediate) * s.experts * expert_layer_count;
-            for visit in &loops.visits {
-                if placement[visit.layer] != rank {
-                    continue;
-                }
-                let layer = &layers[visit.layer];
-                let slots = if layer.local {
-                    (loops.window + prefill_attention_rows(prefill_chunk).saturating_sub(1).max(verify_limit)).min(context)
-                } else if host_kv {
-                    context.min(SHORT_KV_TOKENS)
-                } else {
-                    context
-                };
-                kv_bytes = kv_bytes.checked_add(kv_row.pools(slots)?.paired_bytes()?).context("KV budget overflows")?;
-            }
             let vision_reserve = if rank == last_device && vision.is_some() {
                 max_image_tokens * 4 * 32768
             } else {
@@ -680,7 +684,7 @@ impl Model {
                 crate::drafter::vram_estimate(path, 1, None)?
             } else { 0 };
             let reserve = (512 << 20) + vision_reserve + draft_reserve + dflash_reserve;
-            let max_experts = free.saturating_sub(kv_bytes).saturating_sub(reserve).min(all_experts);
+            let max_experts = free.saturating_sub(kv_budgets[rank]).saturating_sub(reserve).min(all_experts);
             let expert_bytes = if expert_cache_mib == 0 {
                 max_experts
             } else {
