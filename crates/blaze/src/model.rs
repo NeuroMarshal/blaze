@@ -1692,6 +1692,7 @@ impl Model {
     }
 
     fn start_moe(&self, dir: &Path, store: &Path, routed: Range<usize>, top_k: usize) -> Result<MoeEngine> {
+        let gpu0 = crate::gpu::device()?;
         let (free, _) = crate::gpu::mem_info()?;
         // what loads after the model (drafter, vision tower) keeps its room
         let later = self.opts.later_vram.get(self.tp.rank).copied().unwrap_or(0)
@@ -1711,7 +1712,7 @@ impl Model {
         // a pipeline stage: an engine of its own on its GPU over its layers (no helper GPU), with its share of the CPU
         // workers and their cores
         let (mut threads, mut core_list) = (self.opts.moe_threads, self.opts.moe_cores.clone());
-        let (gpu0, gpu1) = match self.pp.as_ref() {
+        let gpu1 = match self.pp.as_ref() {
             Some((p, _)) => {
                 moe_options = [moe_options, format!("layers={}-{}", routed.start, routed.end)]
                     .into_iter()
@@ -1720,9 +1721,10 @@ impl Model {
                     .join(",");
                 threads = (threads / p.stages).max(1);
                 core_list = stage_cores(&core_list, p.stage, p.stages);
-                (crate::gpu::device()?, -1)
+                -1
             }
-            None => (0, if self.opts.moe_gpu1_gib > 0.0 { 1 } else { -1 }),
+            None if self.opts.moe_gpu1_gib > 0.0 => if gpu0 == 1 { 0 } else { 1 },
+            None => -1,
         };
         let options = CString::new(moe_options.as_bytes())?;
         let cores = CString::new(core_list.as_bytes())?;
