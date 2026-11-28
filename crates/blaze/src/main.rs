@@ -250,6 +250,8 @@ impl EngineArgs {
             attention: self.prefill_attention,
             expert_threads: self.expert_threads,
             draft: self.draft_model.as_deref(),
+            mtp_model: self.mtp_model.as_deref(),
+            mtp_head_vocab: self.mtp_head_vocab,
             speculation,
             lookup_tokens: lookup_tokens.min(self.max_verify.unwrap_or(usize::MAX).saturating_sub(1)),
             vision,
@@ -1043,7 +1045,7 @@ fn main() -> Result<()> {
             };
             let media_domains = allowed_media_domains.split(',').map(str::trim)
                 .filter(|domain| !domain.is_empty()).map(str::to_owned).collect();
-            if spec_method == Method::Mtp {
+            if spec_method == Method::Mtp && matches!(&plan.executor, blaze::launch::Executor::Layered) {
                 // the checkpoint's own MTP head drafts chains
                 if engine.mtp_window == 0 {
                     engine.mtp_window = 8192;
@@ -1177,7 +1179,7 @@ fn main() -> Result<()> {
             };
             let text = blaze::text::Text::load(&engine.model)?;
             let speculation = if engine.mtp_window > 0 { Method::Mtp } else if engine.draft_model.is_some() { Method::Draft } else { Method::None };
-            let plan = engine.launch_plan(speculation, 0, blaze::vision::VisionMode::Off)?;
+            let plan = engine.launch_plan(speculation, 3, blaze::vision::VisionMode::Off)?;
             if let blaze::launch::Executor::Looped(mut options) = plan.executor {
                 anyhow::ensure!(!logits, "--logits requires a readout with vocabulary scores");
                 engine.validate()?;

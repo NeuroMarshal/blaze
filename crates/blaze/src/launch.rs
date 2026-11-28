@@ -23,6 +23,8 @@ pub struct LaunchOptions<'a> {
     pub attention: PrefillAttention,
     pub expert_threads: usize,
     pub draft: Option<&'a Path>,
+    pub mtp_model: Option<&'a Path>,
+    pub mtp_head_vocab: usize,
     pub speculation: Method,
     pub lookup_tokens: usize,
     pub vision: VisionMode,
@@ -75,7 +77,7 @@ impl LaunchOptions<'_> {
                 ensure!(self.vision != VisionMode::Cpu, "this checkpoint requires --vision gpu, auto or off");
                 ensure!(self.yarn_factor.is_none_or(|factor| factor == 1.0),
                     "YaRN cannot scale this checkpoint's relative attention");
-                ensure!(!matches!(self.speculation, Method::Eagle | Method::Mtp),
+                ensure!(self.speculation != Method::Eagle,
                     "this execution plan does not support --spec-method {}", self.speculation);
                 let draft = self.draft.filter(|_| matches!(self.speculation, Method::Auto | Method::Draft | Method::Dflash));
                 let context = self.context.unwrap_or(model.max_positions);
@@ -86,6 +88,14 @@ impl LaunchOptions<'_> {
                 crate::inkling::validate_kv_dtype(self.kv_dtype)?;
                 let limit = self.lookup_tokens.min(self.chunk - 1);
                 let lookup_draft = self.speculation.lookup(limit);
+                let dspark_tokens = if self.speculation == Method::Mtp {
+                    ensure!(self.draft.is_none() && self.mtp_model.is_none(),
+                        "this MTP operation uses the draft tensors in the target checkpoint");
+                    ensure!(model.mtp_layers > 0, "the checkpoint has no MTP layers");
+                    limit.min(7)
+                } else {
+                    0
+                };
                 effective["context"] = json!(context);
                 effective["drafter"] = json!(draft);
                 Executor::Looped(crate::inkling::Options {
@@ -102,8 +112,8 @@ impl LaunchOptions<'_> {
                     prefill_attention: self.attention,
                     draft: draft.map(Path::to_owned),
                     lookup_draft,
-                    dspark_tokens: 0,
-                    dspark_head_vocab: 0,
+                    dspark_tokens,
+                    dspark_head_vocab: self.mtp_head_vocab,
                     prefill_chunk: self.chunk,
                     max_image_tokens: if self.vision == VisionMode::Off { 0 } else { 1024 },
                 })
@@ -122,7 +132,8 @@ mod tests {
             graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, cache_rows: 4,
             context: Some(8192), yarn_factor: None, chunk: 1024,
             kv_dtype: KvDtype::Nvfp4FourOverSix, kv_host: false, attention: PrefillAttention::Auto,
-            expert_threads: 8, draft: Some(Path::new("draft")), speculation: Method::Auto, lookup_tokens: 4, vision: VisionMode::Off,
+            expert_threads: 8, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0,
+            speculation: Method::Auto, lookup_tokens: 4, vision: VisionMode::Off,
         }
     }
 
@@ -169,6 +180,12 @@ mod tests {
         assert!(LaunchOptions { vision: VisionMode::Cpu, ..options() }.bind(looped()?).is_err());
         assert!(LaunchOptions { yarn_factor: Some(2.0), ..options() }.bind(looped()?).is_err());
         assert!(LaunchOptions { draft: None, speculation: Method::Dflash, ..options() }.bind(looped()?).is_err());
+        assert!(LaunchOptions { draft: None, speculation: Method::Mtp, ..options() }.bind(looped()?).is_err());
+        let mut checkpoint = looped()?;
+        checkpoint.model.mtp_layers = 3;
+        let plan = LaunchOptions { draft: None, speculation: Method::Mtp, lookup_tokens: 9, ..options() }.bind(checkpoint)?;
+        let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
+        assert_eq!(opts.dspark_tokens, 7);
         assert!(LaunchOptions { kv_dtype: KvDtype::Fp8, ..options() }.bind(looped()?).is_err());
         Ok(())
     }
