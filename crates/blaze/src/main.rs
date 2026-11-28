@@ -971,6 +971,7 @@ fn main() -> Result<()> {
                 graphs: !engine.no_graphs,
                 tp: engine.tp,
                 pp: engine.pp,
+                remote_stage: !engine.pp_remote.is_empty(),
                 max_seqs: engine.max_seqs,
                 context: engine.max_model_len,
                 yarn_factor: engine.yarn_factor,

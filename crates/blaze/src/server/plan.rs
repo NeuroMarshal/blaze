@@ -11,6 +11,7 @@ pub struct LaunchOptions<'a> {
     pub graphs: bool,
     pub tp: usize,
     pub pp: usize,
+    pub remote_stage: bool,
     pub max_seqs: usize,
     pub context: Option<usize>,
     pub yarn_factor: Option<f64>,
@@ -41,6 +42,10 @@ impl LaunchOptions<'_> {
     }
 
     fn bind(self, mut checkpoint: ModelConfig) -> Result<LaunchPlan> {
+        ensure!(matches!(self.speculation, "auto" | "none" | "ngram" | "suffix" | "draft" | "eagle" | "dflash" | "mtp"),
+            "unknown --spec-method {}", self.speculation);
+        ensure!(!matches!(self.speculation, "draft" | "eagle" | "dflash") || self.draft.is_some(),
+            "--spec-method {} needs --draft-model", self.speculation);
         let mut effective = json!({
             "kind": checkpoint.execution.name(),
             "architecture": checkpoint.architecture,
@@ -50,6 +55,7 @@ impl LaunchOptions<'_> {
             "prefill_attention": self.attention.to_possible_value().map(|v| v.get_name().to_owned()),
             "kv_dtype": self.kv_dtype.name(),
             "kv_host_requested": self.kv_host,
+            "graphs_requested": self.graphs,
         });
         let executor = match checkpoint.execution {
             ExecutionKind::Layered => {
@@ -63,10 +69,12 @@ impl LaunchOptions<'_> {
                 ensure!(self.tp == 1 && (1..=2).contains(&self.pp),
                     "this checkpoint supports --pp 1 or --pp 2 with --tp 1");
                 ensure!(self.max_seqs == 1, "this checkpoint supports --max-seqs 1");
+                ensure!(!self.remote_stage, "this checkpoint requires local pipeline stages");
+                ensure!(self.vision != VisionMode::Cpu, "this checkpoint requires --vision gpu, auto or off");
+                ensure!(self.yarn_factor.is_none_or(|factor| factor == 1.0),
+                    "YaRN cannot scale this checkpoint's relative attention");
                 ensure!(matches!(self.speculation, "auto" | "none" | "draft" | "dflash"),
                     "this checkpoint supports DFlash2 via --draft-model");
-                ensure!(!matches!(self.speculation, "draft" | "dflash") || self.draft.is_some(),
-                    "--spec-method {} needs --draft-model", self.speculation);
                 let draft = self.draft.filter(|_| self.speculation != "none");
                 let context = self.context.unwrap_or(checkpoint.max_positions);
                 ensure!((2..=checkpoint.max_positions).contains(&context) && context < i32::MAX as usize,
@@ -104,7 +112,7 @@ mod tests {
 
     fn options() -> LaunchOptions<'static> {
         LaunchOptions {
-            graphs: true, tp: 1, pp: 2, max_seqs: 1, context: Some(8192), yarn_factor: None, chunk: 1024,
+            graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, context: Some(8192), yarn_factor: None, chunk: 1024,
             kv_dtype: KvDtype::Nvfp4FourOverSix, kv_host: false, attention: PrefillAttention::Auto,
             expert_threads: 8, draft: Some(Path::new("draft")), speculation: "auto", vision: VisionMode::Off,
         }
@@ -133,6 +141,10 @@ mod tests {
         assert_eq!(opts.prefill_attention, PrefillAttention::Auto);
         assert!(opts.draft.is_none());
         assert!(LaunchOptions { tp: 2, ..options() }.bind(looped.clone()).is_err());
+        assert!(LaunchOptions { remote_stage: true, ..options() }.bind(looped.clone()).is_err());
+        assert!(LaunchOptions { vision: VisionMode::Cpu, ..options() }.bind(looped.clone()).is_err());
+        assert!(LaunchOptions { yarn_factor: Some(2.0), ..options() }.bind(looped.clone()).is_err());
+        assert!(LaunchOptions { draft: None, speculation: "dflash", ..options() }.bind(looped.clone()).is_err());
         assert!(LaunchOptions { kv_dtype: KvDtype::Fp8, ..options() }.bind(looped).is_err());
         Ok(())
     }
