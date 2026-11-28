@@ -36,17 +36,19 @@ impl LayerWeights {
                 .collect()
         };
         let clip: Vec<_> = layer
+            .attention
             .q_clip
             .iter()
-            .chain(&layer.rel_clip)
+            .chain(&layer.attention.rel_clip)
             .copied()
             .collect();
         let taps = |kernel: &super::Conv| kernel.taps.iter().flatten().copied().collect::<Vec<_>>();
         let kv: Vec<_> = layer
+            .attention
             .k_conv
             .taps
             .iter()
-            .chain(&layer.v_conv.taps)
+            .chain(&layer.attention.v_conv.taps)
             .flatten()
             .copied()
             .collect();
@@ -715,6 +717,7 @@ impl Model {
             }
             offsets[3] = offsets[1];
             offsets[4] = offsets[2];
+            let attention = &layer.attention;
             let conv = AttentionConv {
                 weights: &weights.kv,
                 #[cfg(test)]
@@ -722,7 +725,7 @@ impl Model {
                 #[cfg(test)]
                 dynamic: None,
                 taps: s.conv,
-                scale: layer.k_conv.scale,
+                scale: attention.k_conv.scale,
                 clip: s.qk_clip,
                 eps: s.eps,
             };
@@ -740,16 +743,16 @@ impl Model {
                 (item.span, &state.kv, &state.history, candidate)
             });
             let previous = if block_start { null() } else { workspace.hidden.ptr::<f32>().cast_const() };
-            if let (Some(k), Some(v)) = (&layer.k_conv.dynamic, &layer.v_conv.dynamic) {
+            if let (Some(k), Some(v)) = (&attention.k_conv.dynamic, &attention.v_conv.dynamic) {
                 device.scratch.project_attention_segments(
-                    compute, [&layer.query, &layer.key, &layer.value, k, v], &workspace.input, offsets, &layer.bias,
-                    &layer.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, decode,
+                    compute, [&attention.query, &attention.key, &attention.value, k, v], &workspace.input, offsets, &attention.bias,
+                    &attention.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, decode,
                     workspace.residual.ptr(), segments,
                 )?;
             } else {
                 device.scratch.project_attention_segments(
-                    compute, [&layer.query, &layer.key, &layer.value], &workspace.input, offsets, &layer.bias,
-                    &layer.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, decode,
+                    compute, [&attention.query, &attention.key, &attention.value], &workspace.input, offsets, &attention.bias,
+                    &attention.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, decode,
                     workspace.residual.ptr(), segments,
                 )?;
             }

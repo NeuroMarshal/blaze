@@ -9,11 +9,13 @@ use crate::expert_rg16;
 use crate::expert_runtime::MoeEngine;
 use crate::gpu;
 use crate::kv::{KvRow, RingKv};
+use crate::layer_walk::{attention_shards, tensor_channels};
+use crate::linear::Cut;
 use crate::prefix_cache::{PrefixCache, SnapKind};
 use crate::speculation::LookupDraft;
 use crate::weights::{Checkpoint, Dtype};
 use anyhow::{Context, Result, ensure};
-use std::path::Path;
+use std::{ops::Range, path::Path};
 
 #[path = "resident.rs"]
 mod resident;
@@ -165,18 +167,26 @@ struct Conv {
 }
 
 impl Conv {
-    fn load(ckpt: &Checkpoint, prefix: &str, width: usize, s: &Shape, dynamic: bool) -> Result<Self> {
+    fn load(
+        ckpt: &Checkpoint, prefix: &str, width: usize, channels: Range<usize>, s: &Shape,
+        dynamic_heads: Option<&Range<usize>>,
+    ) -> Result<Self> {
         let k = s.conv;
-        let (taps, proj, scale) = if dynamic {
+        let (taps, proj, scale) = if let Some(heads) = dynamic_heads {
             let weights = read_float(ckpt, &format!("{prefix}.static_w"), &[k, width])?;
-            let proj = Dense::load(ckpt, &format!("{prefix}.weight_proj"), s.kv_heads * k, s.hidden)?;
+            let proj = Dense::stack_cuts(ckpt, [(
+                format!("{prefix}.weight_proj").as_str(),
+                s.kv_heads * k,
+                Cut::Rows(vec![tensor_channels(heads, k)]),
+            )], s.hidden)?;
             (
-                weights.chunks_exact(width).map(<[f32]>::to_vec).collect(),
+                weights.chunks_exact(width).map(|row| row[channels.clone()].to_vec()).collect(),
                 Some(proj),
                 ((2 * k + 1) as f32).sqrt().recip(),
             )
         } else {
             let w = read_float(ckpt, &format!("{prefix}.weight"), &[width, 1, k])?;
+            let w = &w[channels.start * k..channels.end * k];
             let taps = (0..k)
                 .map(|lag| w.chunks_exact(k).map(|row| row[k - lag - 1]).collect())
                 .collect();
@@ -307,24 +317,76 @@ struct LoopInputs {
     controllers: [Controller; 4],
 }
 
-struct Layer {
-    local: bool,
+struct RelativeAttention {
     query: Dense,
     key: Dense,
     value: Dense,
     output: Dense,
     bias: Dense,
+    q_clip: Vec<f32>,
+    rel_clip: Vec<f32>,
+    k_conv: Conv,
+    v_conv: Conv,
+}
+
+impl RelativeAttention {
+    fn load(
+        ckpt: &Checkpoint, prefix: &str, s: &Shape, local: bool,
+        query_heads: Range<usize>, kv_heads: Range<usize>,
+    ) -> Result<Self> {
+        let q = tensor_channels(&query_heads, s.dim);
+        let r = tensor_channels(&query_heads, s.relative);
+        let kv = tensor_channels(&kv_heads, s.dim);
+        let name = |suffix: &str| format!("{prefix}.attn.{suffix}");
+        let rows = |range| Cut::Rows(vec![range]);
+        let project = |suffix, height, cut| {
+            Dense::stack_cuts(ckpt, [(name(suffix).as_str(), height, cut)], s.hidden)
+        };
+        let rel = read_float(ckpt, &name("rel_logits_proj.proj"), &[s.relative, s.extent])?;
+        let mut rel_transposed = vec![0u16; rel.len()];
+        for (i, row) in rel.chunks_exact(s.extent).enumerate() {
+            for (j, &v) in row.iter().enumerate() {
+                rel_transposed[j * s.relative + i] = to_bf16(v);
+            }
+        }
+        let dynamic = (!local).then_some(&kv_heads);
+        let clip = |suffix, dim, channels: Range<usize>| {
+            let weights = read_float(ckpt, &name(suffix), &[s.heads, dim])?;
+            Ok::<_, anyhow::Error>(weights[channels].to_vec())
+        };
+        Ok(Self {
+            query: Dense::stack_cuts(
+                ckpt,
+                [
+                    (name("wq_du.weight").as_str(), s.q_width(), rows(q.clone())),
+                    (name("gate_attn.weight").as_str(), s.q_width(), rows(q.clone())),
+                    (name("wr_du.weight").as_str(), s.rel_width(), rows(r.clone())),
+                    (name("attn_sink_proj.weight").as_str(), s.heads, rows(query_heads)),
+                ],
+                s.hidden,
+            )?,
+            key: project("wk_dv.weight", s.kv_width(), rows(kv.clone()))?,
+            value: project("wv_dv.weight", s.kv_width(), rows(kv.clone()))?,
+            output: Dense::stack_cuts(ckpt, [(name("wo_ud.weight").as_str(), s.hidden, Cut::Cols(q.clone()))], s.q_width())?,
+            bias: Dense::from_bf16(&rel_transposed, s.extent, s.relative)?,
+            q_clip: clip("q_l2_clip.scale", s.dim, q)?,
+            rel_clip: clip("rel_l2_clip.scale", s.relative, r)?,
+            k_conv: Conv::load(ckpt, &name("k_sconv"), s.kv_width(), kv.clone(), s, dynamic)?,
+            v_conv: Conv::load(ckpt, &name("v_sconv"), s.kv_width(), kv, s, dynamic)?,
+        })
+    }
+}
+
+struct Layer {
+    local: bool,
+    attention: RelativeAttention,
     norm_q: Vec<f32>,
     norm_k: Vec<f32>,
     norm_v: Vec<f32>,
     norm_mlp: Vec<f32>,
-    q_clip: Vec<f32>,
-    rel_clip: Vec<f32>,
     res_query: Vec<f32>,
     res_mlp: Vec<f32>,
     loop_inputs: Option<LoopInputs>,
-    k_conv: Conv,
-    v_conv: Conv,
     attn_conv: Conv,
     mlp_conv: Conv,
     router: Dense,
@@ -344,8 +406,6 @@ impl Layer {
         let prefix = format!("{PREFIX}.layers.{id}");
         let t = |name: &str| format!("{prefix}.{name}");
         let local = loops.is_local(id);
-        let q = s.q_width();
-        let kv = s.kv_width();
         let read = |name: &str, shape: &[usize]| read_float(ckpt, &t(name), shape);
         let dense = |name: &str, rows: usize, cols: usize| Dense::load(ckpt, &t(name), rows, cols);
         let attn_res = format!("{PREFIX}.attn_res");
@@ -372,50 +432,24 @@ impl Layer {
         } else {
             None
         };
-        let rel = read("attn.rel_logits_proj.proj", &[s.relative, s.extent])?;
         let norm_mlp = read("mlp_norm.weight", &[s.hidden])?;
-        let mut rel_transposed = vec![0u16; rel.len()];
-        for (i, row) in rel.chunks_exact(s.extent).enumerate() {
-            for (j, &v) in row.iter().enumerate() {
-                rel_transposed[j * s.relative + i] = to_bf16(v);
-            }
-        }
-        let k_conv = Conv::load(ckpt, &t("attn.k_sconv"), kv, s, !local)?;
-        let v_conv = Conv::load(ckpt, &t("attn.v_sconv"), kv, s, !local)?;
-        let q_clip = read("attn.q_l2_clip.scale", &[s.heads, s.dim])?;
-        let rel_clip = read("attn.rel_l2_clip.scale", &[s.heads, s.relative])?;
+        let (query_heads, kv_heads) = attention_shards(s.heads, s.kv_heads, 0, 1)?;
+        let attention = RelativeAttention::load(ckpt, &prefix, s, local, query_heads, kv_heads)?;
         let norm_q = read(if local { "attn_norm.weight" } else { "q_input_norm.weight" }, &[s.hidden])?;
         let norm_k = if local { Vec::new() } else { read("k_input_norm.weight", &[s.hidden])? };
         let norm_v = if local { Vec::new() } else { read("v_input_norm.weight", &[s.hidden])? };
-        let attn_conv = Conv::load(ckpt, &t("attn_sconv"), s.hidden, s, false)?;
-        let mlp_conv = Conv::load(ckpt, &t("mlp_sconv"), s.hidden, s, false)?;
+        let attn_conv = Conv::load(ckpt, &t("attn_sconv"), s.hidden, 0..s.hidden, s, None)?;
+        let mlp_conv = Conv::load(ckpt, &t("mlp_sconv"), s.hidden, 0..s.hidden, s, None)?;
         Ok(Self {
             local,
-            query: Dense::stack(
-                ckpt,
-                &[
-                    (&t("attn.wq_du.weight"), q),
-                    (&t("attn.gate_attn.weight"), q),
-                    (&t("attn.wr_du.weight"), s.rel_width()),
-                    (&t("attn.attn_sink_proj.weight"), s.heads),
-                ],
-                s.hidden,
-            )?,
-            key: dense("attn.wk_dv.weight", kv, s.hidden)?,
-            value: dense("attn.wv_dv.weight", kv, s.hidden)?,
-            output: dense("attn.wo_ud.weight", s.hidden, q)?,
-            bias: Dense::from_bf16(&rel_transposed, s.extent, s.relative)?,
+            attention,
             norm_q,
             norm_k,
             norm_v,
             norm_mlp,
-            q_clip,
-            rel_clip,
             res_query,
             res_mlp: read_float(ckpt, &format!("{attn_res}.mlp_queries.{id}"), &[s.hidden])?,
             loop_inputs,
-            k_conv,
-            v_conv,
             attn_conv,
             mlp_conv,
             router: dense("mlp.gate.weight", s.experts, s.hidden)?,
@@ -730,7 +764,7 @@ impl Model {
             };
             let mut compute = Compute::new(
                 (s.hidden * 2).max(s.q_width()),
-                s.vocab.saturating_mul(verify_limit + 1).max((layers[0].query.rows + 2 * (s.kv_width() + s.kv_heads * s.conv)) * prefill_chunk
+                s.vocab.saturating_mul(verify_limit + 1).max((layers[0].attention.query.rows + 2 * (s.kv_width() + s.kv_heads * s.conv)) * prefill_chunk
                     + 2 * s.kv_width() * (s.conv - 1)),
                 s.hidden,
                 prefill_chunk,
@@ -1135,6 +1169,65 @@ unsafe fn dot_avx(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn relative_attention_shards_preserve_projection_and_convolution_layout() -> Result<()> {
+        gpu::set_device(0)?;
+        let dir = std::env::temp_dir().join(format!("blaze-relative-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let test = (|| -> Result<()> {
+            let shape = Shape {
+                hidden: 4, heads: 4, kv_heads: 2, dim: 2, relative: 3, extent: 4, conv: 2,
+                block: 1, vocab: 16, unpadded_vocab: 16, eps: 1e-5, qk_clip: 1.0, rel_clip: 1.0,
+                log_floor: 1.0, log_alpha: 1.0, top_k: 1, experts: 1, intermediate: 4,
+                route_scale: 1.0, gate_cap: 1.0, up_cap: 1.0, logit_cap: 1.0,
+            };
+            let mut header = serde_json::Map::new();
+            let mut raw = Vec::new();
+            for (i, (name, dims)) in [
+                ("wq_du.weight", &[8, 4][..]), ("gate_attn.weight", &[8, 4]), ("wr_du.weight", &[12, 4]),
+                ("attn_sink_proj.weight", &[4, 4]), ("wk_dv.weight", &[4, 4]), ("wv_dv.weight", &[4, 4]),
+                ("wo_ud.weight", &[4, 8]), ("rel_logits_proj.proj", &[3, 4]), ("q_l2_clip.scale", &[4, 2]),
+                ("rel_l2_clip.scale", &[4, 3]), ("k_sconv.static_w", &[2, 4]), ("v_sconv.static_w", &[2, 4]),
+                ("k_sconv.weight_proj", &[4, 4]), ("v_sconv.weight_proj", &[4, 4]),
+            ].into_iter().enumerate() {
+                let start = raw.len();
+                raw.extend((0..dims.iter().product::<usize>()).flat_map(|j| to_bf16((i * 64 + j) as f32).to_le_bytes()));
+                header.insert(format!("layer.attn.{name}"), serde_json::json!({
+                    "dtype": "BF16", "shape": dims, "data_offsets": [start, raw.len()]
+                }));
+            }
+            let header = serde_json::to_vec(&header)?;
+            let mut file = (header.len() as u64).to_le_bytes().to_vec();
+            file.extend(header);
+            file.extend(raw);
+            std::fs::write(dir.join("model.safetensors"), file)?;
+            let ckpt = Checkpoint::open(&dir)?;
+            let full = RelativeAttention::load(&ckpt, "layer", &shape, false, 0..4, 0..2)?;
+            let (q, kv) = attention_shards(4, 2, 1, 2)?;
+            let shard = RelativeAttention::load(&ckpt, "layer", &shape, false, q, kv)?;
+            let full_q = full.query.weight.download::<u16>(32 * 4)?;
+            let selected = [4..8, 12..16, 22..28, 30..32].into_iter()
+                .flat_map(|rows| rows.flat_map(|row| full_q[row * 4..row * 4 + 4].iter().copied()))
+                .collect::<Vec<_>>();
+            assert_eq!(shard.query.weight.download::<u16>(16 * 4)?, selected);
+            assert_eq!(shard.key.weight.download::<u16>(8)?, full.key.weight.download::<u16>(16)?[8..]);
+            let full_output = full.output.weight.download::<u16>(4 * 8)?;
+            let selected = full_output.chunks_exact(8).flat_map(|row| row[4..].iter().copied()).collect::<Vec<_>>();
+            assert_eq!(shard.output.weight.download::<u16>(4 * 4)?, selected);
+            assert_eq!(shard.q_clip, full.q_clip[4..]);
+            assert_eq!(shard.rel_clip, full.rel_clip[6..]);
+            for (rank, row) in shard.k_conv.taps.iter().zip(&full.k_conv.taps) {
+                assert_eq!(*rank, row[2..]);
+            }
+            let full_k = full.k_conv.dynamic.as_ref().unwrap().weight.download::<u16>(16)?;
+            assert_eq!(shard.k_conv.dynamic.as_ref().unwrap().weight.download::<u16>(8)?, full_k[8..]);
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&dir)?;
+        test
+    }
     use crate::gpu::{DevBuf, Stream, check};
 
     #[test]

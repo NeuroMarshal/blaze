@@ -21,6 +21,20 @@ pub enum Cut {
     Cols(Range<usize>),
 }
 
+impl Cut {
+    fn regions(&self, name: &str, rows: usize, cols: usize) -> Result<(Vec<Range<usize>>, Range<usize>)> {
+        let (output, input) = match self {
+            Self::All => (vec![0..rows], 0..cols),
+            Self::Rows(ranges) => (ranges.clone(), 0..cols),
+            Self::Cols(range) => (vec![0..rows], range.clone()),
+        };
+        ensure!(output.iter().all(|r| r.start <= r.end && r.end <= rows)
+            && input.start <= input.end && input.end <= cols,
+            "{name}: cut {self:?} outside [{rows}, {cols}]");
+        Ok((output, input))
+    }
+}
+
 pub(crate) struct Bf16Matrix {
     pub(crate) weight: DevBuf,
     pub(crate) rows: usize,
@@ -46,13 +60,28 @@ impl Bf16Matrix {
     }
 
     pub(crate) fn stack(ckpt: &Checkpoint, names: &[(&str, usize)], cols: usize) -> Result<Self> {
-        let rows = names.iter().try_fold(0usize, |sum, (_, count)| sum.checked_add(*count)).context("stacked BF16 rows overflow")?;
-        let matrix = Self::allocate(rows, cols)?;
+        Self::stack_cuts(ckpt, names.iter().map(|&(name, rows)| (name, rows, Cut::All)), cols)
+    }
+
+    pub(crate) fn stack_cuts<'a>(
+        ckpt: &Checkpoint, tensors: impl IntoIterator<Item = (&'a str, usize, Cut)>, cols: usize,
+    ) -> Result<Self> {
+        let tensors = tensors.into_iter().map(|(name, rows, cut)| {
+            let raw = Self::tensor(ckpt, name, rows, cols)?;
+            let (rows, cols) = cut.regions(name, rows, cols)?;
+            Ok((raw, rows, cols))
+        }).collect::<Result<Vec<_>>>()?;
+        let width = tensors.first().context("BF16 projection needs at least one tensor")?.2.len();
+        ensure!(width > 0 && tensors.iter().all(|(_, _, cols)| cols.len() == width),
+            "stacked BF16 projections must have the same nonzero input width");
+        let rows = tensors.iter().flat_map(|(_, rows, _)| rows).try_fold(0usize, |sum, rows| sum.checked_add(rows.len()))
+            .context("stacked BF16 rows overflow")?;
+        let matrix = Self::allocate(rows, width)?;
         let mut offset = 0;
-        for &(name, count) in names {
-            let tensor = Self::tensor(ckpt, name, count, cols)?;
-            matrix.weight.upload_at(offset, tensor)?;
-            offset += tensor.len();
+        for (raw, rows, input) in tensors {
+            let bytes = cut_rows(raw, cols * 2, &rows, input.start * 2..input.end * 2);
+            matrix.weight.upload_at(offset, &bytes)?;
+            offset += bytes.len();
         }
         Ok(matrix)
     }
@@ -60,6 +89,42 @@ impl Bf16Matrix {
     pub(crate) fn from_bf16(weight: &[u16], rows: usize, cols: usize) -> Result<Self> {
         ensure!(rows.checked_mul(cols) == Some(weight.len()), "invalid BF16 matrix shape");
         Ok(Self { weight: DevBuf::from_slice(weight)?, rows, cols })
+    }
+}
+
+#[cfg(test)]
+mod bf16_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn packed_bf16_weights_keep_rank_local_rows_and_columns() -> Result<()> {
+        crate::gpu::set_device(0)?;
+        let dir = std::env::temp_dir().join(format!("blaze-linear-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let test = (|| -> Result<()> {
+            let header = serde_json::to_vec(&serde_json::json!({
+                "q": {"dtype": "BF16", "shape": [4, 4], "data_offsets": [0, 32]},
+                "gate": {"dtype": "BF16", "shape": [4, 4], "data_offsets": [32, 64]}
+            }))?;
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(header);
+            bytes.extend((0..32u16).flat_map(u16::to_le_bytes));
+            std::fs::write(dir.join("model.safetensors"), bytes)?;
+            let ckpt = Checkpoint::open(&dir)?;
+            let packed = Bf16Matrix::stack_cuts(&ckpt, [
+                ("q", 4, Cut::Rows(vec![2..4])),
+                ("gate", 4, Cut::Rows(vec![2..4])),
+            ], 4)?;
+            assert_eq!((packed.rows, packed.cols), (4, 4));
+            assert_eq!(packed.weight.download::<u16>(16)?, (8..16).chain(24..32).collect::<Vec<_>>());
+            let output = Bf16Matrix::stack_cuts(&ckpt, [("q", 4, Cut::Cols(2..4))], 4)?;
+            assert_eq!((output.rows, output.cols), (4, 2));
+            assert_eq!(output.weight.download::<u16>(8)?, [2, 3, 6, 7, 10, 11, 14, 15]);
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&dir)?;
+        test
     }
 }
 
@@ -291,14 +356,7 @@ impl Linear {
                 Format::Mxfp6(_) => info.shape[1] / 3 * 4,
                 _ => info.shape[1..].iter().product(),
             };
-            let (rows, cols) = match cut {
-                Cut::All => (vec![0..full_n], 0..full_k),
-                Cut::Rows(r) => (r.clone(), 0..full_k),
-                Cut::Cols(c) => (vec![0..full_n], c.clone()),
-            };
-            if rows.iter().any(|r| r.end > full_n) || cols.end > full_k {
-                bail!("{name}: cut {cut:?} outside [{full_n}, {full_k}]");
-            }
+            let (rows, cols) = cut.regions(name, full_n, full_k)?;
             let k = cols.len();
             if *k_local.get_or_insert(k) != k {
                 bail!("stacked modules {modules:?} have different input sizes");
