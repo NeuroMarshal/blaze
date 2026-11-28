@@ -143,7 +143,7 @@ pub struct Draft {
     heads: usize,
     kv_heads: usize,
     inter: usize,
-    ar: *mut sys::blz_host_ar,
+    collective: crate::gpu::Collective,
     inv_freq: DevBuf,
     one: DevBuf,
     k_pool: DevBuf,
@@ -352,7 +352,7 @@ impl Draft {
             heads,
             kv_heads,
             inter,
-            ar: if world > 1 { model.tp.ar } else { std::ptr::null_mut() },
+            collective: model.tp.collective.clone(),
             inv_freq: DevBuf::from_slice(&freqs)?,
             one: DevBuf::from_slice(&[1.0f32])?,
             k_pool: b((ring_slots + tree_slots) * kv_row)?,
@@ -691,10 +691,7 @@ impl Draft {
             },
             "draft candidate pack",
         )?;
-        if !self.ar.is_null() {
-            let bytes = (world * rows * nc * 8) as i64;
-            check(unsafe { sys::blz_host_ar_all_reduce(self.ar, self.pairs.ptr(), bytes, sys::BLZ_AR_FP32, s.0) }, "draft candidate all-reduce")?;
-        }
+        self.collective.sum_f32(self.pairs.ptr(), world * rows * nc * 8, s)?;
         check(
             unsafe {
                 sys::blz_cand_merge_topk(self.pairs.ptr(), world as c_int, rows as c_int, nc as c_int, k as c_int, probs, tokens, record,
@@ -1014,14 +1011,7 @@ impl Draft {
     /// hin += x (all-reduced over the ranks first), out = rmsnorm(hin, w).
     fn add_norm(&self, x: *mut u16, w: *const u16, out: *mut u16, n: usize, s: &crate::gpu::Stream) -> Result<()> {
         let (h, eps) = (self.cfg.hidden, self.cfg.eps);
-        if !self.ar.is_null() && n <= 64 {
-            return check(unsafe { sys::blz_host_ar_rmsnorm(self.ar, x, self.hin.ptr(), w, eps, n as c_int, h as c_int, 0, out, s.0) }, "draft all-reduce norm");
-        }
-        // a long extend (the fused kernel takes 64 rows): the same bits from the all-reduce, then the norm
-        if !self.ar.is_null() {
-            check(unsafe { sys::blz_host_ar_all_reduce(self.ar, x.cast(), (n * h * 2) as i64, sys::BLZ_AR_BF16, s.0) }, "draft all-reduce")?;
-        }
-        check(unsafe { sys::blz_rmsnorm(x, self.hin.ptr(), w, eps, n as c_int, h as c_int, 0, out, s.0) }, "draft norm")
+        self.collective.sum_rmsnorm(x, self.hin.ptr(), w, eps, n, h, false, out, s)
     }
 
     /// Candidate head on `last_normed`: draft token of chain step `step` for every item, in `tok` and the record.

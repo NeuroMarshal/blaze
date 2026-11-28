@@ -9,7 +9,6 @@ use crate::prefix_cache::{PrefixCache, PrefixHit, SnapKind};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use blaze_sys as sys;
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::ops::Range;
@@ -757,24 +756,8 @@ fn worker_main(
             None => (rank, world, 0),
         };
         let ar_bytes = (tokens * cfg.hidden * 2).max(opts.max_seqs.max(opts.verify_rows()) * cfg.vocab.next_multiple_of(tp_world) * 4).next_multiple_of(16);
-        let mut tp = Tp { rank: tp_rank, world: tp_world, ar: null_mut(), ar_bytes };
-        if tp_world > 1 {
-            // the group's rank 0 creates the shared buffer before the others map it; every rank passes both barriers
-            let name = CString::new(format!("/blaze_ar_{}_{group}", std::process::id()))?;
-            let mut err = 0;
-            if tp_rank == 0 {
-                err = unsafe { sys::blz_host_ar_open(name.as_ptr(), 0, tp_world as i32, ar_bytes as i64, 1, &mut tp.ar) };
-            }
-            barrier.wait()?;
-            if tp_rank != 0 {
-                err = unsafe { sys::blz_host_ar_open(name.as_ptr(), tp_rank as i32, tp_world as i32, ar_bytes as i64, 0, &mut tp.ar) };
-            }
-            barrier.wait()?;
-            if tp_rank == 0 {
-                unsafe { sys::blz_host_ar_unlink(name.as_ptr()) };
-            }
-            check(err, "host all-reduce buffer")?;
-        }
+        let collective = gpu::Collective::open(tp_rank, tp_world, group, ar_bytes, || barrier.wait())?;
+        let tp = Tp { rank: tp_rank, world: tp_world, collective, ar_bytes };
         let draft_dir = opts.draft.clone();
         let model = Model::load(&dir, &metadata, opts, tp, embed)?;
         let slots = 1 + usize::from(model.opts.pp_stages > 1 && model.opts.pp_chunk > 0);

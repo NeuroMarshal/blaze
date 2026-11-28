@@ -3,7 +3,7 @@
 
 use crate::config::{QSA_TABLE_STRIDE, LayerKind, MlpConfig, ModelConfig, RopeScaling};
 use crate::graph::{Capture, CudaGraph};
-use crate::gpu::{DevBuf, Event, HostMapped, Stream, check, stream_after};
+use crate::gpu::{Collective, DevBuf, Event, HostMapped, Stream, check, stream_after};
 use std::cell::{Cell, RefCell};
 use crate::linear::{Cut, LinCtx, Linear};
 use crate::logging::{self, Level, Stage};
@@ -22,16 +22,8 @@ use std::sync::Arc;
 pub struct Tp {
     pub rank: usize,
     pub world: usize,
-    pub ar: *mut sys::blz_host_ar,
+    pub(crate) collective: Collective,
     pub ar_bytes: usize,
-}
-
-impl Drop for Tp {
-    fn drop(&mut self) {
-        if !self.ar.is_null() {
-            unsafe { sys::blz_host_ar_close(self.ar) };
-        }
-    }
 }
 
 /// Head counts and sizes this rank computes.
@@ -2419,17 +2411,7 @@ impl Model {
     /// RMSNorm(residual) * (1 + w). One fused kernel for decode-sized steps.
     fn reduce_norm(&self, norm: &DevBuf, t: usize) -> Result<()> {
         let (w, s, h, eps) = (&self.work, &self.stream, self.cfg.hidden, self.cfg.rms_eps);
-        if self.tp.world > 1 && t <= 64 {
-            return check(
-                unsafe {
-                    sys::blz_host_ar_rmsnorm(self.tp.ar, w.x.ptr(), w.residual.ptr(), norm.ptr(), eps, t as c_int, h as c_int, 1,
-                                             w.normed.ptr(), s.0)
-                },
-                "all-reduce + rmsnorm",
-            );
-        }
-        self.all_reduce(w.x.ptr(), t * h)?;
-        check(unsafe { sys::blz_rmsnorm(w.x.ptr(), w.residual.ptr(), norm.ptr(), eps, t as c_int, h as c_int, 1, w.normed.ptr(), s.0) }, "rmsnorm")
+        self.tp.collective.sum_rmsnorm(w.x.ptr(), w.residual.ptr(), norm.ptr(), eps, t, h, true, w.normed.ptr(), s)
     }
 
     /// Start pulling up to l2_prefetch_mib of `lin`'s weights into L2 on the side stream (decode steps only); the
@@ -2474,7 +2456,7 @@ impl Model {
         if bytes > self.tp.ar_bytes {
             bail!("all-reduce of {bytes} B exceeds the buffer ({} B)", self.tp.ar_bytes);
         }
-        check(unsafe { sys::blz_host_ar_all_reduce(self.tp.ar, data.cast(), bytes as i64, sys::BLZ_AR_BF16, self.stream.0) }, "all-reduce")
+        self.tp.collective.sum_bf16(data, elems, &self.stream)
     }
 
     /// Microseconds per all-reduce of each size in `sizes` (bytes) through the zero-copy and the DMA path: every rank
@@ -2492,8 +2474,8 @@ impl Model {
             let bytes = bytes.min(max) / 16 * 16;
             let mut us = [0.0f32; 2];
             for (i, dma_min) in [i64::MAX, 0].into_iter().enumerate() {
-                unsafe { sys::blz_host_ar_set_dma_min(self.tp.ar, dma_min) };
-                let call = || check(unsafe { sys::blz_host_ar_all_reduce(self.tp.ar, buf.ptr(), bytes as i64, sys::BLZ_AR_BF16, s.0) }, "all-reduce");
+                self.tp.collective.set_dma_min(dma_min);
+                let call = || self.tp.collective.sum_bf16(buf.ptr(), bytes / size_of::<u16>(), s);
                 for _ in 0..5 {
                     call()?;
                 }
@@ -2511,9 +2493,7 @@ impl Model {
 
     /// All-reduces of at least `bytes` take the DMA path (the same value on every rank, between calls).
     pub fn set_dma_min(&self, bytes: i64) {
-        if self.tp.world > 1 {
-            unsafe { sys::blz_host_ar_set_dma_min(self.tp.ar, bytes) };
-        }
+        self.tp.collective.set_dma_min(bytes);
     }
 
     /// Logits of `rows` normed hidden states into out [rows, vocab]: this rank's vocabulary slice, then the sum over
@@ -2544,7 +2524,7 @@ impl Model {
             },
             "argmax part",
         )?;
-        check(unsafe { sys::blz_host_ar_all_reduce(self.tp.ar, w.pairs.ptr(), bytes as i64, sys::BLZ_AR_FP32, s.0) }, "all-reduce")?;
+        self.tp.collective.sum_f32(w.pairs.ptr(), bytes, s)?;
         check(unsafe { sys::blz_argmax_merge(w.pairs.ptr(), world as c_int, rows as c_int, w.next.ptr(), s.0) }, "argmax merge")
     }
 
@@ -2566,7 +2546,7 @@ impl Model {
             rows as c_int, w.sampling_logits.ptr(), s.0) }, "sampling pack")?;
         if self.tp.world > 1 {
             ensure!(bytes <= self.tp.ar_bytes, "sampling all-reduce exceeds its buffer");
-            check(unsafe { sys::blz_host_ar_all_reduce(self.tp.ar, w.sampling_logits.ptr(), bytes as i64, sys::BLZ_AR_FP32, s.0) }, "sampling all-reduce")?;
+            self.tp.collective.sum_f32(w.sampling_logits.ptr(), bytes, s)?;
         }
         check(unsafe { sys::blz_sampling_run(w.sampling_logits.ptr(), rows as c_int, vocab as c_int, self.cfg.vocab as c_int, w.sampling_valid_ids.ptr(),
             self.meta_ptr(m.sampling_rows), self.meta_ptr(m.pen_ids), self.meta_ptr(m.sampling_coef), self.meta_ptr(m.pen_off),

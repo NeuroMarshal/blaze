@@ -1,7 +1,7 @@
 //! DFlash2 block drafter, adapted from vLLM qwen3_dflash / qwen3_dflash2.
 //! Tensor-parallel ranks merge vocabulary candidates before the selector walk.
 
-use crate::gpu::{DevBuf, HostMapped, Stream, check};
+use crate::gpu::{Collective, DevBuf, HostMapped, Stream, check};
 use crate::graph::GraphCache;
 use crate::layer_walk::{tensor_channels, tensor_slice};
 use crate::linear::{Cut, LinCtx, Linear};
@@ -48,7 +48,7 @@ pub(crate) struct Target<'a> {
     pub rank: usize,
     pub world: usize,
     pub sms: usize,
-    pub ar: *mut sys::blz_host_ar,
+    pub collective: &'a Collective,
     pub stream: &'a Stream,
     pub linear: &'a LinCtx,
     pub features: Option<&'a DevBuf>,
@@ -76,7 +76,7 @@ impl Model {
             rank: self.tp.rank,
             world: self.tp.world,
             sms: self.sms(),
-            ar: self.tp.ar,
+            collective: &self.tp.collective,
             stream: &self.stream,
             linear: self.lin_ctx(),
             features: self.aux.as_ref(),
@@ -193,7 +193,7 @@ pub struct DFlash {
     heads: usize,
     kv_heads: usize,
     inter: usize,
-    ar: *mut sys::blz_host_ar,
+    collective: Collective,
     rank: usize,
     world: usize,
     // context [ROWS, ...]
@@ -353,7 +353,7 @@ impl DFlash {
             heads,
             kv_heads,
             inter,
-            ar: if world > 1 { target.ar } else { std::ptr::null_mut() },
+            collective: target.collective.clone(),
             rank,
             world,
             ctx_h: b(ROWS * h * 2)?,
@@ -611,12 +611,7 @@ impl DFlash {
                 "DFlash conv",
             )
         };
-        let all_reduce = |p: *mut u16| -> Result<()> {
-            if self.ar.is_null() {
-                return Ok(());
-            }
-            check(unsafe { sys::blz_host_ar_all_reduce(self.ar, p.cast(), (nq * h * 2) as i64, sys::BLZ_AR_BF16, s.0) }, "DFlash all-reduce")
-        };
+        let all_reduce = |p: *mut u16| self.collective.sum_bf16(p, nq * h, s);
         for (li, l) in self.layers.iter().enumerate() {
             // x = input_norm(h (+ residual)); residual = the sum
             if li == 0 {
@@ -739,7 +734,7 @@ impl DFlash {
                 },
                 "DFlash pack",
             )?;
-            check(unsafe { sys::blz_host_ar_all_reduce(self.ar, self.cand_pairs.ptr(), bytes as i64, sys::BLZ_AR_FP32, s.0) }, "DFlash all-reduce")?;
+            self.collective.sum_f32(self.cand_pairs.ptr(), bytes, s)?;
             check(
                 unsafe { sys::blz_cand_merge(self.cand_pairs.ptr(), self.world as c_int, ns as c_int, k as c_int,
                     self.sel_ids.ptr(), self.sel_unary.ptr(), s.0) },

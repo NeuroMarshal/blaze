@@ -142,7 +142,7 @@ pub struct Mtp {
     /// this rank's heads and KV heads
     heads: usize,
     kv_heads: usize,
-    ar: *mut sys::blz_host_ar,
+    collective: crate::gpu::Collective,
     one: DevBuf,
     no_scales: DevBuf,
     k_pool: DevBuf,
@@ -395,7 +395,7 @@ impl Mtp {
             o: lin(vec![("mtp.layers.0.self_attn.o_proj", Cut::Cols(tensor_channels(&query, hd)))])?,
             heads,
             kv_heads,
-            ar: if world > 1 { model.tp.ar } else { std::ptr::null_mut() },
+            collective: model.tp.collective.clone(),
             one: DevBuf::from_slice(&[1.0f32])?,
             no_scales: b(16)?,
             k_pool: b(ring * kv_row)?,
@@ -959,13 +959,7 @@ impl Mtp {
     /// hin += x (all-reduced over the ranks first), out = rmsnorm(hin, w) with the zero-centered weight.
     fn add_norm(&self, d: &Dense, x: *mut u16, w: *const u16, out: *mut u16, n: usize, s: &crate::gpu::Stream) -> Result<()> {
         let (h, eps) = (self.cfg.hidden, self.cfg.eps);
-        if !self.ar.is_null() && n <= 64 {
-            return check(unsafe { sys::blz_host_ar_rmsnorm(self.ar, x, d.hin.ptr(), w, eps, n as c_int, h as c_int, 1, out, s.0) }, "MTP all-reduce norm");
-        }
-        if !self.ar.is_null() {
-            check(unsafe { sys::blz_host_ar_all_reduce(self.ar, x.cast(), (n * h * 2) as i64, sys::BLZ_AR_BF16, s.0) }, "MTP all-reduce")?;
-        }
-        check(unsafe { sys::blz_rmsnorm(x, d.hin.ptr(), w, eps, n as c_int, h as c_int, 1, out, s.0) }, "MTP norm")
+        self.collective.sum_rmsnorm(x, d.hin.ptr(), w, eps, n, h, true, out, s)
     }
 
     /// The candidate head: the logits of every item's candidate ids (rows of this rank's head shard, the metadata's first
@@ -987,9 +981,7 @@ impl Mtp {
             unsafe { sys::blz_cand_argmax(self.cand_logits.ptr(), ids, items as c_int, c as c_int, (rank * shard) as c_int, self.pairs.at::<f32>(rank * items * 2), s.0) },
             "MTP candidate argmax",
         )?;
-        if !self.ar.is_null() {
-            check(unsafe { sys::blz_host_ar_all_reduce(self.ar, self.pairs.ptr(), bytes as i64, sys::BLZ_AR_FP32, s.0) }, "MTP head all-reduce")?;
-        }
+        self.collective.sum_f32(self.pairs.ptr(), bytes, s)?;
         check(unsafe { sys::blz_argmax_merge(self.pairs.ptr(), world as c_int, items as c_int, self.pick.ptr(), s.0) }, "MTP argmax merge")?;
         check(unsafe { sys::blz_widen_i32(self.pick.ptr(), self.tok.ptr(), self.record.at::<i64>(step * items), items as c_int, s.0) }, "MTP pick")
     }
@@ -1024,9 +1016,7 @@ impl Mtp {
                 "MTP argmax part",
             )?;
         }
-        if !self.ar.is_null() {
-            check(unsafe { sys::blz_host_ar_all_reduce(self.ar, self.pairs.ptr(), bytes as i64, sys::BLZ_AR_FP32, s.0) }, "MTP head all-reduce")?;
-        }
+        self.collective.sum_f32(self.pairs.ptr(), bytes, s)?;
         check(unsafe { sys::blz_argmax_merge(self.pairs.ptr(), world as c_int, items as c_int, self.pick.ptr(), s.0) }, "MTP argmax merge")?;
         check(
             unsafe { sys::blz_widen_i32(self.pick.ptr(), self.tok.ptr(), self.record.at::<i64>(step * items), items as c_int, s.0) },

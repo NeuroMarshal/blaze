@@ -2,8 +2,9 @@
 
 use anyhow::{Result, bail};
 use blaze_sys as sys;
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
 use std::ptr::null_mut;
+use std::rc::Rc;
 
 pub fn check(err: sys::cudaError_t, what: &str) -> Result<()> {
     if err == sys::CUDA_SUCCESS {
@@ -89,6 +90,80 @@ pub fn mem_info() -> Result<(usize, usize)> {
     let (mut free, mut total) = (0usize, 0usize);
     check(unsafe { sys::cudaMemGetInfo(&mut free, &mut total) }, "cudaMemGetInfo")?;
     Ok((free, total))
+}
+
+struct HostReduction(*mut sys::blz_host_ar);
+
+impl Drop for HostReduction {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { sys::blz_host_ar_close(self.0) };
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Collective(Option<Rc<HostReduction>>);
+
+impl Collective {
+    pub(crate) fn open(rank: usize, world: usize, group: usize, bytes: usize, mut wait: impl FnMut() -> Result<()>) -> Result<Self> {
+        if world == 1 {
+            return Ok(Self::default());
+        }
+        let name = CString::new(format!("/blaze_ar_{}_{group}", std::process::id()))?;
+        let mut handle = HostReduction(null_mut());
+        let mut status = sys::CUDA_SUCCESS;
+        if rank == 0 {
+            status = unsafe { sys::blz_host_ar_open(name.as_ptr(), 0, world as i32, bytes as i64, 1, &mut handle.0) };
+        }
+        let joined = (|| {
+            wait()?;
+            if rank != 0 {
+                status = unsafe { sys::blz_host_ar_open(name.as_ptr(), rank as i32, world as i32, bytes as i64, 0, &mut handle.0) };
+            }
+            wait()
+        })();
+        if rank == 0 {
+            unsafe { sys::blz_host_ar_unlink(name.as_ptr()) };
+        }
+        joined?;
+        check(status, "host all-reduce buffer")?;
+        Ok(Self(Some(Rc::new(handle))))
+    }
+
+    pub(crate) fn sum_bf16(&self, data: *mut u16, elems: usize, stream: &Stream) -> Result<()> {
+        self.sum(data.cast(), elems * size_of::<u16>(), sys::BLZ_AR_BF16, stream)
+    }
+
+    pub(crate) fn sum_f32(&self, data: *mut f32, bytes: usize, stream: &Stream) -> Result<()> {
+        self.sum(data.cast(), bytes, sys::BLZ_AR_FP32, stream)
+    }
+
+    fn sum(&self, data: *mut c_void, bytes: usize, dtype: c_int, stream: &Stream) -> Result<()> {
+        if let Some(handle) = &self.0 {
+            check(unsafe { sys::blz_host_ar_all_reduce(handle.0, data, bytes as i64, dtype, stream.0) }, "all-reduce")?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sum_rmsnorm(&self, x: *mut u16, residual: *mut u16, weight: *const u16, eps: f32,
+        rows: usize, width: usize, add_one: bool, out: *mut u16, stream: &Stream) -> Result<()> {
+        let add_one = i32::from(add_one);
+        if let Some(handle) = &self.0 && rows <= 64 {
+            return check(unsafe { sys::blz_host_ar_rmsnorm(handle.0, x, residual, weight, eps,
+                rows as i32, width as i32, add_one, out, stream.0) }, "all-reduce + rmsnorm");
+        }
+        self.sum_bf16(x, rows * width, stream)?;
+        check(unsafe { sys::blz_rmsnorm(x, residual, weight, eps, rows as i32, width as i32,
+            add_one, out, stream.0) }, "rmsnorm")
+    }
+
+    pub(crate) fn set_dma_min(&self, bytes: i64) {
+        if let Some(handle) = &self.0 {
+            unsafe { sys::blz_host_ar_set_dma_min(handle.0, bytes) };
+        }
+    }
 }
 
 pub(crate) fn host_available_bytes() -> Option<usize> {
