@@ -1106,12 +1106,15 @@ impl Model {
         let host_kv = self.global_kv_host && capacity > SHORT_KV_TOKENS;
         let tier = if host_kv { KvPlacement::GlobalHost } else { KvPlacement::Device };
         let reserve = if may_wait { 128 << 20 } else { 0 };
-        while self.prefixes.len() != 0 && !self.fits_sequence(capacity, slack, tier, reserve)? {
-            if self.prefixes.evict(hit).is_none() {
-                self.prefixes.evict(None);
-            }
-        }
-        if (may_wait || host_kv) && !self.fits_sequence(capacity, slack, tier, reserve)? {
+        let check_budget = may_wait || host_kv;
+        let fits = crate::kv::reclaim(self,
+            |model| if !check_budget && model.prefixes.len() == 0 {
+                Ok(true)
+            } else {
+                model.fits_sequence(capacity, slack, tier, reserve)
+            },
+            |model| model.prefixes.evict(hit).is_some() || model.prefixes.evict(None).is_some())?;
+        if !fits {
             if may_wait {
                 return Ok(None);
             }

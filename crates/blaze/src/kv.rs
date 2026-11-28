@@ -3,6 +3,17 @@ use anyhow::{Context, Result, bail, ensure};
 use blaze_sys as sys;
 use std::ffi::c_int;
 
+pub(crate) fn reclaim<T>(
+    cache: &mut T, mut fits: impl FnMut(&T) -> Result<bool>, mut evict: impl FnMut(&mut T) -> bool,
+) -> Result<bool> {
+    while !fits(cache)? {
+        if !evict(cache) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// KV cache format of the softmax layers (vLLM's --kv-cache-dtype).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum KvDtype {

@@ -441,29 +441,95 @@ struct SchedulerLifecycle {
     stop: Arc<AtomicBool>,
 }
 
+type Waiting<P> = VecDeque<(GenRequest, Option<P>)>;
+
 trait ScheduledWork {
-    fn waiting(&mut self) -> &mut VecDeque<GenRequest>;
+    type Prepared;
+    type Reservation;
+
+    fn stats(&self) -> &SchedStats;
     fn has_active_work(&self) -> bool;
+    fn can_reserve(&self) -> bool;
+    fn prepare(&mut self, request: &mut GenRequest) -> Result<Self::Prepared>;
+    fn reserve(&mut self, request: &GenRequest, prepared: &mut Self::Prepared) -> Result<Option<Self::Reservation>>;
+    fn start(&mut self, request: GenRequest, prepared: Self::Prepared, reservation: Self::Reservation, waiting: usize);
+    fn reap_cancelled(&mut self);
+    fn resume(&mut self) -> bool { true }
+    fn waiting_cancelled(&mut self, _prepared: bool) {}
+    fn admission_failed(&mut self) {}
     fn idle(&mut self) {}
-    fn tick(&mut self, stop: &AtomicBool);
+    fn tick(&mut self, stop: &AtomicBool, waiting: usize);
+}
+
+fn run_tick<W: ScheduledWork>(work: &mut W, waiting: &mut Waiting<W::Prepared>, stop: &AtomicBool) {
+    work.reap_cancelled();
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    waiting.retain(|(request, prepared)| {
+        if !request.abandoned() {
+            return true;
+        }
+        request.cancel_waiting(work.stats());
+        work.waiting_cancelled(prepared.is_some());
+        false
+    });
+    if work.resume() {
+        admit_waiting(work, waiting, stop);
+    }
+    if !stop.load(Ordering::Acquire) {
+        work.tick(stop, waiting.len());
+    }
+}
+
+fn admit_waiting<W: ScheduledWork>(work: &mut W, waiting: &mut Waiting<W::Prepared>, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) && work.can_reserve() {
+        let Some((request, prepared)) = waiting.front_mut() else { break };
+        let reservation = (|| {
+            if prepared.is_none() {
+                *prepared = Some(work.prepare(request)?);
+            }
+            if request.abandoned() {
+                return Ok(None);
+            }
+            work.reserve(request, prepared.as_mut().unwrap())
+        })();
+        match reservation {
+            Ok(Some(reservation)) => {
+                let (request, prepared) = waiting.pop_front().unwrap();
+                work.stats().queue_time.observe(request.trace.received.elapsed().as_secs_f64());
+                work.start(request, prepared.unwrap(), reservation, waiting.len());
+            }
+            Ok(None) if request.abandoned() => {
+                request.cancel_waiting(work.stats());
+                work.waiting_cancelled(prepared.is_some());
+                waiting.pop_front();
+            }
+            Ok(None) => break,
+            Err(error) => {
+                request.fail(work.stats(), error);
+                work.admission_failed();
+                waiting.pop_front();
+            }
+        }
+    }
 }
 
 fn schedule(work: &mut impl ScheduledWork, rx: Receiver<GenRequest>, stop: &AtomicBool) {
+    let mut waiting = VecDeque::new();
     while !stop.load(Ordering::Acquire) {
-        if !work.has_active_work() && work.waiting().is_empty() {
+        if !work.has_active_work() && waiting.is_empty() {
             work.idle();
             match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(job) => work.waiting().push_back(job),
+                Ok(job) => waiting.push_back((job, None)),
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
         while let Ok(job) = rx.try_recv() {
-            work.waiting().push_back(job);
+            waiting.push_back((job, None));
         }
-        if !stop.load(Ordering::Acquire) {
-            work.tick(stop);
-        }
+        run_tick(work, &mut waiting, stop);
     }
 }
 
@@ -471,70 +537,14 @@ pub(crate) type ActiveSteps<J> = VecDeque<(usize, GenRequest, J)>;
 
 struct RequestWorker<T, J, Prepare, Open, Advance, Batch> {
     active: ActiveSteps<J>,
-    prepared: Option<(GenRequest, J)>,
     state: T,
     prepare: Prepare,
     open: Open,
     advance: Advance,
     batch: Batch,
-    waiting: VecDeque<GenRequest>,
     free_rows: Vec<usize>,
     wait_for_release: bool,
     stats: Arc<SchedStats>,
-}
-
-impl<T, J, Prepare, Open, Advance, Batch> RequestWorker<T, J, Prepare, Open, Advance, Batch>
-where
-    Prepare: Fn(&mut T, &mut GenRequest) -> Result<J>,
-    Open: Fn(&mut T, &GenRequest, &mut J, usize, bool) -> Result<bool>,
-    Advance: Fn(&mut T, &mut GenRequest, &mut J, &AtomicBool, &SchedStats) -> Result<Option<Finish>>,
-{
-    fn admit(&mut self) -> bool {
-        let Some(&row) = self.free_rows.last() else { return false };
-        if self.prepared.is_none() {
-            let Some(mut job) = self.waiting.pop_front() else { return false };
-            if job.abandoned() {
-                job.cancel_waiting(&self.stats);
-                return true;
-            }
-            match (self.prepare)(&mut self.state, &mut job) {
-                Ok(request) => self.prepared = Some((job, request)),
-                Err(err) => {
-                    job.fail(&self.stats, err);
-                    return true;
-                }
-            }
-        }
-        let (job, request) = self.prepared.as_mut().unwrap();
-        if job.abandoned() {
-            job.cancel_waiting(&self.stats);
-            self.prepared = None;
-            self.wait_for_release = false;
-            return true;
-        }
-        if self.wait_for_release {
-            return false;
-        }
-        match (self.open)(&mut self.state, job, request, row, !self.active.is_empty()) {
-            Ok(false) => {
-                self.wait_for_release = true;
-                false
-            }
-            Ok(true) => {
-                self.free_rows.pop();
-                let (job, request) = self.prepared.take().unwrap();
-                self.stats.queue_time.observe(job.trace.received.elapsed().as_secs_f64());
-                self.active.push_back((row, job, request));
-                self.stats.running.store(self.active.len(), Ordering::Relaxed);
-                true
-            }
-            Err(err) => {
-                job.fail(&self.stats, err);
-                self.prepared = None;
-                true
-            }
-        }
-    }
 }
 
 impl<T, J, Prepare, Open, Advance, Batch> ScheduledWork for RequestWorker<T, J, Prepare, Open, Advance, Batch>
@@ -544,16 +554,57 @@ where
     Advance: Fn(&mut T, &mut GenRequest, &mut J, &AtomicBool, &SchedStats) -> Result<Option<Finish>>,
     Batch: Fn(&mut T, &mut ActiveSteps<J>, &AtomicBool, &SchedStats) -> (usize, Result<()>),
 {
-    fn waiting(&mut self) -> &mut VecDeque<GenRequest> {
-        &mut self.waiting
+    type Prepared = J;
+    type Reservation = usize;
+
+    fn stats(&self) -> &SchedStats { &self.stats }
+
+    fn has_active_work(&self) -> bool { !self.active.is_empty() }
+
+    fn can_reserve(&self) -> bool {
+        !self.wait_for_release && !self.free_rows.is_empty()
     }
 
-    fn has_active_work(&self) -> bool {
-        !self.active.is_empty() || self.prepared.is_some()
+    fn waiting_cancelled(&mut self, prepared: bool) {
+        if prepared {
+            self.wait_for_release = false;
+        }
     }
 
-    fn tick(&mut self, stop: &AtomicBool) {
-        while !stop.load(Ordering::Relaxed) && self.admit() {}
+    fn prepare(&mut self, request: &mut GenRequest) -> Result<J> {
+        (self.prepare)(&mut self.state, request)
+    }
+
+    fn reserve(&mut self, request: &GenRequest, prepared: &mut J) -> Result<Option<usize>> {
+        let row = *self.free_rows.last().unwrap();
+        let opened = (self.open)(&mut self.state, request, prepared, row, !self.active.is_empty())?;
+        self.wait_for_release = !opened;
+        Ok(opened.then_some(row))
+    }
+
+    fn start(&mut self, request: GenRequest, prepared: J, row: usize, _: usize) {
+        let allocated = self.free_rows.pop();
+        debug_assert_eq!(allocated, Some(row));
+        self.active.push_back((row, request, prepared));
+        self.stats.running.store(self.active.len(), Ordering::Relaxed);
+    }
+
+    fn reap_cancelled(&mut self) {
+        let mut index = 0;
+        while index < self.active.len() {
+            if self.active[index].1.abandoned() {
+                let (row, job, _) = self.active.remove(index).unwrap();
+                job.finish(&self.stats, Finish::Cancelled);
+                self.free_rows.push(row);
+                self.wait_for_release = false;
+            } else {
+                index += 1;
+            }
+        }
+        self.stats.running.store(self.active.len(), Ordering::Relaxed);
+    }
+
+    fn tick(&mut self, stop: &AtomicBool, _: usize) {
         if self.active.len() > 1 {
             let (count, ran) = (self.batch)(&mut self.state, &mut self.active, stop, &self.stats);
             if let Err(err) = ran {
@@ -611,7 +662,6 @@ impl Scheduler {
                 let mut s = Loop {
                     engine,
                     cfg,
-                    waiting: VecDeque::new(),
                     active: Vec::new(),
                     pen_turn: 0,
                     pen_split_logged: false,
@@ -655,8 +705,8 @@ impl Scheduler {
                 return;
             }
             let mut worker = RequestWorker {
-                state, prepare, open, advance, batch, active: VecDeque::new(), prepared: None,
-                waiting: VecDeque::new(), free_rows: (0..max_seqs.min(max_requests)).rev().collect(),
+                state, prepare, open, advance, batch, active: VecDeque::new(),
+                free_rows: (0..max_seqs.min(max_requests)).rev().collect(),
                 wait_for_release: false, stats,
             };
             schedule(&mut worker, rx, &stop);
@@ -843,20 +893,33 @@ mod scheduler_lifecycle_tests {
                 Ok(state.release.then_some(Finish::Length))
             },
             batch: |_: &mut State, _: &mut ActiveSteps<()>, _: &AtomicBool, _: &SchedStats| (0, Ok(())),
-            active: VecDeque::new(), prepared: None, waiting: VecDeque::from([first, second]),
+            active: VecDeque::new(),
             free_rows: vec![1, 0], wait_for_release: false, stats: Arc::new(SchedStats::default()),
         };
         let stop = AtomicBool::new(false);
+        let mut waiting = VecDeque::from([(first, None), (second, None)]);
         for _ in 0..5 {
-            worker.tick(&stop);
+            run_tick(&mut worker, &mut waiting, &stop);
         }
         assert_eq!(worker.state.attempts, [(1, 0, false), (2, 1, true)]);
         worker.state.release = true;
-        worker.tick(&stop);
-        worker.tick(&stop);
+        run_tick(&mut worker, &mut waiting, &stop);
+        run_tick(&mut worker, &mut waiting, &stop);
         assert_eq!(worker.state.prepared, [1, 2]);
         assert_eq!(worker.state.attempts, [(1, 0, false), (2, 1, true), (2, 0, false)]);
         assert_eq!(worker.stats.completed.load(Ordering::Relaxed), 2);
+
+        worker.state = State::default();
+        let (first, _first_receiver) = request(1);
+        let (blocked, mut blocked_receiver) = request(2);
+        let cancel = blocked.cancel.clone();
+        let (next, _next_receiver) = request(3);
+        waiting.extend([(first, None), (blocked, None), (next, None)]);
+        run_tick(&mut worker, &mut waiting, &stop);
+        cancel.store(true, Ordering::Relaxed);
+        run_tick(&mut worker, &mut waiting, &stop);
+        assert!(matches!(blocked_receiver.try_recv(), Ok(GenEvent::Done(Finish::Cancelled))));
+        assert_eq!(worker.state.attempts.iter().map(|attempt| attempt.0).collect::<Vec<_>>(), [1, 2, 3]);
     }
 
     #[test]
@@ -958,7 +1021,6 @@ impl TokenTiming {
 struct Loop {
     engine: Engine,
     cfg: SchedConfig,
-    waiting: VecDeque<GenRequest>,
     active: Vec<Active>,
     /// steps whose logit edits overflowed the engine's table rotate the requests that go first
     pen_turn: usize,
@@ -988,25 +1050,68 @@ fn log_snapshot_error(err: anyhow::Error) {
 }
 
 impl ScheduledWork for Loop {
-    fn waiting(&mut self) -> &mut VecDeque<GenRequest> {
-        &mut self.waiting
-    }
+    type Prepared = ();
+    type Reservation = Seq;
+
+    fn stats(&self) -> &SchedStats { &self.stats }
 
     fn has_active_work(&self) -> bool {
         !self.active.is_empty() || !self.preempted.is_empty()
     }
 
-    fn idle(&mut self) {
-        self.publish_stats();
-        self.health_tick();
+    fn prepare(&mut self, request: &mut GenRequest) -> Result<()> {
+        let context = self.engine.info.ctx_stride;
+        anyhow::ensure!(!request.tokens.is_empty() && request.tokens.len() < context,
+            "prompt of {} tokens does not fit the context ({context})", request.tokens.len());
+        Ok(())
     }
 
-    fn tick(&mut self, stop: &AtomicBool) {
-        self.reap_cancelled();
-        if stop.load(Ordering::Acquire) {
-            return;
+    fn reserve(&mut self, request: &GenRequest, _: &mut ()) -> Result<Option<Seq>> {
+        let hit = self.engine.prefix(&request.tokens);
+        let cached = hit.map_or(0, |hit| hit.tokens);
+        let need = request.tokens.len() - cached + 16 + self.reserved_slots();
+        if !crate::kv::reclaim(&mut self.engine,
+            |engine| Ok(engine.free_slots() >= need), |engine| engine.evict_prefix(hit))?
+        {
+            if !self.active.is_empty() {
+                return Ok(None);
+            }
+            anyhow::bail!("the prompt of {} tokens needs {need} KV cache slots; this server's pool holds {} (--kv-tokens)",
+                request.tokens.len(), self.engine.free_slots());
         }
-        self.admit();
+        self.engine.open_cached(hit, true).map(Some)
+    }
+
+    fn can_reserve(&self) -> bool { self.engine.free_rows() != 0 }
+
+    fn start(&mut self, request: GenRequest, (): (), seq: Seq, waiting: usize) {
+        self.activate(request, seq, waiting);
+    }
+
+    fn resume(&mut self) -> bool { self.resume_preempted() }
+
+    fn waiting_cancelled(&mut self, _: bool) { self.health.cur.cancelled += 1; }
+
+    fn admission_failed(&mut self) { self.health.cur.errors += 1; }
+
+    fn reap_cancelled(&mut self) {
+        let mut index = 0;
+        while index < self.active.len() {
+            if self.active[index].req.abandoned() {
+                let job = self.active.swap_remove(index);
+                self.retire_as(job, Finish::Cancelled, false);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn idle(&mut self) {
+        self.publish_stats();
+        self.health_tick(0);
+    }
+
+    fn tick(&mut self, stop: &AtomicBool, waiting: usize) {
         self.publish_stats();
         if stop.load(Ordering::Acquire) {
             return;
@@ -1033,7 +1138,7 @@ impl ScheduledWork for Loop {
         if crate::logging::enabled(crate::logging::Level::Debug) {
             crate::logging::event(crate::logging::Level::Debug, "scheduler.step", serde_json::json!({
                 "shape":shape.to_string(), "elapsed_ms":secs*1e3,"emitted":self.stats.generation_tokens.load(Ordering::Relaxed)-tokens0,
-                "kv_pages_free":self.engine.free_page_count(),"waiting":self.waiting.len(),
+                "kv_pages_free":self.engine.free_page_count(),"waiting":waiting,
                 "requests":self.active.iter().map(|a|serde_json::json!({"id":a.req.trace.id,"choice":a.req.trace.choice,"prefill":a.fed,"prompt":a.req.tokens.len(),"output":a.generated.len()})).collect::<Vec<_>>() }));
         }
         if let Err(e) = r {
@@ -1045,7 +1150,7 @@ impl ScheduledWork for Loop {
                 self.engine.close(a.seq);
             }
         }
-        self.health_tick();
+        self.health_tick(waiting);
     }
 }
 
@@ -1056,9 +1161,9 @@ impl Loop {
         crate::health::StepShape { decoding, prefilling: self.active.len() - decoding, prefill, spec: self.cfg.spec_tokens > 0 }
     }
 
-    fn health_tick(&mut self) {
+    fn health_tick(&mut self, waiting: usize) {
         let total = self.engine.info.max_tokens / self.engine.info.page.max(1);
-        self.health.tick(self.active.len(), self.waiting.len() + self.preempted.len(), (self.engine.free_page_count(), total), self.engine.cached_prefixes(),
+        self.health.tick(self.active.len(), waiting + self.preempted.len(), (self.engine.free_page_count(), total), self.engine.cached_prefixes(),
                          self.spec_stats);
     }
 
@@ -1071,157 +1176,78 @@ impl Loop {
         self.stats.spec_emitted.store(self.spec_stats.1 as u64, Ordering::Relaxed);
     }
 
-    fn reap_cancelled(&mut self) {
-        let mut n = 0;
-        self.waiting.retain(|r| {
-            if !r.abandoned() {
-                return true;
-            }
-            r.cancel_waiting(&self.stats);
-            n += 1;
-            false
-        });
-        let mut i = 0;
-        while i < self.active.len() {
-            if self.active[i].req.abandoned() {
-                let a = self.active.swap_remove(i);
-                self.retire_as(a,Finish::Cancelled,false);
-            } else {
-                i += 1;
-            }
-        }
-        if n > 0 {
-            self.health.cur.cancelled += n;
-        }
+    fn reserved_slots(&self) -> usize {
+        let page = self.engine.info.page;
+        let verify = self.engine.info.max_verify.max(1);
+        self.active.iter().map(|request| {
+            page + if request.pending.is_some() { verify } else { request.req.tokens.len() - request.fed }
+        }).sum()
     }
 
-    fn admit(&mut self) {
-        if !self.resume_preempted() {
-            return;
+    fn activate(&mut self, req: GenRequest, seq: Seq, waiting: usize) {
+        let mut seq = seq;
+        seq.mm = req.mm.clone();
+        let fed = seq.len();
+        // read-ahead of the first prefill chunk
+        {
+            let end = (fed + self.engine.info.max_chunk).min(req.tokens.len());
+            let _ = self.engine.ple_warm(&req.tokens[fed.saturating_sub(2)..fed], &req.tokens[fed..end]);
         }
-        while let Some(req) = self.waiting.front() {
-            if req.abandoned() {
-                let req = self.waiting.pop_front().unwrap();
-                req.cancel_waiting(&self.stats);
-                self.health.cur.cancelled += 1;
-                continue;
-            }
-            if self.engine.free_rows() == 0 {
-                return;
-            }
-            if req.tokens.is_empty() || req.tokens.len() + 1 > self.engine.info.ctx_stride {
-                let req = self.waiting.pop_front().unwrap();
-                self.health.cur.errors += 1;
-                let _ = req.events.send(GenEvent::Error(format!(
-                    "prompt of {} tokens does not fit the context ({})",
-                    req.tokens.len(),
-                    self.engine.info.ctx_stride
-                )));
-                continue;
-            }
-            let hit = self.engine.prefix(&req.tokens);
-            let cached = hit.map_or(0, |hit| hit.tokens);
-            // KV room for the rest of the prompt next to what the admitted requests still read (their prompts) and
-            // a verify of each decoding one: evict cached prefixes (not the one we are about to use) if needed
-            let page = self.engine.info.page;
-            let reserved: usize = self
-                .active
-                .iter()
-                .map(|a| (if a.pending.is_some() { self.engine.info.max_verify.max(1) } else { a.req.tokens.len() - a.fed }) + page)
-                .sum();
-            let need = req.tokens.len() - cached + 16 + reserved;
-            while self.engine.free_slots() < need && self.engine.evict_prefix(hit) {}
-            if self.engine.free_slots() < need && !self.active.is_empty() {
-                return; // wait for running requests to free their slots
-            }
-            if self.engine.free_slots() < need {
-                // alone and still too long for the pool: it would never get its pages
-                let req = self.waiting.pop_front().unwrap();
-                eprintln!("blaze: a prompt of {} tokens needs {need} KV slots, the pool has {}", req.tokens.len(), self.engine.free_slots());
-                self.health.cur.errors += 1;
-                let _ = req.events.send(GenEvent::Error(format!(
-                    "the prompt of {} tokens needs {need} KV cache slots; this server's pool holds {} (--kv-tokens)",
-                    req.tokens.len(),
-                    self.engine.free_slots()
-                )));
-                continue;
-            }
-            let req = self.waiting.pop_front().unwrap();
-            let opened = self.engine.open_cached(hit, true);
-            let seq = match opened {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("blaze: a request could not open its sequence: {e:#}");
-                    self.health.cur.errors += 1;
-                    let _ = req.events.send(GenEvent::Error(format!("{e:#}")));
-                    continue;
-                }
-            };
-            let mut seq = seq;
-            seq.mm = req.mm.clone();
-            let fed = seq.len();
-            // read-ahead of the first prefill chunk
-            {
-                let end = (fed + self.engine.info.max_chunk).min(req.tokens.len());
-                let _ = self.engine.ple_warm(&req.tokens[fed.saturating_sub(2)..fed], &req.tokens[fed..end]);
-            }
-            let _ = req.events.send(GenEvent::Started { prompt_tokens: req.tokens.len(), cached_tokens: fed });
-            let id = self.health.next_id();
-            self.health.cur.prompt += req.tokens.len() as u64;
-            self.health.cur.cached += fed as u64;
-            self.stats.prompt_tokens.fetch_add(req.tokens.len() as u64, Ordering::Relaxed);
-            self.stats.cached_tokens.fetch_add(fed as u64, Ordering::Relaxed);
-            self.stats.queue_time.observe(req.trace.received.elapsed().as_secs_f64());
-            if self.health.req_log {
-                crate::logging::event(crate::logging::Level::Info, "request.admitted", serde_json::json!({"request_id":req.trace.id,
-                    "choice":req.trace.choice,"prompt_tokens":req.tokens.len(),"cached_tokens":fed,"max_tokens":req.max_tokens,
-                    "queue_ms":req.trace.received.elapsed().as_secs_f64()*1e3,"running":self.active.len()+1,"waiting":self.waiting.len(),"sampling":req.params}));
-            }
-            let rng = req.params.seed.map(Rng::new).unwrap_or_else(Rng::from_time);
-            let page = self.engine.info.page;
-            let points = req.cache_points.iter().map(|&p| p / page * page).filter(|&p| p > fed && p < req.tokens.len()).collect();
-            let in_think = req.think.as_ref().is_some_and(|t| t.starts_inside);
-            let prompt_set = if req.params.repetition_penalty != 1.0 {
-                let mut v: Vec<i32> = req.tokens.iter().filter(|&&t| !crate::mm::is_image_key(t)).map(|&t| t as i32).collect();
-                v.sort_unstable();
-                v.dedup();
-                v
-            } else {
-                Vec::new()
-            };
-            let seen = if self.cfg.draft_cands { seen_set(&req.tokens, &self.cfg.frequent, self.engine.info.vocab) } else { Vec::new() };
-            self.active.push(Active {
-                id,
-                cached: fed,
-                token_timing: TokenTiming::default(),
-                progress: Instant::now(),
-                progress_tokens: 0,
-                prefill_work: 0,
-                prefill_secs: 0.0,
-                orig_len: req.tokens.len(),
-                seen,
-                prompt_set,
-                req,
-                seq,
-                fed,
-                generated: Vec::new(),
-                counts: HashMap::new(),
-                rng,
-                pending: None,
-                points,
-                in_think,
-                think_count: 0,
-                forced: VecDeque::new(),
-                acc: Acceptance::default(),
-                suffix: None,
-                shadow: None,
-                eagle: Vec::new(),
-                eagle_k: usize::MAX,
-                tree: None,
-                tree_hit: 0.0,
-                tree_pred: 0.0,
-            });
+        let _ = req.events.send(GenEvent::Started { prompt_tokens: req.tokens.len(), cached_tokens: fed });
+        let id = self.health.next_id();
+        self.health.cur.prompt += req.tokens.len() as u64;
+        self.health.cur.cached += fed as u64;
+        self.stats.prompt_tokens.fetch_add(req.tokens.len() as u64, Ordering::Relaxed);
+        self.stats.cached_tokens.fetch_add(fed as u64, Ordering::Relaxed);
+        if self.health.req_log {
+            crate::logging::event(crate::logging::Level::Info, "request.admitted", serde_json::json!({"request_id":req.trace.id,
+                "choice":req.trace.choice,"prompt_tokens":req.tokens.len(),"cached_tokens":fed,"max_tokens":req.max_tokens,
+                "queue_ms":req.trace.received.elapsed().as_secs_f64()*1e3,"running":self.active.len()+1,"waiting":waiting,"sampling":req.params}));
         }
+        let rng = req.params.seed.map(Rng::new).unwrap_or_else(Rng::from_time);
+        let page = self.engine.info.page;
+        let points = req.cache_points.iter().map(|&p| p / page * page).filter(|&p| p > fed && p < req.tokens.len()).collect();
+        let in_think = req.think.as_ref().is_some_and(|t| t.starts_inside);
+        let prompt_set = if req.params.repetition_penalty != 1.0 {
+            let mut v: Vec<i32> = req.tokens.iter().filter(|&&t| !crate::mm::is_image_key(t)).map(|&t| t as i32).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        } else {
+            Vec::new()
+        };
+        let seen = if self.cfg.draft_cands { seen_set(&req.tokens, &self.cfg.frequent, self.engine.info.vocab) } else { Vec::new() };
+        self.active.push(Active {
+            id,
+            cached: fed,
+            token_timing: TokenTiming::default(),
+            progress: Instant::now(),
+            progress_tokens: 0,
+            prefill_work: 0,
+            prefill_secs: 0.0,
+            orig_len: req.tokens.len(),
+            seen,
+            prompt_set,
+            req,
+            seq,
+            fed,
+            generated: Vec::new(),
+            counts: HashMap::new(),
+            rng,
+            pending: None,
+            points,
+            in_think,
+            think_count: 0,
+            forced: VecDeque::new(),
+            acc: Acceptance::default(),
+            suffix: None,
+            shadow: None,
+            eagle: Vec::new(),
+            eagle_k: usize::MAX,
+            tree: None,
+            tree_hit: 0.0,
+            tree_pred: 0.0,
+        });
     }
 
     /// Logit edits of active request `i` for its next row, with `extra` (draft tokens before the row) counted as
@@ -1815,39 +1841,38 @@ impl Loop {
     }
 
     /// Free KV pages for `pages` more, prompt-cache snapshots evicted (least worth first) as needed.
-    fn make_room(&mut self, pages: usize) -> bool {
-        while self.engine.free_page_count() < pages {
-            if !self.engine.evict_prefix(None) {
-                return false;
-            }
-        }
-        true
+    fn make_room(&mut self, pages: usize) -> Result<bool> {
+        crate::kv::reclaim(&mut self.engine, |engine| Ok(engine.free_page_count() >= pages), |engine| engine.evict_prefix(None))
     }
 
     /// Before a step: the KV pages every decoding request may take this step (a verify of max_verify rows). When the
     /// pool cannot hold them even without the prompt cache, the newest decoding request ends (finish "length", logged)
     /// instead of the step failing for every request.
-    fn decode_room(&mut self) {
+    fn decode_room(&mut self) -> Result<()> {
         let rows = self.engine.info.max_verify.max(1);
-        loop {
-            let need: usize = self.active.iter().filter(|a| a.pending.is_some()).map(|a| self.engine.pages_for(a.seq.len(), rows)).sum();
-            if self.make_room(need) {
-                return;
+        let pages = |worker: &Self| worker.active.iter().filter(|a| a.pending.is_some())
+            .map(|a| worker.engine.pages_for(a.seq.len(), rows)).sum::<usize>();
+        crate::kv::reclaim(self, |worker| Ok(worker.engine.free_page_count() >= pages(worker)), |worker| {
+            if worker.engine.evict_prefix(None) {
+                return true;
             }
-            let Some(i) = (0..self.active.len()).rev().find(|&i| self.active[i].pending.is_some()) else { return };
-            if self.active.iter().filter(|a| a.pending.is_some()).count() == 1 && self.active.len() == 1 {
+            let Some(index) = worker.active.iter().rposition(|request| request.pending.is_some()) else { return false };
+            let need = pages(worker);
+            if worker.active.len() == 1 {
                 // alone and still without room: the pool holds less than its context (admission let it in when it
                 // fit); it ends rather than waiting for pages nobody frees
-                let a = self.active.remove(i);
+                let a = worker.active.remove(index);
                 eprintln!("blaze: KV pool full ({} free pages for {need}) with one request: it ends at {} tokens of output",
-                          self.engine.free_page_count(), a.generated.len());
-                self.stats.kv_full.fetch_add(1, Ordering::Relaxed);
-                self.health.cur.kv_full += 1;
-                self.retire_as(a, Finish::Length, false);
-                continue;
+                          worker.engine.free_page_count(), a.generated.len());
+                worker.stats.kv_full.fetch_add(1, Ordering::Relaxed);
+                worker.health.cur.kv_full += 1;
+                worker.retire_as(a, Finish::Length, false);
+            } else {
+                worker.preempt(index, need);
             }
-            self.preempt(i, need);
-        }
+            true
+        })?;
+        Ok(())
     }
 
     /// Active request `i` gives its KV pages up: its prompt and output so far become the tokens it reads again when it
@@ -1893,14 +1918,11 @@ impl Loop {
             let hit = self.engine.prefix(&a.req.tokens);
             let cached = hit.map_or(0, |hit| hit.tokens);
             let page = self.engine.info.page;
-            let reserved: usize = self
-                .active
-                .iter()
-                .map(|x| (if x.pending.is_some() { self.engine.info.max_verify.max(1) } else { x.req.tokens.len() - x.fed }) + page)
-                .sum();
+            let reserved = self.reserved_slots();
             let need = token_len - cached + 16 + reserved + self.engine.info.max_verify.max(1);
-            while self.engine.free_slots() < need && self.engine.evict_prefix(hit) {}
-            if self.engine.free_slots() < need {
+            let fits = crate::kv::reclaim(&mut self.engine,
+                |engine| Ok(engine.free_slots() >= need), |engine| engine.evict_prefix(hit));
+            if !fits.expect("page capacity check is infallible") {
                 if !self.active.is_empty() {
                     return false; // the running requests free pages first
                 }
@@ -1950,7 +1972,7 @@ impl Loop {
     }
 
     fn step(&mut self) -> Result<()> {
-        self.decode_room();
+        self.decode_room()?;
         if self.cfg.spec_tokens > 0
             && !self.active.is_empty()
             && self.active.iter().all(|a| a.pending.is_some())
@@ -1976,7 +1998,7 @@ impl Loop {
             // its pages and one row of every decoding request (decode_room kept those)
             let decode: usize = order.iter().map(|&j| self.engine.pages_for(self.active[j].seq.len(), 1)).sum();
             let need = decode + self.engine.pages_for(self.active[i].seq.len(), chunk_len);
-            if self.make_room(need) {
+            if self.make_room(need)? {
                 order.push(i);
             } else if order.is_empty() && self.active.len() > 1 {
                 // other prompts hold pages and nothing decodes: this one waits for room (its prompt is read again)
