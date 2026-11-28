@@ -468,10 +468,15 @@ pub fn serve(listen: &str, dir: &Path, mut opts: Options, use_graphs: bool) -> R
         bail!("{peer}: the second connection is not the rows'");
     }
     eprintln!("blaze: stage {stage} of {stages} (layers {l0}..{l1}) for {peer}");
-    if stage + 1 != stages {
+    if stage.checked_add(1) != Some(stages) {
         bail!("a remote stage must be the last one for now (stage {stage} of {stages})");
     }
-    let cfg = crate::config::ModelConfig::load(dir)?;
+    let metadata = Arc::new(crate::config::CheckpointMetadata::load(dir)?);
+    let cfg = &metadata.model;
+    let layout = cfg.walk.pipeline(stages, 1)?;
+    anyhow::ensure!(layout.layers_by_stage[stage].as_slice() == [l0..l1],
+        "coordinator layer range {l0}..{l1} differs from the checkpoint's pipeline plan");
+    let walk = Arc::new(cfg.walk.bind(&layout, &cfg.layers, &opts.capture_layers));
     let width = cfg.hc.as_ref().map_or(2 * cfg.hidden, |hc| hc.count * cfg.hidden);
     let devices = gpu::rank_devices(0, 1, &[])?.into();
     let rows = opts.max_chunk.max(opts.max_seqs * opts.max_verify.max(1)).max(opts.max_seqs);
@@ -522,7 +527,6 @@ pub fn serve(listen: &str, dir: &Path, mut opts: Options, use_graphs: bool) -> R
             }
         })?;
     }
-    let metadata = Arc::new(crate::config::CheckpointMetadata::load(dir)?);
     let embed = Arc::new(Model::load_embedding(dir, &metadata.model)?);
     let (ctx, crx) = channel::<Cmd>();
     let (rtx, rrx) = channel::<Result<Reply>>();
@@ -530,7 +534,7 @@ pub fn serve(listen: &str, dir: &Path, mut opts: Options, use_graphs: bool) -> R
     let barrier = Arc::new(RankBarrier::new(1));
     let worker = std::thread::Builder::new()
         .name("blaze-rank0".into())
-        .spawn(move || worker_main(0, devices, dir2, metadata, opts, embed, None, use_graphs, barrier, crx, rtx, None))?;
+        .spawn(move || worker_main(0, devices, dir2, metadata, walk, opts, embed, None, use_graphs, barrier, crx, rtx, None))?;
     // the load result, then command by command
     let first = rrx.recv().map_err(|_| anyhow!("the stage exited while loading"))?;
     let mut w = W::default();

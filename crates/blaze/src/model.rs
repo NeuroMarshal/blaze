@@ -188,13 +188,6 @@ pub struct Layer {
     mlp: Mlp,
 }
 
-struct Visit {
-    layer: usize,
-    slot: usize,
-    capture: Option<usize>,
-    first: bool,
-}
-
 enum Mixer {
     Attention(Attn),
     Gdn(Gdn),
@@ -818,7 +811,7 @@ pub struct Model {
     pub dims: Dims,
     pub tp: Tp,
     layers: Vec<Layer>,
-    visits: Vec<Visit>,
+    visits: Vec<crate::layer_walk::BoundVisit>,
     /// the global index of `layers[0]` (pipeline stages hold a range of the layers), and the stage's hand-off
     /// counters (device: steps sent, steps received)
     layer0: usize,
@@ -970,7 +963,8 @@ impl Model {
     }
 
     pub(crate) fn load(
-        dir: &Path, metadata: &crate::config::CheckpointMetadata, opts: Options, tp: Tp, embed: Arc<HostMapped>,
+        dir: &Path, metadata: &crate::config::CheckpointMetadata, walk: &crate::layer_walk::BoundWalk,
+        opts: Options, tp: Tp, embed: Arc<HostMapped>,
     ) -> Result<Self> {
         let mut opts = opts;
         if opts.kv_auto.is_some() {
@@ -1178,21 +1172,9 @@ impl Model {
             });
             backbone.progress((i + 1 - layer0) as f64);
         }
-        let (mut n_full, mut n_gdn) = (0, 0);
-        let visits: Vec<_> = cfg.walk.stage_visits(held.clone()).map(|(index, visit)| {
-            let count = match cfg.layers[visit.layer] {
-                LayerKind::Full => &mut n_full,
-                LayerKind::Linear => &mut n_gdn,
-                LayerKind::Relative => unreachable!(),
-            };
-            let slot = *count;
-            *count += 1;
-            Visit {
-                layer: visit.layer - layer0, slot,
-                capture: opts.capture_layers.iter().position(|&layer| layer == index),
-                first: index == 0,
-            }
-        }).collect();
+        let stage = opts.pp.as_ref().map_or(0, |p| p.stage);
+        let visits = walk.on_stage(stage).copied().collect();
+        let crate::layer_walk::StateSlots { kv: n_full, recurrent: n_gdn } = walk.state[stage];
         let final_mix = if cfg.hc.is_some() {
             FinalMix::Hyper(load_hc(&ckpt, &format!("{p}hyper_connection_mixer."))?)
         } else {
@@ -1674,9 +1656,9 @@ impl Model {
             );
         }
         self.opts.max_tokens = tokens;
+        let n_full = self.kv.len();
         self.kv.clear();
         self.qsa_comp.clear();
-        let n_full = self.visits.iter().filter(|v| matches!(self.layers[v.layer].mixer, Mixer::Attention(_))).count();
         let (kv, qsa_comp) = alloc_kv(&self.opts, &self.cfg, kv_row, n_full, s)?;
         self.kv = kv;
         self.qsa_comp = qsa_comp;
@@ -2280,10 +2262,10 @@ impl Model {
         self.ple_request(t, n, verify)?;
         lap(0)?;
         for (vi, visit) in self.visits.iter().enumerate() {
-            let li = visit.layer;
+            let li = visit.layer - self.layer0;
             let layer = &self.layers[li];
             // the model's first layer (a later pipeline stage's first one continues the residual stream)
-            let first = visit.first;
+            let first = visit.index == 0;
             match &layer.mix {
                 Mixing::Norm { input, .. } => {
                     if first {
@@ -3337,7 +3319,7 @@ impl Model {
         let seq_start: *const i32 = self.commit_meta.at(k * 4);
         let slots: *const i32 = self.commit_meta.at(k * 4 + 2);
         for visit in &self.visits {
-            let Mixer::Gdn(g) = &self.layers[visit.layer].mixer else { continue };
+            let Mixer::Gdn(g) = &self.layers[visit.layer - self.layer0].mixer else { continue };
             let slot = visit.slot;
             let [qkv, gg, beta] = &self.records[slot];
             check(
@@ -3453,7 +3435,7 @@ impl Model {
                     },
                     "router",
                 )?;
-                self.moe_forward(self.layer0 + self.visits[vi].layer, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.moe_out.ptr())?;
+                self.moe_forward(self.visits[vi].layer, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.moe_out.ptr())?;
                 // shared expert
                 let gu_ld = shared_gu.n;
                 shared_gu.run(&self.lin, w.normed.ptr(), h, t, w.gu.ptr(), gu_ld, s)?;
@@ -3489,7 +3471,7 @@ impl Model {
                 )?;
                 down.run(&self.lin, w.shared_act.ptr(), inter, t, w.x.ptr(), h, s)?;
                 if let Some(next) = self.visits.get(vi + 1) {
-                    self.prefetch(self.layers[next.layer].mixer.projections()[0], t)?;
+                    self.prefetch(self.layers[next.layer - self.layer0].mixer.projections()[0], t)?;
                 }
                 Ok(())
             }

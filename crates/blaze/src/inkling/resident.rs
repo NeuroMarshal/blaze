@@ -112,6 +112,15 @@ pub(super) enum CapturePlacement {
     Drafter([usize; 3]),
 }
 
+impl CapturePlacement {
+    pub(super) fn visits(&self) -> &[usize] {
+        match self {
+            Self::None => &[],
+            Self::Host(visits) | Self::Drafter(visits) => visits,
+        }
+    }
+}
+
 enum FeatureBuffer {
     Local(DevBuf),
     Remote(HostMapped),
@@ -157,10 +166,8 @@ pub(super) struct Executor {
     layers: Vec<LayerWeights>,
     workspace: Vec<Workspace>,
     handoff: Vec<DeviceTransfer>,
-    handoff_slots: Vec<Option<usize>>,
     staging: HostMapped,
     features: Option<CapturedFeatures>,
-    capture_slots: Vec<Option<usize>>,
     norm_embed: DevBuf,
     norm_final: DevBuf,
     query_final: DevBuf,
@@ -184,7 +191,7 @@ impl Executor {
         s: &Shape,
         chunk: usize,
         capture: CapturePlacement,
-        visits: &[crate::layer_walk::LayerVisit],
+        walk: &crate::layer_walk::BoundWalk,
         norm_embed: &[f32],
         norm_final: &[f32],
         query_final: &[f32],
@@ -201,27 +208,20 @@ impl Executor {
             gpu::set_device(device)?;
             workspace.push(Workspace::new(s, chunk, depth)?);
         }
-        let (handoff_slots, edges) = layout.visit_handoffs(visits);
-        let handoff = edges.into_iter().map(|(source, destination)| {
+        let handoff = walk.handoffs.iter().map(|&(source, destination)| {
             DeviceTransfer::new(devices[source], devices[destination], 4 * (depth + 1) * chunk * s.hidden)
         }).collect::<Result<_>>()?;
-        gpu::set_device(devices[placement[0]])?;
+        gpu::set_device(devices[walk.input_stage()])?;
         let norm_embed = DevBuf::from_slice(norm_embed)?;
-        let final_rank = *placement.last().unwrap();
+        let final_rank = walk.output_stage();
         gpu::set_device(devices[final_rank])?;
         let feature_bytes = chunk * s.hidden * size_of::<f32>();
-        let mut capture_slots = vec![None; visits.len()];
-        if let CapturePlacement::Host(taps) | CapturePlacement::Drafter(taps) = &capture {
-            for (slot, &visit) in taps.iter().enumerate() {
-                capture_slots[visit] = Some(slot);
-            }
-        }
         let features = match capture {
             CapturePlacement::None => None,
             CapturePlacement::Host(_) => Some(CapturedFeatures::Host(HostMapped::new(4 * feature_bytes)?)),
             CapturePlacement::Drafter([first, middle, last]) => {
                 let tap = |visit: usize| -> Result<FeatureBuffer> {
-                    if placement[visits[visit].layer] == final_rank {
+                    if walk.visits[visit].stage == final_rank {
                         Ok(FeatureBuffer::Local(DevBuf::new(feature_bytes)?))
                     } else {
                         Ok(FeatureBuffer::Remote(HostMapped::new(feature_bytes)?))
@@ -235,10 +235,8 @@ impl Executor {
             layers: weights,
             workspace,
             handoff,
-            handoff_slots,
             staging: HostMapped::new(chunk * (2 * s.hidden + 1))?,
             features,
-            capture_slots,
             norm_embed,
             norm_final: DevBuf::from_slice(norm_final)?,
             query_final: DevBuf::from_slice(query_final)?,
@@ -472,7 +470,7 @@ impl Model {
         let features = executor.features.as_ref().filter(|_| skip_features < rows);
         let skip_values = skip_features * s.hidden;
         let feature_values = values - skip_values;
-        let mut active = self.placement[0];
+        let mut active = self.walk.input_stage();
         gpu::set_device(self.devices[active].id)?;
         let width_bytes = 2 * s.hidden;
         let embedding = self.ckpt.bytes("model.llm.embed.weight")?;
@@ -526,11 +524,13 @@ impl Model {
             "Inkling device embeddings",
         )?;
         let mut depth = 0;
-        for (index, (visit, state)) in self.visits.iter().zip(&seq.visits).enumerate() {
+        for visit in &self.walk.visits {
+            let index = visit.index;
             let id = visit.layer;
             let step = &self.residual_walk[index];
-            let rank = self.placement[id];
-            if let Some(handoff) = executor.handoff_slots[index] {
+            let rank = visit.stage;
+            let state = &seq.visits[rank][visit.slot];
+            if let Some(handoff) = visit.handoff {
                 let source = &executor.workspace[active];
                 let destination = &executor.workspace[rank];
                 executor.handoff[handoff].enqueue(
@@ -552,7 +552,7 @@ impl Model {
             let histories = &state.history;
             let candidate = verifying.then(|| state.verification.as_ref().unwrap());
             if let Some(features) = features
-                && let Some(tap) = executor.capture_slots[index]
+                && let Some(tap) = visit.capture
             {
                 features.capture(
                     stream, tap, workspace.hidden.at(skip_values), feature_values, values,

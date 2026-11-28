@@ -733,6 +733,7 @@ fn worker_main(
     devices: Arc<[i32]>,
     dir: PathBuf,
     metadata: Arc<crate::config::CheckpointMetadata>,
+    walk: Arc<crate::layer_walk::BoundWalk>,
     opts: Options,
     embed: Arc<HostMapped>,
     draft_head: Option<Arc<HostMapped>>,
@@ -759,7 +760,7 @@ fn worker_main(
         let collective = gpu::Collective::open(tp_rank, tp_world, group, ar_bytes, || barrier.wait())?;
         let tp = Tp { rank: tp_rank, world: tp_world, collective, ar_bytes };
         let draft_dir = opts.draft.clone();
-        let model = Model::load(&dir, &metadata, opts, tp, embed)?;
+        let model = Model::load(&dir, &metadata, &walk, opts, tp, embed)?;
         let slots = 1 + usize::from(model.opts.pp_stages > 1 && model.opts.pp_chunk > 0);
         let staging = (0..slots).map(|_| HostMapped::new(model.meta.bytes)).collect::<Result<Vec<_>>>()?;
         let stage = |what: String| if rank == 0 { crate::logging::stage(what) } else { crate::logging::Stage::none() };
@@ -854,13 +855,24 @@ impl Engine {
         let devices: Arc<[i32]> = gpu::rank_devices(0, world, &opts.pp_remote)?.into();
         let cfg = &metadata.model;
         let layout = cfg.walk.pipeline(stages, tp)?;
+        if let Some(d) = &opts.draft {
+            opts.capture_layers = crate::drafter::capture_layers(d)?;
+        } else if opts.mtp_window > 0 {
+            let mtp = opts.mtp_model.clone().unwrap_or_else(|| dir.to_path_buf());
+            if !crate::mtp::has_head(&mtp)? {
+                bail!("{}: no MTP head (mtp.* tensors) in the checkpoint", mtp.display());
+            }
+            opts.capture_layers = vec![usize::MAX];
+        }
+        let walk = Arc::new(cfg.walk.bind(&layout, &cfg.layers, &opts.capture_layers));
+        ensure!(walk.handoffs.iter().copied().eq((1..stages).map(|stage| (stage - 1, stage))),
+            "pipeline transfer requires one forward edge between each consecutive stage");
         if opts.kv_auto.is_none() && !(opts.kv_host && cfg.qsa.is_some()) {
             let row = crate::kv::KvRow::new(opts.kv_dtype, shards.kv.len(), cfg.attn.head_dim)?;
             let per_layer = row.pools(opts.max_tokens)?.paired_bytes()?;
             let mut requirements = Vec::with_capacity(world);
-            for (stage, layers) in layout.layers_by_stage.iter().enumerate() {
-                let full = cfg.walk.stage_visits(layers[0].clone()).filter(|(_, v)| cfg.layers[v.layer].uses_kv()).count();
-                let bytes = full.checked_mul(per_layer).context("pipeline KV budget overflows")?;
+            for (stage, state) in walk.state.iter().enumerate() {
+                let bytes = state.kv.checked_mul(per_layer).context("pipeline KV budget overflows")?;
                 for rank in layout.ranks(stage) {
                     if !opts.pp_remote.iter().any(|(remote, _)| *remote == rank) {
                         requirements.push((devices[rank], bytes));
@@ -870,17 +882,6 @@ impl Engine {
             gpu::validate_vram(requirements)?;
         }
         gpu::set_device(0)?;
-        if let Some(d) = &opts.draft {
-            // the drafter reads the target's hidden states after its aux layers
-            opts.capture_layers = crate::drafter::capture_layers(d)?;
-        } else if opts.mtp_window > 0 {
-            // the MTP head reads the final normed hidden state (or the final streams): one captured slot, no layer's input
-            let mtp = opts.mtp_model.clone().unwrap_or_else(|| dir.to_path_buf());
-            if !crate::mtp::has_head(&mtp)? {
-                bail!("{}: no MTP head (mtp.* tensors) in the checkpoint", mtp.display());
-            }
-            opts.capture_layers = vec![usize::MAX];
-        }
         if opts.mtp_window > 0 && opts.draft.is_some() {
             bail!("--mtp-window with --draft-model: one drafter at a time");
         }
@@ -904,7 +905,7 @@ impl Engine {
             let width = cfg.hc.as_ref().map_or(2 * cfg.hidden, |hc| hc.count * cfg.hidden);
             let rows = opts.max_chunk.max(opts.max_seqs * opts.max_verify.max(1)).max(opts.max_seqs);
             let mut links = Vec::new();
-            for _ in 1..stages {
+            for _ in &walk.handoffs {
                 let mut l = HostMapped::new(crate::model::pp_link_bytes(rows, width))?;
                 l.host_slice_mut()[..crate::model::PP_LINK_HEADER].fill(0);
                 links.push(Arc::new(l));
@@ -955,9 +956,10 @@ impl Engine {
             let (draft_head, watch) = (draft_head.clone(), Some(watch.clone()));
             let devices = devices.clone();
             let metadata = metadata.clone();
+            let walk = walk.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("blaze-rank{rank}"))
-                .spawn(move || worker_main(rank, devices, dir, metadata, opts, embed, draft_head, use_graphs, barrier, crx, rtx, watch))?;
+                .spawn(move || worker_main(rank, devices, dir, metadata, walk, opts, embed, draft_head, use_graphs, barrier, crx, rtx, watch))?;
             workers.push(Worker { tx: ctx, rx: rrx, handle: Some(handle) });
         }
         let mut info = None;

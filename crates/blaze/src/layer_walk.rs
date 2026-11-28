@@ -1,3 +1,4 @@
+use crate::config::LayerKind;
 use anyhow::{Context, Result, ensure};
 use std::ops::Range;
 
@@ -30,12 +31,61 @@ impl LayerWalk {
         self
     }
 
-    pub(crate) fn stage_visits(&self, layers: Range<usize>) -> impl Iterator<Item = (usize, LayerVisit)> + '_ {
-        self.visits.iter().copied().enumerate().filter(move |(_, visit)| layers.contains(&visit.layer))
-    }
-
     pub(crate) fn pipeline(&self, stages: usize, tp: usize) -> Result<PipelineLayout> {
         PipelineLayout::new(self.layers, stages, tp, self.co_located.clone(), self.ordered_stages)
+    }
+
+    pub(crate) fn bind(&self, layout: &PipelineLayout, layers: &[LayerKind], taps: &[usize]) -> BoundWalk {
+        let (inputs, handoffs) = layout.visit_handoffs(&self.visits);
+        let mut state = vec![StateSlots::default(); layout.layers_by_stage.len()];
+        let visits = self.visits.iter().zip(inputs).enumerate().map(|(index, (visit, handoff))| {
+            let stage = layout.stage_by_layer[visit.layer];
+            let count = if layers[visit.layer].uses_kv() { &mut state[stage].kv } else { &mut state[stage].recurrent };
+            let slot = *count;
+            *count += 1;
+            BoundVisit {
+                index, layer: visit.layer, pass: visit.pass, stage, slot, handoff,
+                capture: taps.iter().position(|&tap| tap == index),
+            }
+        }).collect();
+        BoundWalk { visits, handoffs, state }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BoundVisit {
+    pub(crate) index: usize,
+    pub(crate) layer: usize,
+    pub(crate) pass: usize,
+    pub(crate) stage: usize,
+    pub(crate) slot: usize,
+    pub(crate) handoff: Option<usize>,
+    pub(crate) capture: Option<usize>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StateSlots {
+    pub(crate) kv: usize,
+    pub(crate) recurrent: usize,
+}
+
+pub(crate) struct BoundWalk {
+    pub(crate) visits: Vec<BoundVisit>,
+    pub(crate) handoffs: Vec<(usize, usize)>,
+    pub(crate) state: Vec<StateSlots>,
+}
+
+impl BoundWalk {
+    pub(crate) fn on_stage(&self, stage: usize) -> impl Iterator<Item = &BoundVisit> {
+        self.visits.iter().filter(move |visit| visit.stage == stage)
+    }
+
+    pub(crate) fn input_stage(&self) -> usize {
+        self.visits[0].stage
+    }
+
+    pub(crate) fn output_stage(&self) -> usize {
+        self.visits.last().unwrap().stage
     }
 }
 
@@ -267,6 +317,19 @@ mod tests {
         assert_eq!(sharded.rank_location(3), (1, 1));
         assert_eq!(sharded.visit_handoffs(&layered.visits).1, [(0, 1), (1, 2)]);
         assert!(layered.pipeline(3, usize::MAX).is_err());
+
+        let mut layers = [LayerKind::Full; 8];
+        layers[3] = LayerKind::Linear;
+        let plan = walk.bind(&two, &layers, &[6, 2]);
+        assert_eq!(plan.handoffs, [(1, 0), (0, 1)]);
+        assert_eq!((plan.input_stage(), plan.output_stage()), (1, 1));
+        assert_eq!((plan.state[0].kv, plan.state[0].recurrent), (9, 3));
+        let expected = [(2, 0, Some(1), Some(0)), (6, 3, Some(0), None), (10, 6, None, None)];
+        for (index, slot, capture, handoff) in expected {
+            let visit = &plan.visits[index];
+            assert_eq!((visit.layer, visit.slot, visit.capture, visit.handoff), (2, slot, capture, handoff));
+        }
+        assert_eq!(plan.on_stage(1).map(|visit| visit.slot).collect::<Vec<_>>(), [0, 1, 2, 3]);
         Ok(())
     }
 
