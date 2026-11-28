@@ -36,6 +36,25 @@ impl LookupDraft {
         }
     }
 
+    pub(crate) fn draft<T: Copy + Into<i64>>(
+        self, prompt: &[i64], output: &[T], room: usize,
+        corpus: &crate::suffix::SuffixCorpus, index: &mut Option<crate::suffix::SuffixIndex>,
+    ) -> Vec<i64> {
+        let limit = room.min(self.limit());
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut draft = match self {
+            Self::Ngram(_) => ngram_draft(prompt, output, limit),
+            Self::Suffix(_) => {
+                let output = output.iter().map(|&id| i32::try_from(id.into()).unwrap_or(-1));
+                corpus.propose(index, prompt, output, limit).0
+            }
+        };
+        truncate_at_non_token(&mut draft);
+        draft
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Ngram(_) => "n-gram",
@@ -70,7 +89,7 @@ pub fn propose(ctx: &[i64], max_n: usize, min_n: usize, k: usize) -> Vec<i64> {
     Vec::new()
 }
 
-pub(crate) fn ngram_draft<T: Copy + Into<i64>>(prompt: &[i64], output: &[T], limit: usize) -> Vec<i64> {
+fn ngram_draft<T: Copy + Into<i64>>(prompt: &[i64], output: &[T], limit: usize) -> Vec<i64> {
     let skip = (prompt.len() + output.len()).saturating_sub(1 << 16);
     let tail: Vec<_> = prompt[skip.min(prompt.len())..].iter().copied().chain(
         output[skip.saturating_sub(prompt.len())..].iter().copied().map(Into::into),
@@ -113,6 +132,16 @@ pub(crate) fn visit_verified_chain<T: Eq>(draft: &[T], mut read: impl FnMut() ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_preserves_the_budget_and_stops_at_media_rows() {
+        let corpus = crate::suffix::SuffixCorpus::default();
+        let prompt = [10, 11, 20, 1 << 62, 21];
+        for lookup in [LookupDraft::Ngram(4), LookupDraft::Suffix(4)] {
+            assert_eq!(lookup.draft(&prompt, &[10u32, 11], 3, &corpus, &mut None), [20]);
+            assert!(lookup.draft(&prompt, &[10i32, 11], 0, &corpus, &mut None).is_empty());
+        }
+    }
 
     #[test]
     fn verified_prefix_includes_a_target_prediction_on_match_and_rejection() {

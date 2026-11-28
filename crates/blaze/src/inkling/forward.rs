@@ -17,6 +17,7 @@ use std::path::Path;
 
 #[path = "resident.rs"]
 mod resident;
+pub(super) use resident::Step;
 
 const PREFIX: &str = "model.llm";
 const SHORT_KV_TOKENS: usize = 8192;
@@ -1071,10 +1072,14 @@ impl Model {
     pub(super) fn prefill(
         &mut self, seq: &mut Sequence, input: &[Input], prompt_len: usize, readout: Readout,
     ) -> Result<Option<Prediction>> {
-        let skip_features = self.dflash.as_ref().map_or(0, |draft| {
-            prompt_len.saturating_sub(draft.window()).saturating_sub(seq.position).min(input.len())
-        });
+        let skip_features = self.prefill_skip_features(prompt_len, seq.position, input.len());
         self.forward_gpu(seq, input, readout, skip_features)
+    }
+
+    pub(super) fn prefill_skip_features(&self, prompt_len: usize, position: usize, rows: usize) -> usize {
+        self.dflash.as_ref().map_or(0, |draft| {
+            prompt_len.saturating_sub(draft.window()).saturating_sub(position).min(rows)
+        })
     }
 }
 

@@ -1,9 +1,9 @@
 use super::{Model, Options};
-use super::forward::{Prediction, Readout};
+use super::forward::{Prediction, Readout, SampleRow, Step};
 use crate::execution::PrefillLayout;
 use crate::mm::{EmbedCache, image_hash, image_row_key};
 use crate::sampler::{Rng, SamplingParams};
-use crate::speculation::{self, LookupDraft};
+use crate::speculation::LookupDraft;
 use crate::suffix::{SuffixCorpus, SuffixIndex};
 use crate::text::Text;
 use anyhow::{Context, Result, ensure};
@@ -152,7 +152,7 @@ impl GenerationState {
         &mut self, model: &mut Model, prompt: &[Input], sampling: &SamplingParams, suffix: &SuffixCorpus,
         is_stop: impl Fn(u32) -> bool, cancelled: impl Fn() -> bool, mut publish: impl FnMut(u32) -> bool,
     ) -> Result<bool> {
-        if cancelled() {
+        if cancelled() || self.stopped || self.ids.len() == self.max_tokens {
             return Ok(false);
         }
         if self.prompt_elapsed.is_none() {
@@ -161,14 +161,7 @@ impl GenerationState {
             let last = end == prompt.len();
             let readout = if last { Readout::next(sampling, &mut self.rng) } else { Readout::None };
             let out = model.prefill(&mut self.seq, &prompt[start..end], prompt.len(), readout)?;
-            if end == self.keys.len() && let Err(err) = model.remember_prefix(&self.seq, &self.keys) {
-                crate::eprintln!("prefix cache: {err:#}");
-            }
-            if last {
-                self.pending = Some(predicted_token(out)?);
-                self.prompt_elapsed = Some(self.start.elapsed());
-                self.start = Instant::now();
-            }
+            self.finish_prefill(model, end, last, out)?;
             return Ok(true);
         }
 
@@ -186,32 +179,54 @@ impl GenerationState {
             return Ok(true);
         }
 
+        let draft = self.propose(model, anchor, limit, suffix)?;
+        let start = Instant::now();
+        let sample = (!sampling.greedy()).then_some(SampleRow { params: sampling, rng: &mut self.rng });
+        let (kept, next) = model.verify(&mut self.seq, anchor, &draft, sample)?;
+        self.verify_time += start.elapsed();
+        Ok(self.accept(&draft, kept, next, is_stop, cancelled, publish))
+    }
+
+    fn finish_prefill(&mut self, model: &mut Model, end: usize, last: bool, out: Option<Prediction>) -> Result<()> {
+        if end == self.keys.len() && let Err(err) = model.remember_prefix(&self.seq, &self.keys) {
+            crate::eprintln!("prefix cache: {err:#}");
+        }
+        if last {
+            self.pending = Some(predicted_token(out)?);
+            self.prompt_elapsed = Some(self.start.elapsed());
+            self.start = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn propose(&mut self, model: &mut Model, anchor: u32, limit: usize, suffix: &SuffixCorpus) -> Result<Vec<u32>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let start = Instant::now();
         let draft = if let Some(lookup) = model.lookup_draft() {
-            let mut draft = match lookup {
-                LookupDraft::Ngram(_) => speculation::ngram_draft(&self.lookup_prompt, &self.ids, limit),
-                LookupDraft::Suffix(_) => suffix.propose(&mut self.suffix, &self.lookup_prompt,
-                    self.ids.iter().map(|&id| id as i32), limit).0,
-            };
-            speculation::truncate_at_non_token(&mut draft);
-            draft.into_iter().map(|id| id as u32).collect()
+            lookup.draft(&self.lookup_prompt, &self.ids, limit, suffix, &mut self.suffix)
+                .into_iter().map(|id| id as u32).collect()
         } else {
             model.draft_tokens(&self.seq, anchor, limit)?
         };
         self.draft_time += start.elapsed();
-        let start = Instant::now();
-        let sample = (!sampling.greedy()).then_some(super::forward::SampleRow { params: sampling, rng: &mut self.rng });
-        let (kept, next) = model.verify(&mut self.seq, anchor, &draft, sample)?;
-        self.verify_time += start.elapsed();
+        Ok(draft)
+    }
+
+    fn accept(
+        &mut self, draft: &[u32], kept: usize, next: u32,
+        is_stop: impl Fn(u32) -> bool, cancelled: impl Fn() -> bool, mut publish: impl FnMut(u32) -> bool,
+    ) -> bool {
         self.accepted += kept;
         self.drafted += draft.len();
         for &token in &draft[..kept] {
             if cancelled() || !self.emit(token, &is_stop, &mut publish) {
-                return Ok(false);
+                return false;
             }
         }
         self.pending = Some(next);
-        Ok(self.ids.len() < self.max_tokens)
+        self.ids.len() < self.max_tokens
     }
 
     fn emit(&mut self, token: u32, is_stop: &impl Fn(u32) -> bool, publish: &mut impl FnMut(u32) -> bool) -> bool {
@@ -317,7 +332,7 @@ pub(crate) async fn start_worker(
         move |(model, _, cache), job| start_job(model, &text, job, cache),
         |(model, _, _), job, work, row, may_wait| open_job(model, job, work, row, may_wait),
         |(model, suffix, _), job, work, stop, stats| advance_job(model, suffix, job, work, stop, stats),
-        |(model, _, _), jobs, stop, stats| advance_decode_batch(model, jobs, stop, stats),
+        |(model, suffix, _), jobs, stop, stats| advance_batch(model, suffix, jobs, stop, stats),
     ).await
 }
 
@@ -344,62 +359,157 @@ fn open_job(model: &mut Model, job: &GenRequest, work: &mut ActiveRequest, row: 
     Ok(work.generation.is_some())
 }
 
-fn advance_decode_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>, stop: &AtomicBool, stats: &SchedStats) -> (usize, Result<()>) {
+fn advance_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps<ActiveRequest>, stop: &AtomicBool, stats: &SchedStats) -> (usize, Result<()>) {
     if stop.load(Ordering::Relaxed) {
         return (0, Ok(()));
     }
     let greedy = jobs[0].1.params.greedy();
-    let count = jobs.iter().take(model.decode_rows()).take_while(|(_, job, work)| {
+    let prefill = jobs[0].2.generation.as_ref().unwrap().prompt_elapsed.is_none();
+    let mut rows_left = model.prefill_chunk();
+    let mut outputs_left = model.readout_rows();
+    let mut outputs = 0;
+    let mut count = 0;
+    for (_, job, work) in jobs.iter() {
         let state = work.generation.as_ref().unwrap();
-        job.params.greedy() == greedy && (greedy || job.params.uses_device_sampling())
-            && !job.abandoned() && state.ids.len() + 1 < state.max_tokens
-            && state.pending.is_some_and(|id| !job.stop_ids.contains(&(id as i32)))
-    }).count();
+        if state.prompt_elapsed.is_none() != prefill || job.abandoned() || job.params.greedy() != greedy
+            || (!greedy && !job.params.uses_device_sampling()) {
+            break;
+        }
+        let (rows, readout) = if prefill {
+            let start = state.seq.len();
+            let end = state.layout.end(start);
+            (end - start, usize::from(end == work.input.len()))
+        } else {
+            if state.ids.len() + 1 >= state.max_tokens || state.stopped
+                || state.pending.is_none_or(|id| job.stop_ids.contains(&(id as i32))) {
+                break;
+            }
+            let remaining = state.max_tokens - state.ids.len() - 1;
+            let rows = 1 + model.draft_limit().min(remaining);
+            (rows, rows)
+        };
+        if rows > rows_left || readout > outputs_left { break; }
+        rows_left -= rows;
+        outputs_left -= readout;
+        outputs += readout;
+        count += 1;
+    }
     if count < 2 {
         return (0, Ok(()));
     }
-    let programs = if greedy {
-        Vec::new()
-    } else {
-        match model.reserve_sampling(count) {
+    if !greedy && outputs > 0 {
+        match model.reserve_sampling(outputs) {
             Ok(true) => {}
             Ok(false) => return (0, Ok(())),
             Err(err) => return (count, Err(err)),
         }
-        jobs.iter().take(count).map(|(_, job, work)| {
-            let rng = &work.generation.as_ref().unwrap().rng;
-            job.params.row(rng.lookahead(0))
-        }).collect()
-    };
+    }
+    let result = if prefill { prefill_batch(model, jobs, count, stats) }
+        else { decode_batch(model, suffix, jobs, count, stop, stats) };
+    (count, result)
+}
+
+fn prefill_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>, count: usize, stats: &SchedStats) -> Result<()> {
     let t0 = Instant::now();
     let before = model.cpu_expert_routes();
-    let mut requests: Vec<_> = jobs.iter_mut().take(count).map(|(_, job, work)| {
+    let mut offset = 0;
+    let mut steps = Vec::with_capacity(count);
+    for (_, job, work) in jobs.iter_mut().take(count) {
+        begin_request(job, work, stats);
+        let state = work.generation.as_mut().unwrap();
+        let prompt = &work.input;
+        let start = state.seq.len();
+        let end = state.layout.end(start);
+        let readout = if end == prompt.len() { Readout::next(&job.params, &mut state.rng) } else { Readout::None };
+        let skip = model.prefill_skip_features(prompt.len(), start, end - start);
+        steps.push(Step::new(offset, &mut state.seq, &prompt[start..end], readout, skip)?);
+        offset += end - start;
+    }
+    model.forward_steps(&mut steps)?;
+    let picks: Vec<_> = steps.into_iter().map(|step| step.result).collect();
+    for ((_, _, work), prediction) in jobs.iter_mut().zip(picks) {
+        let state = work.generation.as_mut().unwrap();
+        let end = state.seq.len();
+        state.finish_prefill(model, end, end == work.input.len(), prediction)?;
+    }
+    let elapsed = t0.elapsed();
+    account_batch_routes(jobs, count, model.cpu_expert_routes() - before);
+    stats.prefill_tokens.fetch_add(offset as u64, Ordering::Relaxed);
+    stats.prefill_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    stats.prefill_step.observe(elapsed.as_secs_f64());
+    stats.cache_entries.store(model.cached_prefixes(), Ordering::Relaxed);
+    Ok(())
+}
+
+fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps<ActiveRequest>, count: usize, stop: &AtomicBool, stats: &SchedStats) -> Result<()> {
+    let t0 = Instant::now();
+    let before = model.cpu_expert_routes();
+    let mut inputs = Vec::with_capacity(count);
+    for (_, job, work) in jobs.iter_mut().take(count) {
         let state = work.generation.as_mut().unwrap();
         let anchor = state.pending.take().unwrap();
-        state.ids.push(anchor);
-        work.timing.record(Instant::now(), job.trace.received, stats);
-        let _ = job.events.send(GenEvent::Token(anchor as i32, None));
-        (&mut state.seq, anchor)
-    }).collect();
-    let picks = match model.decode_batch(&mut requests, &programs) {
-        Ok(picks) => picks,
-        Err(err) => return (count, Err(err)),
-    };
-    let elapsed = t0.elapsed();
-    let routes = model.cpu_expert_routes() - before;
-    for (i, ((_, _, work), next)) in jobs.iter_mut().zip(picks).enumerate() {
+        state.emit(anchor, &|id| job.stop_ids.contains(&(id as i32)), &mut |id| publish(job, &mut work.timing, stats, id));
+        let remaining = state.max_tokens - state.ids.len();
+        let draft = state.propose(model, anchor, model.draft_limit().min(remaining), suffix)?;
+        let input: Vec<_> = std::iter::once(anchor).chain(draft.iter().copied()).map(Input::Token).collect();
+        inputs.push((input, draft));
+    }
+    let mut offset = 0;
+    let mut steps = Vec::with_capacity(count);
+    for ((_, job, work), (input, draft)) in jobs.iter_mut().zip(&inputs) {
         let state = work.generation.as_mut().unwrap();
-        state.pending = Some(next);
-        if !greedy {
-            state.rng.next_f32();
+        let readout = if draft.is_empty() { Readout::next(&job.params, &mut state.rng) }
+            else { Readout::Verify { draft, sample: (!job.params.greedy()).then_some(SampleRow { params: &job.params, rng: &mut state.rng }) } };
+        steps.push(Step::new(offset, &mut state.seq, input, readout, 0)?);
+        offset += input.len();
+    }
+    let verify_start = Instant::now();
+    model.forward_steps(&mut steps)?;
+    let verify_elapsed = verify_start.elapsed();
+    let picks: Vec<_> = steps.into_iter().map(|step| step.result).collect();
+    let mut emitted = count;
+    for (((_, job, work), (_, draft)), prediction) in jobs.iter_mut().zip(&inputs).zip(picks) {
+        let state = work.generation.as_mut().unwrap();
+        match prediction {
+            Some(Prediction::Token(id)) => state.pending = Some(id),
+            Some(Prediction::Verified(kept, next)) => {
+                let prior = state.ids.len();
+                state.verify_time += verify_elapsed;
+                state.accept(draft, kept, next, |id| job.stop_ids.contains(&(id as i32)),
+                    || stop.load(Ordering::Relaxed) || job.abandoned(), |id| publish(job, &mut work.timing, stats, id));
+                emitted += state.ids.len() - prior;
+            }
+            None => anyhow::bail!("decode batch returned no prediction"),
         }
+    }
+    let elapsed = t0.elapsed();
+    account_batch_routes(jobs, count, model.cpu_expert_routes() - before);
+    stats.generation_tokens.fetch_add(emitted as u64, Ordering::Relaxed);
+    stats.decode_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    stats.decode_step.observe(elapsed.as_secs_f64());
+    Ok(())
+}
+
+fn account_batch_routes(jobs: &mut ActiveSteps<ActiveRequest>, count: usize, routes: u64) {
+    for (i, (_, _, work)) in jobs.iter_mut().take(count).enumerate() {
         work.cpu_routes += routes / count as u64 + u64::from((i as u64) < routes % count as u64);
         work.batched = true;
     }
-    stats.generation_tokens.fetch_add(count as u64, Ordering::Relaxed);
-    stats.decode_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-    stats.decode_step.observe(elapsed.as_secs_f64());
-    (count, Ok(()))
+}
+
+fn begin_request(job: &GenRequest, work: &mut ActiveRequest, stats: &SchedStats) {
+    if work.started { return; }
+    let prompt_tokens = work.input.len();
+    let cached_tokens = work.generation.as_ref().unwrap().cached_tokens;
+    let _ = job.events.send(GenEvent::Started { prompt_tokens, cached_tokens });
+    stats.prompt_tokens.fetch_add(prompt_tokens as u64, Ordering::Relaxed);
+    stats.cached_tokens.fetch_add(cached_tokens as u64, Ordering::Relaxed);
+    work.started = true;
+}
+
+fn publish(job: &GenRequest, timing: &mut TokenTiming, stats: &SchedStats, id: u32) -> bool {
+    timing.record(Instant::now(), job.trace.received, stats);
+    job.events.send(GenEvent::Token(id as i32, None)).is_ok()
 }
 
 fn advance_job(
@@ -407,20 +517,14 @@ fn advance_job(
 ) -> Result<Option<Finish>> {
     let cancelled = || stop.load(Ordering::Relaxed) || job.abandoned();
     let prompt_tokens = work.input.len();
-    let state = work.generation.as_mut().unwrap();
     if !work.started {
         if cancelled() {
             return Ok(Some(Finish::Cancelled));
         }
-        let _ = job.events.send(GenEvent::Started { prompt_tokens, cached_tokens: state.cached_tokens });
-        stats.prompt_tokens.fetch_add(prompt_tokens as u64, Ordering::Relaxed);
-        stats.cached_tokens.fetch_add(state.cached_tokens as u64, Ordering::Relaxed);
-        work.started = true;
+        begin_request(job, work, stats);
     }
-    let mut publish = |id| {
-        work.timing.record(Instant::now(), job.trace.received, stats);
-        job.events.send(GenEvent::Token(id as i32, None)).is_ok()
-    };
+    let state = work.generation.as_mut().unwrap();
+    let mut publish = |id| publish(job, &mut work.timing, stats, id);
     let cpu_before = model.cpu_expert_routes();
     let position = state.seq.len();
     let generated = state.ids.len();

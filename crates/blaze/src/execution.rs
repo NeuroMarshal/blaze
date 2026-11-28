@@ -23,6 +23,15 @@ impl Span {
     pub(crate) fn start(self) -> usize {
         self.kv_len - self.len
     }
+
+    pub(crate) fn output_rows(self, readout: Readout) -> std::ops::Range<usize> {
+        let end = self.offset + self.len;
+        match readout {
+            Readout::None => end..end,
+            Readout::Last => end - 1..end,
+            Readout::Verify => self.offset..end,
+        }
+    }
 }
 
 pub(crate) fn span_end(position: usize, rows: usize, context: usize) -> Result<usize> {

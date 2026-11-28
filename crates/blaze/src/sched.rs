@@ -489,19 +489,19 @@ where
     Open: Fn(&mut T, &GenRequest, &mut J, usize, bool) -> Result<bool>,
     Advance: Fn(&mut T, &mut GenRequest, &mut J, &AtomicBool, &SchedStats) -> Result<Option<Finish>>,
 {
-    fn admit(&mut self) {
-        let Some(&row) = self.free_rows.last() else { return };
+    fn admit(&mut self) -> bool {
+        let Some(&row) = self.free_rows.last() else { return false };
         if self.prepared.is_none() {
-            let Some(mut job) = self.waiting.pop_front() else { return };
+            let Some(mut job) = self.waiting.pop_front() else { return false };
             if job.abandoned() {
                 job.cancel_waiting(&self.stats);
-                return;
+                return true;
             }
             match (self.prepare)(&mut self.state, &mut job) {
                 Ok(request) => self.prepared = Some((job, request)),
                 Err(err) => {
                     job.fail(&self.stats, err);
-                    return;
+                    return true;
                 }
             }
         }
@@ -510,23 +510,28 @@ where
             job.cancel_waiting(&self.stats);
             self.prepared = None;
             self.wait_for_release = false;
-            return;
+            return true;
         }
         if self.wait_for_release {
-            return;
+            return false;
         }
         match (self.open)(&mut self.state, job, request, row, !self.active.is_empty()) {
-            Ok(false) => self.wait_for_release = true,
+            Ok(false) => {
+                self.wait_for_release = true;
+                false
+            }
             Ok(true) => {
                 self.free_rows.pop();
                 let (job, request) = self.prepared.take().unwrap();
                 self.stats.queue_time.observe(job.trace.received.elapsed().as_secs_f64());
                 self.active.push_back((row, job, request));
                 self.stats.running.store(self.active.len(), Ordering::Relaxed);
+                true
             }
             Err(err) => {
                 job.fail(&self.stats, err);
                 self.prepared = None;
+                true
             }
         }
     }
@@ -548,7 +553,7 @@ where
     }
 
     fn tick(&mut self, stop: &AtomicBool) {
-        self.admit();
+        while !stop.load(Ordering::Relaxed) && self.admit() {}
         if self.active.len() > 1 {
             let (count, ran) = (self.batch)(&mut self.state, &mut self.active, stop, &self.stats);
             if let Err(err) = ran {
@@ -1328,7 +1333,7 @@ impl Loop {
     /// kept while they equal the draft (exact for sampling too). False when there is no draft.
     /// Draft for active request `i` (empty: it only decodes its pending token in a verify step).
     fn draft_for(&mut self, i: usize) -> Vec<i64> {
-        let a = &self.active[i];
+        let a = &mut self.active[i];
         let k = self.cfg.spec_tokens;
         if a.pending.is_none() || a.req.constraint.is_some() {
             return Vec::new();
@@ -1348,8 +1353,10 @@ impl Loop {
         }
         let mm = a.req.mm.is_some();
         let mut d = match self.cfg.spec_method {
-            SpecMethod::Ngram => crate::speculation::ngram_draft(&a.req.tokens[..a.orig_len], &a.generated, k),
-            SpecMethod::Suffix => self.suffix_draft_scored(i, k).0,
+            SpecMethod::Ngram | SpecMethod::Suffix => {
+                let lookup = if self.cfg.spec_method == SpecMethod::Suffix { LookupDraft::Suffix(k) } else { LookupDraft::Ngram(k) };
+                return lookup.draft(&a.req.tokens[..a.orig_len], &a.generated, k, &self.suffix, &mut a.suffix);
+            }
             SpecMethod::Eagle if self.cfg.suffix_assist > 0 => {
                 let drafted: Vec<i64> = a.eagle.iter().copied().take(k).collect();
                 let ks = self.cfg.suffix_assist.min(room.saturating_sub(1));
@@ -1481,14 +1488,14 @@ impl Loop {
                 .map(|(&i, cs)| {
                     let a = &mut self.active[i];
                     let (mut out, mut lps) = (Vec::new(), Vec::new());
-                    for (j, c) in cs.iter().enumerate() {
+                    let mut rows = cs.iter();
+                    crate::speculation::visit_verified_chain(&drafts[i], || {
+                        let c = rows.next()?;
                         let x = sample(c, &a.req.params, &mut a.rng);
                         out.push(x);
                         lps.push(logprob_of(c, x, a.req.params.logprobs));
-                        if j < drafts[i].len() && x as i64 != drafts[i][j] {
-                            break;
-                        }
-                    }
+                        Some((i64::from(x), false))
+                    });
                     (out, lps)
                 })
                 .collect()

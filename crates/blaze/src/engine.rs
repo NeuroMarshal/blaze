@@ -1337,11 +1337,7 @@ impl Engine {
             m.seq_start.push(m.tokens.len() as i32);
             m.rows.push(seq.row as i32);
             m.kv_lens.push(seq.len() as i32);
-            match readout {
-                Readout::None => {}
-                Readout::Last => m.logit_rows.push(m.tokens.len() as i32 - 1),
-                Readout::Verify => m.logit_rows.extend(offset as i32..m.tokens.len() as i32),
-            }
+            m.logit_rows.extend(span.output_rows(readout).map(|row| row as i32));
         }
         Ok(m)
     }

@@ -1,7 +1,7 @@
 use super::super::cpu;
 use super::super::cuda::{AttentionClip, AttentionConv, Compute, copy_device, save_history};
 use super::{Controller, Input, Layer, Model, Prediction, Readout, Sequence, Shape, from_bf16};
-use crate::execution::Span;
+use crate::execution::{Readout as OutputRows, Span};
 use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
 use crate::layer_walk::LoopEntry;
 use crate::sampler::SamplingRow;
@@ -367,6 +367,7 @@ impl Chunk {
         norm: *const f32,
         output: *mut u16,
         capture: bool,
+        windows: &[std::ops::Range<usize>],
     ) -> Result<()> {
         if let Some((controller, query)) = controller {
             self.mix(
@@ -377,35 +378,52 @@ impl Chunk {
                 query,
                 w.message.ptr(),
             )?;
-            compute.enqueue_controller(
-                &controller.down,
-                &controller.up,
-                norm,
-                input,
-                w.message.ptr(),
-                output,
-                self.width,
-                self.rows,
-                self.eps,
-                capture,
-            )
+            for window in windows {
+                let offset = window.start * self.width;
+                compute.enqueue_controller(
+                    &controller.down, &controller.up, norm, input.wrapping_add(offset),
+                    w.message.at(offset), output.wrapping_add(offset), self.width,
+                    window.len(), self.eps, capture,
+                )?;
+            }
+            Ok(())
         } else {
             self.normalize(&compute.stream, input, norm, null_mut(), output)
         }
     }
 }
 
-struct Step<'a> {
+pub(in crate::inkling) struct Step<'a> {
     span: Span,
     seq: &'a mut Sequence,
     input: &'a [Input],
-    result: Option<Prediction>,
+    readout: Readout<'a>,
+    skip_features: usize,
+    pub(in crate::inkling) result: Option<Prediction>,
 }
 
 impl<'a> Step<'a> {
-    fn new(offset: usize, seq: &'a mut Sequence, input: &'a [Input]) -> Result<Self> {
+    pub(in crate::inkling) fn new(offset: usize, seq: &'a mut Sequence, input: &'a [Input], readout: Readout<'a>, skip_features: usize) -> Result<Self> {
         let span = Span::append(offset, seq.row, seq.position, input.len(), seq.capacity)?;
-        Ok(Self { span, seq, input, result: None })
+        if let Readout::Verify { draft, .. } = &readout {
+            ensure!(!draft.is_empty() && draft.len() + 1 == span.len, "verification requires one row per draft plus its anchor");
+        }
+        Ok(Self { span, seq, input, readout, skip_features, result: None })
+    }
+
+    fn consumed(&self) -> usize {
+        match self.result {
+            Some(Prediction::Verified(kept, _)) => kept + 1,
+            _ => self.span.len,
+        }
+    }
+
+    fn sample(&mut self) -> Option<&mut super::SampleRow<'a>> {
+        match &mut self.readout {
+            Readout::Verify { sample, .. } => sample.as_mut(),
+            Readout::Sample(sample) => Some(sample),
+            _ => None,
+        }
     }
 }
 
@@ -440,40 +458,27 @@ impl Model {
         }
     }
 
-    pub(super) fn forward_gpu(
+    pub(super) fn forward_gpu<'a>(
         &mut self,
-        seq: &mut Sequence,
-        input: &[Input],
-        readout: Readout,
+        seq: &'a mut Sequence,
+        input: &'a [Input],
+        readout: Readout<'a>,
         skip_features: usize,
     ) -> Result<Option<Prediction>> {
-        let mut step = Step::new(0, seq, input)?;
-        let result = self.enqueue_forward(std::slice::from_mut(&mut step), readout, skip_features, &[]);
+        let mut step = Step::new(0, seq, input, readout, skip_features)?;
+        self.forward_steps(std::slice::from_mut(&mut step))?;
+        Ok(step.result)
+    }
+
+    pub(in crate::inkling) fn forward_steps(&mut self, steps: &mut [Step<'_>]) -> Result<()> {
+        let result = self.enqueue_forward(steps);
         if result.is_err() {
             self.drain_resident();
         }
-        result.map(|_| step.result)
+        result
     }
 
-    pub(in crate::inkling) fn decode_batch(&mut self, requests: &mut [(&mut Sequence, u32)], programs: &[SamplingRow]) -> Result<Vec<u32>> {
-        let inputs: Vec<_> = requests.iter().map(|(_, token)| Input::Token(*token)).collect();
-        let mut steps = requests.iter_mut().zip(&inputs).enumerate().map(|(offset, ((seq, _), input))| {
-            Step::new(offset, seq, std::slice::from_ref(input))
-        }).collect::<Result<Vec<_>>>()?;
-        if let Err(err) = self.enqueue_forward(&mut steps, Readout::Greedy, 0, programs) {
-            self.drain_resident();
-            return Err(err);
-        }
-        steps.into_iter().map(|step| match step.result {
-            Some(Prediction::Token(id)) => Ok(id),
-            _ => anyhow::bail!("decode step returned no prediction"),
-        }).collect()
-    }
-
-    pub(in crate::inkling) fn decode_rows(&self) -> usize {
-        if self.draft_limit() != 0 {
-            return 1;
-        }
+    pub(in crate::inkling) fn readout_rows(&self) -> usize {
         self.devices[self.walk.output_stage()].compute.readout_rows(self.cfg.unpadded_vocab)
     }
 
@@ -483,38 +488,32 @@ impl Model {
         Ok(device.compute.reserve_sampling(self.cfg.unpadded_vocab, rows))
     }
 
-    fn enqueue_forward(
-        &mut self,
-        steps: &mut [Step<'_>],
-        readout: Readout,
-        skip_features: usize,
-        programs: &[SamplingRow],
-    ) -> Result<()> {
+    fn enqueue_forward(&mut self, steps: &mut [Step<'_>]) -> Result<()> {
         let s = &self.cfg;
         let rows = steps.iter().map(|step| step.span.len).sum();
         ensure!((1..=self.prefill_chunk).contains(&rows), "step exceeds the prefill workspace");
-        let readout_kind = readout.kind();
-        let verifying = readout_kind == crate::execution::Readout::Verify;
+        let has_readout = steps.iter().any(|item| item.readout.kind() != OutputRows::None);
         let batch = steps.len() > 1;
-        ensure!(
-            !verifying || !batch && rows > 1 && self.draft_limit() > 0,
-            "invalid Inkling verification block"
-        );
+        let decode = steps.iter().all(|item| item.span.len == 1);
+        let windows: Vec<_> = if decode {
+            std::iter::once(0..rows).collect()
+        } else {
+            steps.iter().map(|step| step.span.offset..step.span.offset + step.span.len).collect()
+        };
         let chunk = Chunk {
             rows,
             width: s.hidden,
             eps: s.eps,
         };
         let values = chunk.values();
-        let executor = &mut self.executor;
-        let features = executor.features.as_ref().filter(|_| skip_features < rows);
+        let skip_features = if batch { 0 } else { steps[0].skip_features };
         let skip_values = skip_features * s.hidden;
         let feature_values = values - skip_values;
         let mut active = self.walk.input_stage();
         gpu::set_device(self.devices[active].id)?;
         let width_bytes = 2 * s.hidden;
         let embedding = self.ckpt.bytes("model.llm.embed.weight")?;
-        let (staging, image_flags) = executor.staging.host_slice_mut().split_at_mut(values * 2);
+        let (staging, image_flags) = self.executor.staging.host_slice_mut().split_at_mut(values * 2);
         for ((item, row), flag) in steps.iter().flat_map(|step| step.input)
             .zip(staging.chunks_exact_mut(width_bytes))
             .zip(image_flags)
@@ -538,6 +537,8 @@ impl Model {
                 }
             }
         }
+        let executor = &self.executor;
+        let features = executor.features.as_ref().filter(|_| steps.iter().any(|item| item.skip_features < item.span.len));
         let workspace = &executor.workspace[active];
         let stream = &self.devices[active].compute.stream;
         queue_copy(
@@ -653,8 +654,8 @@ impl Model {
                 let queries = weights.messages.as_ref().unwrap();
                 let down = std::array::from_fn(|i| &c.controllers[i].down);
                 let up = std::array::from_fn(|i| &c.controllers[i].up);
-                for first in (0..rows).step_by(controller_batch) {
-                    let count = (rows - first).min(controller_batch);
+                for (first, count) in windows.iter().flat_map(|window| window.clone().step_by(controller_batch)
+                    .map(move |first| (first, (window.end - first).min(controller_batch)))) {
                     let offset = first * s.hidden;
                     check(unsafe {
                         sys::blz_mix_normalized_batch(workspace.bank.at::<f32>(offset),
@@ -708,7 +709,7 @@ impl Model {
                         input,
                         weights.qkv_norm.at(group * s.hidden),
                         workspace.input.at(offsets[group]),
-                        true,
+                        true, &windows,
                     )?;
                 }
             }
@@ -735,20 +736,20 @@ impl Model {
             };
             let segments = steps.iter().map(|item| {
                 let state = &item.seq.visits[rank][visit.slot];
-                let candidate = verifying.then(|| state.verification.as_ref().unwrap());
+                let candidate = (item.readout.kind() == OutputRows::Verify).then(|| state.verification.as_ref().unwrap());
                 (item.span, &state.kv, &state.history, candidate)
             });
             let previous = if block_start { null() } else { workspace.hidden.ptr::<f32>().cast_const() };
             if let (Some(k), Some(v)) = (&layer.k_conv.dynamic, &layer.v_conv.dynamic) {
                 device.scratch.project_attention_segments(
                     compute, [&layer.query, &layer.key, &layer.value, k, v], &workspace.input, offsets, &layer.bias,
-                    &layer.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, verifying,
+                    &layer.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, decode,
                     workspace.residual.ptr(), segments,
                 )?;
             } else {
                 device.scratch.project_attention_segments(
                     compute, [&layer.query, &layer.key, &layer.value], &workspace.input, offsets, &layer.bias,
-                    &layer.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, verifying,
+                    &layer.output, &conv, &clip, &weights.attention, layer.attn_conv.scale, previous, decode,
                     workspace.residual.ptr(), segments,
                 )?;
             }
@@ -773,7 +774,8 @@ impl Model {
                         .cast_const(),
                 )
             });
-            let prefix = if !batch && rows > 1 { (s.conv - 1).min(steps[0].span.start()) * s.hidden } else { 0 };
+            let prefix = if decode { 0 } else if batch { (s.conv - 1) * s.hidden }
+                else { (s.conv - 1).min(steps[0].span.start()) * s.hidden };
             let raw = workspace.raw_moe.at::<u16>(prefix);
             let graph_moe = rows == 1 && device.resident_moe;
             let enqueue = || {
@@ -781,11 +783,16 @@ impl Model {
                 chunk.mix(stream, workspace.bank.ptr(), depth, workspace.current.ptr(),
                     weights.mlp_query.ptr(), workspace.mixed.ptr())?;
                 chunk.activate(compute, workspace, control, step.messages, workspace.mixed.ptr(),
-                    weights.mlp_norm.ptr(), workspace.input.ptr(), !graph_moe)?;
+                    weights.mlp_norm.ptr(), workspace.input.ptr(), !graph_moe, &windows)?;
                 compute.enqueue_routes(&layer.router, workspace.input.ptr(), &weights.route_bias, rows, s.top_k,
                     s.route_scale, workspace.routes.ptr(), workspace.route_weights.ptr())?;
-                compute.enqueue_experts(self.expert_layers[id], workspace.input.ptr(), rows, workspace.routes.ptr(),
-                    workspace.route_weights.ptr(), raw)
+                for window in &windows {
+                    let input = window.start * s.hidden;
+                    let route = window.start * s.top_k;
+                    compute.enqueue_experts(self.expert_layers[id], workspace.input.at(input), window.len(),
+                        workspace.routes.at(route), workspace.route_weights.at(route), raw.wrapping_add(input))?;
+                }
+                Ok(())
             };
             if graph_moe {
                 compute.moe_graphs.launch(index, stream, enqueue)?;
@@ -796,21 +803,25 @@ impl Model {
                 let span = item.span;
                 let state = &item.seq.visits[rank][visit.slot];
                 let history = (s.conv - 1).min(span.start());
+                let offset = span.offset * s.hidden;
+                let raw = raw.wrapping_add(offset);
                 if span.len == 1 {
-                    let offset = span.offset * s.hidden;
                     check(unsafe {
                         sys::blz_inkling_decode_mlp_residual(
-                            raw.wrapping_add(offset), workspace.residual.at(offset), weights.mlp.ptr(),
+                            raw, workspace.residual.at(offset), weights.mlp.ptr(),
                             workspace.rounded.at(offset), state.history[3].ptr(), s.hidden as i32, s.conv as i32,
                             history as i32, layer.mlp_conv.scale, stream.0,
                         )
                     }, "Inkling decode MLP residual")?;
                     continue;
                 }
-                let candidate = verifying.then(|| state.verification.as_ref().unwrap());
+                let candidate = (item.readout.kind() == OutputRows::Verify).then(|| state.verification.as_ref().unwrap());
+                let prefix = history * s.hidden;
+                // Earlier spans have consumed their raw expert output, so these rows can hold the history.
+                let window = raw.wrapping_sub(prefix);
                 copy_device(
                     stream,
-                    workspace.raw_moe.ptr(),
+                    window,
                     state.history[3].ptr::<u16>(),
                     prefix,
                 )?;
@@ -818,15 +829,15 @@ impl Model {
                     unsafe {
                         sys::blz_inkling_mlp_residual_conv(
                             raw,
-                            workspace.residual.ptr(),
-                            workspace.raw_moe.ptr(),
+                            workspace.residual.at(offset),
+                            window,
                             weights.mlp.ptr(),
-                            workspace.rounded.ptr(),
+                            workspace.rounded.at(offset),
                             null_mut(),
                             s.hidden as i32,
                             s.conv as i32,
                             history as i32,
-                            rows as i32,
+                            span.len as i32,
                             0,
                             layer.mlp_conv.scale,
                             stream.0,
@@ -838,9 +849,9 @@ impl Model {
                     stream,
                     &state.history[3],
                     candidate.map(|buffers| &buffers[3]),
-                    workspace.raw_moe.ptr(),
+                    window,
                     prefix,
-                    values,
+                    span.len * s.hidden,
                     (s.conv - 1) * s.hidden,
                 )?;
             }
@@ -849,9 +860,7 @@ impl Model {
         let device = &self.devices[active];
         let w = &executor.workspace[active];
         let stream = &device.compute.stream;
-        let mut consumed = rows;
-        let mut result = None;
-        if features.is_some() || readout_kind != crate::execution::Readout::None {
+        if features.is_some() || has_readout {
             chunk.normalize(stream, w.hidden.ptr(), null(), w.current.ptr(), null_mut())?;
             chunk.mix(
                 stream,
@@ -862,22 +871,6 @@ impl Model {
                 w.mixed.ptr(),
             )?;
         }
-        if batch {
-            chunk.normalize(stream, w.mixed.ptr(), executor.norm_final.ptr(), null_mut(), w.input.ptr())?;
-            let picks = if programs.is_empty() {
-                device.compute.read_device_picks(&self.head, w.input.ptr(), s.unpadded_vocab, rows)?
-            } else {
-                device.compute.sample_device_programs(&self.head, w.input.ptr(), s.unpadded_vocab, programs, s.logit_cap)?
-            };
-            for (item, id) in steps.iter_mut().zip(picks) {
-                item.result = Some(Prediction::Token(id));
-                item.seq.position = item.span.kv_len;
-            }
-            return Ok(());
-        }
-        let item = &mut steps[0];
-        let span = item.span;
-        let seq = &mut *item.seq;
         if let Some(features) = features {
             chunk.normalize(
                 stream,
@@ -888,19 +881,126 @@ impl Model {
             )?;
             features.capture(stream, 3, w.current.at(skip_values), feature_values, values)?;
         }
-        match readout {
-            Readout::None => stream.sync()?,
+        if batch {
+            self.read_batch(steps, chunk, w, device, has_readout)?;
+        } else {
+            steps[0].result = self.read_sequence(&mut steps[0].readout, chunk, w, device)?;
+        }
+        if let Some(features) = features {
+            for item in steps.iter_mut() {
+                let span = item.span;
+                let consumed = item.consumed();
+                let skip = item.skip_features.min(consumed);
+                if skip == consumed {
+                    continue;
+                }
+                let first = span.offset + skip - skip_features;
+                match features {
+                    CapturedFeatures::Drafter(buffers) => {
+                        let pointers = std::array::from_fn(|tap| buffers[tap].device_ptr().wrapping_add(first * s.hidden));
+                        self.dflash.as_mut().unwrap().append(
+                            &device.compute, pointers, span.row, span.start() + skip, consumed - skip,
+                        )?;
+                    }
+                    CapturedFeatures::Host(buffer) => {
+                        let data = (first..first + consumed - skip).map(|index| {
+                            std::array::from_fn(|tap| {
+                                let row = feature_ptr(buffer, values, tap).wrapping_add(index * s.hidden);
+                                unsafe { std::slice::from_raw_parts(row, s.hidden) }.to_vec()
+                            })
+                        }).collect::<Vec<_>>();
+                        self.draft.as_ref().unwrap().append(
+                            &device.compute, item.seq.draft.as_mut().unwrap(), span.start() + skip, &data,
+                        )?;
+                    }
+                }
+            }
+        }
+        for item in steps {
+            let consumed = item.consumed();
+            if matches!(item.result, Some(Prediction::Verified(..))) {
+                self.commit_verified_history(item.seq, consumed)?;
+            }
+            item.seq.position += consumed;
+        }
+        Ok(())
+    }
+
+    fn read_batch(&self, steps: &mut [Step<'_>], chunk: Chunk, w: &Workspace, device: &super::Device, has_readout: bool) -> Result<()> {
+        let stream = &device.compute.stream;
+        if !has_readout {
+            return stream.sync();
+        }
+        let ranges = steps.iter().map(|item| item.span.output_rows(item.readout.kind()));
+        let rows: usize = ranges.clone().map(|range| range.len()).sum();
+        let norm = self.executor.norm_final.ptr();
+        if rows == chunk.rows {
+            chunk.normalize(stream, w.mixed.ptr(), norm, null_mut(), w.input.ptr())?;
+        } else {
+            let mut offset = 0;
+            for range in ranges {
+                if range.is_empty() { continue; }
+                let part = Chunk { rows: range.len(), ..chunk };
+                part.normalize(stream, w.mixed.at(range.start * chunk.width), norm, null_mut(), w.input.at(offset * chunk.width))?;
+                offset += range.len();
+            }
+        }
+        let mut programs = Vec::<SamplingRow>::new();
+        for item in steps.iter_mut() {
+            let rows = item.span.output_rows(item.readout.kind()).len();
+            if let Some(sample) = item.sample() {
+                programs.extend((0..rows).map(|index| sample.params.row(sample.rng.lookahead(index))));
+            }
+        }
+        ensure!(programs.is_empty() || programs.len() == rows, "GPU batch mixes greedy and sampled output rows");
+        let s = &self.cfg;
+        let picks = if programs.is_empty() {
+            device.compute.read_device_picks(&self.head, w.input.ptr(), s.unpadded_vocab, rows)?
+        } else {
+            device.compute.sample_device_programs(&self.head, w.input.ptr(), s.unpadded_vocab, &programs, s.logit_cap)?
+        };
+        let mut offset = 0;
+        for item in steps {
+            let count = item.span.output_rows(item.readout.kind()).len();
+            let next = &picks[offset..offset + count];
+            offset += count;
+            item.result = match &item.readout {
+                Readout::None => None,
+                Readout::Greedy | Readout::Sample(_) => Some(Prediction::Token(next[0])),
+                Readout::Verify { draft, .. } => {
+                    let (kept, next) = crate::speculation::match_picks(draft, next.iter().copied());
+                    Some(Prediction::Verified(kept, next))
+                }
+            };
+            let consumed = if matches!(item.result, Some(Prediction::Verified(..))) { item.consumed() } else { count };
+            if let Some(sample) = item.sample() {
+                for _ in 0..consumed { sample.rng.next_f32(); }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_sequence(&self, readout: &mut Readout<'_>, chunk: Chunk, w: &Workspace, device: &super::Device) -> Result<Option<Prediction>> {
+        let s = &self.cfg;
+        let stream = &device.compute.stream;
+        let rows = chunk.rows;
+        let norm = self.executor.norm_final.ptr();
+        Ok(Some(match readout {
+            Readout::None => {
+                stream.sync()?;
+                return Ok(None);
+            }
             Readout::Verify { draft, sample } => {
                 chunk.normalize(
                     stream,
                     w.mixed.ptr(),
-                    executor.norm_final.ptr(),
+                    norm,
                     null_mut(),
                     w.input.ptr(),
                 )?;
                 let (kept, next) = if let Some(sample) = sample {
                     if let Some(picks) = device.compute.sample_device_rows(
-                        &self.head, w.input.ptr(), s.unpadded_vocab, rows, &sample, s.logit_cap,
+                        &self.head, w.input.ptr(), s.unpadded_vocab, rows, sample, s.logit_cap,
                     )? {
                         let result = crate::speculation::match_picks(draft, picks);
                         for _ in 0..=result.0 {
@@ -926,21 +1026,20 @@ impl Model {
                     )?;
                     crate::speculation::match_picks(draft, picks)
                 };
-                consumed = kept + 1;
-                result = Some(Prediction::Verified(kept, next));
+                Prediction::Verified(kept, next)
             }
             Readout::Greedy | Readout::Sample(_) => {
                 let last = Chunk { rows: 1, ..chunk };
                 last.normalize(
                     stream,
-                    w.mixed.at(values - s.hidden),
-                    executor.norm_final.ptr(),
+                    w.mixed.at(chunk.values() - s.hidden),
+                    norm,
                     null_mut(),
                     w.input.ptr(),
                 )?;
                 let id = if let Readout::Sample(sample) = readout {
                     if let Some(picks) = device.compute.sample_device_rows(
-                        &self.head, w.input.ptr(), s.unpadded_vocab, 1, &sample, s.logit_cap,
+                        &self.head, w.input.ptr(), s.unpadded_vocab, 1, sample, s.logit_cap,
                     )? {
                         sample.rng.next_f32();
                         picks[0]
@@ -953,37 +1052,9 @@ impl Model {
                 } else {
                     device.compute.read_device_picks(&self.head, w.input.ptr(), s.unpadded_vocab, 1)?[0]
                 };
-                result = Some(Prediction::Token(id));
+                Prediction::Token(id)
             }
-        }
-        match features {
-            Some(CapturedFeatures::Drafter(buffers)) => {
-                let pointers = std::array::from_fn(|tap| buffers[tap].device_ptr());
-                self.dflash.as_mut().unwrap().append(
-                    &device.compute, pointers, span.row, span.start() + skip_features, consumed - skip_features,
-                )?;
-            }
-            Some(CapturedFeatures::Host(buffer)) => {
-                let data = (0..consumed)
-                    .map(|index| {
-                        std::array::from_fn(|tap| {
-                            let row = feature_ptr(buffer, values, tap).wrapping_add(index * s.hidden);
-                            unsafe { std::slice::from_raw_parts(row, s.hidden) }.to_vec()
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                self.draft.as_ref().unwrap().append(
-                    &device.compute, seq.draft.as_mut().unwrap(), seq.position, &data,
-                )?;
-            }
-            None => {}
-        }
-        if verifying {
-            self.commit_verified_history(seq, consumed)?;
-        }
-        seq.position += consumed;
-        item.result = result;
-        Ok(())
+        }))
     }
 }
 

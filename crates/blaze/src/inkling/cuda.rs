@@ -1104,14 +1104,19 @@ impl AttentionScratch {
     pub fn project_attention_segments<'a, const N: usize>(
         &self, gpu: &Compute, matrices: [&Dense; N], qkv: &DevBuf, offsets: [usize; 5],
         bias: &Dense, output: &Dense, conv: &AttentionConv<'_>, clip: &AttentionClip<'_>,
-        attn_weights: &DevBuf, attn_scale: f32, previous: *const f32, verify: bool, residual: *mut f32,
-        mut segments: impl ExactSizeIterator<Item = (Span, &'a RingKv, &'a [DevBuf; 4], Option<&'a [DevBuf; 4]>)>,
+        attn_weights: &DevBuf, attn_scale: f32, previous: *const f32, decode: bool, residual: *mut f32,
+        segments: impl ExactSizeIterator<Item = (Span, &'a RingKv, &'a [DevBuf; 4], Option<&'a [DevBuf; 4]>)>,
     ) -> Result<()> {
         let rows = segments.len();
-        if rows == 1 {
-            let (span, kv, histories, candidate) = segments.next().unwrap();
-            return self.project_attention_device(gpu, kv, matrices, qkv, offsets, bias, output, span.start(), span.len,
-                conv, clip, histories, candidate, attn_weights, attn_scale, previous, verify, residual);
+        if rows == 1 || !decode {
+            for (span, kv, histories, candidate) in segments {
+                let offsets = offsets.map(|base| base + span.offset * matrices[0].cols);
+                let offset = span.offset * output.rows;
+                let previous = if previous.is_null() { previous } else { previous.wrapping_add(offset) };
+                self.project_attention_device(gpu, kv, matrices, qkv, offsets, bias, output, span.start(), span.len,
+                    conv, clip, histories, candidate, attn_weights, attn_scale, previous, candidate.is_some(), residual.wrapping_add(offset))?;
+            }
+            return Ok(());
         }
         let projections = gpu.enqueue_projections(matrices, qkv, offsets, rows, true, [0; N])?;
         for (span, kv, histories, _) in segments {
