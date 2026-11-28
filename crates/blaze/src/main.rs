@@ -646,13 +646,7 @@ fn startup_summary(engine: &EngineArgs, service: &blaze::service::ServiceArgs, s
         ("KV cache".to_string(), format!("{} · {} · {}", match engine.kv_tokens.as_str() {
             "auto" | "" => "auto (what the VRAM holds after the weights)".to_string(),
             n => format!("{n} tokens"),
-        }, match engine.kv_cache_dtype {
-            blaze::model::KvDtype::Nvfp4FourOverSix => "nvfp4_4over6",
-            blaze::model::KvDtype::Nvfp4 => "nvfp4",
-            blaze::model::KvDtype::Fp8 => "fp8",
-            blaze::model::KvDtype::Bf16 => "bf16",
-            blaze::model::KvDtype::Tq3 => "tq3",
-        },
+        }, engine.kv_cache_dtype.name(),
                                          if engine.kv_host { "in pinned host RAM" } else { "in VRAM" })),
         ("batching".to_string(), format!("{} sequence{} · prefill chunk {} · step {} tokens · prefix cache {} snapshots",
                                          engine.max_seqs, if engine.max_seqs == 1 { "" } else { "s" }, engine.chunk, step_tokens,
@@ -678,33 +672,6 @@ fn startup_summary(engine: &EngineArgs, service: &blaze::service::ServiceArgs, s
 fn main() -> Result<()> {
     exit_on_thread_panic();
     let (cli, mut effective) = blaze::cli::parse::<Cli>()?;
-    if let Command::Serve { service, engine, temperature, top_p, top_k, min_p, presence_penalty, step_tokens, max_tokens, host, port,
-                            served_model_name, spec_method, thinking_budget, vision, .. } = &cli.command {
-        service.validate()?;
-        engine.validate()?;
-        for (name,x) in [("temperature",temperature),("top-p",top_p),("min-p",min_p),("presence-penalty",presence_penalty)] {
-            anyhow::ensure!(x.is_none_or(|x|x.is_finite()), "--{name} must be finite");
-        }
-        anyhow::ensure!(*step_tokens > 0 && *max_tokens > 0, "--step-tokens and --max-tokens must be positive");
-        blaze::logging::init(service.logging());
-        let sampling = service.sampling(&engine.model, &serde_json::json!({"temperature":temperature,"top_p":top_p,"top_k":top_k,"min_p":min_p,"presence_penalty":presence_penalty}))?;
-        effective["sampling"] = serde_json::to_value(&sampling)?;
-        if service.print_config {
-            println!("{}", serde_json::to_string_pretty(&effective)?);
-            return Ok(());
-        }
-        if service.log_format == blaze::logging::Format::Json {
-            blaze::logging::event(blaze::logging::Level::Info, "startup", serde_json::json!({"version":env!("CARGO_PKG_VERSION"),
-                "model":engine.model,"tp":engine.tp,"prefill_chunk":engine.chunk,"kv_tokens":engine.kv_tokens,
-                "max_model_len":engine.max_model_len,"max_queued_requests":service.max_queued_requests,
-                "request_timeout_s":service.request_timeout,"sampling":sampling}));
-        } else {
-            let instruct = service.instruct_sampling(&engine.model, &serde_json::json!({"temperature":temperature,"top_p":top_p,"top_k":top_k,"min_p":min_p,"presence_penalty":presence_penalty}))?;
-            startup_summary(engine, service, &sampling, instruct.as_ref(), host, *port, served_model_name.as_deref(), spec_method,
-                            *thinking_budget, *max_tokens, *step_tokens, *vision);
-        }
-        blaze::logging::event(blaze::logging::Level::Debug, "startup.config", serde_json::json!({"config":effective}));
-    }
     match cli.command {
         Command::StageWorker { engine, listen } => {
             let (opts, _) = engine.options(None, false, 0, false)?;
@@ -991,17 +958,55 @@ fn main() -> Result<()> {
             allowed_media_domains,
         } => {
             let mut engine = engine;
-            if spec_method == "none" {
-                engine.draft_model=None;
-                engine.mtp_window=0;
-                engine.max_verify=Some(0);
-                engine.draft_tree_width=Some(0);
-                engine.suffix_assist=Some(0);
+            service.validate()?;
+            engine.validate()?;
+            for (name, value) in [("temperature", temperature), ("top-p", top_p), ("min-p", min_p), ("presence-penalty", presence_penalty)] {
+                anyhow::ensure!(value.is_none_or(f32::is_finite), "--{name} must be finite");
             }
-            if engine.disable_prefix_caching { engine.prompt_cache_slots = 0; }
+            anyhow::ensure!(step_tokens > 0 && max_tokens > 0, "--step-tokens and --max-tokens must be positive");
+            blaze::logging::init(service.logging());
             let cli_sampling = serde_json::json!({"temperature":temperature,"top_p":top_p,"top_k":top_k,"min_p":min_p,"presence_penalty":presence_penalty});
             let defaults = service.sampling(&engine.model, &cli_sampling)?;
+            let plan = blaze::server::LaunchOptions {
+                tp: engine.tp,
+                pp: engine.pp,
+                max_seqs: engine.max_seqs,
+                context: engine.max_model_len,
+                yarn_factor: engine.yarn_factor,
+                chunk: engine.chunk,
+                kv_dtype: engine.kv_cache_dtype,
+                kv_host: engine.kv_host,
+                attention: engine.prefill_attention,
+                expert_threads: engine.expert_threads,
+                draft: engine.draft_model.as_deref(),
+                speculation: &spec_method,
+                vision,
+            }.resolve(&engine.model)?;
+            effective["sampling"] = serde_json::to_value(&defaults)?;
+            effective["execution"] = plan.effective;
+            if service.print_config {
+                println!("{}", serde_json::to_string_pretty(&effective)?);
+                return Ok(());
+            }
             let instruct_defaults = service.instruct_sampling(&engine.model, &cli_sampling)?;
+            if service.log_format == blaze::logging::Format::Json {
+                blaze::logging::event(blaze::logging::Level::Info, "startup", serde_json::json!({"version":env!("CARGO_PKG_VERSION"),
+                    "model":engine.model,"tp":engine.tp,"prefill_chunk":engine.chunk,"kv_tokens":engine.kv_tokens,
+                    "max_model_len":engine.max_model_len,"max_queued_requests":service.max_queued_requests,
+                    "request_timeout_s":service.request_timeout,"sampling":defaults,"execution":effective["execution"]}));
+            } else {
+                startup_summary(&engine, &service, &defaults, instruct_defaults.as_ref(), &host, port, served_model_name.as_deref(),
+                                &spec_method, thinking_budget, max_tokens, step_tokens, vision);
+            }
+            blaze::logging::event(blaze::logging::Level::Debug, "startup.config", serde_json::json!({"config":effective}));
+            if spec_method == "none" {
+                engine.draft_model = None;
+                engine.mtp_window = 0;
+                engine.max_verify = Some(0);
+                engine.draft_tree_width = Some(0);
+                engine.suffix_assist = Some(0);
+            }
+            if engine.disable_prefix_caching { engine.prompt_cache_slots = 0; }
             let api_keys = service.keys()?;
             let name = served_model_name
                 .unwrap_or_else(|| engine.model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
@@ -1024,34 +1029,9 @@ fn main() -> Result<()> {
                 thinking_budget,
                 grammar_whitespace,
             };
-            let checkpoint = blaze::config::ModelConfig::load(&engine.model)?;
             let media_domains = allowed_media_domains.split(',').map(str::trim)
                 .filter(|domain| !domain.is_empty()).map(str::to_owned).collect();
-            if checkpoint.inkling_loop.is_some() {
-                anyhow::ensure!(engine.tp == 1 && (1..=2).contains(&engine.pp),
-                    "this checkpoint supports --pp 1 or --pp 2 with --tp 1");
-                anyhow::ensure!(engine.max_seqs == 1, "this checkpoint supports --max-seqs 1");
-                anyhow::ensure!(matches!(spec_method.as_str(), "auto" | "none" | "draft" | "dflash"),
-                    "this checkpoint supports DFlash2 via --draft-model");
-                anyhow::ensure!(!matches!(spec_method.as_str(), "draft" | "dflash") || engine.draft_model.is_some(),
-                    "--spec-method {spec_method} needs --draft-model");
-                let kv_dtype = match engine.kv_cache_dtype {
-                    blaze::model::KvDtype::Bf16 => blaze::inkling::KvDtype::Bf16,
-                    blaze::model::KvDtype::Nvfp4 => blaze::inkling::KvDtype::Nvfp4,
-                    blaze::model::KvDtype::Nvfp4FourOverSix => blaze::inkling::KvDtype::Nvfp4FourOverSix,
-                    dtype => anyhow::bail!("KV cache dtype {dtype:?} is unavailable for this checkpoint"),
-                };
-                let prefill_attention = match engine.prefill_attention {
-                    blaze::model::PrefillAttention::Auto => blaze::inkling::PrefillAttention::Tensor,
-                    blaze::model::PrefillAttention::Split => blaze::inkling::PrefillAttention::Scalar,
-                };
-                let options = blaze::inkling::Options {
-                    device: 0, gpus: engine.pp, context: engine.max_model_len.unwrap_or(checkpoint.max_positions),
-                    expert_cache_mib: 0, expert_threads: Some(engine.expert_threads), host_kv: engine.kv_host,
-                    kv_dtype, prefill_attention, draft: engine.draft_model, dspark_tokens: 0, dspark_head_vocab: 0,
-                    prefill_chunk: engine.chunk,
-                    max_image_tokens: if vision == blaze::vision::VisionMode::Off { 0 } else { 1024 },
-                };
+            if let blaze::server::Executor::Looped(options) = plan.executor {
                 let media = blaze::server::MmConfig::new(
                     None, Default::default(), if limit_mm_per_prompt.is_empty() { 4 } else {
                         blaze::server::parse_limit(&limit_mm_per_prompt).map_err(|err| anyhow::anyhow!(err))?
@@ -1083,7 +1063,7 @@ fn main() -> Result<()> {
             let early = rt.block_on(blaze::server::listen(&cfg.host, cfg.port))?;
             let st = blaze::logging::stage("tokenizer and chat template");
             let text = blaze::text::Text::load(&engine.model)?;
-            let vocab = checkpoint.vocab;
+            let vocab = plan.checkpoint.vocab;
             st.done(format!("vocabulary {vocab}, end tokens {:?}", text.eos));
             // the grammar compiler of structured outputs and forced tool calls (llguidance's token trie: about 1.5 s for a
             // 248k vocabulary) works next to the load

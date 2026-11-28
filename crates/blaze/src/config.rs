@@ -128,16 +128,71 @@ impl InklingLoop {
     }
 }
 
-pub fn is_inkling_loop(root: &Value) -> bool {
-    root["model_type"].as_str() == Some("inkling2_loop")
-        || root["text_config"]["model_type"].as_str() == Some("inkling2_loop_text")
-        || root["model_type"].as_str() == Some("inkling2_loop_text")
-        || matches!(root["architectures"][0].as_str(), Some("Inkling2LoopForConditionalGeneration" | "Inkling2LoopForCausalLM"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionKind {
+    Layered,
+    Looped,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckpointLayout {
+    Qwen35,
+    Qwen4Exp,
+    Inkling2Loop,
+}
+
+impl ExecutionKind {
+    pub fn resolve(root: &Value) -> Result<Self> {
+        use CheckpointLayout::*;
+        let fields = [("text_config.model_type", &root["text_config"]["model_type"]), ("model_type", &root["model_type"])];
+        let types = fields.into_iter().filter_map(|(path, value)| value.as_str().map(|name| (path, name)));
+        let lists = [("text_config.architectures", &root["text_config"]["architectures"]), ("architectures", &root["architectures"])];
+        let architectures = lists.into_iter().flat_map(|(path, value)| {
+            value.as_array().into_iter().flatten().filter_map(move |entry| entry.as_str().map(|name| (path, name)))
+        });
+        let mut found = None;
+        let mut identities = Vec::new();
+        for (path, name) in types.chain(architectures) {
+            identities.push((path, name));
+            let layout = match name {
+                "inkling2_loop" | "inkling2_loop_text"
+                | "Inkling2LoopForConditionalGeneration" | "Inkling2LoopForCausalLM" => Inkling2Loop,
+                "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text"
+                | "Qwen3_5ForConditionalGeneration" | "Qwen3_5ForCausalLM"
+                | "Qwen3_5MoeForConditionalGeneration" | "Qwen3_5MoeForCausalLM" => Qwen35,
+                "qwen4_exp" | "qwen4_exp_text" | "Qwen4ExpForConditionalGeneration" => Qwen4Exp,
+                _ => continue,
+            };
+            if let Some((other_path, other_name, other_layout)) = found {
+                anyhow::ensure!(layout == other_layout,
+                    "conflicting checkpoint architectures: {other_path}={other_name:?}, {path}={name:?}");
+            } else {
+                found = Some((path, name, layout));
+            }
+        }
+        match found {
+            Some((_, _, Inkling2Loop)) => Ok(Self::Looped),
+            Some((_, _, Qwen35 | Qwen4Exp)) => Ok(Self::Layered),
+            None if identities.is_empty() => bail!("config.json is missing model_type and architectures"),
+            None => {
+                let fields = identities.iter().map(|(key, value)| format!("{key}={value:?}")).collect::<Vec<_>>();
+                bail!("unsupported checkpoint architecture ({})", fields.join(", "));
+            }
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Layered => "layered",
+            Self::Looped => "looped",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub architecture: String,
+    pub execution: ExecutionKind,
     pub hidden: usize,
     pub layers: Vec<LayerKind>,
     pub vocab: usize,
@@ -171,6 +226,22 @@ impl ModelConfig {
         Self::from_json(&Self::read_json(dir)?)
     }
 
+    pub(crate) fn configure_context(&mut self, yarn_factor: Option<f64>, limit: Option<usize>) -> Result<()> {
+        if let Some(factor) = yarn_factor.filter(|&factor| factor > 1.0) {
+            anyhow::ensure!(matches!(self.rope.scaling, RopeScaling::None), "--yarn-factor: the config already scales its rope");
+            self.rope.scaling = RopeScaling::Yarn {
+                factor, original_max: self.max_positions, beta_fast: 32.0, beta_slow: 1.0,
+            };
+            self.max_positions = (self.max_positions as f64 * factor) as usize;
+        }
+        if let Some(limit) = limit {
+            anyhow::ensure!(limit > 1 && limit <= self.max_positions,
+                "--max-model-len {limit} exceeds the configured model context {} (use explicit YaRN to extend it)", self.max_positions);
+            self.max_positions = limit;
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_json(dir: &Path) -> Result<Value> {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -178,6 +249,7 @@ impl ModelConfig {
     }
 
     pub fn from_json(root: &Value) -> Result<Self> {
+        let execution = ExecutionKind::resolve(root)?;
         let architecture = root
             .get("architectures")
             .and_then(|a| a.get(0))
@@ -187,7 +259,7 @@ impl ModelConfig {
         let t = root.get("text_config").unwrap_or(root).clone();
         let hidden = need(&t, "hidden_size")?;
         let n = need(&t, "num_hidden_layers")?;
-        let inkling_loop = is_inkling_loop(root).then(|| InklingLoop::parse(&t, n)).transpose()?;
+        let inkling_loop = (execution == ExecutionKind::Looped).then(|| InklingLoop::parse(&t, n)).transpose()?;
         let layers = match t.get("layer_types").and_then(Value::as_array) {
             Some(kinds) => kinds
                 .iter()
@@ -286,6 +358,7 @@ impl ModelConfig {
         let eos = t.get("eos_token_id").or_else(|| root.get("eos_token_id")).and_then(Value::as_i64);
         Ok(Self {
             architecture,
+            execution,
             hidden,
             layers,
             vocab: need(&t, "vocab_size")?,
@@ -355,6 +428,32 @@ impl ModelConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_nested_types_and_architecture_aliases() {
+        use serde_json::json;
+        assert_eq!(ExecutionKind::resolve(&json!({
+            "model_type": "vision_wrapper",
+            "text_config": {"model_type": "qwen3_5_moe_text"},
+            "architectures": ["UnknownOuterClass", "Qwen3_5MoeForConditionalGeneration"],
+        })).unwrap(), ExecutionKind::Layered);
+        assert_eq!(ExecutionKind::resolve(&json!({
+            "architectures": ["UnknownOuterClass", "Inkling2LoopForCausalLM"],
+        })).unwrap(), ExecutionKind::Looped);
+        assert!(ExecutionKind::resolve(&json!({"model_type": "unknown"})).is_err());
+        assert!(ExecutionKind::resolve(&json!({
+            "model_type": "inkling2_loop",
+            "text_config": {"model_type": "qwen3_5_text"},
+        })).unwrap_err().to_string().contains("conflicting checkpoint architectures"));
+        assert!(ExecutionKind::resolve(&json!({
+            "model_type": "qwen4_exp",
+            "text_config": {"model_type": "qwen3_5_text"},
+        })).unwrap_err().to_string().contains("text_config.model_type"));
+        assert!(ExecutionKind::resolve(&json!({
+            "model_type": "qwen3",
+            "architectures": ["DFlash2DraftModel"],
+        })).is_err());
+    }
 
     #[test]
     fn inkling_loop_visits_keep_weight_ids_and_separate_cache_slots() {

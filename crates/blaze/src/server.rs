@@ -11,8 +11,10 @@ mod messages;
 mod responses;
 mod tokenize;
 mod control;
+mod plan;
 
 pub use media::{MmConfig, parse_limit};
+pub use plan::{Executor, LaunchOptions};
 
 use crate::sampler::SamplingParams;
 use crate::sched::{Finish, GenEvent, GenRequest, Scheduler, ThinkBudget, TokenLogprob};

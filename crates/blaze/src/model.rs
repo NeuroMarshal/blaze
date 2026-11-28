@@ -549,6 +549,16 @@ impl std::str::FromStr for KvDtype {
 }
 
 impl KvDtype {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Nvfp4FourOverSix => "nvfp4_4over6",
+            Self::Nvfp4 => "nvfp4",
+            Self::Fp8 => "fp8",
+            Self::Bf16 => "bf16",
+            Self::Tq3 => "tq3",
+        }
+    }
+
     fn format(self) -> c_int {
         match self {
             Self::Nvfp4FourOverSix | Self::Nvfp4 => sys::BLZ_KV_NVFP4,
@@ -996,7 +1006,7 @@ impl Model {
     /// The token embedding of a checkpoint as a pinned host table (shared by every rank; the GPUs read the rows
     /// they need over PCIe instead of keeping 1-2.5 GB in VRAM).
     pub fn load_embedding(dir: &Path) -> Result<HostMapped> {
-        if crate::config::is_inkling_loop(&ModelConfig::read_json(dir)?) {
+        if crate::config::ExecutionKind::resolve(&ModelConfig::read_json(dir)?)? == crate::config::ExecutionKind::Looped {
             bail!("This checkpoint requires the looped executor. Use blaze serve --model <PATH>.");
         }
         let ckpt = Checkpoint::open(dir)?;
@@ -1016,17 +1026,7 @@ impl Model {
             opts.max_tokens = KV_PROBE_TOKENS.max(opts.max_chunk);
         }
         let mut cfg = ModelConfig::load(dir)?;
-        if let Some(f) = opts.yarn_factor.filter(|&f| f > 1.0) {
-            if !matches!(cfg.rope.scaling, RopeScaling::None) {
-                bail!("--yarn-factor: the config already scales its rope");
-            }
-            cfg.rope.scaling = RopeScaling::Yarn { factor: f, original_max: cfg.max_positions, beta_fast: 32.0, beta_slow: 1.0 };
-            cfg.max_positions = (cfg.max_positions as f64 * f) as usize;
-        }
-        if let Some(max) = opts.max_context {
-            anyhow::ensure!(max > 1 && max <= cfg.max_positions, "--max-model-len {max} exceeds the configured model context {} (use explicit YaRN to extend it)", cfg.max_positions);
-            cfg.max_positions = max;
-        }
+        cfg.configure_context(opts.yarn_factor, opts.max_context)?;
         let ckpt = Checkpoint::open(dir)?;
         let root: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
         let hf_quant = std::fs::read_to_string(dir.join("hf_quant_config.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
