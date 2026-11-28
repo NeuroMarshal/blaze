@@ -237,14 +237,19 @@ int main() {
       Layer l = make_layer(T, 10, bank.n, bank.geo.hidden, 0.8, rng);
       const std::vector<uint16_t> ref = reference(bank, T, 10, l.x, l.ids, l.w);
       for (int batches : {1, 3}) {
+        Plan plan = plan_layer(bank, l, batches);
+        if (batches == 1) {
+          plan.tiles.push_back(make_int2(-1, -1));
+          ++plan.batch_tiles.back();
+        }
         double ms;
-        const std::vector<uint16_t> out = run_wide(bank, l, plan_layer(bank, l, batches), 0, &ms);
+        const std::vector<uint16_t> out = run_wide(bank, l, plan, 0, &ms);
         size_t diff = 0;
         for (size_t i = 0; i < out.size(); ++i) diff += out[i] != ref[i];
         std::printf("T=%3d batches=%d: %zu / %zu outputs differ from the reference\n", T, batches, diff, out.size());
         fail += diff != 0;
         // A8: error of the layer output relative to its RMS (approximate by design).
-        const std::vector<uint16_t> a8 = run_wide(bank, l, plan_layer(bank, l, batches), 0, &ms, true);
+        const std::vector<uint16_t> a8 = run_wide(bank, l, plan, 0, &ms, true);
         double se = 0, sr = 0;
         for (size_t i = 0; i < a8.size(); ++i) {
           const double r = canon::bf16_to_f32(ref[i]), d = canon::bf16_to_f32(a8[i]) - r;

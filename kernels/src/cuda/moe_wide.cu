@@ -261,6 +261,7 @@ __global__ void __launch_bounds__(32 * kWarps) native_fp4_project(blz_wide_batch
 template <bool Capped, int A8>
 __global__ void __launch_bounds__(32 * kWarps) gate_up_kernel(blz_wide_batch bt) {
   const int2 tile = bt.tiles[blockIdx.y];
+  if (tile.x < 0) return;
   const blz_wide_item it = bt.items[tile.x];
   const expert::Geometry geo{bt.hidden, bt.inter};
   const int g = blockIdx.x * kWarps + threadIdx.x / 32;
@@ -338,6 +339,7 @@ __global__ void h_encode_kernel(blz_wide_batch bt) {
 template <int A8>
 __global__ void __launch_bounds__(32 * kWarps) down_kernel(blz_wide_batch bt) {
   const int2 tile = bt.tiles[blockIdx.y];
+  if (tile.x < 0) return;
   const blz_wide_item it = bt.items[tile.x];
   const expert::Geometry geo{bt.hidden, bt.inter};
   const int g = blockIdx.x * kWarps + threadIdx.x / 32;
