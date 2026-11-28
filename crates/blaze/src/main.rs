@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 use blaze::eprintln;
+use blaze::launch::Method;
 
 #[derive(Parser)]
 #[command(name = "blaze", version, propagate_version = true, about = "LLM inference runtime")]
@@ -233,7 +234,7 @@ impl EngineArgs {
         self.load_with(chunk, full_logits, 0, false, None)
     }
 
-    fn launch_plan(&self, speculation: &str, lookup_tokens: usize, vision: blaze::vision::VisionMode) -> Result<blaze::launch::LaunchPlan> {
+    fn launch_plan(&self, speculation: Method, lookup_tokens: usize, vision: blaze::vision::VisionMode) -> Result<blaze::launch::LaunchPlan> {
         blaze::launch::LaunchOptions {
             graphs: !self.no_graphs,
             tp: self.tp,
@@ -541,8 +542,8 @@ enum Command {
         /// draft source: suffix (suffix decoding over the request and earlier outputs), ngram (prompt lookup), draft
         /// (the --draft-model drafter: EAGLE-4 or DFlash2; also "eagle", "dflash"); default: the drafter if one is
         /// loaded, else suffix
-        #[arg(long, default_value = "auto")]
-        spec_method: String,
+        #[arg(long, value_enum, default_value_t = Method::Auto)]
+        spec_method: Method,
         #[arg(long, default_value = "qwen3_coder")]
         tool_call_parser: String,
         #[arg(long, default_value = "qwen3")]
@@ -648,7 +649,7 @@ fn exit_on_thread_panic() {
 /// The serving configuration at the top of the log: what will load, where it listens, the request defaults.
 #[allow(clippy::too_many_arguments)]
 fn startup_summary(engine: &EngineArgs, service: &blaze::service::ServiceArgs, sampling: &blaze::sampler::SamplingParams,
-                   instruct: Option<&blaze::sampler::SamplingParams>, host: &str, port: u16, served: Option<&str>, spec_method: &str,
+                   instruct: Option<&blaze::sampler::SamplingParams>, host: &str, port: u16, served: Option<&str>, spec_method: Method,
                    thinking_budget: Option<usize>, max_tokens: usize, step_tokens: usize, vision: blaze::vision::VisionMode) {
     let compact = |p: &blaze::sampler::SamplingParams| {
         let v = serde_json::to_value(p).unwrap_or_default();
@@ -997,7 +998,7 @@ fn main() -> Result<()> {
             blaze::logging::init(service.logging());
             let cli_sampling = serde_json::json!({"temperature":temperature,"top_p":top_p,"top_k":top_k,"min_p":min_p,"presence_penalty":presence_penalty});
             let defaults = service.sampling(&engine.model, &cli_sampling)?;
-            let plan = engine.launch_plan(&spec_method, spec_ngram.unwrap_or(4), vision)?;
+            let plan = engine.launch_plan(spec_method, spec_ngram.unwrap_or(4), vision)?;
             effective["sampling"] = serde_json::to_value(&defaults)?;
             effective["execution"] = plan.effective;
             let instruct_defaults = service.instruct_sampling(&engine.model, &cli_sampling)?;
@@ -1008,10 +1009,10 @@ fn main() -> Result<()> {
                     "request_timeout_s":service.request_timeout,"sampling":defaults,"execution":effective["execution"]}));
             } else {
                 startup_summary(&engine, &service, &defaults, instruct_defaults.as_ref(), &host, port, served_model_name.as_deref(),
-                                &spec_method, thinking_budget, max_tokens, step_tokens, vision);
+                                spec_method, thinking_budget, max_tokens, step_tokens, vision);
             }
             blaze::logging::event(blaze::logging::Level::Debug, "startup.config", serde_json::json!({"config":effective}));
-            if spec_method == "none" {
+            if spec_method == Method::None {
                 engine.draft_model = None;
                 engine.mtp_window = 0;
                 engine.max_verify = Some(0);
@@ -1042,7 +1043,7 @@ fn main() -> Result<()> {
             };
             let media_domains = allowed_media_domains.split(',').map(str::trim)
                 .filter(|domain| !domain.is_empty()).map(str::to_owned).collect();
-            if spec_method == "mtp" {
+            if spec_method == Method::Mtp {
                 // the checkpoint's own MTP head drafts chains
                 if engine.mtp_window == 0 {
                     engine.mtp_window = 8192;
@@ -1113,9 +1114,8 @@ fn main() -> Result<()> {
                     );
                     let max_context = e.info.ctx_stride;
                     let drafter = e.info.draft_window > 0;
+                    let drafts = if spec_method == Method::None { 0 } else { spec_ngram.unwrap_or(engine.spec_defaults()?.2) };
                     {
-                        let (_, _, drafts) = engine.spec_defaults()?;
-                        let drafts = spec_ngram.unwrap_or(drafts);
                         let source = if !drafter { "suffix decoding" } else if e.info.tree_width > 1 { "EAGLE-4 trees" } else { "the drafter" };
                         let tree = if e.info.tree_width > 1 { format!(" (width {}, depth up to {})", e.info.tree_width, e.info.tree_levels) } else { String::new() };
                         eprintln!(
@@ -1135,18 +1135,16 @@ fn main() -> Result<()> {
                         blaze::sched::SchedConfig {
                             step_tokens,
                             max_requests: service.max_queued_requests,
-                            spec_tokens: spec_ngram.unwrap_or(engine.spec_defaults()?.2),
+                            spec_tokens: drafts,
                             spec_adaptive: !spec_fixed,
                             suffix_assist: if drafter && e_tree_width <= 1 { engine.assist().min(e_max_verify.saturating_sub(1)) } else { 0 },
                             draft_cands: engine.mtp_head_cands.unwrap_or(0) > 0 && engine.mtp_window > 0,
                             frequent: if engine.mtp_head_cands.unwrap_or(0) > 0 && engine.mtp_window > 0 { text.frequent_ids(vocab, 12288, 6144, 6144, 3072) } else { Vec::new() },
-                            spec_method: match (spec_method.as_str(), drafter) {
-                                ("ngram", _) => blaze::sched::SpecMethod::Ngram,
-                                ("none", _) => blaze::sched::SpecMethod::Ngram,
-                                ("suffix", _) | ("auto", false) => blaze::sched::SpecMethod::Suffix,
-                                ("draft" | "eagle" | "dflash" | "mtp", true) | ("auto", true) => blaze::sched::SpecMethod::Eagle,
-                                ("draft" | "eagle" | "dflash", false) => anyhow::bail!("--spec-method {spec_method} needs --draft-model"),
-                                (m, _) => anyhow::bail!("unknown --spec-method {m} (auto, suffix, ngram, draft, mtp)"),
+                            spec_method: match (spec_method, drafter) {
+                                (Method::Ngram | Method::None, _) => blaze::sched::SpecMethod::Ngram,
+                                (Method::Suffix, _) | (Method::Auto, false) => blaze::sched::SpecMethod::Suffix,
+                                (_, true) => blaze::sched::SpecMethod::Eagle,
+                                (_, false) => anyhow::bail!("--spec-method {spec_method} needs an active drafter"),
                             },
                         },
                     );
@@ -1178,7 +1176,7 @@ fn main() -> Result<()> {
                 None => prompt,
             };
             let text = blaze::text::Text::load(&engine.model)?;
-            let speculation = if engine.mtp_window > 0 { "mtp" } else if engine.draft_model.is_some() { "draft" } else { "none" };
+            let speculation = if engine.mtp_window > 0 { Method::Mtp } else if engine.draft_model.is_some() { Method::Draft } else { Method::None };
             let plan = engine.launch_plan(speculation, 0, blaze::vision::VisionMode::Off)?;
             if let blaze::launch::Executor::Looped(mut options) = plan.executor {
                 anyhow::ensure!(!logits, "--logits requires a readout with vocabulary scores");

@@ -1,6 +1,7 @@
 use crate::config::CheckpointMetadata;
 use crate::attention::PrefillAttention;
 use crate::kv::KvDtype;
+pub use crate::speculation::Method;
 use crate::vision::VisionMode;
 use anyhow::{Result, ensure};
 use clap::ValueEnum;
@@ -22,7 +23,7 @@ pub struct LaunchOptions<'a> {
     pub attention: PrefillAttention,
     pub expert_threads: usize,
     pub draft: Option<&'a Path>,
-    pub speculation: &'a str,
+    pub speculation: Method,
     pub lookup_tokens: usize,
     pub vision: VisionMode,
 }
@@ -45,9 +46,7 @@ impl LaunchOptions<'_> {
 
     fn bind(self, checkpoint: CheckpointMetadata) -> Result<LaunchPlan> {
         let model = &checkpoint.model;
-        ensure!(matches!(self.speculation, "auto" | "none" | "ngram" | "suffix" | "draft" | "eagle" | "dflash" | "mtp"),
-            "unknown --spec-method {}", self.speculation);
-        ensure!(!matches!(self.speculation, "draft" | "eagle" | "dflash") || self.draft.is_some(),
+        ensure!(!self.speculation.needs_checkpoint() || self.draft.is_some(),
             "--spec-method {} needs --draft-model", self.speculation);
         let relative = model.relative_attention();
         let mut effective = json!({
@@ -68,7 +67,7 @@ impl LaunchOptions<'_> {
                 let mut configured = model.clone();
                 configured.configure_context(self.yarn_factor, self.context)?;
                 effective["context"] = json!(configured.max_positions);
-                effective["drafter"] = json!(self.draft.filter(|_| self.speculation != "none"));
+                effective["drafter"] = json!(self.draft.filter(|_| self.speculation != Method::None));
                 Executor::Layered
             }
             true => {
@@ -76,9 +75,9 @@ impl LaunchOptions<'_> {
                 ensure!(self.vision != VisionMode::Cpu, "this checkpoint requires --vision gpu, auto or off");
                 ensure!(self.yarn_factor.is_none_or(|factor| factor == 1.0),
                     "YaRN cannot scale this checkpoint's relative attention");
-                ensure!(!matches!(self.speculation, "eagle" | "mtp"),
+                ensure!(!matches!(self.speculation, Method::Eagle | Method::Mtp),
                     "this execution plan does not support --spec-method {}", self.speculation);
-                let draft = self.draft.filter(|_| matches!(self.speculation, "auto" | "draft" | "dflash"));
+                let draft = self.draft.filter(|_| matches!(self.speculation, Method::Auto | Method::Draft | Method::Dflash));
                 let context = self.context.unwrap_or(model.max_positions);
                 ensure!((2..=model.max_positions).contains(&context) && context < i32::MAX as usize,
                     "context must be within 2..={}", model.max_positions);
@@ -86,11 +85,7 @@ impl LaunchOptions<'_> {
                 ensure!(draft.is_none() || self.chunk >= 8, "DFlash2 needs a chunk of at least eight tokens");
                 crate::inkling::validate_kv_dtype(self.kv_dtype)?;
                 let limit = self.lookup_tokens.min(self.chunk - 1);
-                let lookup_draft = match self.speculation {
-                    "ngram" if limit > 0 => Some(crate::sched::LookupDraft::Ngram(limit)),
-                    "suffix" if limit > 0 => Some(crate::sched::LookupDraft::Suffix(limit)),
-                    _ => None,
-                };
+                let lookup_draft = self.speculation.lookup(limit);
                 effective["context"] = json!(context);
                 effective["drafter"] = json!(draft);
                 Executor::Looped(crate::inkling::Options {
@@ -127,7 +122,7 @@ mod tests {
             graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, cache_rows: 4,
             context: Some(8192), yarn_factor: None, chunk: 1024,
             kv_dtype: KvDtype::Nvfp4FourOverSix, kv_host: false, attention: PrefillAttention::Auto,
-            expert_threads: 8, draft: Some(Path::new("draft")), speculation: "auto", lookup_tokens: 4, vision: VisionMode::Off,
+            expert_threads: 8, draft: Some(Path::new("draft")), speculation: Method::Auto, lookup_tokens: 4, vision: VisionMode::Off,
         }
     }
 
@@ -155,7 +150,7 @@ mod tests {
         assert!(matches!(plan.executor, Executor::Layered));
         assert_eq!(plan.effective["context"], 8192);
 
-        let plan = LaunchOptions { speculation: "none", ..options() }.bind(looped()?)?;
+        let plan = LaunchOptions { speculation: Method::None, ..options() }.bind(looped()?)?;
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.gpus, 2);
         assert_eq!(opts.context, 8192);
@@ -163,7 +158,7 @@ mod tests {
         assert_eq!(opts.kv_dtype, crate::inkling::KvDtype::Nvfp4FourOverSix);
         assert_eq!(opts.prefill_attention, PrefillAttention::Auto);
         assert!(opts.draft.is_none());
-        let plan = LaunchOptions { speculation: "ngram", chunk: 3, ..options() }.bind(looped()?)?;
+        let plan = LaunchOptions { speculation: Method::Ngram, chunk: 3, ..options() }.bind(looped()?)?;
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.lookup_draft, Some(crate::sched::LookupDraft::Ngram(2)));
         assert!(opts.draft.is_none());
@@ -173,7 +168,7 @@ mod tests {
         assert!(LaunchOptions { remote_stage: true, ..options() }.bind(looped()?).is_err());
         assert!(LaunchOptions { vision: VisionMode::Cpu, ..options() }.bind(looped()?).is_err());
         assert!(LaunchOptions { yarn_factor: Some(2.0), ..options() }.bind(looped()?).is_err());
-        assert!(LaunchOptions { draft: None, speculation: "dflash", ..options() }.bind(looped()?).is_err());
+        assert!(LaunchOptions { draft: None, speculation: Method::Dflash, ..options() }.bind(looped()?).is_err());
         assert!(LaunchOptions { kv_dtype: KvDtype::Fp8, ..options() }.bind(looped()?).is_err());
         Ok(())
     }

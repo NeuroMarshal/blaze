@@ -1,3 +1,37 @@
+use clap::ValueEnum;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Method {
+    Auto,
+    None,
+    Ngram,
+    Suffix,
+    Draft,
+    Eagle,
+    Dflash,
+    Mtp,
+}
+
+impl std::fmt::Display for Method {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.to_possible_value().unwrap().get_name())
+    }
+}
+
+impl Method {
+    pub(crate) fn needs_checkpoint(self) -> bool {
+        matches!(self, Self::Draft | Self::Eagle | Self::Dflash)
+    }
+
+    pub(crate) fn lookup(self, limit: usize) -> Option<LookupDraft> {
+        match self {
+            Self::Ngram if limit > 0 => Some(LookupDraft::Ngram(limit)),
+            Self::Suffix if limit > 0 => Some(LookupDraft::Suffix(limit)),
+            _ => None,
+        }
+    }
+}
+
 /// Rows of the last target step to extend the draft over, for one sequence.
 #[derive(Clone, Debug)]
 pub struct DraftItem {
