@@ -396,8 +396,8 @@ async fn token_chat(chat: &TokenChat, st: &Arc<AppState>, body: &mut Value) -> C
     if !body["messages"].as_array().is_some_and(|messages| !messages.is_empty()) {
         return Err(bad_param("messages", "messages must be a nonempty array"));
     }
-    if let Some(param) = ["stop", "stop_token_ids", "response_format", "logit_bias", "logprobs",
-        "presence_penalty", "frequency_penalty", "repetition_penalty", "bad_words", "min_tokens", "ignore_eos"]
+    if let Some(param) = ["stop", "response_format", "logit_bias", "logprobs",
+        "presence_penalty", "frequency_penalty", "repetition_penalty", "bad_words", "min_tokens"]
         .into_iter().find(|p| !body[*p].is_null())
     {
         return Err(bad_param(param, format!("{param} is unavailable for this model")));
@@ -447,7 +447,7 @@ async fn token_chat(chat: &TokenChat, st: &Arc<AppState>, body: &mut Value) -> C
             counts.note(&generation, &mut seen);
             match event {
                 GenEvent::Started { prompt_tokens, .. } => counts.prompt.store(prompt_tokens, Ordering::Relaxed),
-                GenEvent::Token(id, _) if !text.eos.contains(&(id as u32)) => {
+                GenEvent::Token(id, _) if generation.keep_stop || !generation.stop_ids.contains(&id) => {
                     if let Some(delta) = output.push(id as u32, || text.token_bytes(id as u32)) {
                         yield Ok(delta);
                     }

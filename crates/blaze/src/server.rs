@@ -964,7 +964,6 @@ fn submit(st: &Arc<AppState>, tokens: &[i64], spec: &Spec, choice: usize, constr
     let mut req = GenRequest::new(tokens.to_vec(), params, tx, cancel.clone());
     req.trace = crate::logging::request_trace(choice);
     req.max_tokens = spec.max_tokens.min(st.max_context.saturating_sub(tokens.len()));
-    req.stop_ids = spec.stop_ids.clone();
     req.cache_points = cache_points;
     req.think = spec.think.clone();
     req.constraint = constraint;
@@ -972,8 +971,9 @@ fn submit(st: &Arc<AppState>, tokens: &[i64], spec: &Spec, choice: usize, constr
     submit_prepared(st, req, rx, spec)
 }
 
-fn submit_prepared(st: &Arc<AppState>, req: GenRequest, rx: tokio::sync::mpsc::UnboundedReceiver<GenEvent>, spec: &Spec) -> Checked<Gen> {
+fn submit_prepared(st: &Arc<AppState>, mut req: GenRequest, rx: tokio::sync::mpsc::UnboundedReceiver<GenEvent>, spec: &Spec) -> Checked<Gen> {
     let cancel = req.cancel.clone();
+    req.stop_ids.clone_from(&spec.stop_ids);
     st.sched.submit(req).map_err(control::submit_error)?;
     st.metrics.requests.fetch_add(1, Ordering::Relaxed);
     st.metrics.open.fetch_add(1, Ordering::Relaxed);
