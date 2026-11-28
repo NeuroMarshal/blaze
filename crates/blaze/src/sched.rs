@@ -1352,11 +1352,12 @@ impl Loop {
             return Vec::new();
         }
         let mm = a.req.mm.is_some();
+        let mut lookup = |method: LookupDraft| {
+            method.draft(&a.req.tokens[..a.orig_len], &a.generated, k, &self.suffix, &mut a.suffix)
+        };
         let mut d = match self.cfg.spec_method {
-            SpecMethod::Ngram | SpecMethod::Suffix => {
-                let lookup = if self.cfg.spec_method == SpecMethod::Suffix { LookupDraft::Suffix(k) } else { LookupDraft::Ngram(k) };
-                return lookup.draft(&a.req.tokens[..a.orig_len], &a.generated, k, &self.suffix, &mut a.suffix);
-            }
+            SpecMethod::Ngram => return lookup(LookupDraft::Ngram(k)),
+            SpecMethod::Suffix => return lookup(LookupDraft::Suffix(k)),
             SpecMethod::Eagle if self.cfg.suffix_assist > 0 => {
                 let drafted: Vec<i64> = a.eagle.iter().copied().take(k).collect();
                 let ks = self.cfg.suffix_assist.min(room.saturating_sub(1));
@@ -1478,44 +1479,36 @@ impl Loop {
         // SAFETY: `order` holds distinct indices, so the pointers are distinct and live for these calls.
         let mut seqs: Vec<&mut Seq> = seq_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
         let row_refs: Vec<&[i64]> = rows.iter().map(Vec::as_slice).collect();
-        // per request: picks (row by row while the draft holds) and their logprobs
-        let picks: Vec<(Vec<i32>, Vec<Option<TokenLogprob>>)> = if sampled {
-            let cands = self.engine.verify_many_sampled(&mut seqs, &row_refs, &pens)?;
-            drop(seqs);
-            order
-                .iter()
-                .zip(cands)
-                .map(|(&i, cs)| {
-                    let a = &mut self.active[i];
-                    let (mut out, mut lps) = (Vec::new(), Vec::new());
-                    let mut rows = cs.iter();
-                    crate::speculation::visit_verified_chain(&drafts[i], || {
-                        let c = rows.next()?;
-                        let x = sample(c, &a.req.params, &mut a.rng);
-                        out.push(x);
-                        lps.push(logprob_of(c, x, a.req.params.logprobs));
-                        Some((i64::from(x), false))
-                    });
-                    (out, lps)
-                })
-                .collect()
+        enum Predictions {
+            Sampled(Vec<Vec<crate::engine::Cands>>),
+            Greedy(Vec<Vec<i32>>),
+        }
+        let predictions = if sampled {
+            Predictions::Sampled(self.engine.verify_many_sampled(&mut seqs, &row_refs, &pens)?)
         } else {
-            let p = self.engine.verify_many(&mut seqs, &row_refs)?;
-            drop(seqs);
-            p.into_iter().map(|p| { let m = p.len(); (p, vec![None; m]) }).collect()
+            Predictions::Greedy(self.engine.verify_many(&mut seqs, &row_refs)?)
         };
-        // emitted tokens: x_1 .. while x_j equals draft_j, plus the first mismatch (or the bonus token)
+        drop(seqs);
         let mut accepted = Vec::with_capacity(n);
         let mut finished = Vec::new();
-        for (&i, (p, lps)) in order.iter().zip(picks) {
+        for (batch_row, &i) in order.iter().enumerate() {
             let draft = &drafts[i];
             let mut finish = None;
-            let mut predictions = p.into_iter().zip(lps);
+            let mut row = 0;
             let emitted = crate::speculation::visit_verified_chain(draft, || {
-                let (token, logprob) = predictions.next()?;
-                let (token, stop) = self.emit(i, token, logprob);
+                let (pick, logprob) = match &predictions {
+                    Predictions::Greedy(picks) => (*picks[batch_row].get(row)?, None),
+                    Predictions::Sampled(candidates) => {
+                        let candidate = candidates[batch_row].get(row)?;
+                        let a = &mut self.active[i];
+                        let pick = sample(candidate, &a.req.params, &mut a.rng);
+                        (pick, logprob_of(candidate, pick, a.req.params.logprobs))
+                    }
+                };
+                row += 1;
+                let (token, stop) = self.emit(i, pick, logprob);
                 finish = stop;
-                Some((i64::from(token), finish.is_some()))
+                Some((i64::from(token), finish.is_some() || (sampled && token != pick)))
             });
             let a = &mut self.active[i];
             if !draft.is_empty() {
