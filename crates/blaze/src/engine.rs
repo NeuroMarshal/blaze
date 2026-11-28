@@ -1,10 +1,11 @@
 //! GPU rank workers own model shards, step staging buffers and CUDA graphs.
 //! The engine coordinates sequence rows, KV slots and step commands.
 
+use crate::execution::{Readout, prefill_chunks, span_end};
 use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{self, HostMapped, check};
 use crate::model::{Model, Options, Span, Tp};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use blaze_sys as sys;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -90,6 +91,47 @@ struct CommitItem {
     k: usize,
     offset: usize,
     moves: Option<(Vec<(i32, i32)>, Vec<(i32, i32)>)>,
+}
+
+enum CommitRows<'a> {
+    Prefix(usize),
+    Path(&'a [usize]),
+}
+
+impl CommitRows<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Prefix(n) => *n,
+            Self::Path(rows) => rows.len(),
+        }
+    }
+
+    fn validate(&self, available: usize, parents: Option<&[i32]>) -> Result<()> {
+        ensure!(self.len() <= available, "commit has {} rows, only {available} were verified", self.len());
+        if let Self::Path(rows) = self {
+            ensure!(rows.last().is_none_or(|&end| end < available)
+                && rows.first().is_none_or(|&first| first == 0)
+                && rows.windows(2).all(|p| p[0] < p[1]),
+                "tree path {rows:?} must start at 0 and increase within {available} rows");
+        }
+        let row = |index| match self { Self::Prefix(_) => index, Self::Path(rows) => rows[index] };
+        if let Some(parents) = parents {
+            ensure!((1..self.len()).all(|j| parents[row(j)] == row(j - 1) as i32),
+                "commit rows must be an ancestor path of the verified tree");
+        } else if let Self::Path(rows) = self {
+            ensure!(rows.iter().enumerate().all(|(j, &r)| r == j), "a verified chain can only commit a prefix");
+        }
+        Ok(())
+    }
+}
+
+struct VerifiedSpan {
+    row: usize,
+    slot: usize,
+    start: usize,
+    tokens: Arc<Vec<i64>>,
+    offset: usize,
+    parents: Option<Vec<i32>>,
 }
 
 enum Cmd {
@@ -497,6 +539,12 @@ pub struct Info {
     pub tree_width: usize,
 }
 
+impl Info {
+    pub(crate) fn step_capacity(&self) -> usize {
+        self.max_chunk.max(self.max_seqs).max(self.max_seqs * self.max_verify)
+    }
+}
+
 /// A cached prefix: the recurrent state after its tokens (state row `row`, outside the live rows) and the KV slots of
 /// its positions (shared with the sequences started from it).
 pub struct Snapshot {
@@ -546,9 +594,7 @@ pub struct Cands {
 
 pub struct Engine {
     workers: Vec<Worker>,
-    /// the last verify: its first position and tokens (for the commit)
-    /// the last verify, per sequence: row, first position, tokens, row offset in the step
-    last_verify: Vec<(usize, usize, Arc<Vec<i64>>, usize)>,
+    last_verify: Vec<VerifiedSpan>,
     /// free KV pages and the references of every page (live sequences and snapshots)
     free_pages: Vec<u32>,
     page_refs: Vec<u32>,
@@ -664,38 +710,36 @@ fn label(c: &Cmd) -> String {
     }
 }
 
-/// The GPU of a rank: BLAZE_RANK_GPUS (a list, e.g. "0,0,1,1": two ranks a GPU, to test a pipeline of tensor-parallel
-/// stages on fewer GPUs), else the rank.
-fn rank_gpu(rank: usize) -> usize {
-    static MAP: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
-    let map = MAP.get_or_init(|| {
-        std::env::var("BLAZE_RANK_GPUS").map(|v| v.split(',').filter_map(|g| g.trim().parse().ok()).collect()).unwrap_or_default()
-    });
-    map.get(rank).copied().unwrap_or(rank)
-}
-
 /// A rank that shares its GPU with another rank works in a CUDA context of its own: in the device's primary context
 /// one rank's cudaFree waits for the other's kernels, a spinning all-reduce among them (the contexts time-slice).
-fn own_context(rank: usize, world: usize) -> Result<()> {
-    let g = rank_gpu(rank);
-    if !(0..world).any(|r| r != rank && rank_gpu(r) == g) {
-        return Ok(());
+fn own_context(rank: usize, devices: &[i32]) -> Result<Option<DedicatedContext>> {
+    let g = devices[rank];
+    if !devices.iter().enumerate().any(|(r, &device)| r != rank && device == g) {
+        return Ok(None);
     }
     let (mut dev, mut ctx) = (0, null_mut());
     let err = unsafe {
         let e = sys::cuInit(0);
-        if e != 0 { e } else if sys::cuDeviceGet(&mut dev, g as i32) != 0 { 1 } else { sys::cuCtxCreate(&mut ctx, 0, dev) }
+        if e != 0 { e } else if sys::cuDeviceGet(&mut dev, g) != 0 { 1 } else { sys::cuCtxCreate(&mut ctx, 0, dev) }
     };
     if err != 0 {
         bail!("rank {rank}: a CUDA context of its own on GPU {g} (driver error {err})");
     }
-    Ok(())
+    Ok(Some(DedicatedContext(ctx)))
+}
+
+struct DedicatedContext(sys::CUcontext);
+
+impl Drop for DedicatedContext {
+    fn drop(&mut self) {
+        unsafe { sys::cuCtxDestroy(self.0) };
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn worker_main(
     rank: usize,
-    world: usize,
+    devices: Arc<[i32]>,
     dir: PathBuf,
     opts: Options,
     embed: Arc<HostMapped>,
@@ -707,28 +751,30 @@ fn worker_main(
     watch: Option<Arc<Watch>>,
 ) {
     let kv_auto = opts.kv_auto.clone();
+    let mut context = None;
     let start = || -> Result<Runner> {
-        gpu::set_device(rank_gpu(rank) as i32)?;
-        own_context(rank, world)?;
+        let world = devices.len();
+        gpu::set_device(devices[rank])?;
+        context = own_context(rank, &devices)?;
         let cfg = crate::config::ModelConfig::load(&dir)?;
         let tokens = opts.max_chunk.max(opts.max_seqs);
-        let mut ar = null_mut();
         // pipeline stages: the tensor-parallel group of the stage (its own all-reduce buffer)
         let (tp_rank, tp_world, group) = match &opts.pp {
             Some(p) => (p.tp_rank, p.tp.max(1), p.stage),
             None => (rank, world, 0),
         };
         let ar_bytes = (tokens * cfg.hidden * 2).max(opts.max_seqs.max(opts.verify_rows()) * cfg.vocab.next_multiple_of(tp_world) * 4).next_multiple_of(16);
+        let mut tp = Tp { rank: tp_rank, world: tp_world, ar: null_mut(), ar_bytes };
         if tp_world > 1 {
             // the group's rank 0 creates the shared buffer before the others map it; every rank passes both barriers
             let name = CString::new(format!("/blaze_ar_{}_{group}", std::process::id()))?;
             let mut err = 0;
             if tp_rank == 0 {
-                err = unsafe { sys::blz_host_ar_open(name.as_ptr(), 0, tp_world as i32, ar_bytes as i64, 1, &mut ar) };
+                err = unsafe { sys::blz_host_ar_open(name.as_ptr(), 0, tp_world as i32, ar_bytes as i64, 1, &mut tp.ar) };
             }
             barrier.wait()?;
             if tp_rank != 0 {
-                err = unsafe { sys::blz_host_ar_open(name.as_ptr(), tp_rank as i32, tp_world as i32, ar_bytes as i64, 0, &mut ar) };
+                err = unsafe { sys::blz_host_ar_open(name.as_ptr(), tp_rank as i32, tp_world as i32, ar_bytes as i64, 0, &mut tp.ar) };
             }
             barrier.wait()?;
             if tp_rank == 0 {
@@ -737,7 +783,7 @@ fn worker_main(
             check(err, "host all-reduce buffer")?;
         }
         let draft_dir = opts.draft.clone();
-        let model = Model::load(&dir, opts, Tp { rank: tp_rank, world: tp_world, ar, ar_bytes }, embed)?;
+        let model = Model::load(&dir, opts, tp, embed)?;
         let slots = 1 + usize::from(model.opts.pp_stages > 1 && model.opts.pp_chunk > 0);
         let staging = (0..slots).map(|_| HostMapped::new(model.meta.bytes)).collect::<Result<Vec<_>>>()?;
         let stage = |what: String| if rank == 0 { crate::logging::stage(what) } else { crate::logging::Stage::none() };
@@ -813,6 +859,16 @@ fn worker_main(
 impl Engine {
     /// Load `dir` on GPUs 0..world (tensor parallel when world > 1).
     pub fn new(dir: &Path, mut opts: Options, world: usize, use_graphs: bool) -> Result<Self> {
+        ensure!(world > 0, "execution requires a rank");
+        let stages = opts.pp_stages.max(1);
+        let tp = if stages > 1 { opts.pp_tp.max(1) } else { world };
+        ensure!(stages.checked_mul(tp) == Some(world), "--pp {stages} with --tp {tp} does not match the {world}-rank world");
+        ensure!(stages == 1 || tp <= 16, "--tp {tp} inside a pipeline stage: at most 16 ranks read a link");
+        ensure!(opts.pp_remote.is_empty() || (opts.pp_remote.len() == 1 && stages > 1 && tp == 1 && opts.pp_remote[0].0 == world - 1),
+            "--pp-remote requires the last pipeline stage and --tp 1");
+        ensure!(opts.pp_remote.is_empty() || opts.kv_auto.is_none(),
+            "--pp-remote: give --kv-tokens (the stages on two machines must hold the same pool)");
+        let devices: Arc<[i32]> = gpu::rank_devices(0, world, &opts.pp_remote)?.into();
         gpu::set_device(0)?;
         if let Some(d) = &opts.draft {
             // the drafter reads the target's hidden states after its aux layers
@@ -839,20 +895,12 @@ impl Engine {
         let barrier = Arc::new(RankBarrier::new(world));
         // pipeline stages: a GPU each, the layers split evenly, a link of pinned host memory between neighbours (the
         // rows of the largest step: a prefill chunk or a verify of every sequence)
-        let stages = opts.pp_stages.max(1);
         // Captured drafter rows use full-step offsets. Splitting a step would overwrite aux from
         // row zero for each part, leaving only the last part available to the drafter.
         let opts_pp_chunk = if opts.capture_layers.is_empty() { opts.pp_chunk } else { 0 };
         let mut ranks: Vec<Option<crate::model::PpRank>> = vec![None; world];
         let mut all_links: Vec<Arc<HostMapped>> = Vec::new();
-        let tp = if stages > 1 { opts.pp_tp.max(1) } else { world };
         if stages > 1 {
-            if stages * tp != world {
-                bail!("--pp {stages} with --tp {tp} needs {} GPUs ({world} given)", stages * tp);
-            }
-            if tp > 16 {
-                bail!("--tp {tp} inside a pipeline stage: at most 16 ranks read a link");
-            }
             let cfg = crate::config::ModelConfig::load(dir)?;
             let layers = cfg.layers.len();
             let ranges = crate::layer_walk::pipeline_ranges(layers, stages, None)?;
@@ -883,7 +931,7 @@ impl Engine {
                 (0..stages)
                     .map(|s| {
                         let r = ranks[s * tp].as_ref().unwrap();
-                        let gpus: Vec<String> = (s * tp..(s + 1) * tp).map(|k| rank_gpu(k).to_string()).collect();
+                        let gpus: Vec<String> = devices[s * tp..(s + 1) * tp].iter().map(ToString::to_string).collect();
                         format!("{}..{} on GPU {}", r.layers.start, r.layers.end, gpus.join("+"))
                     })
                     .collect::<Vec<_>>()
@@ -900,12 +948,6 @@ impl Engine {
             // a stage on another machine: a relay to its stage worker
             if let Some((_, addr)) = opts.pp_remote.iter().find(|(s, _)| *s == rank) {
                 let r = ranks[rank].as_ref().ok_or_else(|| anyhow!("--pp-remote without --pp"))?;
-                if rank + 1 != world || tp > 1 {
-                    bail!("--pp-remote {rank}: a remote stage must be the last one, without --tp, for now");
-                }
-                if opts.kv_auto.is_some() {
-                    bail!("--pp-remote: give --kv-tokens (the stages on two machines must hold the same pool)");
-                }
                 workers.push(remote::connect(addr, r, r.prev.clone().unwrap())?);
                 continue;
             }
@@ -914,9 +956,10 @@ impl Engine {
             let (dir, mut opts, embed, barrier) = (dir.to_path_buf(), opts.clone(), embed.clone(), barrier.clone());
             opts.pp = ranks[rank].clone();
             let (draft_head, watch) = (draft_head.clone(), Some(watch.clone()));
+            let devices = devices.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("blaze-rank{rank}"))
-                .spawn(move || worker_main(rank, world, dir, opts, embed, draft_head, use_graphs, barrier, crx, rtx, watch))?;
+                .spawn(move || worker_main(rank, devices, dir, opts, embed, draft_head, use_graphs, barrier, crx, rtx, watch))?;
             workers.push(Worker { tx: ctx, rx: rrx, handle: Some(handle) });
         }
         let mut info = None;
@@ -1105,7 +1148,7 @@ impl Engine {
     /// A new sequence, empty or continuing a cached prefix (its state copied, its KV slots shared).
     pub fn open_from(&mut self, prefix: Option<&Snapshot>) -> Result<Seq> {
         let Some(row) = self.free_rows.pop() else { bail!("no free sequence row (max_seqs {})", self.info.max_seqs) };
-        match prefix {
+        let opened = (|| match prefix {
             None => {
                 self.broadcast(|| Cmd::Reset(row))?;
                 Ok(Seq { row, slots: Vec::new(), mm: None })
@@ -1119,10 +1162,15 @@ impl Engine {
                 }
                 Ok(Seq { row, slots: snap.slots.clone(), mm: None })
             }
+        })();
+        if opened.is_err() {
+            self.free_rows.push(row);
         }
+        opened
     }
 
     pub fn close(&mut self, seq: Seq) {
+        self.last_verify.retain(|span| span.row != seq.row);
         for pg in self.pages_of(&seq.slots).into_iter().rev() {
             self.unref(pg);
         }
@@ -1136,7 +1184,10 @@ impl Engine {
             return Ok(None);
         }
         let Some(row) = self.free_cache_rows.pop() else { return Ok(None) };
-        self.broadcast(|| Cmd::CopyState(seq.row, row))?;
+        if let Err(err) = self.broadcast(|| Cmd::CopyState(seq.row, row)) {
+            self.free_cache_rows.push(row);
+            return Err(err);
+        }
         for pg in self.pages_of(&seq.slots) {
             self.page_refs[pg as usize] += 1;
         }
@@ -1150,22 +1201,63 @@ impl Engine {
         self.free_cache_rows.push(snap.row);
     }
 
-    /// Metadata of a step; `all_rows`: greedy picks for every row (a verify) instead of each item's last row; `tree`:
-    /// the parent row of every row of each item (a tree verify: positions by depth, ancestor masks, the GDN program).
-    fn plan(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], all_rows: bool, tree: Option<&[&[i32]]>) -> Result<StepMeta> {
-        let stride = self.info.ctx_stride;
+    fn validate_step(&self, seqs: &[&mut Seq], tokens: &[&[i64]], readout: Readout, pens: Option<&[Penalty]>) -> Result<()> {
+        ensure!(self.last_verify.is_empty(), "commit or close the verified sequences before the next execution step");
+        ensure!(!seqs.is_empty() && seqs.len() == tokens.len() && seqs.len() <= self.info.max_seqs,
+            "execution needs one input span per sequence (max {})", self.info.max_seqs);
         let page = self.info.page;
-        let pages: usize = seqs.iter().zip(tokens).map(|(s, t)| (s.len() + t.len()).div_ceil(page) - s.len().div_ceil(page)).sum();
+        let mut pages = 0;
+        let mut rows = 0;
+        for (seq, tokens) in seqs.iter().zip(tokens) {
+            let end = span_end(seq.len(), tokens.len(), self.info.ctx_stride)?;
+            ensure!(seq.row < self.info.max_seqs, "invalid sequence row {}", seq.row);
+            let vocab = self.info.vocab as u64;
+            ensure!(tokens.iter().all(|&id| (id as u64) < vocab || seq.mm.is_some() && crate::mm::is_image_key(id)),
+                "execution contains a token outside the vocabulary");
+            if readout == Readout::Verify {
+                ensure!(tokens.len() <= self.info.max_verify, "{} verify rows exceed capacity {}", tokens.len(), self.info.max_verify);
+            }
+            pages += end.div_ceil(page) - seq.len().div_ceil(page);
+            rows += tokens.len();
+        }
+        let max_rows = self.info.step_capacity();
+        ensure!(rows <= max_rows, "{rows} execution rows exceed capacity {max_rows}");
         if self.free_pages.len() < pages {
             bail!("KV cache full: {} free pages for {pages}", self.free_pages.len());
         }
+        if let Some(pens) = pens {
+            let outputs = if readout == Readout::Verify { rows } else { seqs.len() };
+            ensure!(pens.len() == outputs, "expected {outputs} sampling rows, got {}", pens.len());
+            let words = self.info.vocab.div_ceil(32);
+            let mut entries = 0usize;
+            let mut masks = 0usize;
+            for p in pens {
+                entries = entries.saturating_add(p.edits.len());
+                if let Some(mask) = &p.mask {
+                    ensure!(mask.len() == words, "expected {words} words per grammar mask");
+                    masks += 1;
+                }
+            }
+            if self.pp_chunk == 0 || readout == Readout::Verify {
+                ensure!(entries <= self.info.max_pen, "{entries} penalty entries (max {})", self.info.max_pen);
+            }
+            ensure!(masks <= self.info.max_seqs, "{masks} grammar masks exceed capacity {}", self.info.max_seqs);
+        }
+        Ok(())
+    }
+
+    fn plan(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], readout: Readout, tree: Option<&[&[i32]]>) -> Result<StepMeta> {
+        let stride = self.info.ctx_stride;
+        let page = self.info.page;
         let mut m = StepMeta { seq_start: vec![0], tree: tree.is_some(), ..Default::default() };
+        let depths = if let Some(parents) = tree {
+            tree_metadata(&mut m, parents, tokens, self.info.tree_levels)?
+        } else {
+            Vec::new()
+        };
         // image rows in the step need the three M-RoPE position streams for every row
         m.mrope = seqs.iter().zip(tokens).any(|(s, t)| s.mm.as_ref().is_some_and(|mm| mm.touches_image(s.len(), t.len())));
-        for (si, (seq, t)) in seqs.iter_mut().zip(tokens).enumerate() {
-            if seq.len() + t.len() > stride {
-                bail!("sequence of {} tokens exceeds the context ({stride})", seq.len() + t.len());
-            }
+        for (seq, t) in seqs.iter_mut().zip(tokens) {
             let kv_len = seq.len() + t.len();
             m.sparse |= kv_len > self.info.qsa_budget;
             let offset = m.tokens.len();
@@ -1173,26 +1265,6 @@ impl Engine {
             let start = seq.len();
             if let Some(mm) = &seq.mm {
                 m.segs.extend(mm.segments(start, t.len(), offset));
-            }
-            let mut depth = vec![0usize; t.len()];
-            if let Some(tr) = tree {
-                let parent = tr[si];
-                if parent.len() != t.len() || t.len() > 64 {
-                    bail!("tree of {} rows for {} tokens (at most 64)", parent.len(), t.len());
-                }
-                for j in 0..t.len() {
-                    let pj = parent[j];
-                    if (j == 0) != (pj < 0) || pj >= j as i32 {
-                        bail!("tree row {j} has parent {pj} (row 0 the root, parents before children)");
-                    }
-                    let mask = if j == 0 { 1u64 } else { m.tree_mask[offset + pj as usize] | 1u64 << j };
-                    if j > 0 {
-                        depth[j] = depth[pj as usize] + 1;
-                    }
-                    m.tree_mask.push(mask);
-                    m.tree_parent.push(if pj < 0 { -1 } else { (offset as i32) + pj });
-                }
-                m.tree_prog.extend(tree_program(parent, offset, self.info.tree_levels)?);
             }
             for (j, &id) in t.iter().enumerate() {
                 let p = seq.len();
@@ -1206,21 +1278,21 @@ impl Engine {
                 // an image placeholder (a prefix-cache key outside the vocabulary): any valid row, replaced by the embedding
                 m.tokens.push(if crate::mm::is_image_key(id) { 0 } else { id });
                 // a chain row sits at its own position; a tree node at its root's plus its depth (siblings share one)
-                let q = if tree.is_some() { start } else { p };
+                let (q, depth) = if m.tree { (start, depths[offset + j]) } else { (p, 0) };
                 match &seq.mm {
                     Some(mm) => {
                         let [pt, ph, pw] = mm.pos3(q);
-                        m.positions.push(pt + depth[j] as i64);
+                        m.positions.push(pt + depth as i64);
                         if m.mrope {
-                            m.pos_h.push(ph + depth[j] as i64);
-                            m.pos_w.push(pw + depth[j] as i64);
+                            m.pos_h.push(ph + depth as i64);
+                            m.pos_w.push(pw + depth as i64);
                         }
                     }
                     None => {
-                        m.positions.push((q + depth[j]) as i64);
+                        m.positions.push((q + depth) as i64);
                         if m.mrope {
-                            m.pos_h.push((q + depth[j]) as i64);
-                            m.pos_w.push((q + depth[j]) as i64);
+                            m.pos_h.push((q + depth) as i64);
+                            m.pos_w.push((q + depth) as i64);
                         }
                     }
                 }
@@ -1233,10 +1305,10 @@ impl Engine {
             m.seq_start.push(m.tokens.len() as i32);
             m.rows.push(seq.row as i32);
             m.kv_lens.push(seq.len() as i32);
-            if all_rows {
-                m.logit_rows.extend(m.spans.last().map(|sp| sp.offset as i32..(sp.offset + sp.len) as i32).unwrap());
-            } else {
-                m.logit_rows.push(m.tokens.len() as i32 - 1);
+            match readout {
+                Readout::None => {}
+                Readout::Last => m.logit_rows.push(m.tokens.len() as i32 - 1),
+                Readout::Verify => m.logit_rows.extend(offset as i32..m.tokens.len() as i32),
             }
         }
         Ok(m)
@@ -1245,14 +1317,15 @@ impl Engine {
     /// One step: `tokens[i]` is appended to `seqs[i]`; decode items (one token) must come first. Returns the greedy
     /// next token of every item.
     pub fn step(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]]) -> Result<Vec<i32>> {
+        self.validate_step(seqs, tokens, Readout::Last, None)?;
         if let Some(parts) = self.pp_parts(seqs, tokens) {
-            let metas = self.plan_parts(seqs, tokens, &parts, None)?;
+            let metas = self.plan_parts(seqs, tokens, &parts, Readout::Last, None)?;
             return match self.broadcast(|| Cmd::Steps(metas.clone(), true))? {
                 Reply::Tokens(t) => Ok(t),
                 _ => unreachable!(),
             };
         }
-        let meta = Arc::new(self.plan(seqs, tokens, false, None)?);
+        let meta = Arc::new(self.plan(seqs, tokens, Readout::Last, None)?);
         match self.broadcast(|| Cmd::Step(meta.clone(), true, false))? {
             Reply::Tokens(t) => Ok(t),
             _ => unreachable!(),
@@ -1262,22 +1335,13 @@ impl Engine {
     /// Append an intermediate prompt chunk without running the vocabulary projection or reading a token back.
     /// Hidden states needed by a drafter are still captured; completion is synchronous, like `step`.
     pub fn prefill_only(&mut self, seq: &mut Seq, tokens: &[i64]) -> Result<()> {
-        anyhow::ensure!(!tokens.is_empty(), "prefill chunk must not be empty");
         let seqs = &mut [seq];
         let toks = &[tokens];
+        self.validate_step(seqs, toks, Readout::None, None)?;
         let metas = if let Some(parts) = self.pp_parts(seqs, toks) {
-            self.plan_parts(seqs, toks, &parts, None)?
-                .into_iter()
-                .map(|m| {
-                    let mut m = Arc::try_unwrap(m).map_err(|_| anyhow!("shared prefill metadata"))?;
-                    m.logit_rows.clear();
-                    Ok(Arc::new(m))
-                })
-                .collect::<Result<Vec<_>>>()?
+            self.plan_parts(seqs, toks, &parts, Readout::None, None)?
         } else {
-            let mut m = self.plan(seqs, toks, false, None)?;
-            m.logit_rows.clear();
-            vec![Arc::new(m)]
+            vec![Arc::new(self.plan(seqs, toks, Readout::None, None)?)]
         };
         // A one-row intermediate chunk must not share a decode graph with a real output row.
         self.broadcast(|| Cmd::Steps(metas.clone(), false))?;
@@ -1286,9 +1350,10 @@ impl Engine {
 
     /// A sampled step returns each row's chosen token and up to 64 logprob alternatives.
     pub fn step_sampled(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], pens: &[Penalty]) -> Result<Vec<Cands>> {
+        self.validate_step(seqs, tokens, Readout::Last, Some(pens))?;
         let need_lse = pens.iter().any(|p| p.need_lse);
         if let Some(parts) = self.pp_parts(seqs, tokens) {
-            let metas = self.plan_parts(seqs, tokens, &parts, Some(pens))?;
+            let metas = self.plan_parts(seqs, tokens, &parts, Readout::Last, Some(pens))?;
             let n: usize = metas.iter().map(|m| m.logit_rows.len()).sum();
             let pairs = match self.broadcast(|| Cmd::Steps(metas.clone(), true))? {
                 Reply::Cands(p) => p,
@@ -1296,7 +1361,10 @@ impl Engine {
             };
             return Ok(self.merge_candidates(&pairs, n, need_lse));
         }
-        let mut m = self.plan(seqs, tokens, false, None)?;
+        if self.pp_chunk != 0 {
+            ensure!(pens.iter().map(|p| p.edits.len()).sum::<usize>() <= self.info.max_pen, "too many penalty entries");
+        }
+        let mut m = self.plan(seqs, tokens, Readout::Last, None)?;
         m.sample = true;
         fill_edits(&mut m, pens);
         let n = m.logit_rows.len();
@@ -1325,19 +1393,31 @@ impl Engine {
 
     /// The metadata of every part; logit rows only where a sequence's rows of the step end (with its penalties).
     fn plan_parts(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], parts: &[Vec<(usize, Range<usize>)>],
-                  pens: Option<&[Penalty]>) -> Result<Vec<Arc<StepMeta>>> {
+                  readout: Readout, pens: Option<&[Penalty]>) -> Result<Vec<Arc<StepMeta>>> {
+        if let Some(pens) = pens {
+            for part in parts {
+                let entries: usize = part.iter().filter(|(i, r)| r.end == tokens[*i].len())
+                    .map(|(i, _)| pens[*i].edits.len()).sum();
+                ensure!(entries <= self.info.max_pen, "{entries} penalty entries (max {})", self.info.max_pen);
+            }
+        }
         let mut metas = Vec::with_capacity(parts.len());
         for part in parts {
             let idx: Vec<usize> = part.iter().map(|p| p.0).collect();
             let toks: Vec<&[i64]> = part.iter().map(|(i, r)| &tokens[*i][r.clone()]).collect();
             let mut sub: Vec<&mut Seq> = seqs.iter_mut().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, s)| &mut **s).collect();
-            let mut m = self.plan(&mut sub, &toks, false, None)?;
-            let ends: Vec<bool> = part.iter().map(|(i, r)| r.end == tokens[*i].len()).collect();
-            m.logit_rows = m.logit_rows.iter().zip(&ends).filter(|(_, e)| **e).map(|(r, _)| *r).collect();
-            if let Some(pens) = pens {
-                m.sample = true;
-                let kept: Vec<Penalty> = part.iter().zip(&ends).filter(|(_, e)| **e).map(|((i, _), _)| pens[*i].clone()).collect();
-                fill_edits(&mut m, &kept);
+            let mut m = self.plan(&mut sub, &toks, readout, None)?;
+            if readout == Readout::Last {
+                let ends = || part.iter().filter(|(i, r)| r.end == tokens[*i].len());
+                let mut keep = part.iter();
+                m.logit_rows.retain(|_| {
+                    let (i, r) = keep.next().unwrap();
+                    r.end == tokens[*i].len()
+                });
+                if let Some(pens) = pens {
+                    m.sample = true;
+                    fill_edits(&mut m, ends().map(|(i, _)| &pens[*i]));
+                }
             }
             metas.push(Arc::new(m));
         }
@@ -1352,7 +1432,7 @@ impl Engine {
         let mut next = 0;
         // PLE read-ahead one chunk ahead of the compute
         self.ple_warm(&[], &tokens[..chunk.min(tokens.len())])?;
-        for (i, c) in tokens.chunks(chunk).enumerate() {
+        for (i, c) in prefill_chunks(tokens, chunk, 1, 1).enumerate() {
             let n0 = (i + 1) * chunk;
             if n0 < tokens.len() {
                 self.ple_warm(&tokens[n0.saturating_sub(2)..n0], &tokens[n0..(n0 + chunk).min(tokens.len())])?;
@@ -1368,7 +1448,9 @@ impl Engine {
 
     /// Teacher-forced logits of `tokens` appended to `seq` (one chunk): row i is the distribution after token i.
     pub fn score_chunk(&mut self, seq: &mut Seq, tokens: &[i64]) -> Result<Vec<Vec<f32>>> {
-        let meta = Arc::new(self.plan(&mut [seq], &[tokens], false, None)?);
+        let seqs = &mut [seq];
+        self.validate_step(seqs, &[tokens], Readout::Last, None)?;
+        let meta = Arc::new(self.plan(seqs, &[tokens], Readout::Last, None)?);
         self.broadcast(|| Cmd::Step(meta.clone(), false, false))?;
         match self.broadcast(|| Cmd::AllLogits(tokens.len()))? {
             Reply::AllLogits(l) => Ok(l),
@@ -1386,8 +1468,9 @@ impl Engine {
     /// `verify_many` of draft trees: `parents[i][r]` is the parent row of row r of item i (row 0, the pending token,
     /// -1). Each row sees its ancestors and gets the greedy pick after them; `commit_many_tree` keeps one path.
     pub fn verify_many_tree(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], parents: Option<&[&[i32]]>) -> Result<Vec<Vec<i32>>> {
-        self.pre_verify(seqs, tokens)?;
-        let meta = Arc::new(self.plan(seqs, tokens, true, parents)?);
+        self.validate_step(seqs, tokens, Readout::Verify, None)?;
+        let meta = Arc::new(self.plan(seqs, tokens, Readout::Verify, parents)?);
+        self.stage_verify(seqs, tokens, parents);
         let picks = match self.broadcast(|| Cmd::Step(meta.clone(), true, true))? {
             Reply::Tokens(t) => t,
             _ => unreachable!(),
@@ -1405,8 +1488,9 @@ impl Engine {
     pub fn verify_many_tree_sampled(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], parents: Option<&[&[i32]]>,
                                     pens: &[Penalty]) -> Result<Vec<Vec<Cands>>> {
         let need_lse = pens.iter().any(|p| p.need_lse);
-        self.pre_verify(seqs, tokens)?;
-        let mut m = self.plan(seqs, tokens, true, parents)?;
+        self.validate_step(seqs, tokens, Readout::Verify, Some(pens))?;
+        let mut m = self.plan(seqs, tokens, Readout::Verify, parents)?;
+        self.stage_verify(seqs, tokens, parents);
         m.sample = true;
         fill_edits(&mut m, pens);
         let n = m.logit_rows.len();
@@ -1427,17 +1511,19 @@ impl Engine {
     }
 
     /// Save what the verify overwrites (per verify slot) and remember its rows for the commit.
-    fn pre_verify(&mut self, seqs: &[&mut Seq], tokens: &[&[i64]]) -> Result<()> {
+    fn stage_verify(&mut self, seqs: &[&mut Seq], tokens: &[&[i64]], parents: Option<&[&[i32]]>) {
         self.last_verify.clear();
         let mut offset = 0;
         let mut items = Vec::with_capacity(seqs.len());
         for (k, (seq, t)) in seqs.iter().zip(tokens).enumerate() {
             items.push((seq.row, k));
-            self.last_verify.push((seq.row, seq.len(), Arc::new(t.to_vec()), offset));
+            self.last_verify.push(VerifiedSpan {
+                row: seq.row, slot: k, start: seq.len() - t.len(), tokens: Arc::new(t.to_vec()), offset,
+                parents: parents.map(|rows| rows[k].to_vec()),
+            });
             offset += t.len();
         }
         self.deferred.borrow_mut().push(Deferred::PreVerify(Arc::new(items)));
-        Ok(())
     }
 
     fn merge_candidates(&self, pairs: &[f32], n: usize, need_lse: bool) -> Vec<Cands> {
@@ -1455,36 +1541,48 @@ impl Engine {
     /// After `verify_many`: keep the first `accepted[i]` rows of every verified sequence (the pending token and the
     /// matched drafts), drop the rest of their KV and replay the kept rows into the recurrent states.
     pub fn commit_many(&mut self, seqs: &mut [&mut Seq], accepted: &[usize]) -> Result<()> {
-        let paths: Vec<Vec<usize>> = accepted.iter().map(|&a| (0..a).collect()).collect();
-        self.commit_many_tree(seqs, &paths)
+        self.commit_rows(seqs, accepted.iter().copied().map(CommitRows::Prefix))
     }
 
     /// After `verify_many_tree`: keep the rows of `paths[i]` (row 0, then the accepted rows in path order) of every
     /// verified sequence as its next positions; their recorded inputs, captured hidden states and KV move to the front
     /// first, then the commit replays them like a chain.
     pub fn commit_many_tree(&mut self, seqs: &mut [&mut Seq], paths: &[Vec<usize>]) -> Result<()> {
-        let page = self.info.page;
+        self.commit_rows(seqs, paths.iter().map(|path| CommitRows::Path(path)))
+    }
+
+    fn commit_rows<'a>(
+        &mut self, seqs: &mut [&mut Seq], rows: impl ExactSizeIterator<Item = CommitRows<'a>>,
+    ) -> Result<()> {
+        ensure!(seqs.len() == rows.len() && seqs.len() == self.last_verify.len(), "commit must cover the verified sequences");
         let mut items = Vec::with_capacity(seqs.len());
-        for (seq, path) in seqs.iter_mut().zip(paths) {
-            let acc = path.len();
-            let k = self.last_verify.iter().position(|v| v.0 == seq.row).ok_or_else(|| anyhow!("commit without a verify"))?;
-            let (row, start, toks, offset) = self.last_verify[k].clone();
+        for (seq, selection) in seqs.iter().zip(rows) {
+            let acc = selection.len();
+            let span = self.last_verify.iter().find(|v| v.row == seq.row)
+                .ok_or_else(|| anyhow!("commit without a verify"))?;
+            let (start, offset) = (span.start, span.offset);
+            ensure!(seq.len() == start + span.tokens.len(), "verified sequence length changed before commit");
+            selection.validate(span.tokens.len(), span.parents.as_deref())?;
             let mut moves = None;
-            if path.iter().enumerate().any(|(j, &r)| r != j) {
+            let mut tokens = span.tokens.clone();
+            if let CommitRows::Path(path) = selection
+                && path.iter().enumerate().any(|(j, &r)| r != j)
+            {
                 let (mut rows, mut slots) = (Vec::new(), Vec::new());
                 for (j, &r) in path.iter().enumerate() {
-                    if r < j || r >= toks.len() || (j > 0 && r <= path[j - 1]) {
-                        bail!("tree path {path:?} is not increasing within {} rows", toks.len());
-                    }
                     if r != j {
                         rows.push(((offset + r) as i32, (offset + j) as i32));
                         slots.push((seq.slots[start + r] as i32, seq.slots[start + j] as i32));
                     }
                 }
                 moves = Some((rows, slots));
+                tokens = Arc::new(path.iter().map(|&r| span.tokens[r]).collect());
             }
-            let toks: Arc<Vec<i64>> = if moves.is_some() { Arc::new(path.iter().map(|&r| toks[r]).collect()) } else { toks };
-            let keep = start + acc;
+            items.push(CommitItem { row: span.row, accepted: acc, start, tokens, k: span.slot, offset, moves });
+        }
+        let page = self.info.page;
+        for (seq, item) in seqs.iter_mut().zip(&items) {
+            let keep = item.start + item.accepted;
             // whole pages past the kept positions go back; a partly kept page stays with the sequence
             let first_free = keep.div_ceil(page) * page;
             let dropped: Vec<u32> = (first_free..seq.len()).step_by(page).map(|i| seq.slots[i] / page as u32).collect();
@@ -1492,7 +1590,6 @@ impl Engine {
             for pg in dropped.into_iter().rev() {
                 self.unref(pg);
             }
-            items.push(CommitItem { row, accepted: acc, start, tokens: toks, k, offset, moves });
         }
         self.deferred.borrow_mut().push(Deferred::Commit(Arc::new(items)));
         self.last_verify.clear();
@@ -1501,8 +1598,8 @@ impl Engine {
 
     /// Single-sequence `commit_many` (`rows`: the verified rows, `accepted`: the kept ones).
     pub fn commit(&mut self, seq: &mut Seq, rows: usize, accepted: usize) -> Result<()> {
-        debug_assert!(self.last_verify.iter().any(|v| v.0 == seq.row && v.2.len() == rows));
-        let _ = rows;
+        ensure!(self.last_verify.iter().any(|v| v.row == seq.row && v.tokens.len() == rows),
+            "commit row count does not match verification");
         self.commit_many(&mut [seq], &[accepted])
     }
 
@@ -1572,12 +1669,14 @@ fn split_rows<T>(rows: Vec<T>, tokens: &[&[i64]]) -> Vec<Vec<T>> {
     tokens.iter().map(|t| it.by_ref().take(t.len()).collect()).collect()
 }
 
-fn fill_edits(m: &mut StepMeta, pens: &[Penalty]) {
-    m.need_lse = pens.iter().any(|p| p.need_lse);
-    m.sampling_execution = pens.iter().fold(0, |mask, p| mask | p.row.execution());
-    if !pens.is_empty() && pens.iter().all(|p| p.row.bounded()) { m.sampling_execution |= 1 << 24; }
+fn fill_edits<'a>(m: &mut StepMeta, pens: impl IntoIterator<Item = &'a Penalty>) {
     m.pen_off.push(0);
+    let mut masks = 0;
+    let mut bounded = true;
     for p in pens {
+        m.need_lse |= p.need_lse;
+        m.sampling_execution |= p.row.execution();
+        bounded &= p.row.bounded();
         m.sampling_rows.push(p.row);
         for (j, &(id, a, b, c)) in p.edits.iter().enumerate() {
             m.sampling_coef.extend(p.separate.get(j).copied().unwrap_or([a, b, if c.is_finite() { c } else { 0.0 }, 0.0, if c.is_finite() { 0.0 } else { 1.0 }]));
@@ -1586,12 +1685,14 @@ fn fill_edits(m: &mut StepMeta, pens: &[Penalty]) {
         m.pen_off.push(m.pen_ids.len() as i32);
         match &p.mask {
             Some(words) => {
-                m.mask_row.push(m.mask_row.iter().filter(|&&r| r >= 0).count() as i32);
+                m.mask_row.push(masks);
+                masks += 1;
                 m.mask.extend_from_slice(words);
             }
             None => m.mask_row.push(-1),
         }
     }
+    if bounded && !m.sampling_rows.is_empty() { m.sampling_execution |= 1 << 24; }
 }
 
 /// A step's rows (`lens` per sequence, decode rows first) cut into parts of about `chunk` rows: (sequence, its rows) per
@@ -1631,6 +1732,32 @@ fn cut_parts(lens: &[usize], chunk: usize) -> Option<Vec<Vec<(usize, Range<usize
 /// Depth-first GDN program of one tree (blaze/tree.h, blz_gdn_recurrent_tree): [row, load, save] per row, rows at
 /// `row0`. A row continues from the row before it when that is its parent, else restores its parent's saved state;
 /// a row with several children saves its state, in the level counted by the branching rows above it.
+fn tree_metadata(m: &mut StepMeta, parents: &[&[i32]], tokens: &[&[i64]], levels: usize) -> Result<Vec<usize>> {
+    ensure!(parents.len() == tokens.len() && levels > 0, "tree verification is unavailable or missing an input tree");
+    let mut depths = Vec::with_capacity(tokens.iter().map(|t| t.len()).sum());
+    for (parent, tokens) in parents.iter().zip(tokens) {
+        ensure!(parent.len() == tokens.len() && (1..=64).contains(&parent.len()),
+            "tree of {} rows for {} tokens (at most 64)", parent.len(), tokens.len());
+        let offset = depths.len();
+        for (j, &p) in parent.iter().enumerate() {
+            ensure!((j == 0 && p < 0) || (p >= 0 && p < j as i32),
+                "tree row {j} has parent {p} (row 0 the root, parents before children)");
+            if j == 0 {
+                depths.push(0);
+                m.tree_mask.push(1);
+                m.tree_parent.push(-1);
+            } else {
+                let p = offset + p as usize;
+                depths.push(depths[p] + 1);
+                m.tree_mask.push(m.tree_mask[p] | 1u64 << j);
+                m.tree_parent.push(p as i32);
+            }
+        }
+        m.tree_prog.extend(tree_program(parent, offset, levels)?);
+    }
+    Ok(depths)
+}
+
 fn tree_program(parent: &[i32], row0: usize, levels: usize) -> Result<Vec<i32>> {
     let n = parent.len();
     let mut kids: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -1663,7 +1790,7 @@ fn tree_program(parent: &[i32], row0: usize, levels: usize) -> Result<Vec<i32>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{StepMeta, cut_parts, graph_key};
+    use super::{CommitRows, Engine, Info, Readout, Seq, StepMeta, Watch, cut_parts, graph_key};
 
     #[test]
     fn sampled_graphs_distinguish_lse_requirement() {
@@ -1707,5 +1834,46 @@ mod tests {
         }
         assert!(cut_parts(&[1, 1, 900], 512).is_none());
         assert!(cut_parts(&[4096], 0).is_none());
+    }
+
+    #[test]
+    fn malformed_step_and_commit_leave_the_entire_batch_unchanged() {
+        let mut engine = Engine {
+            workers: Vec::new(), last_verify: Vec::new(), free_pages: vec![3, 2, 1, 0],
+            page_refs: vec![0; 4], free_rows: Vec::new(), free_cache_rows: Vec::new(),
+            deferred: Default::default(), lead: 0, watch: Watch::new(0, Vec::new(), 0), pp_chunk: 0,
+            info: Info { max_tokens: 16, max_seqs: 2, max_chunk: 8, ctx_stride: 8, vocab: 32,
+                cache_rows: 0, page: 4, qsa_budget: usize::MAX, draft_window: 0, tree_levels: 1,
+                max_verify: 2, max_pen: 64, tree_width: 2 },
+        };
+        let mut a = Seq { row: 0, slots: Vec::new(), mm: None };
+        let mut b = Seq { row: 1, slots: vec![4; 8], mm: None };
+        assert!(engine.step(&mut [&mut a, &mut b], &[&[1], &[2]]).is_err());
+        assert!(a.slots.is_empty());
+        assert_eq!(engine.free_pages, [3, 2, 1, 0]);
+
+        b.slots.clear();
+        assert!(engine.verify_many_tree(&mut [&mut a, &mut b], &[&[1, 2], &[3, 4]], Some(&[&[-1, 0], &[-1, 1]])).is_err());
+        assert!(a.slots.is_empty() && b.slots.is_empty());
+        assert!(engine.last_verify.is_empty() && engine.deferred.borrow().is_empty());
+
+        let mut seqs = [&mut a, &mut b];
+        let tokens: &[&[i64]] = &[&[1, 2], &[3, 4]];
+        engine.plan(&mut seqs, tokens, Readout::Verify, None).unwrap();
+        engine.stage_verify(&seqs, tokens, None);
+        assert!(engine.commit_many(&mut seqs, &[0, 3]).is_err());
+        assert_eq!((seqs[0].len(), seqs[1].len()), (2, 2));
+        engine.commit_many(&mut seqs, &[0, 1]).unwrap();
+        assert_eq!((seqs[0].len(), seqs[1].len()), (0, 1));
+        assert_eq!(engine.free_pages.len(), 3);
+        assert!(engine.last_verify.is_empty());
+    }
+
+    #[test]
+    fn tree_commit_rejects_a_jump_between_branches() {
+        let parents = [-1, 0, 0, 1];
+        assert!(CommitRows::Path(&[0, 1, 2]).validate(4, Some(&parents)).is_err());
+        assert!(CommitRows::Path(&[0, 1, 3]).validate(4, Some(&parents)).is_ok());
+        assert!(CommitRows::Path(&[0, 2]).validate(4, None).is_err());
     }
 }

@@ -26,6 +26,14 @@ pub struct Tp {
     pub ar_bytes: usize,
 }
 
+impl Drop for Tp {
+    fn drop(&mut self) {
+        if !self.ar.is_null() {
+            unsafe { sys::blz_host_ar_close(self.ar) };
+        }
+    }
+}
+
 /// Head counts and sizes this rank computes.
 #[derive(Clone, Copy, Debug)]
 pub struct Dims {
@@ -939,15 +947,15 @@ impl Model {
     /// The token embedding of a checkpoint as a pinned host table (shared by every rank; the GPUs read the rows
     /// they need over PCIe instead of keeping 1-2.5 GB in VRAM).
     pub fn load_embedding(dir: &Path) -> Result<HostMapped> {
-        if crate::config::ExecutionKind::resolve(&ModelConfig::read_json(dir)?)? == crate::config::ExecutionKind::Looped {
+        let cfg = ModelConfig::load(dir)?;
+        if cfg.execution == crate::config::ExecutionKind::Looped {
             bail!("This checkpoint requires the looped executor. Use blaze serve --model <PATH>.");
         }
         let ckpt = Checkpoint::open(dir)?;
         let name = format!("{}embed_tokens.weight", ckpt.text_prefix());
-        let et = ckpt.info(&name)?.clone();
-        if et.dtype != Dtype::Bf16 {
-            bail!("{name}: expected bf16");
-        }
+        let et = ckpt.info(&name)?;
+        anyhow::ensure!(et.dtype == Dtype::Bf16 && et.shape == [cfg.vocab, cfg.hidden],
+            "{name}: expected BF16 [{}, {}], found {:?} {:?}", cfg.vocab, cfg.hidden, et.dtype, et.shape);
         let mut embed = HostMapped::new(et.bytes())?;
         embed.host_slice_mut().copy_from_slice(ckpt.bytes(&name)?);
         Ok(embed)
@@ -958,16 +966,17 @@ impl Model {
         if opts.kv_auto.is_some() {
             opts.max_tokens = KV_PROBE_TOKENS.max(opts.max_chunk);
         }
-        let mut cfg = ModelConfig::load(dir)?;
+        let root = ModelConfig::read_json(dir)?;
+        let mut cfg = ModelConfig::from_json(&root)?;
         cfg.configure_context(opts.yarn_factor, opts.max_context)?;
         let ckpt = Checkpoint::open(dir)?;
-        let root: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
         let hf_quant = std::fs::read_to_string(dir.join("hf_quant_config.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
         let quant = QuantConfig::from_model_config(&root, hf_quant.as_ref())?;
         let stream = Stream::new()?;
         let s = &stream;
         let p = ckpt.text_prefix();
         let (r, w) = (tp.rank, tp.world);
+        cfg.validate_tensor_parallel(w)?;
         // VRAM taken by each part of the load (free memory before and after), printed at the end
         let mut vram: Vec<(&str, f64)> = Vec::new();
         let mut free_at = crate::gpu::mem_info()?.0;
@@ -983,15 +992,6 @@ impl Model {
             MlpConfig::Moe { shared_intermediate, .. } => shared_intermediate,
         };
         let (gk, gv) = cfg.gdn.as_ref().map_or((0, 0), |g| (g.k_heads, g.v_heads));
-        for (what, n) in [("attention heads", cfg.attn.heads), ("KV heads", cfg.attn.kv_heads), ("GDN key heads", gk),
-                          ("GDN value heads", gv), ("MLP rows", inter), ("vocabulary", cfg.vocab)] {
-            if n % w != 0 {
-                bail!("{what} ({n}) do not split {w} ways");
-            }
-        }
-        if w > 1 && matches!(cfg.mlp, MlpConfig::Moe { .. }) {
-            bail!("tensor parallelism of MoE models is not supported yet");
-        }
         if opts.pp.is_some() && opts.mtp_window > 0 {
             bail!("pipeline stages with the MTP head: not supported yet");
         }
@@ -1036,9 +1036,6 @@ impl Model {
                         rows(format!("{a}v_proj"), vec![kvr.start * hd..kvr.end * hd]),
                     ];
                     if cfg.qsa.is_some() {
-                        if w > 1 {
-                            bail!("tensor parallelism of QSA models is not supported yet");
-                        }
                         mods.push(all(format!("{a}indexer.index_qk_proj")));
                     }
                     let mut qkv = Linear::load(&ckpt, &quant, &mods, s)?;
@@ -1185,9 +1182,6 @@ impl Model {
         } else {
             FinalMix::Norm(load_vec(&ckpt, &format!("{p}norm.weight"))?)
         };
-        if cfg.hc.is_some() && w > 1 {
-            bail!("tensor parallelism of hyper-connection models is not supported yet");
-        }
         let lm_name = if cfg.tie_embeddings { format!("{p}embed_tokens") } else { "lm_head".into() };
         // the head on the last stage only
         let lm_head = if opts.pp.as_ref().is_some_and(|p| p.stage + 1 < p.stages) {
@@ -3553,9 +3547,6 @@ impl Drop for Model {
         self.moe = None;
         unsafe {
             sys::blz_gemm_destroy(self.lin.gemm);
-            if !self.tp.ar.is_null() {
-                sys::blz_host_ar_close(self.tp.ar);
-            }
         }
     }
 }

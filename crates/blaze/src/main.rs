@@ -448,7 +448,7 @@ enum Command {
         #[arg(long, default_value_t = 96)]
         max_tokens: usize,
         /// draft tokens per round
-        #[arg(long, default_value_t = 7)]
+        #[arg(long = "draft-tokens", default_value_t = 7)]
         draft: usize,
     },
     /// EAGLE-4 test (needs --draft-model): greedy reference decode, then the same prompt through draft + verify
@@ -466,7 +466,7 @@ enum Command {
         #[arg(long, default_value_t = 200)]
         max_tokens: usize,
         /// draft tokens per round
-        #[arg(long, default_value_t = 6)]
+        #[arg(long = "draft-tokens", default_value_t = 6)]
         draft: usize,
     },
     /// OpenAI-compatible server (chat completions with reasoning and tool calls, completions).
@@ -691,7 +691,7 @@ fn main() -> Result<()> {
                 }))?
             };
             let mut engine = blaze::inkling::Model::load(&model, blaze::inkling::Options {
-                device, gpus, context, expert_cache_mib, expert_threads, host_kv, kv_dtype: kv_cache_dtype, prefill_attention, draft, dspark_tokens, dspark_head_vocab, prefill_chunk, max_image_tokens: if images.is_empty() { 0 } else { 1024 },
+                graphs: true, device, gpus, context, expert_cache_mib, expert_threads, host_kv, kv_dtype: kv_cache_dtype, prefill_attention, draft, dspark_tokens, dspark_head_vocab, prefill_chunk, max_image_tokens: if images.is_empty() { 0 } else { 1024 },
             })?;
             let ids = blaze::inkling::tokenize_prompt(&engine, &text, &rendered, &images)?;
             let params = blaze::sampler::SamplingParams { temperature, seed, ..Default::default() };
@@ -900,7 +900,7 @@ fn main() -> Result<()> {
                 lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let wrong = (lcg >> 33) as usize % (draft + 3);
                 if wrong < draft {
-                    drafts[wrong] = (drafts[wrong] + 1) % 1000;
+                    drafts[wrong] = (drafts[wrong] + 1) % e.info.vocab as i64;
                 }
                 let mut rows = vec![*out.last().unwrap()];
                 rows.extend(&drafts);
@@ -968,6 +968,7 @@ fn main() -> Result<()> {
             let cli_sampling = serde_json::json!({"temperature":temperature,"top_p":top_p,"top_k":top_k,"min_p":min_p,"presence_penalty":presence_penalty});
             let defaults = service.sampling(&engine.model, &cli_sampling)?;
             let plan = blaze::server::LaunchOptions {
+                graphs: !engine.no_graphs,
                 tp: engine.tp,
                 pp: engine.pp,
                 max_seqs: engine.max_seqs,

@@ -5,7 +5,7 @@ use crate::gpu::{DevBuf, Stream, check};
 use crate::matmul::{Matmul, Nvfp4Rows};
 use crate::quant::{Format, QuantConfig, WeightNames};
 use crate::weights::{Checkpoint, Dtype};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use blaze_sys as sys;
 use std::borrow::Cow;
 use std::ffi::c_int;
@@ -21,8 +21,50 @@ pub enum Cut {
     Cols(Range<usize>),
 }
 
+pub(crate) struct Bf16Matrix {
+    pub(crate) weight: DevBuf,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+}
+
+impl Bf16Matrix {
+    fn allocate(rows: usize, cols: usize) -> Result<Self> {
+        let bytes = rows.checked_mul(cols).and_then(|n| n.checked_mul(2)).context("BF16 matrix size overflows")?;
+        Ok(Self { weight: DevBuf::new(bytes)?, rows, cols })
+    }
+
+    fn tensor<'a>(ckpt: &'a Checkpoint, name: &str, rows: usize, cols: usize) -> Result<&'a [u8]> {
+        let info = ckpt.info(name)?;
+        ensure!(info.dtype == Dtype::Bf16 && info.shape == [rows, cols],
+            "{name}: expected BF16 [{rows}, {cols}], found {:?} {:?}", info.dtype, info.shape);
+        ckpt.bytes(name)
+    }
+
+    pub(crate) fn load(ckpt: &Checkpoint, name: &str, rows: usize, cols: usize) -> Result<Self> {
+        let weight = DevBuf::from_slice(Self::tensor(ckpt, name, rows, cols)?)?;
+        Ok(Self { weight, rows, cols })
+    }
+
+    pub(crate) fn stack(ckpt: &Checkpoint, names: &[(&str, usize)], cols: usize) -> Result<Self> {
+        let rows = names.iter().try_fold(0usize, |sum, (_, count)| sum.checked_add(*count)).context("stacked BF16 rows overflow")?;
+        let matrix = Self::allocate(rows, cols)?;
+        let mut offset = 0;
+        for &(name, count) in names {
+            let tensor = Self::tensor(ckpt, name, count, cols)?;
+            matrix.weight.upload_at(offset, tensor)?;
+            offset += tensor.len();
+        }
+        Ok(matrix)
+    }
+
+    pub(crate) fn from_bf16(weight: &[u16], rows: usize, cols: usize) -> Result<Self> {
+        ensure!(rows.checked_mul(cols) == Some(weight.len()), "invalid BF16 matrix shape");
+        Ok(Self { weight: DevBuf::from_slice(weight)?, rows, cols })
+    }
+}
+
 enum Store {
-    Bf16(DevBuf),
+    Bf16(Bf16Matrix),
     /// `f16`: the FP16-accumulate GEMV may take it (no NaN scale), its block scales times 2^-wshift (the largest to <= 1);
     /// `act4`: the checkpoint is calibrated for NVFP4 activations of it (W4A4)
     Nvfp4 { codes: DevBuf, scales: DevBuf, alpha: DevBuf, f16: bool, wshift: i32, act4: bool },
@@ -231,11 +273,13 @@ impl Linear {
 
     /// Load `modules` (name without `.weight`, cut) stacked in order.
     pub fn load(ckpt: &Checkpoint, quant: &QuantConfig, modules: &[(String, Cut)], s: &Stream) -> Result<Self> {
+        ensure!(!modules.is_empty(), "a linear projection needs at least one tensor");
         let mut mods = Vec::with_capacity(modules.len());
         let mut k_local = None;
         for (name, cut) in modules {
             let (scheme, names) = quant.resolve(ckpt, name)?;
             let info = ckpt.info(&names.weight)?;
+            ensure!(info.shape.len() >= 2, "{name}: expected a weight matrix, found {:?}", info.shape);
             let full_n = info.shape[0];
             let full_k = match scheme.format {
                 Format::Nvfp4 { group, .. } => {
@@ -388,7 +432,8 @@ impl Linear {
     }
 
     fn load_16bit(ckpt: &Checkpoint, group: &[Module], n: usize, k: usize, s: &Stream) -> Result<Store> {
-        let w = DevBuf::new(n * k * 2)?;
+        let matrix = Bf16Matrix::allocate(n, k)?;
+        let w = &matrix.weight;
         let mut row = 0;
         for m in group {
             let info = ckpt.info(&m.names.weight)?;
@@ -455,14 +500,14 @@ impl Linear {
             }
             row += m.n;
         }
-        Ok(Store::Bf16(w))
+        Ok(Store::Bf16(matrix))
     }
 
     /// The parts the tensor-core GEMVs serve, for the tuner (tune.rs).
     /// The weights as one row-major BF16 matrix [n, k] on the device, if that is how they are kept.
     pub fn bf16_rows(&self) -> Option<*const u16> {
         match self.parts.as_slice() {
-            [Part { store: Store::Bf16(w), col: 0, .. }] => Some(w.ptr()),
+            [Part { store: Store::Bf16(w), col: 0, .. }] => Some(w.weight.ptr()),
             _ => None,
         }
     }
@@ -497,7 +542,7 @@ impl Linear {
                     kernel: crate::tune::Kernel::Bf16,
                     n: p.n,
                     k: self.k,
-                    codes: w.ptr::<u8>() as *const u8,
+                    codes: w.weight.ptr::<u8>() as *const u8,
                     scales: std::ptr::null(),
                     alpha: std::ptr::null(),
                 }),
@@ -516,7 +561,7 @@ impl Linear {
                     v.push((codes.ptr::<u8>() as *const u8, codes.bytes()));
                     v.push((scales.ptr::<u8>() as *const u8, scales.bytes()));
                 }
-                Store::Bf16(w) => v.push((w.ptr::<u8>() as *const u8, w.bytes())),
+                Store::Bf16(w) => v.push((w.weight.ptr::<u8>() as *const u8, w.weight.bytes())),
                 Store::Fp8 { codes, .. } => v.push((codes.ptr::<u8>() as *const u8, codes.bytes())),
                 Store::Mxfp8 { codes, scales } => {
                     v.push((codes.ptr::<u8>() as *const u8, codes.bytes()));
@@ -708,7 +753,7 @@ impl Linear {
                         input_stride: ldx, output_stride: ldo,
                     };
                     let kernel = product.tuned_bf16(&ctx.tune);
-                    unsafe { product.bf16(ctx.gemm, w.ptr(), kernel, s) }?;
+                    unsafe { product.bf16(ctx.gemm, w.weight.ptr(), kernel, s) }?;
                 }
             }
         }

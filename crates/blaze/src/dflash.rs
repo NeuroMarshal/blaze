@@ -243,10 +243,13 @@ impl DFlash {
     }
 
     pub fn load(dir: &Path, model: &Model, max_items: usize, stride: usize) -> Result<Self> {
-        Self::load_target(dir, &model.dflash_target(&|_, _, _| unreachable!()), max_items, stride, DFlashConfig::load(dir)?)
+        Self::load_target(dir, &model.dflash_target(&|_, _, _| unreachable!()), max_items, stride,
+            DFlashConfig::load(dir)?, model.opts.draft_graphs)
     }
 
-    pub(crate) fn load_target(dir: &Path, target: &Target<'_>, max_items: usize, stride: usize, cfg: DFlashConfig) -> Result<Self> {
+    pub(crate) fn load_target(
+        dir: &Path, target: &Target<'_>, max_items: usize, stride: usize, cfg: DFlashConfig, graphs: bool,
+    ) -> Result<Self> {
         let s = target.stream;
         let ckpt = Checkpoint::open(dir)?;
         let root: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
@@ -312,7 +315,7 @@ impl DFlash {
         let block_meta_start = (max_items * (w * 16 + 128)).next_multiple_of(64);
         let meta_bytes = (block_meta_start + nq * 24 + max_items * 16 + 64 * 6).next_multiple_of(4096);
         Ok(Self {
-            graphs: GraphCache::new(16),
+            graphs: GraphCache::new(if graphs { 16 } else { 0 }),
             fc: lin(&[("fc".to_string(), Cut::All)])?,
             hidden_norm: vec("hidden_norm.weight")?,
             norm: vec("norm.weight")?,

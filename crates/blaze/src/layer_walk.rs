@@ -112,10 +112,14 @@ pub(crate) fn pipeline_ranges(
     layers: usize, stages: usize, co_located: Option<Range<usize>>,
 ) -> Result<Vec<Vec<Range<usize>>>> {
     ensure!(stages > 0 && layers >= stages, "{layers} layers for {stages} pipeline stages");
-    if let Some(group) = co_located.filter(|_| stages > 1) {
+    if let Some(group) = co_located {
         ensure!(group.start < group.end && group.end <= layers, "invalid co-located range {group:?}");
+        if stages == 1 {
+            return Ok(vec![vec![0..layers]]);
+        }
         ensure!(stages == 2, "co-located layer groups use two pipeline stages");
         let outside = [0..group.start, group.end..layers].into_iter().filter(|range| !range.is_empty()).collect();
+        ensure!(group.len() < layers, "co-located layers leave no work for the second pipeline stage");
         return Ok(vec![vec![group], outside]);
     }
     Ok((0..stages).map(|stage| vec![stage * layers / stages..(stage + 1) * layers / stages]).collect())
@@ -139,6 +143,8 @@ mod tests {
     fn pipeline_keeps_repeated_layers_together() -> Result<()> {
         assert_eq!(pipeline_ranges(10, 3, None)?, [vec![0..3], vec![3..6], vec![6..10]]);
         assert_eq!(pipeline_ranges(24, 2, Some(6..18))?, [vec![6..18], vec![0..6, 18..24]]);
+        assert!(pipeline_ranges(24, 2, Some(0..24)).is_err());
+        assert!(pipeline_ranges(24, 1, Some(24..25)).is_err());
         Ok(())
     }
 

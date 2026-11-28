@@ -80,7 +80,7 @@ pub fn generate(
     let mut prediction = None;
     let mut rng = sampling.seed.map_or_else(Rng::from_time, Rng::new);
     let chunk_size = model.prefill_chunk();
-    let mut chunks = crate::sched::prefill_chunks(prompt, chunk_size, model.prefill_wide_min(),
+    let mut chunks = crate::execution::prefill_chunks(prompt, chunk_size, model.prefill_wide_min(),
         super::cuda::PREFILL_ATTENTION_ROWS).peekable();
     while let Some(chunk) = chunks.next() {
         ensure!(!cancelled(), "request cancelled");

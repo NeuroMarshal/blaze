@@ -177,8 +177,7 @@ impl Executor {
     }
 
     pub(super) fn new(
-        first_device: i32,
-        gpus: usize,
+        devices: &[i32],
         placement: &[usize],
         layers: &[Layer],
         s: &Shape,
@@ -192,26 +191,26 @@ impl Executor {
         let depth = layers.len().div_ceil(s.block);
         let mut weights = Vec::with_capacity(layers.len());
         for (layer, &rank) in layers.iter().zip(placement) {
-            gpu::set_device(first_device + rank as i32)?;
+            gpu::set_device(devices[rank])?;
             weights.push(LayerWeights::new(layer)?);
         }
-        let mut workspace = Vec::with_capacity(gpus);
+        let mut workspace = Vec::with_capacity(devices.len());
         let mut handoff = Vec::new();
-        for rank in 0..gpus {
-            gpu::set_device(first_device + rank as i32)?;
+        for (rank, &device) in devices.iter().enumerate() {
+            gpu::set_device(device)?;
             workspace.push(Workspace::new(s, chunk, depth)?);
-            if gpus > 1 {
+            if devices.len() > 1 {
                 handoff.push(DeviceTransfer::new(
-                    first_device + rank as i32,
-                    first_device + (rank ^ 1) as i32,
+                    device,
+                    devices[rank ^ 1],
                     4 * (depth + 1) * chunk * s.hidden,
                 )?);
             }
         }
-        gpu::set_device(first_device + placement[0] as i32)?;
+        gpu::set_device(devices[placement[0]])?;
         let norm_embed = DevBuf::from_slice(norm_embed)?;
         let final_rank = *placement.last().unwrap();
-        gpu::set_device(first_device + final_rank as i32)?;
+        gpu::set_device(devices[final_rank])?;
         let feature_bytes = chunk * s.hidden * size_of::<f32>();
         let mut capture_slots = vec![None; visits.len()];
         if let CapturePlacement::Host(taps) | CapturePlacement::Drafter(taps) = &capture {
@@ -452,13 +451,10 @@ impl Model {
     ) -> Result<Option<Prediction>> {
         let s = &self.cfg;
         let rows = input.len();
-        ensure!(
-            rows > 0
-                && rows <= self.prefill_chunk
-                && rows <= seq.capacity.saturating_sub(seq.position),
-            "Inkling chunk exceeds workspace or sequence context"
-        );
-        let verifying = matches!(readout, Readout::Verify { .. });
+        crate::execution::span_end(seq.position, rows, seq.capacity)?;
+        ensure!(rows <= self.prefill_chunk, "chunk exceeds the prefill workspace");
+        let readout_kind = readout.kind();
+        let verifying = readout_kind == crate::execution::Readout::Verify;
         ensure!(
             !verifying || rows > 1 && self.draft_limit() > 0,
             "invalid Inkling verification block"
@@ -853,7 +849,7 @@ impl Model {
         let stream = &device.compute.stream;
         let mut consumed = rows;
         let mut result = None;
-        if features.is_some() || !matches!(readout, Readout::None) {
+        if features.is_some() || readout_kind != crate::execution::Readout::None {
             chunk.normalize(stream, w.hidden.ptr(), null(), w.current.ptr(), null_mut())?;
             chunk.mix(
                 stream,

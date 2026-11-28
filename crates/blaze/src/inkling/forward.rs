@@ -431,6 +431,14 @@ impl<'a> Readout<'a> {
     pub fn next(params: &'a crate::sampler::SamplingParams, rng: &'a mut crate::sampler::Rng) -> Self {
         if params.greedy() { Self::Greedy } else { Self::Sample(SampleRow { params, rng }) }
     }
+
+    fn kind(&self) -> crate::execution::Readout {
+        match self {
+            Self::None => crate::execution::Readout::None,
+            Self::Greedy | Self::Sample(_) => crate::execution::Readout::Last,
+            Self::Verify { .. } => crate::execution::Readout::Verify,
+        }
+    }
 }
 
 pub(super) enum Prediction {
@@ -453,6 +461,7 @@ impl Sequence {
 }
 
 pub struct Options {
+    pub graphs: bool,
     pub draft: Option<std::path::PathBuf>,
     pub dspark_tokens: usize,
     pub dspark_head_vocab: usize,
@@ -506,6 +515,7 @@ pub struct Model {
 impl Model {
     pub fn load(path: &Path, opts: Options) -> Result<Self> {
         let Options {
+            graphs,
             draft: draft_path,
             dspark_tokens,
             dspark_head_vocab,
@@ -523,8 +533,11 @@ impl Model {
         super::validate_kv_dtype(kv_dtype)?;
         ensure!(
             (1..=2).contains(&gpus) && device >= 0 && device <= i32::MAX - 1,
-            "Inkling requires one or two contiguous CUDA devices"
+            "the looped executor requires one or two CUDA devices"
         );
+        let devices_by_rank = gpu::rank_devices(device, gpus, &[])?;
+        ensure!(gpus == 1 || devices_by_rank[0] != devices_by_rank[1],
+            "the looped executor requires a distinct device per pipeline rank");
         ensure!(
             (1..=2048).contains(&prefill_chunk),
             "Inkling prefill chunk must be in 1..=2048"
@@ -573,7 +586,7 @@ impl Model {
             }
         }
         let load_rank = |rank: usize| -> Result<Vec<(usize, Layer)>> {
-            gpu::set_device(device + rank as i32)?;
+            gpu::set_device(devices_by_rank[rank])?;
             placement.iter().enumerate().filter(|(_, assigned)| **assigned == rank)
                 .map(|(id, _)| {
                     let layer = Layer::load(&ckpt, &cfg, loops, &s, id, (&q_msg, &kv_msg))?;
@@ -609,7 +622,7 @@ impl Model {
         let store = expert_rg16::cached_store(&ckpt, &expert_layout, s.experts, s.hidden, s.intermediate, threads,
             |layer, expert, out| layers[layer].experts.to_rg16(&ckpt, expert, out))?;
         let last_device = *placement.last().unwrap();
-        gpu::set_device(device + last_device as i32)?;
+        gpu::set_device(devices_by_rank[last_device])?;
         let head = Dense::load(&ckpt, "model.llm.unembed.weight", s.vocab, s.hidden)?;
         let draft = (dspark_tokens > 0).then(|| {
             ensure!(s.hidden == 2304 && loops.visits.len() == 48 && context < i32::MAX as usize - 8, "unsupported DSpark target");
@@ -630,11 +643,10 @@ impl Model {
         let norm_final = read_float(&ckpt, "model.llm.norm.weight", &[s.hidden])?;
         let query_final = read_float(&ckpt, "model.llm.attn_res.output_query", &[s.hidden])?;
         let residual_walk = crate::layer_walk::residual_visits(&loops.visits, loops.core.start, s.block)?;
-        let executor = resident::Executor::new(device, gpus, &placement, &layers, &s, prefill_chunk,
+        let executor = resident::Executor::new(&devices_by_rank, &placement, &layers, &s, prefill_chunk,
             capture, &loops.visits, &norm_embed, &norm_final, &query_final)?;
         let mut expert_layer_start = 0;
-        for rank in 0..gpus {
-            let id = device + rank as i32;
+        for (rank, &id) in devices_by_rank.iter().enumerate() {
             gpu::set_device(id)?;
             let mut scratch = AttentionScratch::new(s.heads, s.kv_heads, s.extent, s.relative, prefill_chunk, s.conv)?;
             scratch.set_prefill_attention(prefill_attention);
@@ -683,6 +695,9 @@ impl Model {
                 prefill_chunk,
             )?;
             compute.tensor_prefill = prefill_attention.permits_optimized();
+            if !graphs {
+                compute.disable_graphs();
+            }
             let end = expert_layer_start + expert_layer_count;
             let threads = cpu_threads.div_ceil(gpus);
             let all_resident = expert_bytes >= all_experts;
@@ -697,7 +712,7 @@ impl Model {
             let device = &devices[last_device];
             gpu::set_device(device.id)?;
             super::dflash::Draft::load(path, &device.compute, device.id, ckpt.bytes("model.llm.embed.weight")?,
-                &norm_embed, s.vocab, s.unpadded_vocab, config, context, prefill_chunk)
+                &norm_embed, s.vocab, s.unpadded_vocab, config, context, prefill_chunk, graphs)
         }).transpose()?;
         let elastic_experts = gpus == 1 && expert_cache_mib == 0 && !host_kv && draft.is_none()
             && draft_path.is_none() && vision.is_none();

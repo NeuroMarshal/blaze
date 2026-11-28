@@ -12,6 +12,7 @@ pub mod dflash;
 pub mod drafter;
 pub mod eagle;
 pub mod engine;
+mod execution;
 mod expert_cache;
 mod expert_routes;
 mod expert_rg16;

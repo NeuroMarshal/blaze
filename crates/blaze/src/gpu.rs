@@ -28,6 +28,28 @@ pub fn set_device(device: i32) -> Result<()> {
     check(unsafe { sys::cudaSetDevice(device) }, "cudaSetDevice")
 }
 
+pub(crate) fn rank_devices(first: i32, ranks: usize, remote: &[(usize, std::string::String)]) -> Result<Vec<i32>> {
+    use anyhow::{Context, ensure};
+    let overrides = match std::env::var("BLAZE_RANK_GPUS") {
+        Ok(list) if !list.trim().is_empty() => list.split(',').enumerate()
+            .map(|(rank, value)| value.trim().parse::<i32>().with_context(|| format!("invalid GPU for rank {rank} in BLAZE_RANK_GPUS")))
+            .collect::<Result<Vec<_>>>()?,
+        _ => Vec::new(),
+    };
+    let devices = (0..ranks)
+        .map(|rank| overrides.get(rank).copied().or_else(|| i32::try_from(rank).ok().and_then(|rank| first.checked_add(rank)))
+            .context("GPU id overflows"))
+        .collect::<Result<Vec<_>>>()?;
+    let mut count = 0;
+    check(unsafe { sys::cudaGetDeviceCount(&mut count) }, "CUDA device inventory")?;
+    for (rank, &device) in devices.iter().enumerate() {
+        if !remote.iter().any(|(r, _)| *r == rank) {
+            ensure!((0..count).contains(&device), "CUDA device {device} for rank {rank} is unavailable ({count} visible devices)");
+        }
+    }
+    Ok(devices)
+}
+
 /// The current device.
 pub fn device() -> Result<i32> {
     let mut d = 0;

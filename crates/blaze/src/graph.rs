@@ -73,6 +73,9 @@ impl<K: Eq + Hash> GraphCache<K> {
     }
 
     pub(crate) fn launch(&self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>) -> Result<()> {
+        if self.limit == 0 {
+            return enqueue();
+        }
         let mut graphs = self.graphs.borrow_mut();
         if let Some(graph) = graphs.get(&key) {
             return graph.as_ref().map_or_else(enqueue, |graph| graph.launch(stream));

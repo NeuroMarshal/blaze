@@ -5,7 +5,6 @@ use crate::graph::GraphCache;
 use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{DevBuf, HostMapped, Stream, check};
 use crate::matmul::{Bf16Kernel, Matmul};
-use crate::weights::{Checkpoint, Dtype};
 use anyhow::{Context, Result, ensure};
 use blaze_sys as sys;
 #[cfg(test)]
@@ -14,55 +13,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ptr::null_mut;
 
-pub(super) struct Dense {
-    weight: DevBuf,
-    pub rows: usize,
-    pub(super) cols: usize,
-}
+pub(super) use crate::linear::Bf16Matrix as Dense;
 
 impl Dense {
-    pub fn load(ckpt: &Checkpoint, name: &str, rows: usize, cols: usize) -> Result<Self> {
-        let t = ckpt.info(name)?;
-        ensure!(
-            t.dtype == Dtype::Bf16 && t.shape == [rows, cols],
-            "{name}: expected BF16 [{rows}, {cols}], found {:?} {:?}",
-            t.dtype,
-            t.shape
-        );
-        Ok(Self {
-            weight: DevBuf::from_slice(ckpt.bytes(name)?)?,
-            rows,
-            cols,
-        })
-    }
-
-    pub fn stack(ckpt: &Checkpoint, names: &[(&str, usize)], cols: usize) -> Result<Self> {
-        let rows = names.iter().map(|(_, n)| n).sum::<usize>();
-        let weight = DevBuf::new(rows * cols * 2)?;
-        let mut offset = 0;
-        for &(name, n) in names {
-            let t = ckpt.info(name)?;
-            ensure!(
-                t.dtype == Dtype::Bf16 && t.shape == [n, cols],
-                "{name}: expected BF16 [{n}, {cols}], found {:?} {:?}",
-                t.dtype,
-                t.shape
-            );
-            weight.upload_at(offset, ckpt.bytes(name)?)?;
-            offset += t.bytes();
-        }
-        Ok(Self { weight, rows, cols })
-    }
-
-    pub fn from_bf16(weight: &[u16], rows: usize, cols: usize) -> Result<Self> {
-        ensure!(weight.len() == rows * cols, "Inkling: invalid dense matrix shape");
-        Ok(Self {
-            weight: DevBuf::from_slice(weight)?,
-            rows,
-            cols,
-        })
-    }
-
     pub(super) fn run(&self, gpu: &Compute, x: *const u16, out: *mut u16, m: usize) -> Result<()> {
         self.run_prefix(gpu, x, out, m, self.rows, m == 1)
     }
@@ -166,6 +119,12 @@ pub(super) struct Compute {
 }
 
 impl Compute {
+    pub(super) fn disable_graphs(&mut self) {
+        self.controller_graphs = GraphCache::new(0);
+        self.qkv_controller_graphs = GraphCache::new(0);
+        self.moe_graphs = GraphCache::new(0);
+    }
+
     pub fn new(
         max_in: usize,
         max_out: usize,

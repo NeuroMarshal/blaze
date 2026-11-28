@@ -142,7 +142,7 @@ enum CheckpointLayout {
 }
 
 impl ExecutionKind {
-    pub fn resolve(root: &Value) -> Result<Self> {
+    fn resolve(root: &Value) -> Result<(Self, &str)> {
         use CheckpointLayout::*;
         let fields = [("text_config.model_type", &root["text_config"]["model_type"]), ("model_type", &root["model_type"])];
         let types = fields.into_iter().filter_map(|(path, value)| value.as_str().map(|name| (path, name)));
@@ -151,6 +151,7 @@ impl ExecutionKind {
             value.as_array().into_iter().flatten().filter_map(move |entry| entry.as_str().map(|name| (path, name)))
         });
         let mut found = None;
+        let mut class = None;
         let mut identities = Vec::new();
         for (path, name) in types.chain(architectures) {
             identities.push((path, name));
@@ -163,6 +164,9 @@ impl ExecutionKind {
                 "qwen4_exp" | "qwen4_exp_text" | "Qwen4ExpForConditionalGeneration" => Qwen4Exp,
                 _ => continue,
             };
+            if path.ends_with("architectures") {
+                class.get_or_insert(name);
+            }
             if let Some((other_path, other_name, other_layout)) = found {
                 anyhow::ensure!(layout == other_layout,
                     "conflicting checkpoint architectures: {other_path}={other_name:?}, {path}={name:?}");
@@ -171,8 +175,8 @@ impl ExecutionKind {
             }
         }
         match found {
-            Some((_, _, Inkling2Loop)) => Ok(Self::Looped),
-            Some((_, _, Qwen35 | Qwen4Exp)) => Ok(Self::Layered),
+            Some((_, name, Inkling2Loop)) => Ok((Self::Looped, class.unwrap_or(name))),
+            Some((_, name, Qwen35 | Qwen4Exp)) => Ok((Self::Layered, class.unwrap_or(name))),
             None if identities.is_empty() => bail!("config.json is missing model_type and architectures"),
             None => {
                 let fields = identities.iter().map(|(key, value)| format!("{key}={value:?}")).collect::<Vec<_>>();
@@ -222,6 +226,26 @@ fn need(v: &Value, key: &str) -> Result<usize> {
 }
 
 impl ModelConfig {
+    pub(crate) fn validate_tensor_parallel(&self, ranks: usize) -> Result<()> {
+        anyhow::ensure!(ranks > 0, "tensor parallelism requires a rank");
+        if ranks == 1 {
+            return Ok(());
+        }
+        anyhow::ensure!(self.execution == ExecutionKind::Layered, "this checkpoint requires --tp 1");
+        anyhow::ensure!(!matches!(self.mlp, MlpConfig::Moe { .. }), "tensor parallelism of MoE models is not supported yet");
+        anyhow::ensure!(self.qsa.is_none(), "tensor parallelism of QSA models is not supported yet");
+        anyhow::ensure!(self.hc.is_none(), "tensor parallelism of hyper-connection models is not supported yet");
+        let (keys, values) = self.gdn.as_ref().map_or((0, 0), |gdn| (gdn.k_heads, gdn.v_heads));
+        let MlpConfig::Dense { intermediate } = self.mlp else { unreachable!() };
+        for (axis, width) in [
+            ("attention heads", self.attn.heads), ("KV heads", self.attn.kv_heads),
+            ("GDN key heads", keys), ("GDN value heads", values), ("MLP rows", intermediate), ("vocabulary", self.vocab),
+        ] {
+            anyhow::ensure!(width.is_multiple_of(ranks), "{axis} ({width}) do not split {ranks} ways");
+        }
+        Ok(())
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
         Self::from_json(&Self::read_json(dir)?)
     }
@@ -249,13 +273,7 @@ impl ModelConfig {
     }
 
     pub fn from_json(root: &Value) -> Result<Self> {
-        let execution = ExecutionKind::resolve(root)?;
-        let architecture = root
-            .get("architectures")
-            .and_then(|a| a.get(0))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let (execution, architecture) = ExecutionKind::resolve(root)?;
         let t = root.get("text_config").unwrap_or(root).clone();
         let hidden = need(&t, "hidden_size")?;
         let n = need(&t, "num_hidden_layers")?;
@@ -357,7 +375,7 @@ impl ModelConfig {
         };
         let eos = t.get("eos_token_id").or_else(|| root.get("eos_token_id")).and_then(Value::as_i64);
         Ok(Self {
-            architecture,
+            architecture: architecture.to_owned(),
             execution,
             hidden,
             layers,
@@ -436,10 +454,10 @@ mod tests {
             "model_type": "vision_wrapper",
             "text_config": {"model_type": "qwen3_5_moe_text"},
             "architectures": ["UnknownOuterClass", "Qwen3_5MoeForConditionalGeneration"],
-        })).unwrap(), ExecutionKind::Layered);
+        })).unwrap(), (ExecutionKind::Layered, "Qwen3_5MoeForConditionalGeneration"));
         assert_eq!(ExecutionKind::resolve(&json!({
             "architectures": ["UnknownOuterClass", "Inkling2LoopForCausalLM"],
-        })).unwrap(), ExecutionKind::Looped);
+        })).unwrap(), (ExecutionKind::Looped, "Inkling2LoopForCausalLM"));
         assert!(ExecutionKind::resolve(&json!({"model_type": "unknown"})).is_err());
         assert!(ExecutionKind::resolve(&json!({
             "model_type": "inkling2_loop",

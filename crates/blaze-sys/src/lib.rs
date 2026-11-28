@@ -608,6 +608,8 @@ unsafe extern "C" {
     pub fn cuDeviceGet(device: *mut c_int, ordinal: c_int) -> c_int;
     #[link_name = "cuCtxCreate_v2"]
     pub fn cuCtxCreate(ctx: *mut CUcontext, flags: u32, device: c_int) -> c_int;
+    #[link_name = "cuCtxDestroy_v2"]
+    pub fn cuCtxDestroy(ctx: CUcontext) -> c_int;
 }
 
 unsafe extern "C" {

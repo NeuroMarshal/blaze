@@ -473,6 +473,7 @@ pub fn serve(listen: &str, dir: &Path, mut opts: Options, use_graphs: bool) -> R
     }
     let cfg = crate::config::ModelConfig::load(dir)?;
     let width = cfg.hc.as_ref().map_or(2 * cfg.hidden, |hc| hc.count * cfg.hidden);
+    let devices = gpu::rank_devices(0, 1, &[])?.into();
     let rows = opts.max_chunk.max(opts.max_seqs * opts.max_verify.max(1)).max(opts.max_seqs);
     // the coordinator's link may be the larger one (other chunk or verify settings): its rows fit here too
     let mut link = HostMapped::new(crate::model::pp_link_bytes(rows, width).max(peer_link))?;
@@ -528,7 +529,7 @@ pub fn serve(listen: &str, dir: &Path, mut opts: Options, use_graphs: bool) -> R
     let barrier = Arc::new(RankBarrier::new(1));
     let worker = std::thread::Builder::new()
         .name("blaze-rank0".into())
-        .spawn(move || worker_main(0, 1, dir2, opts, embed, None, use_graphs, barrier, crx, rtx, None))?;
+        .spawn(move || worker_main(0, devices, dir2, opts, embed, None, use_graphs, barrier, crx, rtx, None))?;
     // the load result, then command by command
     let first = rrx.recv().map_err(|_| anyhow!("the stage exited while loading"))?;
     let mut w = W::default();

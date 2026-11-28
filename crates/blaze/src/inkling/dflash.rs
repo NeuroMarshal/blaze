@@ -31,6 +31,7 @@ impl Draft {
         cfg: DFlashConfig,
         context: usize,
         chunk: usize,
+        graphs: bool,
     ) -> Result<Self> {
         let hidden = norm.len();
         ensure!(
@@ -65,7 +66,7 @@ impl Draft {
         let stride = context
             .checked_add(cfg.block)
             .ok_or_else(|| anyhow::anyhow!("DFlash context overflows"))?;
-        let engine = DFlash::load_target(path, &target, 1, stride, cfg)?;
+        let engine = DFlash::load_target(path, &target, 1, stride, cfg, graphs)?;
         Ok(Self {
             engine,
             linear,

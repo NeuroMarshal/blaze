@@ -215,54 +215,69 @@ impl QuantConfig {
         let has = |suffix: &str| ckpt.get(&format!("{module}.{suffix}")).map(|t| t.dtype);
         let name = |suffix: &str| format!("{module}.{suffix}");
         let input_scale = ["input_scale", "input_global_scale"].iter().find(|s| has(s).is_some()).map(|s| name(s));
+        let matrix = |suffix| -> Result<(usize, usize)> {
+            let tensor = ckpt.info(&name(suffix))?;
+            match *tensor.shape.as_slice() {
+                [n, k] if n > 0 && k > 0 => Ok((n, k)),
+                _ => bail!("{module}.{suffix}: expected a nonempty matrix, found {:?}", tensor.shape),
+            }
+        };
+        let nvfp4_group = |weight| -> Result<usize> {
+            let (rows, packed) = matrix(weight)?;
+            let (scale_rows, scales) = matrix("weight_scale")?;
+            let width = packed.checked_mul(2).ok_or_else(|| anyhow!("{module}: NVFP4 width overflows"))?;
+            if rows != scale_rows || !width.is_multiple_of(scales) {
+                bail!("{module}: NVFP4 scale matrix [{scale_rows}, {scales}] cannot cover [{rows}, {width}] values");
+            }
+            Ok(width / scales)
+        };
         let (format, names) = if has("weight_packed") == Some(Dtype::U8) && has("weight_global_scale").is_some() {
-            // compressed-tensors nvfp4-pack-quantized
-            let w = ckpt.info(&name("weight_packed"))?;
-            let s = ckpt.info(&name("weight_scale"))?;
-            let group = (w.shape[1] * 2) / s.shape[1];
+            let group = nvfp4_group("weight_packed")?;
             (
                 Format::Nvfp4 { group, global_inverse: true },
                 WeightNames { weight: name("weight_packed"), scale: Some(name("weight_scale")), global: Some(name("weight_global_scale")), input_scale },
             )
         } else if has("weight") == Some(Dtype::U8) && has("weight_scale_2").is_some() {
-            // ModelOpt NVFP4
-            let w = ckpt.info(&name("weight"))?;
-            let s = ckpt.info(&name("weight_scale"))?;
-            let group = (w.shape[1] * 2) / s.shape[1];
+            let group = nvfp4_group("weight")?;
             (
                 Format::Nvfp4 { group, global_inverse: false },
                 WeightNames { weight: name("weight"), scale: Some(name("weight_scale")), global: Some(name("weight_scale_2")), input_scale },
             )
         } else if let Some(encoding) = self.mxfp6
             && has("weight") == Some(Dtype::U8) && has("weight_scale") == Some(Dtype::U8) {
-            let w = ckpt.info(&name("weight"))?;
-            let s = ckpt.info(&name("weight_scale"))?;
-            if w.shape.len() != 2 || s.shape.len() != 2 || w.shape[0] != s.shape[0] || s.shape[1].checked_mul(24) != Some(w.shape[1]) {
+            let (n, packed) = matrix("weight")?;
+            let (scale_n, scale_k) = matrix("weight_scale")?;
+            if n != scale_n || scale_k.checked_mul(24) != Some(packed) {
                 bail!("{module}: MXFP6 expects 24 packed bytes for every 32-value scale");
             }
             (Format::Mxfp6(encoding), WeightNames { weight: name("weight"), scale: Some(name("weight_scale")), global: None, input_scale })
         } else if has("weight") == Some(Dtype::F8E4m3) && has("weight_scale") == Some(Dtype::U8) {
-            // ModelOpt MXFP8: E8M0 scales [n, k / 32]
-            let w = ckpt.info(&name("weight"))?;
-            let s = ckpt.info(&name("weight_scale"))?;
-            if s.shape.len() != 2 || s.shape[0] != w.shape[0] || s.shape[1] * 32 != w.shape[1] {
-                bail!("{module}: MXFP8 scales {:?} for a {:?} weight", s.shape, w.shape);
+            let (n, k) = matrix("weight")?;
+            let (scale_n, scale_k) = matrix("weight_scale")?;
+            if scale_n != n || scale_k.checked_mul(32) != Some(k) {
+                bail!("{module}: MXFP8 scales [{scale_n}, {scale_k}] for a [{n}, {k}] weight");
             }
             (Format::Mxfp8, WeightNames { weight: name("weight"), scale: Some(name("weight_scale")), global: None, input_scale })
         } else if has("weight") == Some(Dtype::F8E4m3) {
-            let w = ckpt.info(&name("weight"))?;
+            let (n, k) = matrix("weight")?;
             let (scale_name, inverse) = if has("weight_scale_inv").is_some() { (name("weight_scale_inv"), true) } else { (name("weight_scale"), false) };
             let s = ckpt.info(&scale_name)?;
             let format = if s.shape.len() == 2 && s.shape[1] > 1 {
                 // the block from the config, else the power of two the scale grid implies (a 200-row weight with two
                 // scale rows has blocks of 128, not 100); either must give the stored grid
-                let (n, k) = (w.shape[0], w.shape[1]);
-                let (bn, bk) = self.block.unwrap_or((n.div_ceil(s.shape[0]).next_power_of_two(), k.div_ceil(s.shape[1]).next_power_of_two()));
+                let (scale_n, scale_k) = (s.shape[0], s.shape[1]);
+                if scale_n == 0 {
+                    bail!("{module}: FP8 block scale rows must be positive");
+                }
+                let (bn, bk) = self.block.unwrap_or_else(|| (n.div_ceil(scale_n).next_power_of_two(), k.div_ceil(scale_k).next_power_of_two()));
                 if bn == 0 || bk == 0 || n.div_ceil(bn) != s.shape[0] || k.div_ceil(bk) != s.shape[1] {
-                    bail!("{module}: FP8 scales {:?} do not match {bn}x{bk} blocks of a {:?} weight", s.shape, w.shape);
+                    bail!("{module}: FP8 scales {:?} do not match {bn}x{bk} blocks of a [{n}, {k}] weight", s.shape);
                 }
                 Format::Fp8Block { block_n: bn, block_k: bk, scale_dtype: s.dtype, inverse }
             } else {
+                if s.numel() != 1 && s.numel() != n {
+                    bail!("{module}: expected one FP8 multiplier or {n} row multipliers, found {}", s.numel());
+                }
                 Format::Fp8Channel { per_tensor: s.numel() == 1 }
             };
             (format, WeightNames { weight: name("weight"), scale: Some(scale_name), global: None, input_scale })
@@ -279,6 +294,36 @@ impl QuantConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_packed_weight_scale_is_reported() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("blaze-quant-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let tested = (|| -> Result<()> {
+            let quant = QuantConfig::from_model_config(&Value::Null, None)?;
+            for (shape, scalars, valid) in [
+                (vec![2, 2], 4, true),
+                (vec![2, 0], 0, false),
+                (vec![4], 4, false),
+                (vec![1, 4], 4, false),
+            ] {
+                let header = serde_json::to_vec(&serde_json::json!({
+                    "proj.weight": {"dtype": "U8", "shape": [2, 16], "data_offsets": [0, 32]},
+                    "proj.weight_scale": {"dtype": "F8_E4M3", "shape": shape, "data_offsets": [32, 32 + scalars]},
+                    "proj.weight_scale_2": {"dtype": "F32", "shape": [], "data_offsets": [32 + scalars, 36 + scalars]}
+                }))?;
+                let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+                bytes.extend(header);
+                bytes.resize(bytes.len() + 36 + scalars, 0);
+                std::fs::write(dir.join("model.safetensors"), bytes)?;
+                let ckpt = Checkpoint::open(&dir)?;
+                assert_eq!(quant.resolve(&ckpt, "proj").is_ok(), valid);
+            }
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir)?;
+        tested
+    }
 
     #[test]
     fn every_fp6_element_widens_to_e4m3_exactly() {

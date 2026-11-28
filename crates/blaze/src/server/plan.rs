@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub struct LaunchOptions<'a> {
+    pub graphs: bool,
     pub tp: usize,
     pub pp: usize,
     pub max_seqs: usize,
@@ -52,6 +53,7 @@ impl LaunchOptions<'_> {
         });
         let executor = match checkpoint.execution {
             ExecutionKind::Layered => {
+                checkpoint.validate_tensor_parallel(self.tp)?;
                 checkpoint.configure_context(self.yarn_factor, self.context)?;
                 effective["context"] = json!(checkpoint.max_positions);
                 effective["drafter"] = json!(self.draft.filter(|_| self.speculation != "none"));
@@ -75,6 +77,7 @@ impl LaunchOptions<'_> {
                 effective["context"] = json!(context);
                 effective["drafter"] = json!(draft);
                 Executor::Looped(crate::inkling::Options {
+                    graphs: self.graphs,
                     device: 0,
                     gpus: self.pp,
                     context,
@@ -101,7 +104,7 @@ mod tests {
 
     fn options() -> LaunchOptions<'static> {
         LaunchOptions {
-            tp: 1, pp: 2, max_seqs: 1, context: Some(8192), yarn_factor: None, chunk: 1024,
+            graphs: true, tp: 1, pp: 2, max_seqs: 1, context: Some(8192), yarn_factor: None, chunk: 1024,
             kv_dtype: KvDtype::Nvfp4FourOverSix, kv_host: false, attention: PrefillAttention::Auto,
             expert_threads: 8, draft: Some(Path::new("draft")), speculation: "auto", vision: VisionMode::Off,
         }
