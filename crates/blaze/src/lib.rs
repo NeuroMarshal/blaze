@@ -24,6 +24,7 @@ pub mod inspect;
 pub mod inkling;
 pub mod kv;
 mod layer_walk;
+pub mod launch;
 pub mod linear;
 mod matmul;
 pub mod mm;

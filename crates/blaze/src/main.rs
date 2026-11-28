@@ -233,6 +233,28 @@ impl EngineArgs {
         self.load_with(chunk, full_logits, 0, false, None)
     }
 
+    fn launch_plan(&self, speculation: &str, lookup_tokens: usize, vision: blaze::vision::VisionMode) -> Result<blaze::launch::LaunchPlan> {
+        blaze::launch::LaunchOptions {
+            graphs: !self.no_graphs,
+            tp: self.tp,
+            pp: self.pp,
+            remote_stage: !self.pp_remote.is_empty(),
+            max_seqs: self.max_seqs,
+            cache_rows: self.cache_rows(),
+            context: self.max_model_len,
+            yarn_factor: self.yarn_factor,
+            chunk: self.chunk,
+            kv_dtype: self.kv_cache_dtype,
+            kv_host: self.kv_host,
+            attention: self.prefill_attention,
+            expert_threads: self.expert_threads,
+            draft: self.draft_model.as_deref(),
+            speculation,
+            lookup_tokens: lookup_tokens.min(self.max_verify.unwrap_or(usize::MAX).saturating_sub(1)),
+            vision,
+        }.resolve(&self.model)
+    }
+
     /// `gpu0_later`: VRAM on GPU 0 the vision tower loaded after the engine would take there.
     /// `vision_gpu`: --vision gpu, the tower's VRAM is kept from the expert slots of a model with routed experts too.
     fn load_with(
@@ -977,25 +999,7 @@ fn main() -> Result<()> {
             blaze::logging::init(service.logging());
             let cli_sampling = serde_json::json!({"temperature":temperature,"top_p":top_p,"top_k":top_k,"min_p":min_p,"presence_penalty":presence_penalty});
             let defaults = service.sampling(&engine.model, &cli_sampling)?;
-            let plan = blaze::server::LaunchOptions {
-                graphs: !engine.no_graphs,
-                tp: engine.tp,
-                pp: engine.pp,
-                remote_stage: !engine.pp_remote.is_empty(),
-                max_seqs: engine.max_seqs,
-                cache_rows: engine.cache_rows(),
-                context: engine.max_model_len,
-                yarn_factor: engine.yarn_factor,
-                chunk: engine.chunk,
-                kv_dtype: engine.kv_cache_dtype,
-                kv_host: engine.kv_host,
-                attention: engine.prefill_attention,
-                expert_threads: engine.expert_threads,
-                draft: engine.draft_model.as_deref(),
-                speculation: &spec_method,
-                lookup_tokens: spec_ngram.unwrap_or(4).min(engine.max_verify.unwrap_or(usize::MAX).saturating_sub(1)),
-                vision,
-            }.resolve(&engine.model)?;
+            let plan = engine.launch_plan(&spec_method, spec_ngram.unwrap_or(4), vision)?;
             effective["sampling"] = serde_json::to_value(&defaults)?;
             effective["execution"] = plan.effective;
             let instruct_defaults = service.instruct_sampling(&engine.model, &cli_sampling)?;
@@ -1064,7 +1068,7 @@ fn main() -> Result<()> {
             let vocab = plan.checkpoint.model.vocab;
             st.done(format!("vocabulary {vocab}, end tokens {:?}", text.eos));
             let model = match plan.executor {
-                blaze::server::Executor::Looped(options) => {
+                blaze::launch::Executor::Looped(options) => {
                     let media = blaze::server::MmConfig::new(
                         None, Default::default(), if limit_mm_per_prompt.is_empty() { 4 } else {
                             blaze::server::parse_limit(&limit_mm_per_prompt).map_err(|err| anyhow::anyhow!(err))?
@@ -1074,7 +1078,7 @@ fn main() -> Result<()> {
                         &engine.model, text, options, plan.checkpoint, service.max_queued_requests, media,
                     ))?
                 }
-                blaze::server::Executor::Layered => {
+                blaze::launch::Executor::Layered => {
                     // the grammar compiler of structured outputs and forced tool calls (llguidance's token trie: about 1.5 s for a
                     // 248k vocabulary) works next to the load
                     let grammar_job = {
@@ -1177,7 +1181,31 @@ fn main() -> Result<()> {
                 None => prompt,
             };
             let text = blaze::text::Text::load(&engine.model)?;
-            let mut e = engine.load(None, logits)?;
+            let speculation = if engine.mtp_window > 0 { "mtp" } else if engine.draft_model.is_some() { "draft" } else { "none" };
+            let plan = engine.launch_plan(speculation, 0, blaze::vision::VisionMode::Off)?;
+            if let blaze::launch::Executor::Looped(mut options) = plan.executor {
+                anyhow::ensure!(!logits, "--logits requires a readout with vocabulary scores");
+                engine.validate()?;
+                options.max_seqs = 1;
+                options.cache_rows = 0;
+                let mut model = blaze::inkling::Model::with_metadata(&engine.model, options, &plan.checkpoint)?;
+                let ids = blaze::inkling::tokenize_prompt(&model, &text, &prompt, &[])?;
+                let params = blaze::sampler::SamplingParams { temperature: 0.0, ..Default::default() };
+                let output = blaze::inkling::generate(&mut model, &text, &ids, max_tokens, &params, || false, |_| true)?;
+                let completion = text.decode(&output.ids)?;
+                if ids.len() <= 200 {
+                    print!("{prompt}");
+                }
+                println!("{completion}");
+                let prefill = output.prompt_elapsed.as_secs_f64();
+                let decode = output.decode_elapsed.as_secs_f64();
+                let prompt_tokens = ids.len();
+                let tokens = output.ids.len();
+                eprintln!("blaze: prompt {prompt_tokens} tokens in {prefill:.2} s ({:.0} tok/s), {tokens} tokens decoded in {decode:.2} s ({:.1} tok/s)",
+                    prompt_tokens as f64 / prefill, tokens as f64 / decode);
+                return Ok(());
+            }
+            let mut e = engine.load_with(None, logits, 0, false, Some(plan.checkpoint))?;
             let ids: Vec<i64> = text.encode(&prompt)?.into_iter().map(i64::from).collect();
             let mut seq = e.open()?;
             let t1 = Instant::now();

@@ -545,7 +545,7 @@ impl Model {
         Self::with_metadata(path, opts, &CheckpointMetadata::load(path)?)
     }
 
-    pub(super) fn with_metadata(path: &Path, opts: Options, metadata: &CheckpointMetadata) -> Result<Self> {
+    pub fn with_metadata(path: &Path, opts: Options, metadata: &CheckpointMetadata) -> Result<Self> {
         let Options {
             graphs,
             draft: draft_path,
