@@ -2,6 +2,7 @@
 //! `raw`; shapes that the config leaves implicit (e.g. the gated attention output) are taken from the weights.
 
 use anyhow::{Context, Result, anyhow, bail};
+use crate::layer_walk::LayerWalk;
 use serde_json::Value;
 use std::ops::Range;
 use std::path::Path;
@@ -94,8 +95,6 @@ pub struct InklingLoop {
     pub variable: bool,
     pub window: usize,
     local: Vec<bool>,
-    /// Indexed in execution order. KV and convolution state are indexed by visit, weights by layer.
-    pub visits: Vec<LayerVisit>,
 }
 
 impl InklingLoop {
@@ -115,16 +114,11 @@ impl InklingLoop {
             anyhow::ensure!(!*slot, "Inkling: duplicate local attention layer {id}");
             *slot = true;
         }
-        let visits = crate::layer_walk::repeated_layers(layers, core.clone(), passes)?;
-        Ok(Self { core, passes, gate_rank, variable: c["is_varloop"].as_bool().unwrap_or(false), window, local, visits })
+        Ok(Self { core, passes, gate_rank, variable: c["is_varloop"].as_bool().unwrap_or(false), window, local })
     }
 
     pub fn is_local(&self, layer: usize) -> bool {
         self.local[layer]
-    }
-
-    pub fn global_visits(&self) -> usize {
-        self.visits.iter().filter(|v| !self.is_local(v.layer)).count()
     }
 }
 
@@ -199,6 +193,7 @@ pub struct ModelConfig {
     pub execution: ExecutionKind,
     pub hidden: usize,
     pub layers: Vec<LayerKind>,
+    pub(crate) walk: LayerWalk,
     pub vocab: usize,
     pub rms_eps: f32,
     pub tie_embeddings: bool,
@@ -247,7 +242,7 @@ impl ModelConfig {
         if ranks == 1 {
             return Ok(());
         }
-        anyhow::ensure!(self.execution == ExecutionKind::Layered, "this checkpoint requires --tp 1");
+        anyhow::ensure!(self.inkling_loop.is_none(), "tensor parallelism of recurrent residual mixing is not supported yet");
         anyhow::ensure!(!matches!(self.mlp, MlpConfig::Moe { .. }), "tensor parallelism of MoE models is not supported yet");
         anyhow::ensure!(self.qsa.is_none(), "tensor parallelism of QSA models is not supported yet");
         anyhow::ensure!(self.hc.is_none(), "tensor parallelism of hyper-connection models is not supported yet");
@@ -312,6 +307,7 @@ impl ModelConfig {
         if layers.len() != n {
             bail!("config: {} layer types for {n} layers", layers.len());
         }
+        let walk = LayerWalk::new(n, inkling_loop.as_ref().map(|repeated| (repeated.core.clone(), repeated.passes)))?;
         let heads = need(&t, "num_attention_heads")?;
         anyhow::ensure!(heads > 0, "config: num_attention_heads must be positive");
         let attn = AttnConfig {
@@ -395,6 +391,7 @@ impl ModelConfig {
             execution,
             hidden,
             layers,
+            walk,
             vocab: need(&t, "vocab_size")?,
             rms_eps: t.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-6) as f32,
             tie_embeddings: root
@@ -497,12 +494,13 @@ mod tests {
             "local_layer_ids": (0..24).filter(|i| i % 6 != 5).collect::<Vec<_>>(),
         });
         let layout = InklingLoop::parse(&text, 24).unwrap();
-        assert_eq!(layout.visits.len(), 48);
-        assert_eq!(layout.global_visits(), 8);
+        let walk = LayerWalk::new(24, Some((layout.core.clone(), layout.passes))).unwrap();
+        assert_eq!(walk.visits.len(), 48);
+        assert_eq!(walk.visits.iter().filter(|visit| !layout.is_local(visit.layer)).count(), 8);
         for (i, pass) in [6, 18, 30].into_iter().zip(0..3) {
-            assert_eq!(layout.visits[i], LayerVisit { layer: 6, pass });
+            assert_eq!(walk.visits[i], LayerVisit { layer: 6, pass });
         }
-        assert_eq!(layout.visits[42], LayerVisit { layer: 18, pass: 0 });
+        assert_eq!(walk.visits[42], LayerVisit { layer: 18, pass: 0 });
         text["local_layer_ids"] = serde_json::json!([0, 0]);
         assert!(InklingLoop::parse(&text, 24).is_err());
     }

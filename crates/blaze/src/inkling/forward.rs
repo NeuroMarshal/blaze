@@ -505,6 +505,7 @@ pub struct Model {
     ckpt: Checkpoint,
     cfg: Shape,
     loops: InklingLoop,
+    visits: Vec<crate::layer_walk::LayerVisit>,
     residual_walk: Vec<crate::layer_walk::ResidualVisit>,
     layers: Vec<Layer>,
     head: Dense,
@@ -545,13 +546,13 @@ impl Model {
             prefill_attention,
         } = opts;
         super::validate_kv_dtype(kv_dtype)?;
-        ensure!(
-            (1..=2).contains(&gpus) && device >= 0 && device <= i32::MAX - 1,
-            "the looped executor requires one or two CUDA devices"
-        );
+        let cfg = &metadata.model;
+        let loops = cfg.inkling_loop.as_ref().context("expected an Inkling 2 loop checkpoint")?;
+        let visits = &cfg.walk.visits;
+        let layout = cfg.walk.pipeline(gpus, 1)?;
         let devices_by_rank = gpu::rank_devices(device, gpus, &[])?;
-        ensure!(gpus == 1 || devices_by_rank[0] != devices_by_rank[1],
-            "the looped executor requires a distinct device per pipeline rank");
+        let distinct: std::collections::HashSet<_> = devices_by_rank.iter().collect();
+        ensure!(distinct.len() == gpus, "pipeline stages require distinct devices for this execution plan");
         ensure!(
             (1..=2048).contains(&prefill_chunk),
             "Inkling prefill chunk must be in 1..=2048"
@@ -562,17 +563,15 @@ impl Model {
         ensure!(draft_path.is_none() || dspark_tokens == 0 && prefill_chunk >= 8,
             "Inkling DFlash needs a chunk of at least eight tokens and its own draft checkpoint");
         let verify_limit = if draft_path.is_some() { 4 } else { dspark_tokens };
-        let cfg = &metadata.model;
-        let loops = cfg.inkling_loop.as_ref().context("expected an Inkling 2 loop checkpoint")?;
         let dflash_config = draft_path.as_deref().map(crate::dflash::DFlashConfig::load).transpose()?;
         let capture = if let Some(dflash) = &dflash_config {
             ensure!(dflash.block == 8, "this target requires DFlash blocks of eight tokens");
-            let visits = crate::layer_walk::capture_visits(&dflash.target_layers, loops.visits.len())?;
+            let visits = crate::layer_walk::capture_visits(&dflash.target_layers, visits.len())?;
             resident::CapturePlacement::Drafter(visits)
         } else if dspark_tokens > 0 {
             let targets: [usize; 4] = serde_json::from_value(root["mtp_config"]["target_layer_ids"].clone())
                 .context("DSpark target_layer_ids")?;
-            resident::CapturePlacement::Host(crate::layer_walk::capture_visits(&targets, loops.visits.len())?)
+            resident::CapturePlacement::Host(crate::layer_walk::capture_visits(&targets, visits.len())?)
         } else {
             resident::CapturePlacement::None
         };
@@ -583,17 +582,11 @@ impl Model {
         );
         let s = Shape::load(cfg, loops)?;
         ensure!(resident::Executor::supports(&s, cfg.layers.len()), "unsupported Inkling execution geometry");
-        let ranges = crate::layer_walk::pipeline_ranges(cfg.layers.len(), gpus, Some(loops.core.clone()))?;
-        let mut placement = vec![0; cfg.layers.len()];
-        for (rank, ranges) in ranges.into_iter().enumerate() {
-            for range in ranges {
-                placement[range].fill(rank);
-            }
-        }
+        let placement = &layout.stage_by_layer;
         let kv_row = KvRow::new(kv_dtype, s.kv_heads, s.dim)?;
         let kv_slack = prefill_attention_rows(prefill_chunk).saturating_sub(1).max(verify_limit);
         let mut kv_budgets = vec![0usize; gpus];
-        for visit in &loops.visits {
+        for visit in visits {
             let slots = if loops.is_local(visit.layer) {
                 context.min(loops.window + kv_slack)
             } else if host_kv {
@@ -624,13 +617,20 @@ impl Model {
                 })
                 .collect()
         };
-        let mut loaded = if gpus == 2 {
+        let mut loaded = if gpus > 1 {
             std::thread::scope(|scope| -> Result<_> {
-                let other = scope.spawn(|| load_rank(1));
+                let others: Vec<_> = (1..gpus).map(|rank| {
+                    let load_rank = &load_rank;
+                    scope.spawn(move || load_rank(rank))
+                }).collect();
                 let first = load_rank(0);
-                let second = other.join().map_err(|_| anyhow::anyhow!("Inkling second GPU loader stopped"))?;
+                let other_layers: Vec<_> = others.into_iter().map(|worker| {
+                    worker.join().map_err(|_| anyhow::anyhow!("pipeline GPU loader stopped"))?
+                }).collect();
                 let mut layers = first?;
-                layers.extend(second?);
+                for result in other_layers {
+                    layers.extend(result?);
+                }
                 Ok(layers)
             })?
         } else {
@@ -655,7 +655,7 @@ impl Model {
         gpu::set_device(devices_by_rank[last_device])?;
         let head = Dense::load(&ckpt, "model.llm.unembed.weight", s.vocab, s.hidden)?;
         let draft = (dspark_tokens > 0).then(|| {
-            ensure!(s.hidden == 2304 && loops.visits.len() == 48 && context < i32::MAX as usize - 8, "unsupported DSpark target");
+            ensure!(s.hidden == 2304 && visits.len() == 48 && context < i32::MAX as usize - 8, "unsupported DSpark target");
             Draft::load(&ckpt, &root["mtp_config"], dspark_tokens, s.vocab, dspark_head_vocab)
         }).transpose()?;
         let vision = if max_image_tokens == 0 {
@@ -672,9 +672,9 @@ impl Model {
         let norm_embed = read_float(&ckpt, "model.llm.embed_norm.weight", &[s.hidden])?;
         let norm_final = read_float(&ckpt, "model.llm.norm.weight", &[s.hidden])?;
         let query_final = read_float(&ckpt, "model.llm.attn_res.output_query", &[s.hidden])?;
-        let residual_walk = crate::layer_walk::residual_visits(&loops.visits, loops.core.start, s.block)?;
-        let executor = resident::Executor::new(&devices_by_rank, &placement, &layers, &s, prefill_chunk,
-            capture, &loops.visits, &norm_embed, &norm_final, &query_final)?;
+        let residual_walk = crate::layer_walk::residual_visits(visits, loops.core.start, s.block)?;
+        let executor = resident::Executor::new(&devices_by_rank, &layout, &layers, &s, prefill_chunk,
+            capture, visits, &norm_embed, &norm_final, &query_final)?;
         let mut expert_layer_start = 0;
         for (rank, &id) in devices_by_rank.iter().enumerate() {
             gpu::set_device(id)?;
@@ -739,12 +739,13 @@ impl Model {
             ckpt,
             cfg: s,
             loops: loops.clone(),
+            visits: visits.clone(),
             residual_walk,
             layers,
             head,
             norm_embed,
             devices,
-            placement,
+            placement: layout.stage_by_layer,
             expert_layers: layer_map,
             context,
             global_kv_host: host_kv,
@@ -799,7 +800,7 @@ impl Model {
     }
 
     fn allocate_visits(&self, capacity: usize, slack: usize) -> Result<Vec<VisitState>> {
-        self.loops.visits.iter().map(|visit| {
+        self.visits.iter().map(|visit| {
             gpu::set_device(self.devices[self.placement[visit.layer]].id)?;
             let local = self.loops.is_local(visit.layer);
             let (slots, window) = self.visit_capacity(capacity, slack, local);
@@ -813,11 +814,11 @@ impl Model {
     }
 
     fn fits_sequence(&self, capacity: usize, slack: usize, reserve: usize) -> Result<bool> {
-        let mut bytes = [0usize; 2];
+        let mut bytes = vec![0usize; self.devices.len()];
         let s = &self.cfg;
         let kv_row = KvRow::new(self.kv_dtype, s.kv_heads, s.dim)?;
         let histories = 4 * (s.hidden + s.kv_width()) * (s.conv - 1 + if slack == 0 { 0 } else { s.conv + slack });
-        for visit in &self.loops.visits {
+        for visit in &self.visits {
             let (slots, _) = self.visit_capacity(capacity, slack, self.loops.is_local(visit.layer));
             bytes[self.placement[visit.layer]] += kv_row.pools(slots)?.paired_bytes()? + histories;
         }
@@ -835,7 +836,7 @@ impl Model {
             for (rank, device) in self.devices.iter().enumerate() {
                 gpu::set_device(device.id)?;
                 let stream = &device.compute.stream;
-                for ((visit, from), to) in self.loops.visits.iter().zip(source).zip(dest) {
+                for ((visit, from), to) in self.visits.iter().zip(source).zip(dest) {
                     if self.placement[visit.layer] != rank {
                         continue;
                     }
@@ -880,7 +881,7 @@ impl Model {
         let s = &self.cfg;
         let slack = self.draft_limit();
         if self.elastic_experts {
-            let rows = |length: usize| self.loops.visits.iter().map(|visit| {
+            let rows = |length: usize| self.visits.iter().map(|visit| {
                 self.visit_capacity(length, slack, self.loops.is_local(visit.layer)).0
             }).sum::<usize>();
             let bytes = KvRow::new(self.kv_dtype, s.kv_heads, s.dim)?.paired_bytes()?;
@@ -901,7 +902,7 @@ impl Model {
             for (rank, device) in self.devices.iter().enumerate() {
                 gpu::set_device(device.id)?;
                 let mut copies = Vec::new();
-                for (visit, state) in self.loops.visits.iter().zip(&visits) {
+                for (visit, state) in self.visits.iter().zip(&visits) {
                     if self.placement[visit.layer] != rank {
                         continue;
                     }

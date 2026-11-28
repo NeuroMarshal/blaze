@@ -7,6 +7,28 @@ pub struct LayerVisit {
     pub pass: usize,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct LayerWalk {
+    pub(crate) visits: Vec<LayerVisit>,
+    layers: usize,
+    co_located: Option<Range<usize>>,
+}
+
+impl LayerWalk {
+    pub(crate) fn new(layers: usize, repeat: Option<(Range<usize>, usize)>) -> Result<Self> {
+        ensure!(layers > 0, "model requires at least one layer");
+        let (visits, co_located) = match repeat {
+            Some((range, passes)) => (repeated_layers(layers, range.clone(), passes)?, Some(range)),
+            None => ((0..layers).map(|layer| LayerVisit { layer, pass: 0 }).collect(), None),
+        };
+        Ok(Self { visits, layers, co_located })
+    }
+
+    pub(crate) fn pipeline(&self, stages: usize, tp: usize) -> Result<PipelineLayout> {
+        PipelineLayout::new(self.layers, stages, tp, self.co_located.clone())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoopEntry {
     Save,
@@ -70,7 +92,7 @@ pub(crate) fn residual_visits(
         .collect()
 }
 
-pub(crate) fn repeated_layers(
+fn repeated_layers(
     layers: usize,
     core: Range<usize>,
     passes: usize,
@@ -108,21 +130,71 @@ pub(crate) fn capture_visits(targets: &[usize], visits: usize) -> Result<[usize;
     Ok([a, b, c])
 }
 
-pub(crate) fn pipeline_ranges(
-    layers: usize, stages: usize, co_located: Option<Range<usize>>,
-) -> Result<Vec<Vec<Range<usize>>>> {
+fn pipeline_ranges(layers: usize, stages: usize, co_located: Option<Range<usize>>) -> Result<Vec<Vec<Range<usize>>>> {
     ensure!(stages > 0 && layers >= stages, "{layers} layers for {stages} pipeline stages");
+    let even = |layer_count: usize, parts: usize| {
+        (0..parts).map(move |stage| stage * layer_count / parts..(stage + 1) * layer_count / parts)
+    };
     if let Some(group) = co_located {
         ensure!(group.start < group.end && group.end <= layers, "invalid co-located range {group:?}");
         if stages == 1 {
             return Ok(vec![vec![0..layers]]);
         }
-        ensure!(stages == 2, "co-located layer groups use two pipeline stages");
-        let outside = [0..group.start, group.end..layers].into_iter().filter(|range| !range.is_empty()).collect();
-        ensure!(group.len() < layers, "co-located layers leave no work for the second pipeline stage");
-        return Ok(vec![vec![group], outside]);
+        let outside = layers - group.len();
+        ensure!(outside >= stages - 1, "{outside} layers outside the co-located range {group:?} for {} pipeline stages", stages - 1);
+        let mut ranges = Vec::with_capacity(stages);
+        for range in even(outside, stages - 1) {
+            let before = range.start..range.end.min(group.start);
+            let after = range.start.max(group.start) + group.len()..range.end + group.len();
+            ranges.push([before, after].into_iter().filter(|r| !r.is_empty()).collect());
+        }
+        ranges.insert(0, vec![group]);
+        return Ok(ranges);
     }
-    Ok((0..stages).map(|stage| vec![stage * layers / stages..(stage + 1) * layers / stages]).collect())
+    Ok(even(layers, stages).map(|range| vec![range]).collect())
+}
+
+pub(crate) struct PipelineLayout {
+    pub(crate) layers_by_stage: Vec<Vec<Range<usize>>>,
+    pub(crate) stage_by_layer: Vec<usize>,
+    ranks_per_stage: usize,
+}
+
+impl PipelineLayout {
+    fn new(layers: usize, stages: usize, tp: usize, co_located: Option<Range<usize>>) -> Result<Self> {
+        ensure!(tp > 0 && stages.checked_mul(tp).is_some(), "invalid {stages}-stage pipeline with {tp} tensor ranks per stage");
+        let layers_by_stage = pipeline_ranges(layers, stages, co_located)?;
+        let mut stage_by_layer = vec![0; layers];
+        for (stage, ranges) in layers_by_stage.iter().enumerate() {
+            for range in ranges {
+                stage_by_layer[range.clone()].fill(stage);
+            }
+        }
+        Ok(Self { layers_by_stage, stage_by_layer, ranks_per_stage: tp })
+    }
+
+    pub(crate) fn ranks(&self, stage: usize) -> Range<usize> {
+        stage * self.ranks_per_stage..(stage + 1) * self.ranks_per_stage
+    }
+
+    pub(crate) fn rank_location(&self, rank: usize) -> (usize, usize) {
+        (rank / self.ranks_per_stage, rank % self.ranks_per_stage)
+    }
+
+    pub(crate) fn visit_handoffs(&self, visits: &[LayerVisit]) -> (Vec<Option<usize>>, Vec<(usize, usize)>) {
+        let mut edges = Vec::new();
+        let mut previous = None;
+        let inputs = visits.iter().map(|visit| {
+            let stage = self.stage_by_layer[visit.layer];
+            let source = previous.replace(stage).filter(|&from| from != stage)?;
+            let edge = (source, stage);
+            Some(edges.iter().position(|&known| known == edge).unwrap_or_else(|| {
+                edges.push(edge);
+                edges.len() - 1
+            }))
+        }).collect();
+        (inputs, edges)
+    }
 }
 
 #[cfg(test)]
@@ -145,6 +217,30 @@ mod tests {
         assert_eq!(pipeline_ranges(24, 2, Some(6..18))?, [vec![6..18], vec![0..6, 18..24]]);
         assert!(pipeline_ranges(24, 2, Some(0..24)).is_err());
         assert!(pipeline_ranges(24, 1, Some(24..25)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pipeline_schedules_transfers_in_visit_order() -> Result<()> {
+        let walk = LayerWalk::new(8, Some((2..6, 3)))?;
+        let two = walk.pipeline(2, 1)?;
+        let (inputs, edges) = two.visit_handoffs(&walk.visits);
+        assert_eq!(edges, [(1, 0), (0, 1)]);
+        assert_eq!(inputs.iter().enumerate().filter_map(|(i, &edge)| edge.map(|e| (i, e))).collect::<Vec<_>>(),
+            [(2, 0), (14, 1)]);
+
+        let three = walk.pipeline(3, 1)?;
+        assert_eq!(three.layers_by_stage, [vec![2..6], vec![0..2], vec![6..8]]);
+        assert_eq!(three.stage_by_layer, [1, 1, 0, 0, 0, 0, 2, 2]);
+        assert_eq!(three.visit_handoffs(&walk.visits).1, [(1, 0), (0, 2)]);
+        assert!(walk.pipeline(6, 1).is_err());
+
+        let layered = LayerWalk::new(8, None)?;
+        let sharded = layered.pipeline(3, 2)?;
+        assert_eq!(sharded.ranks(2), 4..6);
+        assert_eq!(sharded.rank_location(3), (1, 1));
+        assert_eq!(sharded.visit_handoffs(&layered.visits).1, [(0, 1), (1, 2)]);
+        assert!(layered.pipeline(3, usize::MAX).is_err());
         Ok(())
     }
 

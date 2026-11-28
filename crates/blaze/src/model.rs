@@ -1022,7 +1022,9 @@ impl Model {
         } else {
             Stage::none()
         };
-        for (i, kind) in cfg.layers.iter().enumerate().filter(|(i, _)| held.contains(i)) {
+        for visit in cfg.walk.visits.iter().filter(|visit| held.contains(&visit.layer)) {
+            let i = visit.layer;
+            let kind = cfg.layers[i];
             let l = format!("{p}layers.{i}.");
             let (attn, gdn, slot) = match kind {
                 LayerKind::Full => {
@@ -1167,7 +1169,7 @@ impl Model {
                 _ => None,
             };
             layers.push(Layer {
-                kind: *kind,
+                kind,
                 mix,
                 ple,
                 attn,

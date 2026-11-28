@@ -59,9 +59,10 @@ impl LaunchOptions<'_> {
             "kv_host_requested": self.kv_host,
             "graphs_requested": self.graphs,
         });
+        model.validate_tensor_parallel(self.tp)?;
+        model.walk.pipeline(self.pp, self.tp)?;
         let executor = match model.execution {
             ExecutionKind::Layered => {
-                model.validate_tensor_parallel(self.tp)?;
                 let mut configured = model.clone();
                 configured.configure_context(self.yarn_factor, self.context)?;
                 effective["context"] = json!(configured.max_positions);
@@ -69,8 +70,6 @@ impl LaunchOptions<'_> {
                 Executor::Layered
             }
             ExecutionKind::Looped => {
-                ensure!(self.tp == 1 && (1..=2).contains(&self.pp),
-                    "this checkpoint supports --pp 1 or --pp 2 with --tp 1");
                 ensure!(self.max_seqs == 1, "this checkpoint supports --max-seqs 1");
                 ensure!(!self.remote_stage, "this checkpoint requires local pipeline stages");
                 ensure!(self.vision != VisionMode::Cpu, "this checkpoint requires --vision gpu, auto or off");
@@ -146,6 +145,8 @@ mod tests {
         assert_eq!(opts.kv_dtype, crate::inkling::KvDtype::Nvfp4FourOverSix);
         assert_eq!(opts.prefill_attention, PrefillAttention::Auto);
         assert!(opts.draft.is_none());
+        assert!(LaunchOptions { pp: 3, ..options() }.bind(looped()?).is_ok());
+        assert!(LaunchOptions { pp: 4, ..options() }.bind(looped()?).is_err());
         assert!(LaunchOptions { tp: 2, ..options() }.bind(looped()?).is_err());
         assert!(LaunchOptions { remote_stage: true, ..options() }.bind(looped()?).is_err());
         assert!(LaunchOptions { vision: VisionMode::Cpu, ..options() }.bind(looped()?).is_err());

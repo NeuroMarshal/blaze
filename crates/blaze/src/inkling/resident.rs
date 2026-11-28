@@ -157,6 +157,7 @@ pub(super) struct Executor {
     layers: Vec<LayerWeights>,
     workspace: Vec<Workspace>,
     handoff: Vec<DeviceTransfer>,
+    handoff_slots: Vec<Option<usize>>,
     staging: HostMapped,
     features: Option<CapturedFeatures>,
     capture_slots: Vec<Option<usize>>,
@@ -178,7 +179,7 @@ impl Executor {
 
     pub(super) fn new(
         devices: &[i32],
-        placement: &[usize],
+        layout: &crate::layer_walk::PipelineLayout,
         layers: &[Layer],
         s: &Shape,
         chunk: usize,
@@ -189,24 +190,21 @@ impl Executor {
         query_final: &[f32],
     ) -> Result<Self> {
         let depth = layers.len().div_ceil(s.block);
+        let placement = &layout.stage_by_layer;
         let mut weights = Vec::with_capacity(layers.len());
         for (layer, &rank) in layers.iter().zip(placement) {
             gpu::set_device(devices[rank])?;
             weights.push(LayerWeights::new(layer)?);
         }
         let mut workspace = Vec::with_capacity(devices.len());
-        let mut handoff = Vec::new();
-        for (rank, &device) in devices.iter().enumerate() {
+        for &device in devices {
             gpu::set_device(device)?;
             workspace.push(Workspace::new(s, chunk, depth)?);
-            if devices.len() > 1 {
-                handoff.push(DeviceTransfer::new(
-                    device,
-                    devices[rank ^ 1],
-                    4 * (depth + 1) * chunk * s.hidden,
-                )?);
-            }
         }
+        let (handoff_slots, edges) = layout.visit_handoffs(visits);
+        let handoff = edges.into_iter().map(|(source, destination)| {
+            DeviceTransfer::new(devices[source], devices[destination], 4 * (depth + 1) * chunk * s.hidden)
+        }).collect::<Result<_>>()?;
         gpu::set_device(devices[placement[0]])?;
         let norm_embed = DevBuf::from_slice(norm_embed)?;
         let final_rank = *placement.last().unwrap();
@@ -237,6 +235,7 @@ impl Executor {
             layers: weights,
             workspace,
             handoff,
+            handoff_slots,
             staging: HostMapped::new(chunk * (2 * s.hidden + 1))?,
             features,
             capture_slots,
@@ -418,13 +417,13 @@ impl Model {
     }
 
     pub(super) fn drain_resident(&self) {
-        for (rank, device) in self.devices.iter().enumerate() {
+        for device in &self.devices {
             if gpu::set_device(device.id).is_ok() {
                 let _ = device.compute.stream.sync();
-                if let Some(handoff) = self.executor.handoff.get(rank) {
-                    handoff.drain();
-                }
             }
+        }
+        for handoff in &self.executor.handoff {
+            handoff.drain();
         }
     }
 
@@ -527,14 +526,14 @@ impl Model {
             "Inkling device embeddings",
         )?;
         let mut depth = 0;
-        for (index, (visit, state)) in self.loops.visits.iter().zip(&seq.visits).enumerate() {
+        for (index, (visit, state)) in self.visits.iter().zip(&seq.visits).enumerate() {
             let id = visit.layer;
             let step = &self.residual_walk[index];
             let rank = self.placement[id];
-            if active != rank {
+            if let Some(handoff) = executor.handoff_slots[index] {
                 let source = &executor.workspace[active];
                 let destination = &executor.workspace[rank];
-                executor.handoff[active].enqueue(
+                executor.handoff[handoff].enqueue(
                     &self.devices[active].compute.stream,
                     &self.devices[rank].compute.stream,
                     &[

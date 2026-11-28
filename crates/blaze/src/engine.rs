@@ -870,15 +870,15 @@ impl Engine {
             "--pp-remote: give --kv-tokens (the stages on two machines must hold the same pool)");
         let devices: Arc<[i32]> = gpu::rank_devices(0, world, &opts.pp_remote)?.into();
         let cfg = &metadata.model;
-        let ranges = crate::layer_walk::pipeline_ranges(cfg.layers.len(), stages, None)?;
+        let layout = cfg.walk.pipeline(stages, tp)?;
         if opts.kv_auto.is_none() && !(opts.kv_host && cfg.qsa.is_some()) {
             let row = crate::kv::KvRow::new(opts.kv_dtype, cfg.attn.kv_heads / tp, cfg.attn.head_dim)?;
             let per_layer = row.pools(opts.max_tokens)?.paired_bytes()?;
             let mut requirements = Vec::with_capacity(world);
-            for (stage, layers) in ranges.iter().enumerate() {
+            for (stage, layers) in layout.layers_by_stage.iter().enumerate() {
                 let full = cfg.layers[layers[0].clone()].iter().filter(|&&kind| kind == crate::config::LayerKind::Full).count();
                 let bytes = full.checked_mul(per_layer).context("pipeline KV budget overflows")?;
-                for rank in stage * tp..(stage + 1) * tp {
+                for rank in layout.ranks(stage) {
                     if !opts.pp_remote.iter().any(|(remote, _)| *remote == rank) {
                         requirements.push((devices[rank], bytes));
                     }
@@ -927,16 +927,15 @@ impl Engine {
                 links.push(Arc::new(l));
             }
             all_links = links.clone();
-            // rank = stage * tp + its rank in the stage's tensor-parallel group
             for (rank, r) in ranks.iter_mut().enumerate() {
-                let s = rank / tp;
+                let (s, tp_rank) = layout.rank_location(rank);
                 *r = Some(crate::model::PpRank {
                     stage: s,
                     stages,
-                    layers: ranges[s][0].clone(),
+                    layers: layout.layers_by_stage[s][0].clone(),
                     prev: (s > 0).then(|| links[s - 1].clone()),
                     next: (s + 1 < stages).then(|| links[s].clone()),
-                    tp_rank: rank % tp,
+                    tp_rank,
                     tp,
                 });
             }
@@ -945,7 +944,7 @@ impl Engine {
                 (0..stages)
                     .map(|s| {
                         let r = ranks[s * tp].as_ref().unwrap();
-                        let gpus: Vec<String> = devices[s * tp..(s + 1) * tp].iter().map(ToString::to_string).collect();
+                        let gpus: Vec<String> = devices[layout.ranks(s)].iter().map(ToString::to_string).collect();
                         format!("{}..{} on GPU {}", r.layers.start, r.layers.end, gpus.join("+"))
                     })
                     .collect::<Vec<_>>()

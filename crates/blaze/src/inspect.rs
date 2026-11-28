@@ -41,10 +41,12 @@ pub fn run(dir: &Path) -> Result<()> {
         cfg.max_positions
     );
     if let Some(loop_cfg) = &cfg.inkling_loop {
+        let visits = &cfg.walk.visits;
+        let global = visits.iter().filter(|visit| !loop_cfg.is_local(visit.layer)).count();
         println!("attention: {} q heads, {} kv heads, head dim {}, relative position bias",
                  cfg.attn.heads, cfg.attn.kv_heads, cfg.attn.head_dim);
         println!("loop: layers {:?}, {} passes, rank {}, {} visits ({} global), local window {}",
-                 loop_cfg.core, loop_cfg.passes, loop_cfg.gate_rank, loop_cfg.visits.len(), loop_cfg.global_visits(), loop_cfg.window);
+                 loop_cfg.core, loop_cfg.passes, loop_cfg.gate_rank, visits.len(), global, loop_cfg.window);
         for (packing, matrices) in crate::inkling::weights::packed_inventory(&ckpt, &cfg)? {
             println!("  {packing:?}: {matrices} stacked expert matrices");
         }
