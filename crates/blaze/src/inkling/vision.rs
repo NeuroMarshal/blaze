@@ -179,7 +179,7 @@ impl Vision {
         })
     }
 
-    pub fn encode(&self, gpu: &Compute, img: &crate::vision::RgbImage) -> Result<Vec<Vec<u16>>> {
+    pub fn encode(&self, gpu: &Compute, img: &crate::vision::RgbImage) -> Result<Vec<u16>> {
         let (pixel_values, height, width) = patchify(img, self.patch, self.merge, self.max_tokens)?;
         let patches = height * width;
         let image_tokens = patches / (self.merge * self.merge);
@@ -268,8 +268,7 @@ impl Vision {
         )?;
         self.proj_out.run(gpu, work.ptr(), result.ptr(), image_tokens)?;
         gpu.stream.sync()?;
-        let values = result.download::<u16>(image_tokens * self.proj_out.rows)?;
-        Ok(values.chunks_exact(self.proj_out.rows).map(<[u16]>::to_vec).collect())
+        result.download(image_tokens * self.proj_out.rows)
     }
 }
 

@@ -1,7 +1,7 @@
 //! Chat image fetching, size/domain limits, processor settings and encoder submission.
 
 use super::*;
-use crate::mm::{ImageEmbeds, MmInput, hash_bytes};
+use crate::mm::{EmbedCache, ImageEmbeds, MmInput, hash_bytes, image_hash};
 use crate::vision::{ImageSettings, Overrides, RgbImage, Vision, decode_image, preprocess};
 use base64::Engine as _;
 use std::io::Read;
@@ -29,40 +29,6 @@ pub struct MmConfig {
     /// embeddings of recent images (one entry per image content and settings), so that a conversation that sends its
     /// image again does not run the encoder again
     pub cache: std::sync::Mutex<EmbedCache>,
-}
-
-/// Most recently used embeddings within a byte budget.
-#[derive(Default)]
-pub struct EmbedCache {
-    entries: Vec<(u64, Arc<Vec<u16>>)>,
-    bytes: usize,
-}
-
-const CACHE_BYTES: usize = 256 << 20;
-
-impl EmbedCache {
-    fn get(&mut self, key: u64) -> Option<Arc<Vec<u16>>> {
-        let i = self.entries.iter().position(|e| e.0 == key)?;
-        let e = self.entries.remove(i);
-        let v = e.1.clone();
-        self.entries.push(e);
-        Some(v)
-    }
-
-    fn put(&mut self, key: u64, v: Arc<Vec<u16>>) {
-        let bytes = v.len() * 2;
-        if bytes > CACHE_BYTES {
-            return;
-        }
-        if let Some(i) = self.entries.iter().position(|e| e.0 == key) {
-            self.bytes -= self.entries.remove(i).1.len() * 2;
-        }
-        self.bytes += bytes;
-        self.entries.push((key, v));
-        while self.bytes > CACHE_BYTES && self.entries.len() > 1 {
-            self.bytes -= self.entries.remove(0).1.len() * 2;
-        }
-    }
 }
 
 impl MmConfig {
@@ -323,7 +289,8 @@ pub(super) fn expand(st: &AppState, tokens: Vec<i64>, parts: &[Part]) -> Checked
     if parts.is_empty() {
         return Ok((tokens, Vec::new()));
     }
-    let pad = st.mm.vision.as_ref().map(|v| v.cfg.image_token_id).unwrap_or(-1);
+    let pad = st.mm.vision.as_ref().map(|v| v.cfg.image_token_id).filter(|&id| id >= 0)
+        .or_else(|| st.text.image_placeholder.map(i64::from)).unwrap_or(-1);
     let found = tokens.iter().filter(|&&t| t == pad).count();
     if found != parts.len() {
         return Err(bad_param("messages", format!("the chat template wrote {found} image placeholders for {} images", parts.len())));
@@ -354,7 +321,7 @@ pub(super) async fn encode(st: &Arc<AppState>, parts: Vec<Part>, starts: Vec<usi
         for (i, p) in parts.iter().enumerate() {
             let img: RgbImage = decode_image(&p.bytes)?;
             // the embeddings depend on the pixels and on how they were processed
-            let key = hash_bytes(&img.data) ^ hash_bytes(format!("{:?}{}x{}", p.settings, img.w, img.h).as_bytes()).rotate_left(31);
+            let key = image_hash(&img) ^ hash_bytes(format!("{:?}", p.settings).as_bytes()).rotate_left(17);
             let cached = st2.mm.cache.lock().ok().and_then(|mut c| c.get(key));
             if cached.is_none() {
                 todo.push((i, preprocess(&img, &p.settings)?));

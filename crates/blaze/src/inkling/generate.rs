@@ -1,6 +1,7 @@
 use super::{Model, Options};
 use super::forward::{Prediction, Readout};
 use crate::execution::PrefillLayout;
+use crate::mm::{EmbedCache, image_hash, image_row_key};
 use crate::sampler::{Rng, SamplingParams};
 use crate::speculation::{self, LookupDraft};
 use crate::suffix::{SuffixCorpus, SuffixIndex};
@@ -22,17 +23,29 @@ pub struct Generation {
 
 pub enum Input {
     Token(u32),
-    Image(Vec<u16>),
+    Image { values: Arc<Vec<u16>>, offset: usize, hash: u64 },
 }
 
 pub fn tokenize_prompt(model: &Model, text: &Text, prompt: &str, images: &[Vec<u8>]) -> Result<Vec<Input>> {
-    inputs_with_images(model, text, text.encode(prompt)?, images.len(), |i| model.encode_image(&images[i]))
+    inputs_with_images(model, text, text.encode(prompt)?, images.len(), |i| {
+        let image = super::vision::decode_image(&images[i])?;
+        let key = image_hash(&image);
+        Ok((Arc::new(model.encode_decoded_image(&image)?), key))
+    })
 }
 
 pub(crate) fn inputs_from_tokens(
-    model: &Model, text: &Text, tokens: Vec<u32>, images: &[crate::vision::RgbImage],
+    model: &Model, text: &Text, tokens: Vec<u32>, images: &[crate::vision::RgbImage], cache: &mut EmbedCache,
 ) -> Result<Vec<Input>> {
-    inputs_with_images(model, text, tokens, images.len(), |i| model.encode_decoded_image(&images[i]))
+    inputs_with_images(model, text, tokens, images.len(), |i| {
+        let key = image_hash(&images[i]);
+        if let Some(values) = cache.get(key) {
+            return Ok((values, key));
+        }
+        let values = Arc::new(model.encode_decoded_image(&images[i])?);
+        cache.put(key, values.clone());
+        Ok((values, key))
+    })
 }
 
 fn inputs_with_images(
@@ -40,12 +53,11 @@ fn inputs_with_images(
     text: &Text,
     ids: Vec<u32>,
     images: usize,
-    mut encode: impl FnMut(usize) -> Result<Vec<Vec<u16>>>,
+    mut encode: impl FnMut(usize) -> Result<(Arc<Vec<u16>>, u64)>,
 ) -> Result<Vec<Input>> {
-    let placeholder = text
-        .token_id("<|unused_200054|>")
-        .context("Inkling tokenizer is missing the image token")?;
-    let count = ids.iter().filter(|&&id| id == placeholder).count();
+    let placeholder = text.image_placeholder;
+    ensure!(images == 0 || placeholder.is_some(), "checkpoint metadata is missing the image placeholder");
+    let count = ids.iter().filter(|&&id| Some(id) == placeholder).count();
     ensure!(
         count == images,
         "expected {images} image placeholders, found {count}",
@@ -53,8 +65,12 @@ fn inputs_with_images(
     let mut image_index = 0;
     let mut input = Vec::with_capacity(ids.len());
     for id in ids {
-        if id == placeholder {
-            input.extend(encode(image_index)?.into_iter().map(Input::Image));
+        if Some(id) == placeholder {
+            let (values, hash) = encode(image_index)?;
+            let width = model.hidden();
+            ensure!(values.len().is_multiple_of(width), "incomplete image embedding row");
+            input.extend((0..values.len()).step_by(width)
+                .map(|offset| Input::Image { values: values.clone(), offset, hash }));
             image_index += 1;
         } else {
             input.push(Input::Token(id));
@@ -113,14 +129,14 @@ impl GenerationState {
         let limit = model.prefix_boundary(&layout);
         let keys: Vec<_> = prompt[..limit].iter().enumerate().map(|(position, row)| match row {
             Input::Token(id) => i64::from(*id),
-            Input::Image(embedding) => crate::mm::image_embedding_key(embedding, position),
+            Input::Image { hash, offset, .. } => image_row_key(*hash ^ (*offset as u64).rotate_left(29), position),
         }).collect();
         let Some(seq) = model.sequence(capacity, &keys, row, may_wait)? else { return Ok(None) };
         let cached_tokens = seq.len();
         let lookup_prompt = if model.lookup_draft().is_some() {
             prompt.iter().map(|input| match input {
                 Input::Token(id) => i64::from(*id),
-                Input::Image(_) => i64::MAX,
+                Input::Image { .. } => i64::MAX,
             }).collect()
         } else { Vec::new() };
         Ok(Some(Self {
@@ -296,11 +312,11 @@ pub(crate) async fn start_worker(
             let stage = crate::logging::stage("model weights and CUDA buffers");
             let model = Model::with_metadata(&path, options, &metadata)?;
             stage.done("ready");
-            Ok((model, SuffixCorpus::default()))
+            Ok((model, SuffixCorpus::default(), EmbedCache::default()))
         },
-        move |(model, _), job| start_job(model, &text, job),
-        |(model, _), job, work, row, may_wait| open_job(model, job, work, row, may_wait),
-        |(model, suffix), job, work, stop, stats| advance_job(model, suffix, job, work, stop, stats),
+        move |(model, _, cache), job| start_job(model, &text, job, cache),
+        |(model, _, _), job, work, row, may_wait| open_job(model, job, work, row, may_wait),
+        |(model, suffix, _), job, work, stop, stats| advance_job(model, suffix, job, work, stop, stats),
     ).await
 }
 
@@ -312,11 +328,11 @@ struct ActiveRequest {
     timing: TokenTiming,
 }
 
-fn start_job(model: &mut Model, text: &Text, job: &mut GenRequest) -> Result<ActiveRequest> {
+fn start_job(model: &Model, text: &Text, job: &mut GenRequest, cache: &mut EmbedCache) -> Result<ActiveRequest> {
     ensure!(!job.embed && job.constraint.is_none() && job.think.is_none() && job.params.logprobs.is_none(),
         "generation option is unavailable for this model");
     let ids = std::mem::take(&mut job.tokens).into_iter().map(u32::try_from).collect::<std::result::Result<_, _>>()?;
-    let input = inputs_from_tokens(model, text, ids, &job.images)?;
+    let input = inputs_from_tokens(model, text, ids, &std::mem::take(&mut job.images), cache)?;
     Ok(ActiveRequest { input, generation: None, started: false, cpu_routes: 0, timing: TokenTiming::default() })
 }
 

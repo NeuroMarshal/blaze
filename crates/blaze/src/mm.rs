@@ -3,6 +3,39 @@
 
 use std::sync::Arc;
 
+const EMBEDDING_CACHE_BYTES: usize = 256 << 20;
+
+#[derive(Default)]
+pub struct EmbedCache {
+    entries: Vec<(u64, Arc<Vec<u16>>)>,
+    bytes: usize,
+}
+
+impl EmbedCache {
+    pub(crate) fn get(&mut self, key: u64) -> Option<Arc<Vec<u16>>> {
+        let i = self.entries.iter().position(|e| e.0 == key)?;
+        let e = self.entries.remove(i);
+        let values = e.1.clone();
+        self.entries.push(e);
+        Some(values)
+    }
+
+    pub(crate) fn put(&mut self, key: u64, values: Arc<Vec<u16>>) {
+        let bytes = values.len() * size_of::<u16>();
+        if bytes > EMBEDDING_CACHE_BYTES {
+            return;
+        }
+        if let Some(i) = self.entries.iter().position(|e| e.0 == key) {
+            self.bytes -= self.entries.remove(i).1.len() * size_of::<u16>();
+        }
+        self.bytes += bytes;
+        self.entries.push((key, values));
+        while self.bytes > EMBEDDING_CACHE_BYTES {
+            self.bytes -= self.entries.remove(0).1.len() * size_of::<u16>();
+        }
+    }
+}
+
 /// One image of a prompt.
 #[derive(Clone)]
 pub struct ImageEmbeds {
@@ -116,10 +149,12 @@ pub(crate) fn image_row_key(hash: u64, row: usize) -> i64 {
     ((h >> 2) | 1 << 62) as i64
 }
 
-pub(crate) fn image_embedding_key(embedding: &[u16], position: usize) -> i64 {
-    // Each initialized BF16 word contributes two bytes to the key.
-    let bytes = unsafe { std::slice::from_raw_parts(embedding.as_ptr().cast(), std::mem::size_of_val(embedding)) };
-    image_row_key(hash_bytes(bytes), position)
+pub(crate) fn image_hash(image: &crate::vision::RgbImage) -> u64 {
+    let mut sizes = [0; 2 * size_of::<usize>()];
+    let (width, height) = sizes.split_at_mut(size_of::<usize>());
+    width.copy_from_slice(&image.w.to_le_bytes());
+    height.copy_from_slice(&image.h.to_le_bytes());
+    hash_bytes(&image.data) ^ hash_bytes(&sizes).rotate_left(31)
 }
 
 /// Is `id` a prefix-cache key of an image row (see `MmInput::keyed`) rather than a vocabulary id?
@@ -196,5 +231,12 @@ mod tests {
         assert_ne!(ta[1], tb[1]);
         assert_ne!(ta[1], ta[2]);
         assert!(ta[1] > 1 << 40);
+    }
+
+    #[test]
+    fn image_hash_includes_the_image_geometry() {
+        let image = |w, h| crate::vision::RgbImage { w, h, data: vec![42; w * h * 3] };
+        assert_eq!(image_hash(&image(3, 4)), image_hash(&image(3, 4)));
+        assert_ne!(image_hash(&image(3, 4)), image_hash(&image(4, 3)));
     }
 }

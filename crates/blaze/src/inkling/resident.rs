@@ -3,7 +3,7 @@ use super::super::cuda::{AttentionClip, AttentionConv, Compute, copy_device, sav
 use super::{Controller, Input, Layer, Model, Prediction, Readout, Sequence, Shape, from_bf16};
 use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
 use crate::layer_walk::LoopEntry;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use blaze_sys as sys;
 use std::ptr::{null, null_mut};
 
@@ -492,11 +492,8 @@ impl Model {
                     row.copy_from_slice(&embedding[id * width_bytes..][..width_bytes]);
                     *flag = 0;
                 }
-                Input::Image(data) => {
-                    ensure!(
-                        data.len() == s.hidden,
-                        "Inkling image embedding width mismatch"
-                    );
+                Input::Image { values, offset, .. } => {
+                    let data = values.get(*offset..offset.saturating_add(s.hidden)).context("image embedding width mismatch")?;
                     for (dst, word) in row.chunks_exact_mut(2).zip(data) {
                         dst.copy_from_slice(&word.to_ne_bytes());
                     }

@@ -789,6 +789,10 @@ impl Model {
         self.context
     }
 
+    pub(super) fn hidden(&self) -> usize {
+        self.cfg.hidden
+    }
+
     pub fn cpu_expert_routes(&self) -> u64 {
         self.devices.iter().map(|d| d.compute.cpu_routes()).sum()
     }
@@ -1049,10 +1053,11 @@ impl Model {
     }
 
     pub fn encode_image(&self, bytes: &[u8]) -> Result<Vec<Vec<u16>>> {
-        self.encode_decoded_image(&super::vision::decode_image(bytes)?)
+        let rows = self.encode_decoded_image(&super::vision::decode_image(bytes)?)?;
+        Ok(rows.chunks_exact(self.hidden()).map(<[u16]>::to_vec).collect())
     }
 
-    pub(super) fn encode_decoded_image(&self, image: &crate::vision::RgbImage) -> Result<Vec<Vec<u16>>> {
+    pub(super) fn encode_decoded_image(&self, image: &crate::vision::RgbImage) -> Result<Vec<u16>> {
         let vision = self.vision.as_ref().context("Inkling vision is disabled")?;
         let device = &self.devices[*self.placement.last().unwrap()];
         gpu::set_device(device.id)?;

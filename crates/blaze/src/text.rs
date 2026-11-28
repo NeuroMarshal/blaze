@@ -7,6 +7,7 @@ use std::path::Path;
 pub struct Text {
     tok: tokenizers::Tokenizer,
     pub eos: Vec<u32>,
+    pub(crate) image_placeholder: Option<u32>,
     /// the raw bytes of every token (built on first use)
     bytes: std::sync::OnceLock<Vec<Box<[u8]>>>,
 }
@@ -27,15 +28,28 @@ impl Text {
                 _ => {}
             }
         }
+        let mut image_placeholder = None;
+        let image_token = |v: &Value| {
+            v.get("image_token_id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok())
+                .or_else(|| v.get("image_token").and_then(Value::as_str).and_then(|name| tok.token_to_id(name)))
+        };
         if let Ok(s) = std::fs::read_to_string(dir.join("tokenizer_config.json")) {
             let v: Value = serde_json::from_str(&s)?;
+            image_placeholder = image_token(&v);
             if let Some(id) = v.get("eos_token").and_then(Value::as_str).and_then(|t| tok.token_to_id(t)) {
                 if !eos.contains(&id) {
                     eos.push(id);
                 }
             }
         }
-        Ok(Self { tok, eos, bytes: Default::default() })
+        for file in ["processor_config.json", "config.json"] {
+            if let Ok(s) = std::fs::read_to_string(dir.join(file))
+                && let Ok(v) = serde_json::from_str::<Value>(&s)
+            {
+                image_placeholder = image_token(&v).or(image_placeholder);
+            }
+        }
+        Ok(Self { tok, eos, image_placeholder, bytes: Default::default() })
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
