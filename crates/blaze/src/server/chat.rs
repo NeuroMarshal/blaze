@@ -389,6 +389,25 @@ pub(super) struct TokenChat {
     pub decode_image: Option<super::media::ImageDecoder>,
 }
 
+fn token_text(text: String, reasoning: bool) -> ChatEvent {
+    let (content, reasoning_content) = if reasoning { (None, Some(text)) } else { (Some(text), None) };
+    ChatEvent::Delta { choice: 0, content, reasoning_content, tool_calls: None, finish_reason: None, logprobs: None }
+}
+
+fn cut_token_text(cutter: &mut StopCutter, reasoning: &mut bool, mut delta: ChatEvent) -> [Option<ChatEvent>; 2] {
+    if cutter.stops.is_empty() {
+        return [None, Some(delta)];
+    }
+    let ChatEvent::Delta { content, reasoning_content, .. } = &mut delta else { return [None, Some(delta)] };
+    let next = reasoning_content.is_some();
+    let Some(text) = (if next { reasoning_content } else { content }).as_mut() else { return [None, Some(delta)] };
+    let tail = (*reasoning != next).then(|| cutter.flush()).filter(|text| !text.is_empty())
+        .map(|text| token_text(text, *reasoning));
+    *reasoning = next;
+    *text = cutter.push(text);
+    [tail, (!text.is_empty()).then_some(delta)]
+}
+
 async fn token_chat(chat: &TokenChat, st: &Arc<AppState>, body: &mut Value) -> Checked<(ChatEvents, Arc<Totals>)> {
     if body["model"].as_str().is_some_and(|name| name != st.cfg.served_name) {
         return Err(error(StatusCode::NOT_FOUND, "unknown model"));
@@ -396,7 +415,7 @@ async fn token_chat(chat: &TokenChat, st: &Arc<AppState>, body: &mut Value) -> C
     if !body["messages"].as_array().is_some_and(|messages| !messages.is_empty()) {
         return Err(bad_param("messages", "messages must be a nonempty array"));
     }
-    if let Some(param) = ["stop", "response_format", "logit_bias", "logprobs",
+    if let Some(param) = ["response_format", "logit_bias", "logprobs",
         "presence_penalty", "frequency_penalty", "repetition_penalty", "bad_words", "min_tokens"]
         .into_iter().find(|p| !body[*p].is_null())
     {
@@ -441,28 +460,42 @@ async fn token_chat(chat: &TokenChat, st: &Arc<AppState>, body: &mut Value) -> C
     let events = async_stream::stream! {
         let mut output = blaze_chat::TokenChatOutput::new(markers, &names);
         let mut seen = 0;
+        let mut reasoning = false;
         yield Ok(ChatEvent::Role { choice: 0 });
         loop {
             let event = generation.next_event().await;
             counts.note(&generation, &mut seen);
-            match event {
-                GenEvent::Started { prompt_tokens, .. } => counts.prompt.store(prompt_tokens, Ordering::Relaxed),
-                GenEvent::Token(id, _) if generation.keep_stop || !generation.stop_ids.contains(&id) => {
-                    if let Some(delta) = output.push(id as u32, || text.token_bytes(id as u32)) {
-                        yield Ok(delta);
-                    }
+            let (delta, finished) = match event {
+                GenEvent::Started { prompt_tokens, .. } => {
+                    counts.prompt.store(prompt_tokens, Ordering::Relaxed);
+                    (None, None)
                 }
-                GenEvent::Done(finish) => {
-                    if let Some(delta) = output.flush() {
-                        yield Ok(delta);
-                    }
-                    let reason = if matches!(finish, Finish::Length) { ChatFinishReason::Length } else { ChatFinishReason::Stop };
-                    yield Ok(output.finish(reason));
-                    yield Ok(ChatEvent::Usage { prompt_tokens: generation.prompt_tokens as u32, completion_tokens: generation.completion_tokens as u64 });
-                    break;
+                GenEvent::Token(id, _) if !generation.detok.stopped() && (generation.keep_stop || !generation.stop_ids.contains(&id)) => {
+                    (output.push(id as u32, || text.token_bytes(id as u32)), None)
                 }
+                GenEvent::Done(finish) => (output.flush(), Some(finish)),
                 GenEvent::Error(message) => { yield Err(ApiError { message }); break; }
-                _ => {}
+                _ => (None, None),
+            };
+            if let Some(delta) = delta {
+                let deltas = cut_token_text(&mut generation.detok.cutter, &mut reasoning, delta);
+                if generation.detok.stopped() {
+                    generation.cancel.store(true, Ordering::Relaxed);
+                }
+                for delta in deltas.into_iter().flatten() {
+                    yield Ok(delta);
+                }
+            }
+            if let Some(finish) = finished {
+                let tail = generation.detok.cutter.flush();
+                if !tail.is_empty() {
+                    yield Ok(token_text(tail, reasoning));
+                }
+                counts.note_stop(0, &generation);
+                let reason = if generation.detok.stopped() { ChatFinishReason::Stop } else { finish_of(finish) };
+                yield Ok(output.finish(reason));
+                yield Ok(ChatEvent::Usage { prompt_tokens: generation.prompt_tokens as u32, completion_tokens: generation.completion_tokens as u64 });
+                break;
             }
         }
     };
@@ -605,4 +638,30 @@ async fn respond(st: &AppState, body: &Value, n: usize, mut events: ChatEvents, 
     Ok(Json(json!({"id": id, "object": "chat.completion", "created": created, "model": model, "choices": choices,
                    "usage": totals.usage()}))
     .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_strings_preserve_reasoning_boundaries_and_match_split_text() {
+        for include in [false, true] {
+            let mut cutter = StopCutter::new(vec!["конец".into()], include);
+            let mut reasoning = false;
+            let held = cut_token_text(&mut cutter, &mut reasoning, token_text("ко".into(), true));
+            assert!(held.into_iter().all(|event| event.is_none()));
+            let [tail, answer] = cut_token_text(&mut cutter, &mut reasoning, token_text("нец ко".into(), false));
+            assert!(matches!(tail, Some(ChatEvent::Delta { reasoning_content: Some(text), .. }) if text == "ко"));
+            assert!(matches!(answer, Some(ChatEvent::Delta { content: Some(text), .. }) if text == "нец "));
+            let [tail, answer] = cut_token_text(&mut cutter, &mut reasoning, token_text("нец дальше".into(), false));
+            assert!(tail.is_none());
+            assert_eq!(cutter.matched.as_deref(), Some("конец"));
+            if include {
+                assert!(matches!(answer, Some(ChatEvent::Delta { content: Some(text), .. }) if text == "конец"));
+            } else {
+                assert!(answer.is_none());
+            }
+        }
+    }
 }
