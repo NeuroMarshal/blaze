@@ -5,6 +5,7 @@ use crate::execution::{Readout, prefill_chunks, span_end};
 use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{self, HostMapped, check};
 use crate::model::{Model, Options, Span, Tp};
+use crate::prefix_cache::SnapshotBackend;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use blaze_sys as sys;
 use std::collections::{HashMap, HashSet};
@@ -733,6 +734,27 @@ struct DedicatedContext(sys::CUcontext);
 impl Drop for DedicatedContext {
     fn drop(&mut self) {
         unsafe { sys::cuCtxDestroy(self.0) };
+    }
+}
+
+impl SnapshotBackend for Engine {
+    type Sequence = Seq;
+    type Snapshot = Snapshot;
+
+    fn snapshot_position(&self, sequence: &Seq) -> Option<usize> {
+        sequence.len().is_multiple_of(self.info.page).then(|| sequence.len())
+    }
+
+    fn capture(&mut self, sequence: &Seq) -> Result<Option<Snapshot>> {
+        self.snapshot(sequence)
+    }
+
+    fn restore(&mut self, snapshot: &Snapshot) -> Result<Seq> {
+        self.open_from(Some(snapshot))
+    }
+
+    fn release(&mut self, snapshot: Snapshot) {
+        self.release(snapshot);
     }
 }
 

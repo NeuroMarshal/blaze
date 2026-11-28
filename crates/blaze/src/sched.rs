@@ -2,6 +2,7 @@
 //! Cached prefixes share KV pages; only the remaining prompt tokens are computed.
 
 use crate::engine::{Engine, Penalty, Seq, Snapshot};
+use crate::prefix_cache::{PrefixCache, PrefixHit, SnapKind};
 use crate::sampler::{Rng, SamplingParams, sample};
 use crate::suffix::{SuffixConfig, SuffixIndex};
 use anyhow::Result;
@@ -72,112 +73,6 @@ pub struct ThinkBudget {
     pub starts_inside: bool,
     /// tokens forced when the budget runs out (ending with end_id)
     pub force: Vec<i32>,
-}
-
-/// A prompt-cache snapshot. Ordinary admission uses GreedyDual-Size: an entry is worth the prefill it saves (its
-/// tokens) on top of the inflation at its last use. Explicit Point boundaries have anchor priority: the first Point
-/// can replace the least-worth non-Point, and an uncached branch can replace a Point not used within one cache-capacity
-/// of admissions. Prompt/Finish admission cannot evict the last Point. With one cache row, this recency window is one
-/// request; KV-pressure eviction does not honor Point admission priority.
-struct CacheEntry {
-    tokens: Vec<i64>,
-    snap: Snapshot,
-    worth: f64,
-    kind: SnapKind,
-    hit: bool,
-    last_use_epoch: u64,
-}
-
-/// Snapshot rows are stable identities; Vec indices change when eviction uses swap_remove.
-fn eviction_index(cache:&[CacheEntry],keep_row:Option<usize>)->Option<usize> {
-    cache.iter().enumerate().filter(|(_,e)|Some(e.snap.row)!=keep_row)
-        .min_by(|a,b|a.1.worth.total_cmp(&b.1.worth)).map(|(i,_)|i)
-}
-
-/// Admission keeps at least one reusable boundary when a full cache has none yet. An uncached branch first consumes a
-/// non-Point row; if none remains, it can replace a Point unused for one cache-capacity of admissions. Recent Points
-/// are protected from uncached Point and Prompt/Finish admissions; a cache-derived Point still uses ordinary GDS. With
-/// one cache row, the recency window is one request. KV-pressure eviction remains unprotected.
-fn cache_admission_victim(
-    cache: &[CacheEntry],
-    incoming: SnapKind,
-    uncached_branch: bool,
-    epoch: u64,
-    cache_rows: usize,
-) -> Option<(usize, bool)> {
-    let points = cache.iter().filter(|e| e.kind == SnapKind::Point).count();
-    if incoming == SnapKind::Point && points == 0 {
-        return eviction_index_kind(cache, |e| e.kind != SnapKind::Point).map(|i| (i, true));
-    }
-    if incoming == SnapKind::Point && uncached_branch
-        && let Some(i) = eviction_index_kind(cache, |e| e.kind != SnapKind::Point)
-    {
-        return Some((i, true));
-    }
-    if incoming == SnapKind::Point && uncached_branch && cache_rows > 0
-        && let Some((i, _)) = cache.iter().enumerate()
-            .filter(|(_, e)| e.kind == SnapKind::Point && epoch.saturating_sub(e.last_use_epoch) >= cache_rows as u64)
-            .min_by_key(|(_, e)| e.last_use_epoch)
-    {
-        return Some((i, true));
-    }
-    eviction_index_kind(cache, |e| {
-        if e.kind != SnapKind::Point {
-            return true;
-        }
-        let last_anchor = incoming != SnapKind::Point && points == 1;
-        let recent = cache_rows > 0 && epoch.saturating_sub(e.last_use_epoch) < cache_rows as u64;
-        let protect_recent = incoming != SnapKind::Point || uncached_branch;
-        !last_anchor && !(protect_recent && recent)
-    }).map(|i| (i, false))
-}
-
-fn eviction_index_kind(cache: &[CacheEntry], eligible: impl Fn(&CacheEntry) -> bool) -> Option<usize> {
-    cache.iter().enumerate().filter(|(_, e)| eligible(e))
-        .min_by(|a, b| a.1.worth.total_cmp(&b.1.worth)).map(|(i, _)| i)
-}
-
-/// Where a prompt-cache snapshot was taken. Its worth is also weighed by how often snapshots of its kind are used
-/// (`SnapStats`): with a template that renders earlier assistant turns differently, only the snapshot at a turn's
-/// boundary ever matches the next prompt, and the longer prompt-end and conversation-end ones would otherwise keep
-/// pushing it out.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SnapKind {
-    Point,
-    Prompt,
-    Finish,
-}
-
-impl SnapKind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Point => "point",
-            Self::Prompt => "prompt",
-            Self::Finish => "finish",
-        }
-    }
-}
-
-/// Decayed counts per SnapKind: snapshots made, snapshots used at least once.
-#[derive(Default)]
-struct SnapStats {
-    made: [f64; 3],
-    used: [f64; 3],
-}
-
-impl SnapStats {
-    /// Share of the kind's snapshots that are used (prior: one in two).
-    fn useful(&self, k: SnapKind) -> f64 {
-        (self.used[k as usize] + 1.0) / (self.made[k as usize] + 2.0)
-    }
-
-    fn made(&mut self, k: SnapKind) {
-        for i in 0..3 {
-            self.made[i] *= 0.98;
-            self.used[i] *= 0.98;
-        }
-        self.made[k as usize] += 1.0;
-    }
 }
 
 struct Active {
@@ -569,6 +464,7 @@ impl Drop for SchedulerLifecycle {
 
 impl Scheduler {
     pub fn start(engine: Engine, cfg: SchedConfig) -> Self {
+        let cache = PrefixCache::new(if cfg.prompt_cache { engine.info.cache_rows } else { 0 });
         Self::start_worker(cfg.max_requests, "blaze-sched", move |rx, loop_stop, loop_stats| {
                 let mut s = Loop {
                     engine,
@@ -577,12 +473,9 @@ impl Scheduler {
                     stop: loop_stop,
                     waiting: VecDeque::new(),
                     active: Vec::new(),
-                    cache: Vec::new(),
-                    cache_epoch: 0,
-                    inflation: 0.0,
+                    cache,
                     pen_turn: 0,
                     pen_split_logged: false,
-                    snap_stats: SnapStats::default(),
                     spec_stats: (0, 0),
                     spec_log: SpecLog::default(),
                     tree_depth: 0,
@@ -698,70 +591,8 @@ impl Drop for Admission {
 pub enum SubmitError { Overloaded, Stopped }
 
 #[cfg(test)]
-mod admission_tests {
+mod scheduler_lifecycle_tests {
     use super::*;
-
-    fn key_id(key: &str) -> i64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut h);
-        h.finish() as i64
-    }
-
-    fn fake_entry(row: usize, key: &str, len: usize, kind: SnapKind, worth: f64, hit: bool) -> CacheEntry {
-        let mut tokens = vec![0; len];
-        tokens[0] = key_id(key);
-        CacheEntry {
-            tokens,
-            snap: Snapshot { row, slots: Vec::new() },
-            worth,
-            kind,
-            hit,
-            last_use_epoch: 0,
-        }
-    }
-
-    fn remember_fake(
-        cache: &mut Vec<CacheEntry>,
-        stats: &mut SnapStats,
-        inflation: &mut f64,
-        row: &mut usize,
-        key: &str,
-        len: usize,
-        kind: SnapKind,
-        uncached_branch: bool,
-        epoch: u64,
-        cache_rows: usize,
-    ) -> bool {
-        if cache.iter().any(|e| e.tokens[0] == key_id(key)) {
-            return false;
-        }
-        let Some((i, forced_point)) = cache_admission_victim(cache, kind, uncached_branch, epoch, cache_rows) else { return false };
-        let candidate = *inflation + len as f64 * stats.useful(kind);
-        if !forced_point && candidate <= cache[i].worth {
-            return false;
-        }
-        let e = cache.swap_remove(i);
-        *inflation = (*inflation).max(e.worth);
-        let worth = *inflation + len as f64 * stats.useful(kind);
-        stats.made(kind);
-        let mut entry = fake_entry(*row, key, len, kind, worth, false);
-        entry.last_use_epoch = epoch;
-        cache.push(entry);
-        *row += 1;
-        true
-    }
-
-    fn hit_fake(cache: &mut [CacheEntry], stats: &mut SnapStats, inflation: f64, key: &str, epoch: u64) -> bool {
-        let Some(e) = cache.iter_mut().find(|e| e.tokens[0] == key_id(key)) else { return false };
-        if !e.hit {
-            e.hit = true;
-            stats.used[e.kind as usize] += 1.0;
-        }
-        e.last_use_epoch = epoch;
-        e.worth = inflation + e.tokens.len() as f64 * stats.useful(e.kind);
-        true
-    }
 
     #[test]
     fn concurrent_admission_never_exceeds_limit_and_releases_all_permits() {
@@ -782,182 +613,6 @@ mod admission_tests {
         assert_eq!(stats.outstanding.load(Ordering::Relaxed),0);
         assert!(Admission::acquire(stats,1).is_ok());
     }
-    #[test]
-    fn prefix_protection_survives_swap_removal() {
-        let entry=|row,worth|CacheEntry{tokens:vec![row as i64],snap:Snapshot{row,slots:Vec::new()},worth,kind:SnapKind::Prompt,hit:false,last_use_epoch:0};
-        let mut cache=vec![entry(10,0.),entry(11,1.),entry(12,-1.)];
-        // The protected entry starts last: first eviction moves it into slot zero.
-        let first=eviction_index(&cache,Some(12)).unwrap();
-        assert_eq!(cache[first].snap.row,10);
-        cache.swap_remove(first);
-        let second=eviction_index(&cache,Some(12)).unwrap();
-        assert_eq!(cache[second].snap.row,11);
-        cache.swap_remove(second);
-        assert!(eviction_index(&cache,Some(12)).is_none());
-    }
-
-    #[test]
-    fn point_anchor_survives_mixed_stale_cache_and_short_side_traffic() {
-        let mut cache = Vec::new();
-        let mut stats = SnapStats::default();
-        let mut inflation = 0.0;
-        let mut row = 0;
-        for (key, len, kind) in [
-            ("old32p", 32_768, SnapKind::Prompt),
-            ("old32f", 32_768, SnapKind::Finish),
-            ("old131p", 131_072, SnapKind::Prompt),
-            ("old131f", 131_072, SnapKind::Finish),
-        ] {
-            let worth = inflation + len as f64 * stats.useful(kind);
-            stats.made(kind);
-            cache.push(fake_entry(row, key, len, kind, worth, false));
-            row += 1;
-        }
-        // Native benchmark priming hits Prompt snapshots; Finish uses a different chat-template thinking marker.
-        for key in ["old32p", "old131p"] {
-            let e = cache.iter_mut().find(|e| e.tokens[0] == key_id(key)).unwrap();
-            e.hit = true;
-            stats.used[SnapKind::Prompt as usize] += 1.0;
-            e.worth = inflation + e.tokens.len() as f64 * stats.useful(SnapKind::Prompt);
-        }
-
-        let mut point_hits = 0;
-        let mut epoch = 0;
-        for turn in 1..=6 {
-            epoch += 1;
-            if turn > 1 {
-                point_hits += hit_fake(&mut cache, &mut stats, inflation, "main-point", epoch) as usize;
-            }
-            remember_fake(&mut cache, &mut stats, &mut inflation, &mut row, "main-point", 1_544, SnapKind::Point, turn == 1, epoch, 4);
-            remember_fake(
-                &mut cache,
-                &mut stats,
-                &mut inflation,
-                &mut row,
-                &format!("main-prompt-{turn}"),
-                1_544,
-                SnapKind::Prompt,
-                false,
-                epoch,
-                4,
-            );
-            remember_fake(
-                &mut cache,
-                &mut stats,
-                &mut inflation,
-                &mut row,
-                &format!("main-finish-{turn}"),
-                1_600,
-                SnapKind::Finish,
-                false,
-                epoch,
-                4,
-            );
-            if turn == 1 {
-                assert!(cache.iter().any(|e| e.tokens[0] == key_id("main-point") && e.kind == SnapKind::Point));
-                assert!(cache.iter().any(|e| e.tokens[0] == key_id("main-prompt-1") && e.kind == SnapKind::Prompt),
-                        "non-Point entries retain the other cache rows");
-            }
-            for side in 0..2 {
-                epoch += 1;
-                for kind in [SnapKind::Point, SnapKind::Prompt, SnapKind::Finish] {
-                    let key = format!("side-{turn}-{side}-{}", kind.name());
-                    remember_fake(&mut cache, &mut stats, &mut inflation, &mut row, &key, 49, kind, true, epoch, 4);
-                    assert!(cache.iter().any(|e| e.tokens[0] == key_id("main-point") && e.kind == SnapKind::Point),
-                            "a 49-token side request must not evict the main Point");
-                }
-            }
-        }
-        assert_eq!(point_hits, 5, "the next chat reuses only the stable Point boundary");
-    }
-
-    #[test]
-    fn one_cache_slot_prefers_point_anchor() {
-        let point = fake_entry(1, "main-point", 1_544, SnapKind::Point, 800.0, true);
-        assert!(cache_admission_victim(&[point], SnapKind::Prompt, false, 0, 1).is_none());
-        assert!(cache_admission_victim(
-            &[fake_entry(2, "old", 131_072, SnapKind::Finish, 30_000.0, false)],
-            SnapKind::Point,
-            false,
-            0,
-            1,
-        )
-        .is_some_and(|(_, forced)| forced));
-    }
-
-    #[test]
-    fn recent_point_yields_cache_space_to_new_branch_and_survives_side_branches() {
-        let mut cache = vec![
-            fake_entry(0, "old-point", 15_000, SnapKind::Point, 40_000.0, false),
-            fake_entry(1, "old-prompt", 32_768, SnapKind::Prompt, 60_000.0, false),
-            fake_entry(2, "old-finish-a", 32_768, SnapKind::Finish, 61_000.0, false),
-            fake_entry(3, "old-finish-b", 131_072, SnapKind::Finish, 62_000.0, false),
-        ];
-        for entry in &mut cache {
-            entry.last_use_epoch = 1;
-        }
-        let mut stats = SnapStats::default();
-        let mut inflation = 0.0;
-        let mut row = 4;
-
-        // The cache entries were last used at epoch 1; the main branch arrives at epoch 2, still within the four-row window.
-        assert!(remember_fake(&mut cache, &mut stats, &mut inflation, &mut row,
-            "main-point", 1_544, SnapKind::Point, true, 2, 4));
-        assert!(cache.iter().any(|e| e.tokens[0] == key_id("old-point")));
-        assert!(cache.iter().any(|e| e.tokens[0] == key_id("main-point")));
-
-        for epoch in [3, 4] {
-            for kind in [SnapKind::Point, SnapKind::Prompt, SnapKind::Finish] {
-                remember_fake(&mut cache, &mut stats, &mut inflation, &mut row,
-                    &format!("side-{epoch}-{}", kind.name()), 49, kind, kind == SnapKind::Point, epoch, 4);
-            }
-            assert!(cache.iter().any(|e| e.tokens[0] == key_id("main-point")),
-                "side Point must not replace the recent main Point inside the recency window");
-        }
-        assert!(cache.iter().any(|e| e.tokens[0] == key_id("old-point")),
-            "side traffic must not evict the existing recent Point either");
-
-        assert!(hit_fake(&mut cache, &mut stats, inflation, "main-point", 5));
-        assert_eq!(cache.iter().find(|e| e.tokens[0] == key_id("main-point")).unwrap().last_use_epoch, 5);
-    }
-
-    #[test]
-    fn stale_point_is_replaced_when_no_nonpoint_slot_remains() {
-        let mut point = fake_entry(0, "stale-point", 15_000, SnapKind::Point, 40_000.0, false);
-        point.last_use_epoch = 1;
-        assert_eq!(cache_admission_victim(&[point], SnapKind::Point, true, 5, 4), Some((0, true)));
-    }
-
-    #[test]
-    fn inflation_jump_does_not_evict_recent_points_for_side_snapshots() {
-        let mut cache = vec![
-            fake_entry(0, "main-point", 1_544, SnapKind::Point, 20.0, true),
-            fake_entry(1, "other-point", 800, SnapKind::Point, 30.0, false),
-            fake_entry(2, "prompt", 4_000, SnapKind::Prompt, 100.0, false),
-            fake_entry(3, "finish", 4_100, SnapKind::Finish, 110.0, false),
-        ];
-        cache[0].last_use_epoch = 3;
-        cache[1].last_use_epoch = 4;
-        let mut stats = SnapStats::default();
-        let mut inflation = 1_000_000.0;
-        let mut row = 4;
-
-        for (key, kind, uncached) in [
-            ("side-point", SnapKind::Point, true),
-            ("side-prompt", SnapKind::Prompt, false),
-            ("side-finish", SnapKind::Finish, false),
-        ] {
-            remember_fake(&mut cache, &mut stats, &mut inflation, &mut row,
-                key, 49, kind, uncached, 5, 4);
-            assert!(cache.iter().any(|e| e.tokens[0] == key_id("main-point")));
-            assert!(cache.iter().any(|e| e.tokens[0] == key_id("other-point")));
-        }
-    }
-}
-
-#[cfg(test)]
-mod scheduler_lifecycle_tests {
-    use super::*;
 
     fn request() -> GenRequest {
         let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1117,15 +772,10 @@ struct Loop {
     stop: Arc<AtomicBool>,
     waiting: VecDeque<GenRequest>,
     active: Vec<Active>,
-    cache: Vec<CacheEntry>,
-    /// Number of requests admitted while this cache instance has been alive; Point staleness uses this bounded clock.
-    cache_epoch: u64,
-    /// GreedyDual-Size inflation of the prompt cache (CacheEntry) and the usefulness of its snapshot kinds
-    inflation: f64,
+    cache: PrefixCache<Snapshot>,
     /// steps whose logit edits overflowed the engine's table rotate the requests that go first
     pen_turn: usize,
     pen_split_logged: bool,
-    snap_stats: SnapStats,
     /// speculative verifies and the tokens they emitted
     spec_stats: (usize, usize),
     /// BLAZE_SPEC_LOG=n: every n tree rounds, their mean rows, kept rows and times on stderr
@@ -1145,6 +795,10 @@ struct Loop {
     health: crate::health::Health,
     /// requests that gave their KV pages up (the pool was full): they resume before new requests are admitted
     preempted: VecDeque<Active>,
+}
+
+fn log_snapshot_error(err: anyhow::Error) {
+    eprintln!("blaze: snapshot failed: {err:#}");
 }
 
 impl Loop {
@@ -1271,85 +925,13 @@ impl Loop {
         }
     }
 
-    /// Longest cached prefix of `tokens` that leaves at least one token to feed.
-    fn lookup(&self, tokens: &[i64]) -> Option<usize> {
-        let mut best: Option<(usize, usize)> = None;
-        for (i, e) in self.cache.iter().enumerate() {
-            let n = e.tokens.len();
-            if n < tokens.len() && tokens[..n] == e.tokens[..] && best.is_none_or(|(_, b)| n > b) {
-                best = Some((i, n));
-            }
-        }
-        best.map(|(i, _)| i)
-    }
-
-    fn evict_lru(&mut self) -> bool {
-        let Some(i) = eviction_index(&self.cache,None) else { return false };
-        let e = self.cache.swap_remove(i);
-        self.inflation = self.inflation.max(e.worth);
-        self.engine.release(e.snap);
-        true
-    }
-
-    fn remember(&mut self, seq: &Seq, tokens: Vec<i64>, kind: SnapKind, uncached_branch: bool) {
-        if !self.cfg.prompt_cache
-            || tokens.len() != seq.len()
-            || tokens.len() % self.engine.info.page != 0
-            || self.cache.iter().any(|e| e.tokens == tokens)
+    fn open_sequence(&mut self, hit: Option<PrefixHit>, refresh_worth: bool) -> Result<Seq> {
+        if let Some(hit) = hit
+            && let Some(seq) = self.cache.restore(&mut self.engine, hit, refresh_worth)?
         {
-            return;
+            return Ok(seq);
         }
-        let mut evicted: Option<(SnapKind, f64)> = None;
-        let mut forced_point_admission = false;
-        let snap = match self.engine.snapshot(seq) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                let Some((i, forced_point)) = cache_admission_victim(
-                    &self.cache, kind, uncached_branch, self.cache_epoch, self.engine.info.cache_rows,
-                ) else {
-                    crate::logging::event(crate::logging::Level::Debug, "cache.decision", serde_json::json!({
-                        "action":"bypass", "kind":kind.name(), "tokens":tokens.len(), "reason":"no eligible victim",
-                        "point_entries":self.cache.iter().filter(|e|e.kind==SnapKind::Point).count(),
-                        "cache_epoch":self.cache_epoch, "cache_rows":self.engine.info.cache_rows
-                    }));
-                    return;
-                };
-                let candidate = self.inflation + tokens.len() as f64 * self.snap_stats.useful(kind);
-                let least = self.cache[i].worth;
-                if !forced_point && candidate <= least {
-                    crate::logging::event(crate::logging::Level::Debug, "cache.decision", serde_json::json!({
-                        "action":"bypass", "kind":kind.name(), "tokens":tokens.len(), "candidate_worth":candidate,
-                        "victim_kind":self.cache[i].kind.name(), "victim_worth":least, "inflation":self.inflation,
-                        "reason":"lower worth", "cache_epoch":self.cache_epoch,
-                        "victim_last_use_epoch":self.cache[i].last_use_epoch, "cache_rows":self.engine.info.cache_rows
-                    }));
-                    return;
-                }
-                forced_point_admission = forced_point;
-                let e = self.cache.swap_remove(i);
-                self.inflation = self.inflation.max(e.worth);
-                evicted = Some((e.kind, e.worth));
-                self.engine.release(e.snap);
-                match self.engine.snapshot(seq) {
-                    Ok(Some(s)) => s,
-                    _ => return,
-                }
-            }
-            Err(e) => {
-                eprintln!("blaze: snapshot failed: {e:#}");
-                return;
-            }
-        };
-        let worth = self.inflation + tokens.len() as f64 * self.snap_stats.useful(kind);
-        self.snap_stats.made(kind);
-        self.cache.push(CacheEntry { tokens, snap, worth, kind, hit: false, last_use_epoch: self.cache_epoch });
-        crate::logging::event(crate::logging::Level::Debug, "cache.decision", serde_json::json!({
-            "action":"admit", "kind":kind.name(), "tokens":self.cache.last().unwrap().tokens.len(),
-            "worth":worth, "inflation":self.inflation,
-            "point_anchor_override":forced_point_admission,
-            "cache_epoch":self.cache_epoch, "cache_rows":self.engine.info.cache_rows,
-            "evicted_kind":evicted.map(|(k, _)|k.name()), "evicted_worth":evicted.map(|(_, w)|w)
-        }));
+        self.engine.open()
     }
 
     fn admit(&mut self) {
@@ -1376,8 +958,8 @@ impl Loop {
                 )));
                 continue;
             }
-            let hit = self.lookup(&req.tokens);
-            let cached = hit.map_or(0, |i| self.cache[i].tokens.len());
+            let hit = self.cache.lookup(&req.tokens);
+            let cached = hit.map_or(0, |hit| hit.tokens);
             // KV room for the rest of the prompt next to what the admitted requests still read (their prompts) and
             // a verify of each decoding one: evict cached prefixes (not the one we are about to use) if needed
             let page = self.engine.info.page;
@@ -1387,14 +969,7 @@ impl Loop {
                 .map(|a| (if a.pending.is_some() { self.engine.info.max_verify.max(1) } else { a.req.tokens.len() - a.fed }) + page)
                 .sum();
             let need = req.tokens.len() - cached + 16 + reserved;
-            let keep_row=hit.map(|i|self.cache[i].snap.row);
-            while self.engine.free_slots() < need && self.cache.len() > usize::from(keep_row.is_some()) {
-                let lru=eviction_index(&self.cache,keep_row);
-                let Some(i) = lru else { break };
-                let e = self.cache.swap_remove(i);
-                self.inflation = self.inflation.max(e.worth);
-                self.engine.release(e.snap);
-            }
+            while self.engine.free_slots() < need && self.cache.evict(&mut self.engine, hit) {}
             if self.engine.free_slots() < need && !self.active.is_empty() {
                 return; // wait for running requests to free their slots
             }
@@ -1411,21 +986,8 @@ impl Loop {
                 continue;
             }
             let req = self.waiting.pop_front().unwrap();
-            self.cache_epoch = self.cache_epoch.saturating_add(1);
-            let hit = self.lookup(&req.tokens);
-            let opened = match hit {
-                Some(i) => {
-                    let k = self.cache[i].kind;
-                    self.cache[i].last_use_epoch = self.cache_epoch;
-                    if !self.cache[i].hit {
-                        self.cache[i].hit = true;
-                        self.snap_stats.used[k as usize] += 1.0;
-                    }
-                    self.cache[i].worth = self.inflation + self.cache[i].tokens.len() as f64 * self.snap_stats.useful(k);
-                    self.engine.open_from(Some(&self.cache[i].snap))
-                }
-                None => self.engine.open(),
-            };
+            self.cache.advance();
+            let opened = self.open_sequence(hit, true);
             let seq = match opened {
                 Ok(s) => s,
                 Err(e) => {
@@ -1601,9 +1163,7 @@ impl Loop {
         if a.generated.len() == 1 {
             // the prompt has just been read: its state is a prefix of the next turn
             let tokens = a.req.tokens.clone();
-            let seq_ptr: *const Seq = &a.seq;
-            // SAFETY: remember() touches the engine and the cache, not the active list.
-            self.remember(unsafe { &*seq_ptr }, tokens, SnapKind::Prompt, false);
+            self.cache.remember(&mut self.engine, &a.seq, tokens, SnapKind::Prompt, false).unwrap_or_else(log_snapshot_error);
         }
         (pick, None)
     }
@@ -2112,7 +1672,7 @@ impl Loop {
         if reason != Finish::Cancelled && keep {
             let mut tokens = a.req.tokens[..a.orig_len].to_vec();
             tokens.extend(a.generated[..a.generated.len().saturating_sub(1)].iter().map(|&t| t as i64));
-            self.remember(&a.seq, tokens, SnapKind::Finish, false);
+            self.cache.remember(&mut self.engine, &a.seq, tokens, SnapKind::Finish, false).unwrap_or_else(log_snapshot_error);
         }
         a.req.finish(&self.stats, reason);
         self.keep_output(&a);
@@ -2127,7 +1687,7 @@ impl Loop {
     /// Free KV pages for `pages` more, prompt-cache snapshots evicted (least worth first) as needed.
     fn make_room(&mut self, pages: usize) -> bool {
         while self.engine.free_page_count() < pages {
-            if !self.evict_lru() {
+            if !self.cache.evict(&mut self.engine, None) {
                 return false;
             }
         }
@@ -2200,8 +1760,8 @@ impl Loop {
                 return false;
             }
             let token_len=a.req.tokens.len();
-            let hit = self.lookup(&a.req.tokens);
-            let cached = hit.map_or(0, |i| self.cache[i].tokens.len());
+            let hit = self.cache.lookup(&a.req.tokens);
+            let cached = hit.map_or(0, |hit| hit.tokens);
             let page = self.engine.info.page;
             let reserved: usize = self
                 .active
@@ -2209,14 +1769,7 @@ impl Loop {
                 .map(|x| (if x.pending.is_some() { self.engine.info.max_verify.max(1) } else { x.req.tokens.len() - x.fed }) + page)
                 .sum();
             let need = token_len - cached + 16 + reserved + self.engine.info.max_verify.max(1);
-            let keep_row=hit.map(|i|self.cache[i].snap.row);
-            while self.engine.free_slots() < need && self.cache.len() > usize::from(keep_row.is_some()) {
-                let lru=eviction_index(&self.cache,keep_row);
-                let Some(i) = lru else { break };
-                let e = self.cache.swap_remove(i);
-                self.inflation = self.inflation.max(e.worth);
-                self.engine.release(e.snap);
-            }
+            while self.engine.free_slots() < need && self.cache.evict(&mut self.engine, hit) {}
             if self.engine.free_slots() < need {
                 if !self.active.is_empty() {
                     return false; // the running requests free pages first
@@ -2237,14 +1790,7 @@ impl Loop {
                 }
             }
             let mut a = self.preempted.pop_front().unwrap();
-            let hit = self.lookup(&a.req.tokens);
-            let opened = match hit {
-                Some(i) => {
-                    self.cache[i].last_use_epoch = self.cache_epoch;
-                    self.engine.open_from(Some(&self.cache[i].snap))
-                }
-                None => self.engine.open(),
-            };
+            let opened = self.open_sequence(hit, false);
             match opened {
                 Ok(mut seq) => {
                     seq.mm = a.req.mm.clone();
@@ -2470,9 +2016,7 @@ impl Loop {
                     a.points.pop_front();
                     let tokens = a.req.tokens[..a.fed].to_vec();
                     let uncached_branch = a.cached == 0;
-                    let seq_ptr: *const Seq = &a.seq;
-                    // SAFETY: remember() touches the engine and the cache, not the active list.
-                    self.remember(unsafe { &*seq_ptr }, tokens, SnapKind::Point, uncached_branch);
+                    self.cache.remember(&mut self.engine, &a.seq, tokens, SnapKind::Point, uncached_branch).unwrap_or_else(log_snapshot_error);
                 }
                 let a = &mut self.active[i];
                 if a.fed < a.req.tokens.len() {

@@ -30,6 +30,7 @@ pub mod mm;
 pub mod model;
 pub mod mtp;
 mod ngram;
+mod prefix_cache;
 pub mod quant;
 pub mod sampler;
 pub mod sched;
