@@ -984,10 +984,6 @@ fn main() -> Result<()> {
             }.resolve(&engine.model)?;
             effective["sampling"] = serde_json::to_value(&defaults)?;
             effective["execution"] = plan.effective;
-            if service.print_config {
-                println!("{}", serde_json::to_string_pretty(&effective)?);
-                return Ok(());
-            }
             let instruct_defaults = service.instruct_sampling(&engine.model, &cli_sampling)?;
             if service.log_format == blaze::logging::Format::Json {
                 blaze::logging::event(blaze::logging::Level::Info, "startup", serde_json::json!({"version":env!("CARGO_PKG_VERSION"),

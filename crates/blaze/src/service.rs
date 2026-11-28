@@ -7,9 +7,6 @@ use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
 pub struct ServiceArgs {
-    /// Print effective configuration (API keys redacted) and exit without loading a model
-    #[arg(long)]
-    pub print_config: bool,
     /// Bearer API keys; repeat the flag for rotation. BLAZE_API_KEY also supported
     #[arg(long, env = "BLAZE_API_KEY", hide_env_values = true)]
     pub api_key: Vec<String>,
