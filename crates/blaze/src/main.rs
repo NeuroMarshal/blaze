@@ -399,10 +399,10 @@ enum Command {
         #[arg(long)]
         host_kv: bool,
         /// Format for both local and global attention KV.
-        #[arg(long, value_enum, default_value = "bf16")]
+        #[arg(long, default_value = "bf16")]
         kv_cache_dtype: blaze::inkling::KvDtype,
         /// Looped prefill uses scalar attention or tensor cores with FP16 probabilities and FP32 accumulation.
-        #[arg(long, value_enum, default_value = "scalar")]
+        #[arg(long, value_enum, default_value = "split")]
         prefill_attention: blaze::inkling::PrefillAttention,
         /// Number of native DSpark draft tokens per block (0 disables drafting).
         #[arg(long, default_value_t = 0)]

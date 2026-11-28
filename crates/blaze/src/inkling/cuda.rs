@@ -1237,7 +1237,7 @@ impl AttentionScratch {
     }
 
     pub fn set_prefill_attention(&mut self, mode: super::PrefillAttention) {
-        self.tensor_prefill = mode == super::PrefillAttention::Tensor;
+        self.tensor_prefill = mode.permits_optimized();
     }
 
     pub fn project_attention_device<const N: usize>(

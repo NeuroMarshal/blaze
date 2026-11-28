@@ -4,6 +4,7 @@
 #[macro_use]
 pub mod logging;
 pub mod telemetry;
+pub mod attention;
 pub mod service;
 pub mod cli;
 pub mod config;
@@ -20,6 +21,7 @@ mod graph;
 pub mod health;
 pub mod inspect;
 pub mod inkling;
+pub mod kv;
 mod layer_walk;
 pub mod linear;
 mod matmul;

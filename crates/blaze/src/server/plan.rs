@@ -1,7 +1,8 @@
 use crate::config::{ExecutionKind, ModelConfig};
-use crate::model::{KvDtype, PrefillAttention};
+use crate::attention::PrefillAttention;
+use crate::kv::KvDtype;
 use crate::vision::VisionMode;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use clap::ValueEnum;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -45,14 +46,14 @@ impl LaunchOptions<'_> {
             "tensor_parallel": self.tp,
             "pipeline_stages": self.pp,
             "prefill_chunk": self.chunk,
+            "prefill_attention": self.attention.to_possible_value().map(|v| v.get_name().to_owned()),
             "kv_dtype": self.kv_dtype.name(),
-            "kv_location": if self.kv_host { "host" } else { "device" },
+            "kv_host_requested": self.kv_host,
         });
         let executor = match checkpoint.execution {
             ExecutionKind::Layered => {
                 checkpoint.configure_context(self.yarn_factor, self.context)?;
                 effective["context"] = json!(checkpoint.max_positions);
-                effective["prefill_attention"] = json!(self.attention.to_possible_value().map(|v| v.get_name().to_owned()));
                 effective["drafter"] = json!(self.draft.filter(|_| self.speculation != "none"));
                 Executor::Layered
             }
@@ -70,18 +71,8 @@ impl LaunchOptions<'_> {
                     "context must be within 2..={}", checkpoint.max_positions);
                 ensure!((1..=2048).contains(&self.chunk), "this checkpoint requires --chunk in 1..=2048");
                 ensure!(draft.is_none() || self.chunk >= 8, "DFlash2 needs a chunk of at least eight tokens");
-                let kv_dtype = match self.kv_dtype {
-                    KvDtype::Bf16 => crate::inkling::KvDtype::Bf16,
-                    KvDtype::Nvfp4 => crate::inkling::KvDtype::Nvfp4,
-                    KvDtype::Nvfp4FourOverSix => crate::inkling::KvDtype::Nvfp4FourOverSix,
-                    dtype => bail!("KV cache dtype {dtype:?} is unavailable for this checkpoint"),
-                };
-                let prefill_attention = match self.attention {
-                    PrefillAttention::Auto => crate::inkling::PrefillAttention::Tensor,
-                    PrefillAttention::Split => crate::inkling::PrefillAttention::Scalar,
-                };
+                crate::inkling::validate_kv_dtype(self.kv_dtype)?;
                 effective["context"] = json!(context);
-                effective["prefill_attention"] = json!(prefill_attention.to_possible_value().map(|v| v.get_name().to_owned()));
                 effective["drafter"] = json!(draft);
                 Executor::Looped(crate::inkling::Options {
                     device: 0,
@@ -90,8 +81,8 @@ impl LaunchOptions<'_> {
                     expert_cache_mib: 0,
                     expert_threads: Some(self.expert_threads),
                     host_kv: self.kv_host,
-                    kv_dtype,
-                    prefill_attention,
+                    kv_dtype: self.kv_dtype,
+                    prefill_attention: self.attention,
                     draft: draft.map(Path::to_owned),
                     dspark_tokens: 0,
                     dspark_head_vocab: 0,
@@ -136,7 +127,7 @@ mod tests {
         assert_eq!(opts.gpus, 2);
         assert_eq!(opts.context, 8192);
         assert_eq!(opts.kv_dtype, crate::inkling::KvDtype::Nvfp4FourOverSix);
-        assert_eq!(opts.prefill_attention, crate::inkling::PrefillAttention::Tensor);
+        assert_eq!(opts.prefill_attention, PrefillAttention::Auto);
         assert!(opts.draft.is_none());
         assert!(LaunchOptions { tp: 2, ..options() }.bind(looped.clone()).is_err());
         assert!(LaunchOptions { kv_dtype: KvDtype::Fp8, ..options() }.bind(looped).is_err());

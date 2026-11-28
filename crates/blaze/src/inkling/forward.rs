@@ -520,6 +520,7 @@ impl Model {
             prefill_chunk,
             prefill_attention,
         } = opts;
+        super::validate_kv_dtype(kv_dtype)?;
         ensure!(
             (1..=2).contains(&gpus) && device >= 0 && device <= i32::MAX - 1,
             "Inkling requires one or two contiguous CUDA devices"
@@ -676,7 +677,7 @@ impl Model {
                 s.hidden,
                 prefill_chunk,
             )?;
-            compute.tensor_prefill = prefill_attention == super::PrefillAttention::Tensor;
+            compute.tensor_prefill = prefill_attention.permits_optimized();
             let end = expert_layer_start + expert_layer_count;
             let threads = cpu_threads.div_ceil(gpus);
             let all_resident = expert_bytes >= all_experts;

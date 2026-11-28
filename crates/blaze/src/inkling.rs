@@ -11,21 +11,11 @@ mod vision;
 pub(crate) use generate::inputs_from_tokens;
 pub(crate) use vision::decode_image;
 
-/// KV formats supported by Inkling's relative attention.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum KvDtype {
-    #[default]
-    #[value(alias = "auto", alias = "bfloat16")]
-    Bf16,
-    Nvfp4,
-    #[value(name = "nvfp4_4over6", alias = "nvfp4-4over6")]
-    Nvfp4FourOverSix,
-}
+pub use crate::kv::KvDtype;
+pub use crate::attention::PrefillAttention;
 
-/// Attention implementation used for multi-token Inkling prefill.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum PrefillAttention {
-    #[default]
-    Scalar,
-    Tensor,
+pub(crate) fn validate_kv_dtype(dtype: KvDtype) -> anyhow::Result<()> {
+    anyhow::ensure!(matches!(dtype, KvDtype::Bf16 | KvDtype::Nvfp4 | KvDtype::Nvfp4FourOverSix),
+        "KV cache dtype {} is unavailable for this checkpoint", dtype.name());
+    Ok(())
 }
