@@ -1,4 +1,4 @@
-use crate::weights::Checkpoint;
+use crate::weights::{Checkpoint, Dtype};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::fs::{self, File, OpenOptions};
@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 
 const UNIT: usize = 144;
 const HEADER_BYTES: usize = 4096;
+pub(crate) const STACKED_EXPERTS: &[u8] = b"blaze-rg16-v1:mx-fp4-rne-v1";
+const PER_EXPERT_NVFP4: &[u8] = b"blaze-rg16-v1:per-expert-nvfp4-interleaved";
 
 pub(crate) fn matrix_bytes(rows: usize, columns: usize) -> usize {
     (rows / 16) * (columns / 16) * UNIT
@@ -15,6 +17,69 @@ pub(crate) fn matrix_bytes(rows: usize, columns: usize) -> usize {
 
 pub(crate) fn record_bytes(hidden: usize, intermediate: usize) -> usize {
     (matrix_bytes(intermediate * 2, hidden) + matrix_bytes(hidden, intermediate)).next_multiple_of(256)
+}
+
+struct Nvfp4<'a> {
+    codes: &'a [u8],
+    scales: &'a [u8],
+    factor: f32,
+}
+
+impl<'a> Nvfp4<'a> {
+    fn read(checkpoint: &'a Checkpoint, stem: &str, rows: usize, cols: usize) -> Result<Self> {
+        let compressed = checkpoint.get(&format!("{stem}.weight_packed")).is_some();
+        let codes = format!("{stem}.{}", if compressed { "weight_packed" } else { "weight" });
+        let scales = format!("{stem}.weight_scale");
+        let global = format!("{stem}.{}", if compressed { "weight_global_scale" } else { "weight_scale_2" });
+        let (w, s, g) = (checkpoint.info(&codes)?, checkpoint.info(&scales)?, checkpoint.info(&global)?);
+        ensure!(w.dtype == Dtype::U8 && w.shape == [rows, cols / 2]
+            && s.dtype == Dtype::F8E4m3 && s.shape == [rows, cols / 16]
+            && g.dtype == Dtype::F32 && g.bytes() == size_of::<f32>(),
+            "{stem}: incompatible NVFP4 tensor shapes or dtypes");
+        let global = f32::from_le_bytes(checkpoint.bytes(&global)?.try_into()?);
+        let factor = if compressed { global.recip() } else { global };
+        ensure!(factor.is_finite() && factor > 0.0, "{stem}: invalid NVFP4 multiplier");
+        Ok(Self { codes: checkpoint.bytes(&codes)?, scales: checkpoint.bytes(&scales)?, factor })
+    }
+}
+
+pub(crate) fn per_expert_store(
+    checkpoint: &Checkpoint, layers: &[usize], experts: usize, hidden: usize, intermediate: usize,
+) -> Result<PathBuf> {
+    ensure!(hidden > 0 && intermediate > 0 && hidden.is_multiple_of(16) && intermediate.is_multiple_of(16),
+        "invalid NVFP4 expert geometry {hidden} × {intermediate}");
+    let prefix = checkpoint.text_prefix();
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(12);
+    cached_store(checkpoint, PER_EXPERT_NVFP4, layers, experts, hidden, intermediate, threads, |layer, id, record| {
+        let stem = format!("{prefix}layers.{layer}.mlp.experts.{id}");
+        let gate = Nvfp4::read(checkpoint, &format!("{stem}.gate_proj"), intermediate, hidden)?;
+        let up = Nvfp4::read(checkpoint, &format!("{stem}.up_proj"), intermediate, hidden)?;
+        let down = Nvfp4::read(checkpoint, &format!("{stem}.down_proj"), hidden, intermediate)?;
+        let (gate_up, out) = record.split_at_mut(matrix_bytes(2 * intermediate, hidden));
+        pack_gate_up(&gate, &up, hidden, gate_up)?;
+        convert_matrix(down.codes, down.scales, Some(down.factor), hidden, intermediate,
+            &mut out[..matrix_bytes(hidden, intermediate)])?;
+        Ok([gate.factor, up.factor, down.factor])
+    })
+}
+
+fn pack_gate_up(gate: &Nvfp4<'_>, up: &Nvfp4<'_>, cols: usize, output: &mut [u8]) -> Result<()> {
+    let code_width = cols / 2;
+    let scale_width = cols / 16;
+    let mut codes = vec![0; 16 * code_width];
+    let mut scales = vec![0; 16 * scale_width];
+    for (i, block) in output.chunks_exact_mut(matrix_bytes(16, cols)).enumerate() {
+        for row in 0..8 {
+            let source = i * 8 + row;
+            for (offset, projection) in [gate, up].into_iter().enumerate() {
+                let dest = 2 * row + offset;
+                codes[dest * code_width..][..code_width].copy_from_slice(&projection.codes[source * code_width..][..code_width]);
+                scales[dest * scale_width..][..scale_width].copy_from_slice(&projection.scales[source * scale_width..][..scale_width]);
+            }
+        }
+        convert_matrix(&codes, &scales, Some(1.0), 16, cols, block)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn convert_matrix(
@@ -129,12 +194,12 @@ fn quantize_block(
     Ok((quantized, book.scale))
 }
 
-fn directory(ckpt: &Checkpoint, layout: &[usize]) -> Result<PathBuf> {
+fn directory(ckpt: &Checkpoint, format: &[u8], layout: &[usize]) -> Result<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
         .context("cannot locate Blaze's expert cache")?;
     let mut hash = blake3::Hasher::new();
-    hash.update(b"blaze-rg16-v1:mx-fp4-rne-v1");
+    hash.update(format);
     for file in &ckpt.files {
         let path = file.canonicalize()?;
         let meta = path.metadata()?;
@@ -150,10 +215,10 @@ fn directory(ckpt: &Checkpoint, layout: &[usize]) -> Result<PathBuf> {
 }
 
 pub(crate) fn cached_store(
-    ckpt: &Checkpoint, layers: &[usize], experts: usize, hidden: usize, intermediate: usize, threads: usize,
+    ckpt: &Checkpoint, format: &[u8], layers: &[usize], experts: usize, hidden: usize, intermediate: usize, threads: usize,
     convert: impl Fn(usize, usize, &mut [u8]) -> Result<[f32; 3]> + Sync,
 ) -> Result<PathBuf> {
-    let dir = directory(ckpt, layers)?;
+    let dir = directory(ckpt, format, layers)?;
     fs::create_dir_all(&dir)?;
     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("convert.lock"))?;
     lock.lock()?;
@@ -233,6 +298,23 @@ mod tests {
                 assert_eq!(unpack(&unit, row, column), expected);
             }
         }
+    }
+
+    #[test]
+    fn separate_nvfp4_gate_and_up_alternate_in_each_rg16_group() -> Result<()> {
+        let gate = Nvfp4 { codes: &[0x12; 128], scales: &[0x38; 16], factor: 1.0 };
+        let up = Nvfp4 { codes: &[0x24; 128], scales: &[0x40; 16], factor: 1.0 };
+        let mut packed = [0; 2 * UNIT];
+        pack_gate_up(&gate, &up, 16, &mut packed)?;
+        for block in packed.chunks_exact(UNIT) {
+            for row in 0..16 {
+                let offset = row % 2;
+                assert_eq!(block[128 + row], [0x38, 0x40][offset]);
+                assert_eq!(unpack(block, row, 0), [2, 4][offset]);
+                assert_eq!(unpack(block, row, 1), [1, 2][offset]);
+            }
+        }
+        Ok(())
     }
 
     #[test]

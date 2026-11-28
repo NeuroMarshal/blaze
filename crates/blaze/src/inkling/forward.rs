@@ -672,7 +672,7 @@ impl Model {
             "Inkling does not support this HybridMoe geometry");
         let threads = std::thread::available_parallelism().map_or(1, usize::from)
             .min(if gpus == 1 { 4 } else { 12 });
-        let store = expert_rg16::cached_store(&ckpt, &expert_layout, s.experts, s.hidden, s.intermediate, threads,
+        let store = expert_rg16::cached_store(&ckpt, expert_rg16::STACKED_EXPERTS, &expert_layout, s.experts, s.hidden, s.intermediate, threads,
             |layer, expert, out| layers[layer].experts.to_rg16(&ckpt, expert, out))?;
         let last_device = walk.output_stage();
         gpu::set_device(devices_by_rank[last_device])?;

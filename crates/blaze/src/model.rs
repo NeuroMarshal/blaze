@@ -130,7 +130,7 @@ pub struct Gdn {
 }
 
 pub enum Mlp {
-    Moe { gate: Linear, shared_gu: Linear, shared_down: Linear, has_shared_gate: bool },
+    Moe { expert_slot: usize, gate: Linear, shared_gu: Linear, shared_down: Linear, has_shared_gate: bool },
     Dense { gu: Linear, down: Linear },
 }
 
@@ -973,6 +973,9 @@ impl Model {
         let mut cfg = metadata.model.clone();
         cfg.configure_context(opts.yarn_factor, opts.max_context)?;
         let ckpt = Checkpoint::open(dir)?;
+        let routed = cfg.routed_layers(&ckpt)?;
+        let mixed = !routed.is_empty() && routed.len() != cfg.layers.len();
+        ensure!(!mixed || opts.mtp_window == 0, "MTP cannot append its routed weights to a mixed expert store");
         let hf_quant = std::fs::read_to_string(dir.join("hf_quant_config.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
         let quant = QuantConfig::from_model_config(&metadata.root, hf_quant.as_ref())?;
         let stream = Stream::new()?;
@@ -1093,14 +1096,15 @@ impl Model {
                 LayerKind::Relative => bail!("relative attention needs the recurrent execution plan"),
             };
             let m = format!("{l}mlp.");
-            let mlp = match &cfg.mlp {
-                MlpConfig::Moe { .. } => {
+            let mlp = match routed.binary_search(&i) {
+                Ok(expert_slot) => {
                     let has_shared_gate = ckpt.get(&format!("{m}shared_expert_gate.weight")).is_some();
                     let mut gate_mods = vec![all(format!("{m}gate"))];
                     if has_shared_gate {
                         gate_mods.push(all(format!("{m}shared_expert_gate")));
                     }
                     Mlp::Moe {
+                        expert_slot,
                         gate: Linear::load(&ckpt, &quant, &gate_mods, s)?,
                         shared_gu: Linear::load(
                             &ckpt,
@@ -1112,17 +1116,14 @@ impl Model {
                         has_shared_gate,
                     }
                 }
-                MlpConfig::Dense { .. } => {
+                Err(_) => {
                     let ir = shards.intermediate.clone();
-                    Mlp::Dense {
-                        gu: Linear::load(
-                            &ckpt,
-                            &quant,
-                            &[rows(format!("{m}gate_proj"), vec![ir.clone()]), rows(format!("{m}up_proj"), vec![ir.clone()])],
-                            s,
-                        )?,
-                        down: Linear::load(&ckpt, &quant, &[cols(format!("{m}down_proj"), ir)], s)?,
-                    }
+                    let gu = Linear::load(&ckpt, &quant,
+                        &[rows(format!("{m}gate_proj"), vec![ir.clone()]), rows(format!("{m}up_proj"), vec![ir.clone()])], s)?;
+                    let down = Linear::load(&ckpt, &quant, &[cols(format!("{m}down_proj"), ir)], s)?;
+                    ensure!(gu.k == cfg.hidden && down.n == cfg.hidden && gu.n == 2 * down.k,
+                        "{m} incompatible dense projection dimensions");
+                    Mlp::Dense { gu, down }
                 }
             };
             let mix = if cfg.hc.is_some() {
@@ -1520,21 +1521,24 @@ impl Model {
             model.init_host_kv()?;
             st.done("");
         }
-        if let MlpConfig::Moe { top_k, .. } = model.cfg.mlp {
-            model.moe = Some(model.start_moe(dir, top_k)?);
-            // the engine indexes its tables by the model's layer index: it must hold every routed layer (an MTP
-            // head's layer comes after them)
-            let routed = model.layers.iter().rposition(|l| matches!(l.mlp, Mlp::Moe { .. }));
-            let mut held = model.moe.as_ref().unwrap().layers();
+        let routed_range = routed.partition_point(|&layer| layer < held.start)..routed.partition_point(|&layer| layer < held.end);
+        if let MlpConfig::Moe { top_k, experts, intermediate, .. } = model.cfg.mlp
+            && (!routed_range.is_empty() || model.opts.mtp_window > 0)
+        {
+            let store = if mixed && ckpt.get("blaze.rg16_v1.records").is_none() {
+                crate::expert_rg16::per_expert_store(&ckpt, &routed, experts, model.cfg.hidden, intermediate)?
+            } else {
+                dir.to_path_buf()
+            };
+            let engine = model.start_moe(dir, &store, routed_range.clone(), top_k)?;
+            let mut held = engine.layers();
             if model.opts.mtp_window > 0 {
                 held -= 1;
                 model.mtp_moe_layer = Some(held as usize);
             }
-            if let Some(last) = routed
-                && last >= held.max(0) as usize
-            {
-                bail!("the expert engine holds {held} layers (the checkpoint's experts from layer 0 on), the model routes layer {last}");
-            }
+            ensure!(routed_range.end <= held.max(0) as usize,
+                "expert store holds {held} layers but the plan needs routed slots {routed_range:?}");
+            model.moe = Some(engine);
         }
         Ok(model)
     }
@@ -1687,13 +1691,13 @@ impl Model {
         Ok(())
     }
 
-    fn start_moe(&self, dir: &Path, top_k: usize) -> Result<MoeEngine> {
+    fn start_moe(&self, dir: &Path, store: &Path, routed: Range<usize>, top_k: usize) -> Result<MoeEngine> {
         let (free, _) = crate::gpu::mem_info()?;
         // what loads after the model (drafter, vision tower) keeps its room
         let later = self.opts.later_vram.get(self.tp.rank).copied().unwrap_or(0)
             + if self.tp.rank == 0 && self.opts.vision_gpu { self.opts.vision_vram } else { 0 };
         let gib = ((free.saturating_sub(later)) as f64 / (1u64 << 30) as f64 - self.opts.reserve_gib).max(0.0);
-        let model_dir = CString::new(dir.to_string_lossy().as_bytes())?;
+        let model_dir = CString::new(store.as_os_str().as_encoded_bytes())?;
         let heat = self.opts.moe_heat.as_ref().map(|h| CString::new(h.as_bytes())).transpose()?;
         // an MTP head's routed layer: its experts from its checkpoint, after the decoder layers
         let mut moe_options = self.opts.moe_options.clone();
@@ -1709,7 +1713,7 @@ impl Model {
         let (mut threads, mut core_list) = (self.opts.moe_threads, self.opts.moe_cores.clone());
         let (gpu0, gpu1) = match self.pp.as_ref() {
             Some((p, _)) => {
-                moe_options = [moe_options, format!("layers={}-{}", p.layers.start, p.layers.end)]
+                moe_options = [moe_options, format!("layers={}-{}", routed.start, routed.end)]
                     .into_iter()
                     .filter(|o| !o.is_empty())
                     .collect::<Vec<_>>()
@@ -1762,11 +1766,15 @@ impl Model {
         let t = meta.max_tokens;
         let h = cfg.hidden;
         let mut proj_cols = 0;
+        let mut inter = d.inter;
         for l in layers {
             proj_cols = proj_cols.max(l.mixer.projections()[0].n);
             match &l.mlp {
                 Mlp::Moe { gate, shared_gu, .. } => proj_cols = proj_cols.max(gate.n).max(shared_gu.n),
-                Mlp::Dense { gu, .. } => proj_cols = proj_cols.max(gu.n),
+                Mlp::Dense { gu, .. } => {
+                    proj_cols = proj_cols.max(gu.n);
+                    inter = inter.max(gu.n / 2);
+                }
             }
         }
         let (heads, hd) = (d.heads, cfg.attn.head_dim);
@@ -1778,7 +1786,6 @@ impl Model {
             MlpConfig::Moe { top_k, .. } => top_k,
             _ => 0,
         };
-        let inter = d.inter;
         let parts_prefill = unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, d.kv_heads as c_int, t as c_int, 1) } as usize;
         let parts_decode = unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, d.kv_heads as c_int, 1, 64) } as usize;
         let mut partial_rows = (t * parts_prefill).max(opts.max_seqs * parts_decode);
@@ -1819,7 +1826,7 @@ impl Model {
             moe_out: b(t * h * 2)?,
             shared: b(t * h * 2)?,
             shared_act: b(t * inter * 2)?,
-            gu: b(t * 2 * inter * 2)?,
+            gu: b(t * 2 * d.inter * 2)?,
             partial_o: b(partial_rows * heads * hd * 4)?,
             partial_ml: b(partial_rows * heads * 2 * 4)?,
             gx: b(head_rows * h * 2)?,
@@ -3425,7 +3432,7 @@ impl Model {
         let (cfg, w, s) = (&self.cfg, &self.work, &self.stream);
         let h = cfg.hidden;
         match &layer.mlp {
-            Mlp::Moe { gate, shared_gu, shared_down, has_shared_gate } => {
+            Mlp::Moe { expert_slot, gate, shared_gu, shared_down, has_shared_gate } => {
                 let MlpConfig::Moe { experts, top_k, norm_topk, shared_intermediate, .. } = cfg.mlp else { unreachable!() };
                 gate.run(&self.lin, w.normed.ptr(), h, t, w.proj.ptr(), gate.n, s)?;
                 check(
@@ -3435,7 +3442,7 @@ impl Model {
                     },
                     "router",
                 )?;
-                self.moe_forward(self.visits[vi].layer, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.moe_out.ptr())?;
+                self.moe_forward(*expert_slot, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.moe_out.ptr())?;
                 // shared expert
                 let gu_ld = shared_gu.n;
                 shared_gu.run(&self.lin, w.normed.ptr(), h, t, w.gu.ptr(), gu_ld, s)?;

@@ -479,6 +479,30 @@ impl ModelConfig {
         self.layers.iter().filter(|kind| kind.uses_kv()).count()
     }
 
+    pub(crate) fn routed_layers(&self, weights: &crate::weights::Checkpoint) -> Result<Vec<usize>> {
+        if !matches!(self.mlp, MlpConfig::Moe { .. }) {
+            return Ok(Vec::new());
+        }
+        if self.relative_attention() {
+            return Ok((0..self.layers.len()).collect());
+        }
+        let prefix = weights.text_prefix();
+        let has = |prefix: String| weights.tensors.range(prefix.clone()..).next()
+            .is_some_and(|(key, _)| key.starts_with(&prefix));
+        let mut routed = Vec::new();
+        for layer in 0..self.layers.len() {
+            let mlp = format!("{prefix}layers.{layer}.mlp.");
+            let expert = has(format!("{mlp}gate.")) || has(format!("{mlp}experts."));
+            let dense = has(format!("{mlp}gate_proj."));
+            ensure!(expert != dense, "{mlp} needs exactly one feed-forward layout (dense or routed experts)");
+            if expert {
+                routed.push(layer);
+            }
+        }
+        ensure!(!routed.is_empty(), "checkpoint config specifies routed experts but no routed layers were found");
+        Ok(routed)
+    }
+
     pub(crate) fn relative_attention(&self) -> bool {
         self.layers.contains(&LayerKind::Relative)
     }

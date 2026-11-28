@@ -65,7 +65,9 @@ pub fn run(dir: &Path) -> Result<()> {
     match &cfg.mlp {
         MlpConfig::Dense { intermediate } => println!("mlp: dense, intermediate {intermediate}"),
         MlpConfig::Moe { experts, top_k, intermediate, shared_intermediate, .. } => {
-            println!("mlp: {experts} experts, top {top_k}, intermediate {intermediate}, shared expert {shared_intermediate}")
+            let routed = cfg.routed_layers(&ckpt)?.len();
+            println!("mlp: {routed} routed layers and {} dense, {experts} experts, top {top_k}, intermediate {intermediate}, shared expert {shared_intermediate}",
+                cfg.layers.len() - routed);
         }
     }
     println!("mtp layers {}, quantization: {}", cfg.mtp_layers, quant.method());
