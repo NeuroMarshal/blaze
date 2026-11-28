@@ -1,6 +1,7 @@
 use super::super::cpu;
 use super::super::cuda::{AttentionClip, AttentionConv, Compute, copy_device, save_history};
 use super::{Controller, Input, Layer, Model, Prediction, Readout, Sequence, Shape, from_bf16};
+use crate::execution::Span;
 use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
 use crate::layer_walk::LoopEntry;
 use anyhow::{Context, Result, ensure};
@@ -288,7 +289,6 @@ fn feature_ptr(buffer: &HostMapped, values: usize, tap: usize) -> *mut f32 {
 
 struct Chunk {
     rows: usize,
-    start: usize,
     width: usize,
     eps: f32,
 }
@@ -394,6 +394,20 @@ impl Chunk {
     }
 }
 
+struct Step<'a> {
+    span: Span,
+    seq: &'a mut Sequence,
+    input: &'a [Input],
+    result: Option<Prediction>,
+}
+
+impl<'a> Step<'a> {
+    fn new(offset: usize, seq: &'a mut Sequence, input: &'a [Input]) -> Result<Self> {
+        let span = Span::append(offset, seq.row, seq.position, input.len(), seq.capacity)?;
+        Ok(Self { span, seq, input, result: None })
+    }
+}
+
 impl Model {
     fn commit_verified_history(&self, seq: &Sequence, consumed: usize) -> Result<()> {
         let taps = self.cfg.conv - 1;
@@ -432,36 +446,54 @@ impl Model {
         readout: Readout,
         skip_features: usize,
     ) -> Result<Option<Prediction>> {
-        let result = self.enqueue_forward(seq, input, readout, skip_features);
+        let mut step = Step::new(0, seq, input)?;
+        let result = self.enqueue_forward(std::slice::from_mut(&mut step), readout, skip_features);
         if result.is_err() {
             self.drain_resident();
         }
-        result
+        result.map(|_| step.result)
+    }
+
+    pub(in crate::inkling) fn decode_batch(&mut self, requests: &mut [(&mut Sequence, u32)]) -> Result<Vec<u32>> {
+        let inputs: Vec<_> = requests.iter().map(|(_, token)| Input::Token(*token)).collect();
+        let mut steps = requests.iter_mut().zip(&inputs).enumerate().map(|(offset, ((seq, _), input))| {
+            Step::new(offset, seq, std::slice::from_ref(input))
+        }).collect::<Result<Vec<_>>>()?;
+        if let Err(err) = self.enqueue_forward(&mut steps, Readout::Greedy, 0) {
+            self.drain_resident();
+            return Err(err);
+        }
+        steps.into_iter().map(|step| match step.result {
+            Some(Prediction::Token(id)) => Ok(id),
+            _ => anyhow::bail!("decode step returned no prediction"),
+        }).collect()
+    }
+
+    pub(in crate::inkling) fn decode_rows(&self) -> usize {
+        if self.draft_limit() != 0 {
+            return 1;
+        }
+        self.devices[self.walk.output_stage()].compute.readout_rows(self.cfg.unpadded_vocab)
     }
 
     fn enqueue_forward(
         &mut self,
-        seq: &mut Sequence,
-        input: &[Input],
+        steps: &mut [Step<'_>],
         readout: Readout,
         skip_features: usize,
-    ) -> Result<Option<Prediction>> {
+    ) -> Result<()> {
         let s = &self.cfg;
-        let span = crate::execution::Span {
-            offset: 0, len: input.len(), row: seq.row,
-            kv_len: crate::execution::span_end(seq.position, input.len(), seq.capacity)?,
-        };
-        let rows = span.len;
-        ensure!(rows <= self.prefill_chunk, "chunk exceeds the prefill workspace");
+        let rows = steps.iter().map(|step| step.span.len).sum();
+        ensure!((1..=self.prefill_chunk).contains(&rows), "step exceeds the prefill workspace");
         let readout_kind = readout.kind();
         let verifying = readout_kind == crate::execution::Readout::Verify;
+        let batch = steps.len() > 1;
         ensure!(
-            !verifying || rows > 1 && self.draft_limit() > 0,
+            !verifying || !batch && rows > 1 && self.draft_limit() > 0,
             "invalid Inkling verification block"
         );
         let chunk = Chunk {
             rows,
-            start: span.start(),
             width: s.hidden,
             eps: s.eps,
         };
@@ -475,8 +507,7 @@ impl Model {
         let width_bytes = 2 * s.hidden;
         let embedding = self.ckpt.bytes("model.llm.embed.weight")?;
         let (staging, image_flags) = executor.staging.host_slice_mut().split_at_mut(values * 2);
-        for ((item, row), flag) in input
-            .iter()
+        for ((item, row), flag) in steps.iter().flat_map(|step| step.input)
             .zip(staging.chunks_exact_mut(width_bytes))
             .zip(image_flags)
         {
@@ -529,7 +560,6 @@ impl Model {
             let id = visit.layer;
             let step = &self.residual_walk[index];
             let rank = visit.stage;
-            let state = &seq.visits[rank][visit.slot];
             if let Some(handoff) = visit.handoff {
                 let source = &executor.workspace[active];
                 let destination = &executor.workspace[rank];
@@ -549,8 +579,6 @@ impl Model {
             let workspace = &executor.workspace[rank];
             let weights = &executor.layers[id];
             let layer = &self.layers[id];
-            let histories = &state.history;
-            let candidate = verifying.then(|| state.verification.as_ref().unwrap());
             if let Some(features) = features
                 && let Some(tap) = visit.capture
             {
@@ -697,53 +725,27 @@ impl Model {
                 log_floor: s.log_floor,
                 log_alpha: if layer.local { 0.0 } else { s.log_alpha },
             };
-            let previous = if block_start {
-                null()
-            } else {
-                workspace.hidden.ptr::<f32>().cast_const()
-            };
-            if let (Some(k), Some(v)) = (&layer.k_conv.dynamic, &layer.v_conv.dynamic) {
-                device.scratch.project_attention_device(
-                    compute,
-                    &state.kv,
-                    [&layer.query, &layer.key, &layer.value, k, v],
-                    &workspace.input,
-                    offsets,
-                    &layer.bias,
-                    &layer.output,
-                    chunk.start,
-                    rows,
-                    &conv,
-                    &clip,
-                    histories,
-                    candidate,
-                    &weights.attention,
-                    layer.attn_conv.scale,
-                    previous,
-                    verifying,
-                    workspace.residual.ptr(),
-                )?;
-            } else {
-                device.scratch.project_attention_device(
-                    compute,
-                    &state.kv,
-                    [&layer.query, &layer.key, &layer.value],
-                    &workspace.input,
-                    offsets,
-                    &layer.bias,
-                    &layer.output,
-                    chunk.start,
-                    rows,
-                    &conv,
-                    &clip,
-                    histories,
-                    candidate,
-                    &weights.attention,
-                    layer.attn_conv.scale,
-                    previous,
-                    verifying,
-                    workspace.residual.ptr(),
-                )?;
+            for item in steps.iter() {
+                let span = item.span;
+                let state = &item.seq.visits[rank][visit.slot];
+                let candidate = verifying.then(|| state.verification.as_ref().unwrap());
+                let offset = span.offset * s.hidden;
+                let offsets = offsets.map(|base| base + offset);
+                let previous = if block_start { null() } else { workspace.hidden.at::<f32>(offset).cast_const() };
+                let residual = workspace.residual.at::<f32>(offset);
+                if let (Some(k), Some(v)) = (&layer.k_conv.dynamic, &layer.v_conv.dynamic) {
+                    device.scratch.project_attention_device(
+                        compute, &state.kv, [&layer.query, &layer.key, &layer.value, k, v], &workspace.input,
+                        offsets, &layer.bias, &layer.output, span.start(), span.len, &conv, &clip, &state.history,
+                        candidate, &weights.attention, layer.attn_conv.scale, previous, verifying, residual,
+                    )?;
+                } else {
+                    device.scratch.project_attention_device(
+                        compute, &state.kv, [&layer.query, &layer.key, &layer.value], &workspace.input,
+                        offsets, &layer.bias, &layer.output, span.start(), span.len, &conv, &clip, &state.history,
+                        candidate, &weights.attention, layer.attn_conv.scale, previous, verifying, residual,
+                    )?;
+                }
             }
             if let Some(slot) = step.bank_slot {
                 chunk.normalize(
@@ -766,8 +768,7 @@ impl Model {
                         .cast_const(),
                 )
             });
-            let history = (s.conv - 1).min(chunk.start);
-            let prefix = if rows == 1 { 0 } else { history * s.hidden };
+            let prefix = if !batch && rows > 1 { (s.conv - 1).min(steps[0].span.start()) * s.hidden } else { 0 };
             let raw = workspace.raw_moe.at::<u16>(prefix);
             let graph_moe = rows == 1 && device.resident_moe;
             let enqueue = || {
@@ -786,29 +787,26 @@ impl Model {
             } else {
                 enqueue()?;
             }
-            if rows == 1 {
-                check(
-                    unsafe {
+            for item in steps.iter() {
+                let span = item.span;
+                let state = &item.seq.visits[rank][visit.slot];
+                let history = (s.conv - 1).min(span.start());
+                if span.len == 1 {
+                    let offset = span.offset * s.hidden;
+                    check(unsafe {
                         sys::blz_inkling_decode_mlp_residual(
-                            raw,
-                            workspace.residual.ptr(),
-                            weights.mlp.ptr(),
-                            workspace.rounded.ptr(),
-                            histories[3].ptr(),
-                            s.hidden as i32,
-                            s.conv as i32,
-                            history as i32,
-                            layer.mlp_conv.scale,
-                            stream.0,
+                            raw.wrapping_add(offset), workspace.residual.at(offset), weights.mlp.ptr(),
+                            workspace.rounded.at(offset), state.history[3].ptr(), s.hidden as i32, s.conv as i32,
+                            history as i32, layer.mlp_conv.scale, stream.0,
                         )
-                    },
-                    "Inkling decode MLP residual",
-                )?;
-            } else {
+                    }, "Inkling decode MLP residual")?;
+                    continue;
+                }
+                let candidate = verifying.then(|| state.verification.as_ref().unwrap());
                 copy_device(
                     stream,
                     workspace.raw_moe.ptr(),
-                    histories[3].ptr::<u16>(),
+                    state.history[3].ptr::<u16>(),
                     prefix,
                 )?;
                 check(
@@ -833,7 +831,7 @@ impl Model {
                 )?;
                 save_history(
                     stream,
-                    &histories[3],
+                    &state.history[3],
                     candidate.map(|buffers| &buffers[3]),
                     workspace.raw_moe.ptr(),
                     prefix,
@@ -859,6 +857,18 @@ impl Model {
                 w.mixed.ptr(),
             )?;
         }
+        if batch {
+            chunk.normalize(stream, w.mixed.ptr(), executor.norm_final.ptr(), null_mut(), w.input.ptr())?;
+            let picks = device.compute.read_device_picks(&self.head, w.input.ptr(), s.unpadded_vocab, rows)?;
+            for (item, id) in steps.iter_mut().zip(picks) {
+                item.result = Some(Prediction::Token(id));
+                item.seq.position = item.span.kv_len;
+            }
+            return Ok(());
+        }
+        let item = &mut steps[0];
+        let span = item.span;
+        let seq = &mut *item.seq;
         if let Some(features) = features {
             chunk.normalize(
                 stream,
@@ -963,7 +973,8 @@ impl Model {
             self.commit_verified_history(seq, consumed)?;
         }
         seq.position += consumed;
-        Ok(result)
+        item.result = result;
+        Ok(())
     }
 }
 

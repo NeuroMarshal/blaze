@@ -16,6 +16,10 @@ pub struct Span {
 }
 
 impl Span {
+    pub(crate) fn append(offset: usize, row: usize, position: usize, rows: usize, context: usize) -> Result<Self> {
+        Ok(Self { offset, len: rows, row, kv_len: span_end(position, rows, context)? })
+    }
+
     pub(crate) fn start(self) -> usize {
         self.kv_len - self.len
     }

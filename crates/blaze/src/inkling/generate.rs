@@ -7,7 +7,7 @@ use crate::speculation::{self, LookupDraft};
 use crate::suffix::{SuffixCorpus, SuffixIndex};
 use crate::text::Text;
 use anyhow::{Context, Result, ensure};
-use crate::sched::{Finish, GenEvent, GenRequest, SchedStats, Scheduler, TokenTiming};
+use crate::sched::{ActiveSteps, Finish, GenEvent, GenRequest, SchedStats, Scheduler, TokenTiming};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -317,6 +317,7 @@ pub(crate) async fn start_worker(
         move |(model, _, cache), job| start_job(model, &text, job, cache),
         |(model, _, _), job, work, row, may_wait| open_job(model, job, work, row, may_wait),
         |(model, suffix, _), job, work, stop, stats| advance_job(model, suffix, job, work, stop, stats),
+        |(model, _, _), jobs, stop, stats| advance_decode_batch(model, jobs, stop, stats),
     ).await
 }
 
@@ -325,6 +326,7 @@ struct ActiveRequest {
     generation: Option<GenerationState>,
     started: bool,
     cpu_routes: u64,
+    batched: bool,
     timing: TokenTiming,
 }
 
@@ -333,13 +335,52 @@ fn start_job(model: &Model, text: &Text, job: &mut GenRequest, cache: &mut Embed
         "generation option is unavailable for this model");
     let ids = std::mem::take(&mut job.tokens).into_iter().map(u32::try_from).collect::<std::result::Result<_, _>>()?;
     let input = inputs_from_tokens(model, text, ids, &std::mem::take(&mut job.images), cache)?;
-    Ok(ActiveRequest { input, generation: None, started: false, cpu_routes: 0, timing: TokenTiming::default() })
+    Ok(ActiveRequest { input, generation: None, started: false, cpu_routes: 0, batched: false, timing: TokenTiming::default() })
 }
 
 fn open_job(model: &mut Model, job: &GenRequest, work: &mut ActiveRequest, row: usize, may_wait: bool) -> Result<bool> {
     let budget = job.max_tokens.min(model.context().saturating_sub(work.input.len()));
     work.generation = GenerationState::open(model, &work.input, budget, &job.params, row, may_wait)?;
     Ok(work.generation.is_some())
+}
+
+fn advance_decode_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>, stop: &AtomicBool, stats: &SchedStats) -> (usize, Result<()>) {
+    if stop.load(Ordering::Relaxed) {
+        return (0, Ok(()));
+    }
+    let count = jobs.iter().take(model.decode_rows()).take_while(|(_, job, work)| {
+        let state = work.generation.as_ref().unwrap();
+        job.params.greedy() && !job.abandoned() && state.ids.len() + 1 < state.max_tokens
+            && state.pending.is_some_and(|id| !job.stop_ids.contains(&(id as i32)))
+    }).count();
+    if count < 2 {
+        return (0, Ok(()));
+    }
+    let t0 = Instant::now();
+    let before = model.cpu_expert_routes();
+    let mut requests: Vec<_> = jobs.iter_mut().take(count).map(|(_, job, work)| {
+        let state = work.generation.as_mut().unwrap();
+        let anchor = state.pending.take().unwrap();
+        state.ids.push(anchor);
+        work.timing.record(Instant::now(), job.trace.received, stats);
+        let _ = job.events.send(GenEvent::Token(anchor as i32, None));
+        (&mut state.seq, anchor)
+    }).collect();
+    let picks = match model.decode_batch(&mut requests) {
+        Ok(picks) => picks,
+        Err(err) => return (count, Err(err)),
+    };
+    let elapsed = t0.elapsed();
+    let routes = model.cpu_expert_routes() - before;
+    for (i, ((_, _, work), next)) in jobs.iter_mut().zip(picks).enumerate() {
+        work.generation.as_mut().unwrap().pending = Some(next);
+        work.cpu_routes += routes / count as u64 + u64::from((i as u64) < routes % count as u64);
+        work.batched = true;
+    }
+    stats.generation_tokens.fetch_add(count as u64, Ordering::Relaxed);
+    stats.decode_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    stats.decode_step.observe(elapsed.as_secs_f64());
+    (count, Ok(()))
 }
 
 fn advance_job(
@@ -400,9 +441,9 @@ fn advance_job(
     }
     let prefilled = prompt_tokens - result.cached_tokens;
     crate::eprintln!(
-        "Inkling {prefilled} prompt tokens in {:.3}s, {} generated tokens in {:.3}s, {} CPU expert routes, {} prompt tokens cached",
+        "Inkling {prefilled} prompt tokens in {:.3}s, {} generated tokens in {:.3}s, {} CPU expert routes{}, {} prompt tokens cached",
         result.prompt_elapsed.as_secs_f64(), result.ids.len(), result.decode_elapsed.as_secs_f64(),
-        work.cpu_routes, result.cached_tokens
+        work.cpu_routes, if work.batched { " (shared batch estimate)" } else { "" }, result.cached_tokens
     );
     Ok(Some(if result.stop { Finish::Stop } else if cancelled() { Finish::Cancelled } else { Finish::Length }))
 }

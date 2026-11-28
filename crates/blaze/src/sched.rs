@@ -467,20 +467,23 @@ fn schedule(work: &mut impl ScheduledWork, rx: Receiver<GenRequest>, stop: &Atom
     }
 }
 
-struct RequestWorker<T, J, Prepare, Open, Advance> {
-    active: VecDeque<(usize, GenRequest, J)>,
+pub(crate) type ActiveSteps<J> = VecDeque<(usize, GenRequest, J)>;
+
+struct RequestWorker<T, J, Prepare, Open, Advance, Batch> {
+    active: ActiveSteps<J>,
     prepared: Option<(GenRequest, J)>,
     state: T,
     prepare: Prepare,
     open: Open,
     advance: Advance,
+    batch: Batch,
     waiting: VecDeque<GenRequest>,
     free_rows: Vec<usize>,
     wait_for_release: bool,
     stats: Arc<SchedStats>,
 }
 
-impl<T, J, Prepare, Open, Advance> RequestWorker<T, J, Prepare, Open, Advance>
+impl<T, J, Prepare, Open, Advance, Batch> RequestWorker<T, J, Prepare, Open, Advance, Batch>
 where
     Prepare: Fn(&mut T, &mut GenRequest) -> Result<J>,
     Open: Fn(&mut T, &GenRequest, &mut J, usize, bool) -> Result<bool>,
@@ -529,11 +532,12 @@ where
     }
 }
 
-impl<T, J, Prepare, Open, Advance> ScheduledWork for RequestWorker<T, J, Prepare, Open, Advance>
+impl<T, J, Prepare, Open, Advance, Batch> ScheduledWork for RequestWorker<T, J, Prepare, Open, Advance, Batch>
 where
     Prepare: Fn(&mut T, &mut GenRequest) -> Result<J>,
     Open: Fn(&mut T, &GenRequest, &mut J, usize, bool) -> Result<bool>,
     Advance: Fn(&mut T, &mut GenRequest, &mut J, &AtomicBool, &SchedStats) -> Result<Option<Finish>>,
+    Batch: Fn(&mut T, &mut ActiveSteps<J>, &AtomicBool, &SchedStats) -> (usize, Result<()>),
 {
     fn waiting(&mut self) -> &mut VecDeque<GenRequest> {
         &mut self.waiting
@@ -545,6 +549,23 @@ where
 
     fn tick(&mut self, stop: &AtomicBool) {
         self.admit();
+        if self.active.len() > 1 {
+            let (count, ran) = (self.batch)(&mut self.state, &mut self.active, stop, &self.stats);
+            if let Err(err) = ran {
+                let message = format!("{err:#}");
+                for (row, job, _) in self.active.drain(..count) {
+                    job.fail(&self.stats, anyhow::anyhow!("{message}"));
+                    self.free_rows.push(row);
+                }
+                self.wait_for_release = false;
+                self.stats.running.store(self.active.len(), Ordering::Relaxed);
+                return;
+            }
+            if count > 0 {
+                self.active.rotate_left(count);
+                return;
+            }
+        }
         let Some((_, job, request)) = self.active.front_mut() else { return };
         match (self.advance)(&mut self.state, job, request, stop, &self.stats) {
             Ok(None) => {
@@ -613,6 +634,7 @@ impl Scheduler {
         prepare: impl Fn(&mut T, &mut GenRequest) -> Result<J> + Send + 'static,
         open: impl Fn(&mut T, &GenRequest, &mut J, usize, bool) -> Result<bool> + Send + 'static,
         advance: impl Fn(&mut T, &mut GenRequest, &mut J, &AtomicBool, &SchedStats) -> Result<Option<Finish>> + Send + 'static,
+        batch: impl Fn(&mut T, &mut ActiveSteps<J>, &AtomicBool, &SchedStats) -> (usize, Result<()>) + Send + 'static,
     ) -> Result<Self> {
         anyhow::ensure!(max_seqs > 0, "scheduler requires a sequence slot");
         let (ready, status) = tokio::sync::oneshot::channel();
@@ -628,7 +650,7 @@ impl Scheduler {
                 return;
             }
             let mut worker = RequestWorker {
-                state, prepare, open, advance, active: VecDeque::new(), prepared: None,
+                state, prepare, open, advance, batch, active: VecDeque::new(), prepared: None,
                 waiting: VecDeque::new(), free_rows: (0..max_seqs.min(max_requests)).rev().collect(),
                 wait_for_release: false, stats,
             };
@@ -737,7 +759,7 @@ mod scheduler_lifecycle_tests {
             }
             job.cancel.store(true, Ordering::Relaxed);
             Ok(None)
-        }).await?;
+        }, |_, _, _, _| (0, Ok(()))).await?;
         for cancelled in [true, false] {
             let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let job = GenRequest::new(vec![1], SamplingParams::default(), events, Arc::new(AtomicBool::new(cancelled)));
@@ -765,7 +787,7 @@ mod scheduler_lifecycle_tests {
                 return Ok(None);
             }
             Ok(Some(Finish::Stop))
-        }).await?;
+        }, |_, _, _, _| (0, Ok(()))).await?;
         let (events, mut running) = tokio::sync::mpsc::unbounded_channel();
         let job = GenRequest::new(vec![1], SamplingParams::default(), events, Arc::new(AtomicBool::new(false)));
         assert!(scheduler.submit(job).is_ok());
@@ -815,6 +837,7 @@ mod scheduler_lifecycle_tests {
             advance: |state: &mut State, _: &mut GenRequest, _: &mut (), _: &AtomicBool, _: &SchedStats| {
                 Ok(state.release.then_some(Finish::Length))
             },
+            batch: |_: &mut State, _: &mut ActiveSteps<()>, _: &AtomicBool, _: &SchedStats| (0, Ok(())),
             active: VecDeque::new(), prepared: None, waiting: VecDeque::from([first, second]),
             free_rows: vec![1, 0], wait_for_release: false, stats: Arc::new(SchedStats::default()),
         };

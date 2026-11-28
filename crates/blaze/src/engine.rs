@@ -1,7 +1,7 @@
 //! GPU rank workers own model shards, step staging buffers and CUDA graphs.
 //! The engine coordinates sequence rows, KV slots and step commands.
 
-use crate::execution::{Readout, Span, prefill_chunks, span_end};
+use crate::execution::{Readout, Span, prefill_chunks};
 use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{self, HostMapped, check};
 use crate::model::{Model, Options, Tp};
@@ -1240,7 +1240,7 @@ impl Engine {
         let mut pages = 0;
         let mut rows = 0;
         for (seq, tokens) in seqs.iter().zip(tokens) {
-            let end = span_end(seq.len(), tokens.len(), self.info.ctx_stride)?;
+            let span = Span::append(rows, seq.row, seq.len(), tokens.len(), self.info.ctx_stride)?;
             ensure!(seq.row < self.info.max_seqs, "invalid sequence row {}", seq.row);
             let vocab = self.info.vocab as u64;
             ensure!(tokens.iter().all(|&id| (id as u64) < vocab || seq.mm.is_some() && crate::mm::is_image_key(id)),
@@ -1248,7 +1248,7 @@ impl Engine {
             if readout == Readout::Verify {
                 ensure!(tokens.len() <= self.info.max_verify, "{} verify rows exceed capacity {}", tokens.len(), self.info.max_verify);
             }
-            pages += end.div_ceil(page) - seq.len().div_ceil(page);
+            pages += span.kv_len.div_ceil(page) - span.start().div_ceil(page);
             rows += tokens.len();
         }
         let max_rows = self.info.step_capacity();

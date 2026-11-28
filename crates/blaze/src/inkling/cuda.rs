@@ -926,6 +926,10 @@ impl Compute {
         Ok(self.read_result(rows))
     }
 
+    pub(super) fn readout_rows(&self, vocab: usize) -> usize {
+        (self.result.bytes() / (vocab * size_of::<u16>())).min(self.next_id.bytes() / size_of::<i32>())
+    }
+
     pub(super) fn sample_device_rows(&self, head: &Dense, input: *const u16, vocab: usize, rows: usize,
         sample: &super::forward::SampleRow<'_>, cap: f32,
     ) -> Result<Option<Vec<u32>>> {
