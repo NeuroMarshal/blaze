@@ -1,10 +1,10 @@
 use super::super::cpu;
 use super::super::cuda::{AttentionClip, AttentionConv, AttentionOutput, AttentionResidual, AttentionScratch, Compute, copy_device, save_history};
 use super::{Controller, Input, Layer, Model, Prediction, Readout, RelativeAttention, Sequence, Shape, from_bf16};
-use crate::execution::{Readout as OutputRows, Span};
+use crate::execution::{self, ForwardOps, Readout as OutputRows, Span};
 use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
 use crate::kv::RingKv;
-use crate::layer_walk::LoopEntry;
+use crate::layer_walk::{BoundVisit, LoopEntry};
 use crate::sampler::SamplingRow;
 use anyhow::{Context, Result, ensure};
 use blaze_sys as sys;
@@ -315,6 +315,7 @@ fn feature_ptr(buffer: &HostMapped, values: usize, tap: usize) -> *mut f32 {
         .wrapping_add(tap * values)
 }
 
+#[derive(Clone, Copy)]
 struct Chunk {
     rows: usize,
     width: usize,
@@ -454,6 +455,468 @@ impl<'a> Step<'a> {
     }
 }
 
+
+struct RecurrentStep<'a, 'b, 'input> {
+    model: &'a mut Model,
+    steps: &'b mut [Step<'input>],
+    windows: Vec<std::ops::Range<usize>>,
+    chunk: Chunk,
+    decode: bool,
+    capture: bool,
+    has_readout: bool,
+    skip_features: usize,
+    active: usize,
+    depth: usize,
+}
+
+impl ForwardOps for RecurrentStep<'_, '_, '_> {
+    type MixerOutput = usize;
+
+    fn visits(&self) -> &[BoundVisit] {
+        &self.model.walk.visits
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        let model = &mut *self.model;
+        let s = &model.cfg;
+        let steps = &*self.steps;
+        let active = self.active;
+        let rows = self.chunk.rows;
+        let values = self.chunk.values();
+        gpu::set_device(model.devices[active].id)?;
+        let width_bytes = 2 * s.hidden;
+        let embedding = model.ckpt.bytes("model.llm.embed.weight")?;
+        let (staging, image_flags) = model.executor.staging.host_slice_mut().split_at_mut(values * 2);
+        for ((item, row), flag) in steps.iter().flat_map(|step| step.input)
+            .zip(staging.chunks_exact_mut(width_bytes))
+            .zip(image_flags)
+        {
+            match item {
+                Input::Token(id) => {
+                    let id = *id as usize;
+                    ensure!(
+                        id < s.unpadded_vocab,
+                        "Inkling: token {id} outside vocabulary"
+                    );
+                    row.copy_from_slice(&embedding[id * width_bytes..][..width_bytes]);
+                    *flag = 0;
+                }
+                Input::Image { values, offset, .. } => {
+                    let data = values.get(*offset..offset.saturating_add(s.hidden)).context("image embedding width mismatch")?;
+                    for (dst, word) in row.chunks_exact_mut(2).zip(data) {
+                        dst.copy_from_slice(&word.to_ne_bytes());
+                    }
+                    *flag = 1;
+                }
+            }
+        }
+        let executor = &model.executor;
+        let workspace = &executor.workspace[active];
+        let stream = &model.devices[active].compute.stream;
+        queue_copy(
+            stream,
+            workspace.input.ptr(),
+            executor.staging.host_ptr().cast::<u8>(),
+            values * 2 + rows,
+            sys::MEMCPY_H2D,
+        )?;
+        check(
+            unsafe {
+                sys::blz_inkling_embed_rows(
+                    workspace.input.ptr(),
+                    workspace.input.at(values * 2),
+                    executor.norm_embed.ptr(),
+                    workspace.hidden.ptr(),
+                    rows as i32,
+                    s.hidden as i32,
+                    s.eps,
+                    stream.0,
+                )
+            },
+            "Inkling device embeddings",
+        )?;
+        Ok(())
+    }
+
+    fn mix(&mut self, visit: BoundVisit) -> Result<usize> {
+        let model = &*self.model;
+        let s = &model.cfg;
+        let steps = &*self.steps;
+        let windows = &self.windows;
+        let chunk = self.chunk;
+        let rows = chunk.rows;
+        let values = chunk.values();
+        let decode = self.decode;
+        let skip_values = self.skip_features * s.hidden;
+        let feature_values = values - skip_values;
+        let executor = &model.executor;
+        let features = executor.features.as_ref().filter(|_| self.capture);
+        let index = visit.index;
+        let id = visit.layer;
+        let step = &model.residual_walk[index];
+        let rank = visit.stage;
+        if let Some(handoff) = visit.handoff {
+            let source = &executor.workspace[self.active];
+            let destination = &executor.workspace[rank];
+            executor.handoff[handoff].enqueue(
+                &model.devices[self.active].compute.stream,
+                &model.devices[rank].compute.stream,
+                &[
+                    (&source.hidden, &destination.hidden, values * 4),
+                    (&source.bank, &destination.bank, values * self.depth * 4),
+                ],
+            )?;
+            self.active = rank;
+        }
+        let device = &model.devices[rank];
+        let compute = &device.compute;
+        let stream = &compute.stream;
+        let workspace = &executor.workspace[rank];
+        let weights = &executor.layers[id];
+        let layer = &model.layers[id];
+        if let Some(features) = features
+            && let Some(tap) = visit.capture
+        {
+            features.capture(
+                stream, tap, workspace.hidden.at(skip_values), feature_values, values,
+            )?;
+        }
+        let mut depth = step.depth;
+        match step.loop_entry {
+            Some(LoopEntry::Save) => {
+                copy_device(
+                    stream,
+                    workspace.entry.ptr::<f32>(),
+                    workspace.hidden.ptr(),
+                    values,
+                )?;
+            }
+            Some(LoopEntry::Rewind {
+                first_message,
+                previous_blocks,
+            }) => {
+                copy_device(
+                    stream,
+                    workspace.messages.ptr(),
+                    workspace.bank.at::<f32>(first_message * values),
+                    previous_blocks * values,
+                )?;
+                chunk.normalize(
+                    stream,
+                    workspace.hidden.ptr(),
+                    null(),
+                    workspace.messages.at(previous_blocks * values),
+                    null_mut(),
+                )?;
+                copy_device(
+                    stream,
+                    workspace.hidden.ptr::<f32>(),
+                    workspace.entry.ptr(),
+                    values,
+                )?;
+            }
+            None => {}
+        }
+        let controller = (visit.pass > 0).then(|| layer.loop_inputs.as_ref().unwrap());
+        let block_start = step.bank_slot.is_some();
+        let mut offsets = [0usize; 5];
+        if id != 0 {
+            chunk.normalize(
+                stream,
+                workspace.hidden.ptr(),
+                null(),
+                workspace.current.ptr(),
+                null_mut(),
+            )?;
+        }
+        let groups = if (id == 0 || layer.local) && controller.is_none() {
+            1
+        } else {
+            3
+        };
+        let controller_batch = compute.qkv_controller_rows(s.hidden)
+            .min(workspace.mixed.bytes() / (3 * s.hidden * size_of::<f32>()));
+        if let Some(c) = controller.filter(|_| controller_batch > 0 && (rows <= 16 || compute.tensor_prefill)) {
+            let queries = weights.messages.as_ref().unwrap();
+            let down = std::array::from_fn(|i| &c.controllers[i].down);
+            let up = std::array::from_fn(|i| &c.controllers[i].up);
+            for (first, count) in windows.iter().flat_map(|window| window.clone().step_by(controller_batch)
+                .map(move |first| (first, (window.end - first).min(controller_batch)))) {
+                let offset = first * s.hidden;
+                check(unsafe {
+                    sys::blz_mix_normalized_batch(workspace.bank.at::<f32>(offset),
+                        workspace.current.at::<f32>(offset), weights.qkv_query.ptr(), workspace.mixed.ptr(),
+                        depth as i32, rows as i32, count as i32, s.hidden as i32, 3,
+                        if layer.local { 0 } else { s.hidden as i32 }, stream.0)
+                }, "Inkling batched QKV residual mix")?;
+                check(unsafe {
+                    sys::blz_mix_normalized_batch(workspace.messages.at::<f32>(offset), null(),
+                        queries.ptr(), workspace.message.ptr(), step.messages as i32, rows as i32,
+                        count as i32, s.hidden as i32, 3, s.hidden as i32, stream.0)
+                }, "Inkling batched QKV message mix")?;
+                compute.enqueue_qkv_controllers(down, up, workspace.mixed.ptr(), workspace.message.ptr(),
+                    weights.qkv_norm.ptr(), workspace.input.at(offset), s.hidden, count, rows, s.eps)?;
+            }
+            offsets[1] = values;
+            offsets[2] = 2 * values;
+        } else {
+            for group in 0..groups {
+                let input = if id == 0 {
+                    workspace.hidden.ptr()
+                } else {
+                    let q = if layer.local { 0 } else { group };
+                    chunk.mix(
+                        stream,
+                        workspace.bank.ptr(),
+                        depth,
+                        workspace.current.ptr(),
+                        weights.qkv_query.at(q * s.hidden),
+                        workspace.mixed.ptr(),
+                    )?;
+                    workspace.mixed.ptr()
+                };
+                let control = controller.map(|c| {
+                    (
+                        &c.controllers[group],
+                        weights
+                            .messages
+                            .as_ref()
+                            .unwrap()
+                            .at::<f32>(group * s.hidden)
+                            .cast_const(),
+                    )
+                });
+                offsets[group] = group * values;
+                chunk.activate(
+                    compute,
+                    workspace,
+                    control,
+                    step.messages,
+                    input,
+                    weights.qkv_norm.at(group * s.hidden),
+                    workspace.input.at(offsets[group]),
+                    true, windows,
+                )?;
+            }
+        }
+        offsets[3] = offsets[1];
+        offsets[4] = offsets[2];
+        let residual = AttentionResidual {
+            weights: &weights.attention,
+            scale: layer.attn_conv.scale,
+            previous: if block_start { null() } else { workspace.hidden.ptr::<f32>().cast_const() },
+            output: workspace.residual.ptr(),
+        };
+        model.attention_step(&visit, steps, &workspace.input, offsets, rows, decode, residual)?;
+        if let Some(slot) = step.bank_slot {
+            chunk.normalize(
+                stream,
+                workspace.hidden.ptr(),
+                null(),
+                workspace.bank.at(slot * values),
+                null_mut(),
+            )?;
+            depth += 1;
+        }
+        Ok(depth)
+    }
+
+    fn feed_forward(&mut self, _: usize, visit: BoundVisit, depth: usize) -> Result<()> {
+        let model = &*self.model;
+        let s = &model.cfg;
+        let steps = &*self.steps;
+        let windows = &self.windows;
+        let chunk = self.chunk;
+        let rows = chunk.rows;
+        let decode = self.decode;
+        let batch = steps.len() > 1;
+        let id = visit.layer;
+        let step = &model.residual_walk[visit.index];
+        let device = &model.devices[visit.stage];
+        let compute = &device.compute;
+        let stream = &compute.stream;
+        let workspace = &model.executor.workspace[visit.stage];
+        let weights = &model.executor.layers[id];
+        let layer = &model.layers[id];
+        let controller = (visit.pass > 0).then(|| layer.loop_inputs.as_ref().unwrap());
+        let index = visit.index;
+        let control = controller.map(|c| {
+            (
+                &c.controllers[3],
+                weights
+                    .messages
+                    .as_ref()
+                    .unwrap()
+                    .at::<f32>(3 * s.hidden)
+                    .cast_const(),
+            )
+        });
+        let prefix = if decode { 0 } else if batch { (s.conv - 1) * s.hidden }
+            else { (s.conv - 1).min(steps[0].span.start()) * s.hidden };
+        let raw = workspace.raw_moe.at::<u16>(prefix);
+        let graph_moe = rows == 1 && device.resident_moe;
+        let enqueue = || {
+            chunk.normalize(stream, workspace.residual.ptr(), null(), workspace.current.ptr(), null_mut())?;
+            chunk.mix(stream, workspace.bank.ptr(), depth, workspace.current.ptr(),
+                weights.mlp_query.ptr(), workspace.mixed.ptr())?;
+            chunk.activate(compute, workspace, control, step.messages, workspace.mixed.ptr(),
+                weights.mlp_norm.ptr(), workspace.input.ptr(), !graph_moe, windows)?;
+            compute.enqueue_routes(&layer.router, workspace.input.ptr(), &weights.route_bias, rows, s.top_k,
+                s.route_scale, workspace.routes.ptr(), workspace.route_weights.ptr())?;
+            for window in windows {
+                let input = window.start * s.hidden;
+                let route = window.start * s.top_k;
+                compute.enqueue_experts(model.expert_layers[id], workspace.input.at(input), window.len(),
+                    workspace.routes.at(route), workspace.route_weights.at(route), raw.wrapping_add(input))?;
+            }
+            Ok(())
+        };
+        if graph_moe {
+            compute.moe_graphs.launch(index, stream, enqueue)?;
+        } else {
+            enqueue()?;
+        }
+        for item in steps.iter() {
+            let span = item.span;
+            let state = &item.seq.visits[device.rank][visit.slot];
+            let history = (s.conv - 1).min(span.start());
+            let offset = span.offset * s.hidden;
+            let raw = raw.wrapping_add(offset);
+            if span.len == 1 {
+                check(unsafe {
+                    sys::blz_inkling_decode_mlp_residual(
+                        raw, workspace.residual.at(offset), weights.mlp.ptr(),
+                        workspace.rounded.at(offset), state.history[3].ptr(), s.hidden as i32, s.conv as i32,
+                        history as i32, layer.mlp_conv.scale, stream.0,
+                    )
+                }, "Inkling decode MLP residual")?;
+                continue;
+            }
+            let candidate = (item.readout.kind() == OutputRows::Verify).then(|| state.verification.as_ref().unwrap());
+            let prefix = history * s.hidden;
+            // Earlier spans have consumed their raw expert output, so these rows can hold the history.
+            let window = raw.wrapping_sub(prefix);
+            copy_device(
+                stream,
+                window,
+                state.history[3].ptr::<u16>(),
+                prefix,
+            )?;
+            check(
+                unsafe {
+                    sys::blz_inkling_mlp_residual_conv(
+                        raw,
+                        workspace.residual.at(offset),
+                        window,
+                        weights.mlp.ptr(),
+                        workspace.rounded.at(offset),
+                        null_mut(),
+                        s.hidden as i32,
+                        s.conv as i32,
+                        history as i32,
+                        span.len as i32,
+                        0,
+                        layer.mlp_conv.scale,
+                        stream.0,
+                    )
+                },
+                "Inkling resident MLP residual",
+            )?;
+            save_history(
+                stream,
+                &state.history[3],
+                candidate.map(|buffers| &buffers[3]),
+                window,
+                prefix,
+                span.len * s.hidden,
+                (s.conv - 1) * s.hidden,
+            )?;
+        }
+        chunk.expand(stream, workspace.rounded.ptr(), workspace.hidden.ptr())?;
+        self.depth = depth;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let model = &mut *self.model;
+        let s = &model.cfg;
+        let steps = &mut *self.steps;
+        let chunk = self.chunk;
+        let values = chunk.values();
+        let has_readout = self.has_readout;
+        let skip_features = self.skip_features;
+        let skip_values = skip_features * s.hidden;
+        let feature_values = values - skip_values;
+        let active = self.active;
+        let depth = self.depth;
+        let executor = &model.executor;
+        let features = executor.features.as_ref().filter(|_| self.capture);
+        let device = &model.devices[active];
+        let w = &executor.workspace[active];
+        let stream = &device.compute.stream;
+        if features.is_some() || has_readout {
+            chunk.normalize(stream, w.hidden.ptr(), null(), w.current.ptr(), null_mut())?;
+            chunk.mix(
+                stream,
+                w.bank.ptr(),
+                depth,
+                w.current.ptr(),
+                executor.query_final.ptr(),
+                w.mixed.ptr(),
+            )?;
+        }
+        if let Some(features) = features {
+            chunk.normalize(
+                stream,
+                w.mixed.ptr(),
+                executor.norm_final.ptr(),
+                w.current.ptr(),
+                null_mut(),
+            )?;
+            features.capture(stream, 3, w.current.at(skip_values), feature_values, values)?;
+        }
+        model.read_outputs(steps, chunk, w, device, has_readout)?;
+        if let Some(features) = features {
+            for item in steps.iter_mut() {
+                let span = item.span;
+                let consumed = item.consumed();
+                let skip = item.skip_features.min(consumed);
+                if skip == consumed {
+                    continue;
+                }
+                let first = span.offset + skip - skip_features;
+                match features {
+                    CapturedFeatures::Drafter(buffers) => {
+                        let pointers = std::array::from_fn(|tap| buffers[tap].device_ptr().wrapping_add(first * s.hidden));
+                        model.dflash.as_mut().unwrap().append(
+                            &device.compute, pointers, span.row, span.start() + skip, consumed - skip,
+                        )?;
+                    }
+                    CapturedFeatures::Host(buffer) => {
+                        let data = (first..first + consumed - skip).map(|index| {
+                            std::array::from_fn(|tap| {
+                                let row = feature_ptr(buffer, values, tap).wrapping_add(index * s.hidden);
+                                unsafe { std::slice::from_raw_parts(row, s.hidden) }.to_vec()
+                            })
+                        }).collect::<Vec<_>>();
+                        model.draft.as_ref().unwrap().append(
+                            &device.compute, item.seq.draft.as_mut().unwrap(), span.start() + skip, &data,
+                        )?;
+                    }
+                }
+            }
+        }
+        for item in steps {
+            let consumed = item.consumed();
+            if matches!(item.result, Some(Prediction::Verified(..))) {
+                model.commit_verified_history(item.seq, consumed)?;
+            }
+            item.seq.position += consumed;
+        }
+        Ok(())
+    }
+}
+
 impl Model {
     fn attention_step(
         &self, visit: &crate::layer_walk::BoundVisit, steps: &[Step<'_>], input: &DevBuf, offsets: [usize; 5],
@@ -568,406 +1031,23 @@ impl Model {
     }
 
     fn enqueue_forward(&mut self, steps: &mut [Step<'_>]) -> Result<()> {
-        let s = &self.cfg;
         let rows = steps.iter().map(|step| step.span.len).sum();
         ensure!((1..=self.prefill_chunk).contains(&rows), "step exceeds the prefill workspace");
         let has_readout = steps.iter().any(|item| item.readout.kind() != OutputRows::None);
         let batch = steps.len() > 1;
         let decode = steps.iter().all(|item| item.span.len == 1);
-        let windows: Vec<_> = if decode {
+        let windows = if decode {
             std::iter::once(0..rows).collect()
         } else {
             steps.iter().map(|step| step.span.offset..step.span.offset + step.span.len).collect()
         };
-        let chunk = Chunk {
-            rows,
-            width: s.hidden,
-            eps: s.eps,
-        };
-        let values = chunk.values();
+        let chunk = Chunk { rows, width: self.cfg.hidden, eps: self.cfg.eps };
         let skip_features = if batch { 0 } else { steps[0].skip_features };
-        let skip_values = skip_features * s.hidden;
-        let feature_values = values - skip_values;
-        let mut active = self.walk.input_stage();
-        gpu::set_device(self.devices[active].id)?;
-        let width_bytes = 2 * s.hidden;
-        let embedding = self.ckpt.bytes("model.llm.embed.weight")?;
-        let (staging, image_flags) = self.executor.staging.host_slice_mut().split_at_mut(values * 2);
-        for ((item, row), flag) in steps.iter().flat_map(|step| step.input)
-            .zip(staging.chunks_exact_mut(width_bytes))
-            .zip(image_flags)
-        {
-            match item {
-                Input::Token(id) => {
-                    let id = *id as usize;
-                    ensure!(
-                        id < s.unpadded_vocab,
-                        "Inkling: token {id} outside vocabulary"
-                    );
-                    row.copy_from_slice(&embedding[id * width_bytes..][..width_bytes]);
-                    *flag = 0;
-                }
-                Input::Image { values, offset, .. } => {
-                    let data = values.get(*offset..offset.saturating_add(s.hidden)).context("image embedding width mismatch")?;
-                    for (dst, word) in row.chunks_exact_mut(2).zip(data) {
-                        dst.copy_from_slice(&word.to_ne_bytes());
-                    }
-                    *flag = 1;
-                }
-            }
-        }
-        let executor = &self.executor;
-        let features = executor.features.as_ref().filter(|_| steps.iter().any(|item| item.skip_features < item.span.len));
-        let workspace = &executor.workspace[active];
-        let stream = &self.devices[active].compute.stream;
-        queue_copy(
-            stream,
-            workspace.input.ptr(),
-            executor.staging.host_ptr().cast::<u8>(),
-            values * 2 + rows,
-            sys::MEMCPY_H2D,
-        )?;
-        check(
-            unsafe {
-                sys::blz_inkling_embed_rows(
-                    workspace.input.ptr(),
-                    workspace.input.at(values * 2),
-                    executor.norm_embed.ptr(),
-                    workspace.hidden.ptr(),
-                    rows as i32,
-                    s.hidden as i32,
-                    s.eps,
-                    stream.0,
-                )
-            },
-            "Inkling device embeddings",
-        )?;
-        let mut depth = 0;
-        for visit in &self.walk.visits {
-            let index = visit.index;
-            let id = visit.layer;
-            let step = &self.residual_walk[index];
-            let rank = visit.stage;
-            if let Some(handoff) = visit.handoff {
-                let source = &executor.workspace[active];
-                let destination = &executor.workspace[rank];
-                executor.handoff[handoff].enqueue(
-                    &self.devices[active].compute.stream,
-                    &self.devices[rank].compute.stream,
-                    &[
-                        (&source.hidden, &destination.hidden, values * 4),
-                        (&source.bank, &destination.bank, values * depth * 4),
-                    ],
-                )?;
-                active = rank;
-            }
-            let device = &self.devices[rank];
-            let compute = &device.compute;
-            let stream = &compute.stream;
-            let workspace = &executor.workspace[rank];
-            let weights = &executor.layers[id];
-            let layer = &self.layers[id];
-            if let Some(features) = features
-                && let Some(tap) = visit.capture
-            {
-                features.capture(
-                    stream, tap, workspace.hidden.at(skip_values), feature_values, values,
-                )?;
-            }
-            depth = step.depth;
-            match step.loop_entry {
-                Some(LoopEntry::Save) => {
-                    copy_device(
-                        stream,
-                        workspace.entry.ptr::<f32>(),
-                        workspace.hidden.ptr(),
-                        values,
-                    )?;
-                }
-                Some(LoopEntry::Rewind {
-                    first_message,
-                    previous_blocks,
-                }) => {
-                    copy_device(
-                        stream,
-                        workspace.messages.ptr(),
-                        workspace.bank.at::<f32>(first_message * values),
-                        previous_blocks * values,
-                    )?;
-                    chunk.normalize(
-                        stream,
-                        workspace.hidden.ptr(),
-                        null(),
-                        workspace.messages.at(previous_blocks * values),
-                        null_mut(),
-                    )?;
-                    copy_device(
-                        stream,
-                        workspace.hidden.ptr::<f32>(),
-                        workspace.entry.ptr(),
-                        values,
-                    )?;
-                }
-                None => {}
-            }
-            let controller = (visit.pass > 0).then(|| layer.loop_inputs.as_ref().unwrap());
-            let block_start = step.bank_slot.is_some();
-            let mut offsets = [0usize; 5];
-            if id != 0 {
-                chunk.normalize(
-                    stream,
-                    workspace.hidden.ptr(),
-                    null(),
-                    workspace.current.ptr(),
-                    null_mut(),
-                )?;
-            }
-            let groups = if (id == 0 || layer.local) && controller.is_none() {
-                1
-            } else {
-                3
-            };
-            let controller_batch = compute.qkv_controller_rows(s.hidden)
-                .min(workspace.mixed.bytes() / (3 * s.hidden * size_of::<f32>()));
-            if let Some(c) = controller.filter(|_| controller_batch > 0 && (rows <= 16 || compute.tensor_prefill)) {
-                let queries = weights.messages.as_ref().unwrap();
-                let down = std::array::from_fn(|i| &c.controllers[i].down);
-                let up = std::array::from_fn(|i| &c.controllers[i].up);
-                for (first, count) in windows.iter().flat_map(|window| window.clone().step_by(controller_batch)
-                    .map(move |first| (first, (window.end - first).min(controller_batch)))) {
-                    let offset = first * s.hidden;
-                    check(unsafe {
-                        sys::blz_mix_normalized_batch(workspace.bank.at::<f32>(offset),
-                            workspace.current.at::<f32>(offset), weights.qkv_query.ptr(), workspace.mixed.ptr(),
-                            depth as i32, rows as i32, count as i32, s.hidden as i32, 3,
-                            if layer.local { 0 } else { s.hidden as i32 }, stream.0)
-                    }, "Inkling batched QKV residual mix")?;
-                    check(unsafe {
-                        sys::blz_mix_normalized_batch(workspace.messages.at::<f32>(offset), null(),
-                            queries.ptr(), workspace.message.ptr(), step.messages as i32, rows as i32,
-                            count as i32, s.hidden as i32, 3, s.hidden as i32, stream.0)
-                    }, "Inkling batched QKV message mix")?;
-                    compute.enqueue_qkv_controllers(down, up, workspace.mixed.ptr(), workspace.message.ptr(),
-                        weights.qkv_norm.ptr(), workspace.input.at(offset), s.hidden, count, rows, s.eps)?;
-                }
-                offsets[1] = values;
-                offsets[2] = 2 * values;
-            } else {
-                for group in 0..groups {
-                    let input = if id == 0 {
-                        workspace.hidden.ptr()
-                    } else {
-                        let q = if layer.local { 0 } else { group };
-                        chunk.mix(
-                            stream,
-                            workspace.bank.ptr(),
-                            depth,
-                            workspace.current.ptr(),
-                            weights.qkv_query.at(q * s.hidden),
-                            workspace.mixed.ptr(),
-                        )?;
-                        workspace.mixed.ptr()
-                    };
-                    let control = controller.map(|c| {
-                        (
-                            &c.controllers[group],
-                            weights
-                                .messages
-                                .as_ref()
-                                .unwrap()
-                                .at::<f32>(group * s.hidden)
-                                .cast_const(),
-                        )
-                    });
-                    offsets[group] = group * values;
-                    chunk.activate(
-                        compute,
-                        workspace,
-                        control,
-                        step.messages,
-                        input,
-                        weights.qkv_norm.at(group * s.hidden),
-                        workspace.input.at(offsets[group]),
-                        true, &windows,
-                    )?;
-                }
-            }
-            offsets[3] = offsets[1];
-            offsets[4] = offsets[2];
-            let residual = AttentionResidual {
-                weights: &weights.attention,
-                scale: layer.attn_conv.scale,
-                previous: if block_start { null() } else { workspace.hidden.ptr::<f32>().cast_const() },
-                output: workspace.residual.ptr(),
-            };
-            self.attention_step(visit, steps, &workspace.input, offsets, rows, decode, residual)?;
-            if let Some(slot) = step.bank_slot {
-                chunk.normalize(
-                    stream,
-                    workspace.hidden.ptr(),
-                    null(),
-                    workspace.bank.at(slot * values),
-                    null_mut(),
-                )?;
-                depth += 1;
-            }
-            let control = controller.map(|c| {
-                (
-                    &c.controllers[3],
-                    weights
-                        .messages
-                        .as_ref()
-                        .unwrap()
-                        .at::<f32>(3 * s.hidden)
-                        .cast_const(),
-                )
-            });
-            let prefix = if decode { 0 } else if batch { (s.conv - 1) * s.hidden }
-                else { (s.conv - 1).min(steps[0].span.start()) * s.hidden };
-            let raw = workspace.raw_moe.at::<u16>(prefix);
-            let graph_moe = rows == 1 && device.resident_moe;
-            let enqueue = || {
-                chunk.normalize(stream, workspace.residual.ptr(), null(), workspace.current.ptr(), null_mut())?;
-                chunk.mix(stream, workspace.bank.ptr(), depth, workspace.current.ptr(),
-                    weights.mlp_query.ptr(), workspace.mixed.ptr())?;
-                chunk.activate(compute, workspace, control, step.messages, workspace.mixed.ptr(),
-                    weights.mlp_norm.ptr(), workspace.input.ptr(), !graph_moe, &windows)?;
-                compute.enqueue_routes(&layer.router, workspace.input.ptr(), &weights.route_bias, rows, s.top_k,
-                    s.route_scale, workspace.routes.ptr(), workspace.route_weights.ptr())?;
-                for window in &windows {
-                    let input = window.start * s.hidden;
-                    let route = window.start * s.top_k;
-                    compute.enqueue_experts(self.expert_layers[id], workspace.input.at(input), window.len(),
-                        workspace.routes.at(route), workspace.route_weights.at(route), raw.wrapping_add(input))?;
-                }
-                Ok(())
-            };
-            if graph_moe {
-                compute.moe_graphs.launch(index, stream, enqueue)?;
-            } else {
-                enqueue()?;
-            }
-            for item in steps.iter() {
-                let span = item.span;
-                let state = &item.seq.visits[device.rank][visit.slot];
-                let history = (s.conv - 1).min(span.start());
-                let offset = span.offset * s.hidden;
-                let raw = raw.wrapping_add(offset);
-                if span.len == 1 {
-                    check(unsafe {
-                        sys::blz_inkling_decode_mlp_residual(
-                            raw, workspace.residual.at(offset), weights.mlp.ptr(),
-                            workspace.rounded.at(offset), state.history[3].ptr(), s.hidden as i32, s.conv as i32,
-                            history as i32, layer.mlp_conv.scale, stream.0,
-                        )
-                    }, "Inkling decode MLP residual")?;
-                    continue;
-                }
-                let candidate = (item.readout.kind() == OutputRows::Verify).then(|| state.verification.as_ref().unwrap());
-                let prefix = history * s.hidden;
-                // Earlier spans have consumed their raw expert output, so these rows can hold the history.
-                let window = raw.wrapping_sub(prefix);
-                copy_device(
-                    stream,
-                    window,
-                    state.history[3].ptr::<u16>(),
-                    prefix,
-                )?;
-                check(
-                    unsafe {
-                        sys::blz_inkling_mlp_residual_conv(
-                            raw,
-                            workspace.residual.at(offset),
-                            window,
-                            weights.mlp.ptr(),
-                            workspace.rounded.at(offset),
-                            null_mut(),
-                            s.hidden as i32,
-                            s.conv as i32,
-                            history as i32,
-                            span.len as i32,
-                            0,
-                            layer.mlp_conv.scale,
-                            stream.0,
-                        )
-                    },
-                    "Inkling resident MLP residual",
-                )?;
-                save_history(
-                    stream,
-                    &state.history[3],
-                    candidate.map(|buffers| &buffers[3]),
-                    window,
-                    prefix,
-                    span.len * s.hidden,
-                    (s.conv - 1) * s.hidden,
-                )?;
-            }
-            chunk.expand(stream, workspace.rounded.ptr(), workspace.hidden.ptr())?;
-        }
-        let device = &self.devices[active];
-        let w = &executor.workspace[active];
-        let stream = &device.compute.stream;
-        if features.is_some() || has_readout {
-            chunk.normalize(stream, w.hidden.ptr(), null(), w.current.ptr(), null_mut())?;
-            chunk.mix(
-                stream,
-                w.bank.ptr(),
-                depth,
-                w.current.ptr(),
-                executor.query_final.ptr(),
-                w.mixed.ptr(),
-            )?;
-        }
-        if let Some(features) = features {
-            chunk.normalize(
-                stream,
-                w.mixed.ptr(),
-                executor.norm_final.ptr(),
-                w.current.ptr(),
-                null_mut(),
-            )?;
-            features.capture(stream, 3, w.current.at(skip_values), feature_values, values)?;
-        }
-        self.read_outputs(steps, chunk, w, device, has_readout)?;
-        if let Some(features) = features {
-            for item in steps.iter_mut() {
-                let span = item.span;
-                let consumed = item.consumed();
-                let skip = item.skip_features.min(consumed);
-                if skip == consumed {
-                    continue;
-                }
-                let first = span.offset + skip - skip_features;
-                match features {
-                    CapturedFeatures::Drafter(buffers) => {
-                        let pointers = std::array::from_fn(|tap| buffers[tap].device_ptr().wrapping_add(first * s.hidden));
-                        self.dflash.as_mut().unwrap().append(
-                            &device.compute, pointers, span.row, span.start() + skip, consumed - skip,
-                        )?;
-                    }
-                    CapturedFeatures::Host(buffer) => {
-                        let data = (first..first + consumed - skip).map(|index| {
-                            std::array::from_fn(|tap| {
-                                let row = feature_ptr(buffer, values, tap).wrapping_add(index * s.hidden);
-                                unsafe { std::slice::from_raw_parts(row, s.hidden) }.to_vec()
-                            })
-                        }).collect::<Vec<_>>();
-                        self.draft.as_ref().unwrap().append(
-                            &device.compute, item.seq.draft.as_mut().unwrap(), span.start() + skip, &data,
-                        )?;
-                    }
-                }
-            }
-        }
-        for item in steps {
-            let consumed = item.consumed();
-            if matches!(item.result, Some(Prediction::Verified(..))) {
-                self.commit_verified_history(item.seq, consumed)?;
-            }
-            item.seq.position += consumed;
-        }
-        Ok(())
+        let capture = steps.iter().any(|item| item.skip_features < item.span.len);
+        let active = self.walk.input_stage();
+        execution::forward(&mut RecurrentStep {
+            model: self, steps, windows, chunk, decode, capture, has_readout, skip_features, active, depth: 0,
+        })
     }
 
     fn read_outputs(&self, steps: &mut [Step<'_>], chunk: Chunk, w: &Workspace, device: &super::Device, has_readout: bool) -> Result<()> {

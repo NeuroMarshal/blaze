@@ -17,6 +17,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// This rank of a tensor-parallel group: heads, GDN heads, MLP rows and vocabulary are split `world` ways; the
 /// row-parallel projections (o_proj, out_proj, down_proj) are summed over the group with the host all-reduce.
@@ -645,6 +646,8 @@ const QSA_SCORE_ROWS: usize = 128;
 /// Rows of one sparse-attention call (a long prefill chunk goes in groups: smaller split-K partials).
 const SPARSE_ROWS: usize = 1024;
 
+use crate::execution::{self, ForwardOps};
+use crate::layer_walk::BoundVisit;
 pub use crate::execution::Span;
 
 /// --kv-host: what reads a KV pool kept in host memory. Decode and verify rows gather their selected slots through a
@@ -945,6 +948,297 @@ fn inv_freq(cfg: &ModelConfig) -> (Vec<f32>, f32) {
         }
     }
 }
+
+
+struct ForwardProfile {
+    elapsed: [f64; 5],
+    phases: Vec<u8>,
+    mark: Instant,
+    start: Instant,
+    synchronous: bool,
+}
+
+struct LayeredStep<'a> {
+    model: &'a Model,
+    spans: &'a [Span],
+    rows: usize,
+    n_logits: usize,
+    verify: bool,
+    sample: bool,
+    sparse: bool,
+    tree: bool,
+    need_lse: bool,
+    execution: u32,
+    profile: Option<ForwardProfile>,
+}
+
+impl LayeredStep<'_> {
+    fn lap(&mut self, phase: usize) -> Result<()> {
+        let Some(profile) = &mut self.profile else { return Ok(()) };
+        let model = self.model;
+        let stream = &model.stream;
+        if profile.synchronous {
+            stream.sync()?;
+            profile.elapsed[phase] += profile.mark.elapsed().as_secs_f64();
+            profile.mark = Instant::now();
+        } else if profile.phases.len() < model.prof_events.len() {
+            model.prof_events[profile.phases.len()].record(stream)?;
+            profile.phases.push(phase as u8);
+        }
+        Ok(())
+    }
+}
+
+impl ForwardOps for LayeredStep<'_> {
+    type MixerOutput = ();
+
+    fn visits(&self) -> &[BoundVisit] {
+        &self.model.visits
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        let model = self.model;
+        // Each worker owns its policy. Reapply on entry so moving a model between threads, or alternating models
+        // on one thread, cannot inherit another model's launch policy. Captured graphs retain their chosen kernels.
+        unsafe {
+            sys::blz_mha_set_f16_accumulate(model.decode_f16 as c_int);
+            sys::blz_mha_set_verify(model.verify_mode);
+        }
+        let (t, n) = (self.rows, self.spans.len());
+        let (verify, tree, n_logits) = (self.verify, self.tree, self.n_logits);
+        if t == 0 || t > model.meta.max_tokens || n > model.meta.max_seqs || n_logits > model.meta.max_tokens {
+            bail!("step of {t} tokens in {n} sequences exceeds the buffers");
+        }
+        if verify && self.spans.iter().any(|sp| sp.len > model.opts.max_verify) {
+            bail!("verify of more than {} rows in a sequence", model.opts.max_verify);
+        }
+        if tree && (!verify || model.tree_row_bufs.is_none() || self.spans.iter().any(|sp| sp.len > 64)) {
+            bail!("tree step without tree verify buffers, outside a verify or wider than 64 rows");
+        }
+        let s = &model.stream;
+        let cfg = &model.cfg;
+        let h = cfg.hidden;
+        let w = &model.work;
+        let m = &model.meta;
+        check(
+            unsafe {
+                sys::blz_set_req_to_token(model.req_to_token.ptr(), model.meta_ptr(m.rt_index), model.meta_ptr(m.locs), t as c_int, s.0)
+            },
+            "set_req_to_token",
+        )?;
+        // a later pipeline stage starts from the hidden rows of the stage before it
+        if let Some((p, counters)) = model.pp.as_ref().filter(|(p, _)| p.stage > 0) {
+            let link = p.prev.as_ref().unwrap();
+            check(unsafe { sys::blz_pp_wait(link.dev_ptr::<u64>(), counters.at::<u64>(1), s.0) }, "pipeline receive")?;
+            model.pp_rows(link, counters, t, false)?;
+        } else {
+            check(
+                unsafe {
+                    sys::blz_embed_gather(model.meta_ptr(m.tokens), t as i64, model.embed.dev_ptr(), cfg.vocab as i64, (h * 2) as i64,
+                                          w.residual.ptr(), s.0)
+                },
+                "embed",
+            )?;
+        }
+        for seg in model.img_segs.borrow().iter().filter(|_| model.pp.as_ref().is_none_or(|(p, _)| p.stage == 0)) {
+            let bytes = seg.count * h * 2;
+            if (seg.row0 + seg.count) * h > seg.emb.len() || seg.at + seg.count > t {
+                bail!("image rows {}..{} do not fit their embedding or the step", seg.row0, seg.row0 + seg.count);
+            }
+            // pageable host memory: the copy is staged before the call returns, so the embedding may be dropped after
+            check(
+                unsafe {
+                    sys::cudaMemcpyAsync(w.residual.at::<u16>(seg.at * h).cast(), seg.emb.as_ptr().add(seg.row0 * h).cast(), bytes,
+                                         sys::MEMCPY_H2D, s.0)
+                },
+                "image embeddings",
+            )?;
+        }
+        model.prefill_report();
+        let synchronous = prefill_profile() && t >= 256;
+        let events = !synchronous && t >= 256 && !model.prof_events.is_empty();
+        if synchronous || events {
+            self.profile = Some(ForwardProfile {
+                elapsed: [0.0; 5], phases: Vec::new(), mark: Instant::now(), start: Instant::now(), synchronous,
+            });
+        }
+        if events {
+            model.prof_events[0].record(s)?;
+            self.profile.as_mut().unwrap().phases.push(4);
+        }
+        model.ple_request(t, n, verify)?;
+        self.lap(0)
+    }
+
+    fn mix(&mut self, visit: BoundVisit) -> Result<()> {
+        let model = self.model;
+        let (cfg, w, s) = (&model.cfg, &model.work, &model.stream);
+        let (h, eps) = (cfg.hidden, cfg.rms_eps);
+        let (t, n) = (self.rows, self.spans.len());
+        let (spans, sparse, verify, tree) = (self.spans, self.sparse, self.verify, self.tree);
+        let li = visit.layer - model.layer0;
+        let layer = &model.layers[li];
+        // the model's first layer (a later pipeline stage's first one continues the residual stream)
+        let first = visit.index == 0;
+        match &layer.mix {
+            Mixing::Norm { input, .. } => {
+                if first {
+                    check(unsafe { sys::blz_rmsnorm(w.residual.ptr(), null_mut(), input.ptr(), eps, t as c_int, h as c_int, 1, w.normed.ptr(), s.0) }, "rmsnorm")?;
+                } else {
+                    model.reduce_norm(input, t)?;
+                }
+            }
+            Mixing::Hyper { attn, .. } => {
+                let streams = w.streams.as_ref().unwrap();
+                if first {
+                    let c = cfg.hc.as_ref().unwrap().count;
+                    check(unsafe { sys::blz_hc_widen(w.residual.ptr(), t as c_int, c as c_int, h as c_int, streams.ptr(), s.0) }, "hc widen")?;
+                }
+                if let Some(ple) = &layer.ple {
+                    self.lap(4)?;
+                    model.ple_apply(ple, t, n, verify)?;
+                    self.lap(0)?;
+                    model.dump(&format!("l{li}_ple"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
+                }
+                model.hc_enter(attn, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
+                model.dump(&format!("l{li}_attn_in"), w.normed.ptr(), t, h)?;
+            }
+        }
+        if let Some(ci) = visit.capture {
+            let aux = model.aux.as_ref().unwrap();
+            let ncap = model.opts.capture_layers.len();
+            check(
+                unsafe {
+                    sys::cudaMemcpy2DAsync(aux.at::<u16>(ci * h).cast(), ncap * h * 2, w.residual.ptr::<u16>().cast(), h * 2, h * 2,
+                                           t, sys::MEMCPY_D2D, s.0)
+                },
+                "capture",
+            )?;
+        }
+        self.lap(4)?;
+        let phase = match &layer.mixer {
+            Mixer::Attention(attn) => {
+                model.attention(attn, visit.slot, t, spans, sparse, verify, tree)?;
+                1
+            }
+            Mixer::Gdn(gdn) => {
+                model.gdn(gdn, visit.slot, t, n, verify, tree)?;
+                2
+            }
+        };
+        model.prefetch_mlp(layer, t)?;
+        self.lap(phase)?;
+        Ok(())
+    }
+
+    fn feed_forward(&mut self, vi: usize, visit: BoundVisit, (): ()) -> Result<()> {
+        let model = self.model;
+        let cfg = &model.cfg;
+        let w = &model.work;
+        let h = cfg.hidden;
+        let t = self.rows;
+        let li = visit.layer - model.layer0;
+        let layer = &model.layers[li];
+        match &layer.mix {
+            Mixing::Norm { post, .. } => model.reduce_norm(post, t)?,
+            Mixing::Hyper { attn, mlp } => {
+                model.dump(&format!("l{li}_attn_out"), w.x.ptr(), t, h)?;
+                model.hc_exit(attn, t)?;
+                let streams = w.streams.as_ref().unwrap();
+                model.hc_enter(mlp, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
+            }
+        }
+        self.lap(4)?;
+        model.mlp(vi, layer, t)?;
+        self.lap(3)?;
+        if let Mixing::Hyper { mlp, .. } = &layer.mix {
+            model.dump(&format!("l{li}_mlp_out"), w.x.ptr(), t, h)?;
+            model.hc_exit(mlp, t)?;
+            let streams = w.streams.as_ref().unwrap();
+            model.dump(&format!("l{li}_streams"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let model = self.model;
+        let (cfg, w, s, m) = (&model.cfg, &model.work, &model.stream, &model.meta);
+        let (h, eps) = (cfg.hidden, cfg.rms_eps);
+        let (t, n_logits) = (self.rows, self.n_logits);
+        let (sample, need_lse, execution) = (self.sample, self.need_lse, self.execution);
+        self.lap(4)?;
+        if let Some(profile) = self.profile.take() {
+            if profile.synchronous {
+                let [ple, attention, gdn, mlp, rest] = profile.elapsed.map(|seconds| seconds * 1e3);
+                let elapsed = profile.start.elapsed().as_secs_f64() * 1e3;
+                eprintln!(
+                    "blaze prefill profile: {t} rows in {elapsed:.0} ms: PLE {ple:.0}, attention {attention:.0}, GDN {gdn:.0}, MLP / experts {mlp:.0}, rest {rest:.0}",
+                );
+            } else {
+                *model.prof_pending.borrow_mut() = Some((profile.phases, t));
+            }
+        }
+        model.all_reduce(w.x.ptr(), t * h)?;
+        model.prefetch_join()?;
+        // a pipeline stage before the last hands its rows on and is done (its first tensor-parallel rank: the rows
+        // are the same on every one after the all-reduce)
+        if let Some((p, counters)) = model.pp.as_ref().filter(|(p, _)| p.stage + 1 < p.stages) {
+            if p.tp_rank > 0 {
+                return Ok(());
+            }
+            let link = p.next.as_ref().unwrap();
+            let bytes = model.pp_rows(link, counters, t, true)?;
+            check(unsafe { sys::blz_pp_signal(link.dev_ptr::<u64>().cast_mut(), counters.at::<u64>(0), bytes as u64, s.0) }, "pipeline send")?;
+            return Ok(());
+        }
+        // the MTP drafter reads the final normed hidden state of every row (aux column 0); the head below takes its rows
+        // from there (the sum x + residual is formed here once: the residual stream is updated in place)
+        let kept = model.opts.mtp_window > 0 && matches!(model.final_mix, FinalMix::Norm(_));
+        // a hyper-connection model's MTP head reads the final streams
+        if model.opts.mtp_window > 0 && let (FinalMix::Hyper(_), Some(streams), Some(hc)) = (&model.final_mix, &w.streams, &cfg.hc) {
+            let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without the captured hidden-state buffer"))?;
+            check(unsafe { sys::cudaMemcpyAsync(aux.ptr(), streams.ptr::<u16>().cast(), t * hc.count * h * 2, sys::MEMCPY_D2D, s.0) }, "final streams (MTP)")?;
+        }
+        if kept && let FinalMix::Norm(norm) = &model.final_mix {
+            let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without the captured hidden-state buffer"))?;
+            check(unsafe { sys::blz_rmsnorm(w.x.ptr(), w.residual.ptr(), norm.ptr(), eps, t as c_int, h as c_int, 1, aux.ptr(), s.0) }, "final norm (MTP)")?;
+        }
+        if n_logits > 0 {
+            // h = x + residual of the listed rows, normed, through the head, greedy pick.
+            let n = n_logits;
+            let rows: *const i32 = model.meta_ptr(m.logit_rows);
+            match &model.final_mix {
+                FinalMix::Norm(_) if kept => {
+                    let aux = model.aux.as_ref().unwrap();
+                    check(unsafe { sys::blz_gather_rows(aux.ptr(), h as i64, rows, n as c_int, h as c_int, w.gnormed.ptr(), s.0) }, "gather")?;
+                }
+                FinalMix::Norm(norm) => {
+                    check(unsafe { sys::blz_gather_rows(w.x.ptr(), h as i64, rows, n as c_int, h as c_int, w.gx.ptr(), s.0) }, "gather")?;
+                    check(unsafe { sys::blz_gather_rows(w.residual.ptr(), h as i64, rows, n as c_int, h as c_int, w.gres.ptr(), s.0) }, "gather")?;
+                    check(unsafe { sys::blz_rmsnorm(w.gx.ptr(), w.gres.ptr(), norm.ptr(), eps, n as c_int, h as c_int, 1, w.gnormed.ptr(), s.0) }, "final norm")?;
+                }
+                FinalMix::Hyper(mixer) => {
+                    let width = cfg.hc.as_ref().unwrap().count * h;
+                    let (gs, gh) = (w.gstreams.as_ref().unwrap(), w.ghnorm.as_ref().unwrap());
+                    let streams = w.streams.as_ref().unwrap();
+                    check(unsafe { sys::blz_gather_rows(streams.ptr(), width as i64, rows, n as c_int, width as c_int, gs.ptr(), s.0) }, "gather")?;
+                    model.hc_enter(mixer, n, gs.ptr(), gh.ptr(), w.gnormed.ptr())?;
+                }
+            }
+            if sample {
+                return model.sample_candidates(w.gnormed.ptr(), n, need_lse, execution);
+            }
+            if model.tp.world > 1 && !model.opts.full_logits {
+                return model.greedy_sharded(w.gnormed.ptr(), n);
+            }
+            model.head(w.gnormed.ptr(), n, w.logits.ptr())?;
+            model.mask_padding(n, cfg.vocab, 0)?;
+            check(unsafe { sys::blz_argmax_bf16(w.logits.ptr(), n as c_int, cfg.vocab as c_int, cfg.vocab as i64, w.next.ptr(), s.0) }, "argmax")?;
+        }
+        Ok(())
+    }
+}
+
 
 impl Model {
     /// The token embedding of a checkpoint as a pinned host table (shared by every rank; the GPUs read the rows
@@ -2186,235 +2480,10 @@ impl Model {
     /// (its inputs are recorded for commit); `tree`: the verify rows of each span form a tree (MetaLayout tree_*).
     /// Capturable into a CUDA graph (no host synchronization).
     pub fn forward(&self, spans: &[Span], n_logits: usize, verify: bool, sample: bool, sparse: bool, tree: bool, need_lse: bool, execution: u32) -> Result<()> {
-        // Each worker owns its policy. Reapply on entry so moving a model between threads, or alternating models
-        // on one thread, cannot inherit another model's launch policy. Captured graphs retain their chosen kernels.
-        unsafe {
-            sys::blz_mha_set_f16_accumulate(self.decode_f16 as c_int);
-            sys::blz_mha_set_verify(self.verify_mode);
-        }
-        let t: usize = spans.iter().map(|s| s.len).sum();
-        let n = spans.len();
-        if t == 0 || t > self.meta.max_tokens || n > self.meta.max_seqs || n_logits > self.meta.max_tokens {
-            bail!("step of {t} tokens in {n} sequences exceeds the buffers");
-        }
-        if verify && spans.iter().any(|sp| sp.len > self.opts.max_verify) {
-            bail!("verify of more than {} rows in a sequence", self.opts.max_verify);
-        }
-        if tree && (!verify || self.tree_row_bufs.is_none() || spans.iter().any(|sp| sp.len > 64)) {
-            bail!("tree step without tree verify buffers, outside a verify or wider than 64 rows");
-        }
-        let s = &self.stream;
-        let cfg = &self.cfg;
-        let h = cfg.hidden;
-        let w = &self.work;
-        let m = &self.meta;
-        check(
-            unsafe {
-                sys::blz_set_req_to_token(self.req_to_token.ptr(), self.meta_ptr(m.rt_index), self.meta_ptr(m.locs), t as c_int, s.0)
-            },
-            "set_req_to_token",
-        )?;
-        // a later pipeline stage starts from the hidden rows of the stage before it
-        if let Some((p, counters)) = self.pp.as_ref().filter(|(p, _)| p.stage > 0) {
-            let link = p.prev.as_ref().unwrap();
-            check(unsafe { sys::blz_pp_wait(link.dev_ptr::<u64>(), counters.at::<u64>(1), s.0) }, "pipeline receive")?;
-            self.pp_rows(link, counters, t, false)?;
-        } else {
-            check(
-                unsafe {
-                    sys::blz_embed_gather(self.meta_ptr(m.tokens), t as i64, self.embed.dev_ptr(), cfg.vocab as i64, (h * 2) as i64,
-                                          w.residual.ptr(), s.0)
-                },
-                "embed",
-            )?;
-        }
-        for seg in self.img_segs.borrow().iter().filter(|_| self.pp.as_ref().is_none_or(|(p, _)| p.stage == 0)) {
-            let bytes = seg.count * h * 2;
-            if (seg.row0 + seg.count) * h > seg.emb.len() || seg.at + seg.count > t {
-                bail!("image rows {}..{} do not fit their embedding or the step", seg.row0, seg.row0 + seg.count);
-            }
-            // pageable host memory: the copy is staged before the call returns, so the embedding may be dropped after
-            check(
-                unsafe {
-                    sys::cudaMemcpyAsync(w.residual.at::<u16>(seg.at * h).cast(), seg.emb.as_ptr().add(seg.row0 * h).cast(), bytes,
-                                         sys::MEMCPY_H2D, s.0)
-                },
-                "image embeddings",
-            )?;
-        }
-        let eps = cfg.rms_eps;
-        // BLAZE_PREFILL_PROFILE=1: the time of each phase of a step of 256 rows or more (the stream waited for after
-        // each: their overlap is lost), one line a step
-        let prof = prefill_profile() && t >= 256;
-        // without it, events at the same marks (no waiting): read after the GPU passed them
-        self.prefill_report();
-        let light = !prof && t >= 256 && !self.prof_events.is_empty();
-        let mut phases: Vec<u8> = Vec::new();
-        if light {
-            self.prof_events[0].record(s)?;
-            phases.push(4);
-        }
-        let mut phase = [0f64; 5]; // PLE, attention, GDN, MoE / MLP, the rest
-        let mut mark = std::time::Instant::now();
-        let mut lap = |k: usize| -> Result<()> {
-            if prof {
-                s.sync()?;
-                phase[k] += mark.elapsed().as_secs_f64();
-                mark = std::time::Instant::now();
-            } else if light && phases.len() < self.prof_events.len() {
-                self.prof_events[phases.len()].record(s)?;
-                phases.push(k as u8);
-            }
-            Ok(())
-        };
-        let t_all = std::time::Instant::now();
-        self.ple_request(t, n, verify)?;
-        lap(0)?;
-        for (vi, visit) in self.visits.iter().enumerate() {
-            let li = visit.layer - self.layer0;
-            let layer = &self.layers[li];
-            // the model's first layer (a later pipeline stage's first one continues the residual stream)
-            let first = visit.index == 0;
-            match &layer.mix {
-                Mixing::Norm { input, .. } => {
-                    if first {
-                        check(unsafe { sys::blz_rmsnorm(w.residual.ptr(), null_mut(), input.ptr(), eps, t as c_int, h as c_int, 1, w.normed.ptr(), s.0) }, "rmsnorm")?;
-                    } else {
-                        self.reduce_norm(input, t)?;
-                    }
-                }
-                Mixing::Hyper { attn, .. } => {
-                    let streams = w.streams.as_ref().unwrap();
-                    if first {
-                        let c = cfg.hc.as_ref().unwrap().count;
-                        check(unsafe { sys::blz_hc_widen(w.residual.ptr(), t as c_int, c as c_int, h as c_int, streams.ptr(), s.0) }, "hc widen")?;
-                    }
-                    if let Some(ple) = &layer.ple {
-                        lap(4)?;
-                        self.ple_apply(ple, t, n, verify)?;
-                        lap(0)?;
-                        self.dump(&format!("l{li}_ple"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
-                    }
-                    self.hc_enter(attn, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
-                    self.dump(&format!("l{li}_attn_in"), w.normed.ptr(), t, h)?;
-                }
-            }
-            if let Some(ci) = visit.capture {
-                let aux = self.aux.as_ref().unwrap();
-                let ncap = self.opts.capture_layers.len();
-                check(
-                    unsafe {
-                        sys::cudaMemcpy2DAsync(aux.at::<u16>(ci * h).cast(), ncap * h * 2, w.residual.ptr::<u16>().cast(), h * 2, h * 2,
-                                               t, sys::MEMCPY_D2D, s.0)
-                    },
-                    "capture",
-                )?;
-            }
-            lap(4)?;
-            let phase = match &layer.mixer {
-                Mixer::Attention(attn) => {
-                    self.attention(attn, visit.slot, t, spans, sparse, verify, tree)?;
-                    1
-                }
-                Mixer::Gdn(gdn) => {
-                    self.gdn(gdn, visit.slot, t, n, verify, tree)?;
-                    2
-                }
-            };
-            self.prefetch_mlp(layer, t)?;
-            lap(phase)?;
-            match &layer.mix {
-                Mixing::Norm { post, .. } => self.reduce_norm(post, t)?,
-                Mixing::Hyper { attn, mlp } => {
-                    self.dump(&format!("l{li}_attn_out"), w.x.ptr(), t, h)?;
-                    self.hc_exit(attn, t)?;
-                    let streams = w.streams.as_ref().unwrap();
-                    self.hc_enter(mlp, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
-                }
-            }
-            lap(4)?;
-            self.mlp(vi, layer, t)?;
-            lap(3)?;
-            if let Mixing::Hyper { mlp, .. } = &layer.mix {
-                self.dump(&format!("l{li}_mlp_out"), w.x.ptr(), t, h)?;
-                self.hc_exit(mlp, t)?;
-                let streams = w.streams.as_ref().unwrap();
-                self.dump(&format!("l{li}_streams"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
-            }
-        }
-        lap(4)?;
-        if light {
-            *self.prof_pending.borrow_mut() = Some((std::mem::take(&mut phases), t));
-        }
-        if prof {
-            eprintln!(
-                "blaze prefill profile: {t} rows in {:.0} ms: PLE {:.0}, attention {:.0}, GDN {:.0}, MLP / experts {:.0}, rest {:.0}",
-                t_all.elapsed().as_secs_f64() * 1e3,
-                phase[0] * 1e3,
-                phase[1] * 1e3,
-                phase[2] * 1e3,
-                phase[3] * 1e3,
-                phase[4] * 1e3
-            );
-        }
-        self.all_reduce(w.x.ptr(), t * h)?;
-        self.prefetch_join()?;
-        // a pipeline stage before the last hands its rows on and is done (its first tensor-parallel rank: the rows
-        // are the same on every one after the all-reduce)
-        if let Some((p, counters)) = self.pp.as_ref().filter(|(p, _)| p.stage + 1 < p.stages) {
-            if p.tp_rank > 0 {
-                return Ok(());
-            }
-            let link = p.next.as_ref().unwrap();
-            let bytes = self.pp_rows(link, counters, t, true)?;
-            check(unsafe { sys::blz_pp_signal(link.dev_ptr::<u64>().cast_mut(), counters.at::<u64>(0), bytes as u64, s.0) }, "pipeline send")?;
-            return Ok(());
-        }
-        // the MTP drafter reads the final normed hidden state of every row (aux column 0); the head below takes its rows
-        // from there (the sum x + residual is formed here once: the residual stream is updated in place)
-        let kept = self.opts.mtp_window > 0 && matches!(self.final_mix, FinalMix::Norm(_));
-        // a hyper-connection model's MTP head reads the final streams
-        if self.opts.mtp_window > 0 && let (FinalMix::Hyper(_), Some(streams), Some(hc)) = (&self.final_mix, &w.streams, &cfg.hc) {
-            let aux = self.aux.as_ref().ok_or_else(|| anyhow!("MTP without the captured hidden-state buffer"))?;
-            check(unsafe { sys::cudaMemcpyAsync(aux.ptr(), streams.ptr::<u16>().cast(), t * hc.count * h * 2, sys::MEMCPY_D2D, s.0) }, "final streams (MTP)")?;
-        }
-        if kept && let FinalMix::Norm(norm) = &self.final_mix {
-            let aux = self.aux.as_ref().ok_or_else(|| anyhow!("MTP without the captured hidden-state buffer"))?;
-            check(unsafe { sys::blz_rmsnorm(w.x.ptr(), w.residual.ptr(), norm.ptr(), eps, t as c_int, h as c_int, 1, aux.ptr(), s.0) }, "final norm (MTP)")?;
-        }
-        if n_logits > 0 {
-            // h = x + residual of the listed rows, normed, through the head, greedy pick.
-            let n = n_logits;
-            let rows: *const i32 = self.meta_ptr(m.logit_rows);
-            match &self.final_mix {
-                FinalMix::Norm(_) if kept => {
-                    let aux = self.aux.as_ref().unwrap();
-                    check(unsafe { sys::blz_gather_rows(aux.ptr(), h as i64, rows, n as c_int, h as c_int, w.gnormed.ptr(), s.0) }, "gather")?;
-                }
-                FinalMix::Norm(norm) => {
-                    check(unsafe { sys::blz_gather_rows(w.x.ptr(), h as i64, rows, n as c_int, h as c_int, w.gx.ptr(), s.0) }, "gather")?;
-                    check(unsafe { sys::blz_gather_rows(w.residual.ptr(), h as i64, rows, n as c_int, h as c_int, w.gres.ptr(), s.0) }, "gather")?;
-                    check(unsafe { sys::blz_rmsnorm(w.gx.ptr(), w.gres.ptr(), norm.ptr(), eps, n as c_int, h as c_int, 1, w.gnormed.ptr(), s.0) }, "final norm")?;
-                }
-                FinalMix::Hyper(mixer) => {
-                    let width = cfg.hc.as_ref().unwrap().count * h;
-                    let (gs, gh) = (w.gstreams.as_ref().unwrap(), w.ghnorm.as_ref().unwrap());
-                    let streams = w.streams.as_ref().unwrap();
-                    check(unsafe { sys::blz_gather_rows(streams.ptr(), width as i64, rows, n as c_int, width as c_int, gs.ptr(), s.0) }, "gather")?;
-                    self.hc_enter(mixer, n, gs.ptr(), gh.ptr(), w.gnormed.ptr())?;
-                }
-            }
-            if sample {
-                return self.sample_candidates(w.gnormed.ptr(), n, need_lse, execution);
-            }
-            if self.tp.world > 1 && !self.opts.full_logits {
-                return self.greedy_sharded(w.gnormed.ptr(), n);
-            }
-            self.head(w.gnormed.ptr(), n, w.logits.ptr())?;
-            self.mask_padding(n, cfg.vocab, 0)?;
-            check(unsafe { sys::blz_argmax_bf16(w.logits.ptr(), n as c_int, cfg.vocab as c_int, cfg.vocab as i64, w.next.ptr(), s.0) }, "argmax")?;
-        }
-        Ok(())
+        execution::forward(&mut LayeredStep {
+            model: self, spans, rows: spans.iter().map(|span| span.len).sum(),
+            n_logits, verify, sample, sparse, tree, need_lse, execution, profile: None,
+        })
     }
 
     /// x holds this rank's partial sums of a row-parallel projection: residual += sum over the group, normed =

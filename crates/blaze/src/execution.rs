@@ -1,4 +1,25 @@
 use anyhow::{Context, Result, ensure};
+use crate::layer_walk::BoundVisit;
+
+pub(crate) trait ForwardOps {
+    type MixerOutput;
+
+    fn visits(&self) -> &[BoundVisit];
+    fn begin(&mut self) -> Result<()>;
+    fn mix(&mut self, visit: BoundVisit) -> Result<Self::MixerOutput>;
+    fn feed_forward(&mut self, index: usize, visit: BoundVisit, mixed: Self::MixerOutput) -> Result<()>;
+    fn finish(&mut self) -> Result<()>;
+}
+
+pub(crate) fn forward(ops: &mut impl ForwardOps) -> Result<()> {
+    ops.begin()?;
+    for index in 0..ops.visits().len() {
+        let visit = ops.visits()[index];
+        let mixed = ops.mix(visit)?;
+        ops.feed_forward(index, visit, mixed)?;
+    }
+    ops.finish()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Readout {
