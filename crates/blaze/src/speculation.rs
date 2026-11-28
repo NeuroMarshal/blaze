@@ -23,6 +23,27 @@ pub struct DraftPlan {
     pub cands: Vec<Vec<i32>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupDraft {
+    Ngram(usize),
+    Suffix(usize),
+}
+
+impl LookupDraft {
+    pub(crate) fn limit(self) -> usize {
+        match self {
+            Self::Ngram(limit) | Self::Suffix(limit) => limit,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Ngram(_) => "n-gram",
+            Self::Suffix(_) => "suffix",
+        }
+    }
+}
+
 /// Prompt-lookup draft: the longest suffix of `ctx` of max_n .. min_n tokens that occurred earlier (most recent
 /// occurrence, within the last 64K tokens), and up to k tokens that followed it.
 pub fn propose(ctx: &[i64], max_n: usize, min_n: usize, k: usize) -> Vec<i64> {
@@ -47,6 +68,20 @@ pub fn propose(ctx: &[i64], max_n: usize, min_n: usize, k: usize) -> Vec<i64> {
         }
     }
     Vec::new()
+}
+
+pub(crate) fn ngram_draft<T: Copy + Into<i64>>(prompt: &[i64], output: &[T], limit: usize) -> Vec<i64> {
+    let skip = (prompt.len() + output.len()).saturating_sub(1 << 16);
+    let tail: Vec<_> = prompt[skip.min(prompt.len())..].iter().copied().chain(
+        output[skip.saturating_sub(prompt.len())..].iter().copied().map(Into::into),
+    ).collect();
+    propose(&tail, 4, 1, limit)
+}
+
+pub(crate) fn truncate_at_non_token(draft: &mut Vec<i64>) {
+    if let Some(end) = draft.iter().position(|&id| id < 0 || crate::mm::is_image_key(id)) {
+        draft.truncate(end);
+    }
 }
 
 pub(crate) fn match_picks<T: Eq + Copy>(

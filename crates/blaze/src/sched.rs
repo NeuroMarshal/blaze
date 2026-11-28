@@ -4,7 +4,7 @@
 use crate::engine::{Engine, Penalty, Seq};
 use crate::prefix_cache::SnapKind;
 use crate::sampler::{Rng, SamplingParams, sample};
-use crate::suffix::{SuffixConfig, SuffixIndex};
+use crate::suffix::{SuffixCorpus, SuffixIndex};
 use anyhow::Result;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -387,7 +387,6 @@ fn suffix_assist_score() -> f32 {
 }
 
 /// Tokens of earlier outputs kept for suffix decoding.
-const SUFFIX_GLOBAL_TOKENS: usize = 1 << 20;
 
 /// Counters the scheduler thread publishes for the server's metrics.
 #[derive(Default)]
@@ -597,8 +596,7 @@ impl Scheduler {
                     tree_rounds: 0,
                     tree_calib: TreeCalib::default(),
                     spec_cost: SpecCost::default(),
-                    suffix_global: SuffixIndex::default(),
-                    suffix_cfg: SuffixConfig::default(),
+                    suffix: SuffixCorpus::default(),
                     stats: loop_stats,
                     health: crate::health::Health::from_env(),
                     preempted: VecDeque::new(),
@@ -950,8 +948,7 @@ struct Loop {
     tree_calib: TreeCalib,
     spec_cost: SpecCost,
     /// suffix decoding: outputs of finished requests
-    suffix_global: SuffixIndex,
-    suffix_cfg: SuffixConfig,
+    suffix: SuffixCorpus,
     stats: Arc<SchedStats>,
     health: crate::health::Health,
     /// requests that gave their KV pages up (the pool was full): they resume before new requests are admitted
@@ -1328,11 +1325,8 @@ impl Loop {
         }
         let mm = a.req.mm.is_some();
         let mut d = match self.cfg.spec_method {
-            SpecMethod::Ngram => {
-                let ctx: Vec<i64> = a.req.tokens[..a.orig_len].iter().copied().chain(a.generated.iter().map(|&t| t as i64)).collect();
-                propose(&ctx, 4, 1, k)
-            }
-            SpecMethod::Suffix => self.suffix_draft(i, k),
+            SpecMethod::Ngram => crate::speculation::ngram_draft(&a.req.tokens[..a.orig_len], &a.generated, k),
+            SpecMethod::Suffix => self.suffix_draft_scored(i, k).0,
             SpecMethod::Eagle if self.cfg.suffix_assist > 0 => {
                 let drafted: Vec<i64> = a.eagle.iter().copied().take(k).collect();
                 let ks = self.cfg.suffix_assist.min(room.saturating_sub(1));
@@ -1343,8 +1337,7 @@ impl Loop {
             SpecMethod::Eagle => a.eagle.iter().copied().take(k).collect(),
         };
         if mm {
-            // a draft may run into the prompt's image rows (they are keys, not tokens): it ends before them
-            d.truncate(d.iter().position(|&t| t < 0 || crate::mm::is_image_key(t)).unwrap_or(d.len()));
+            crate::speculation::truncate_at_non_token(&mut d);
         }
         d
     }
@@ -1753,30 +1746,9 @@ impl Loop {
         best
     }
 
-    /// Suffix decoding draft of up to `k` tokens for active request `i`: the better of its own prompt and output and
-    /// the earlier outputs.
-    fn suffix_draft(&mut self, i: usize, k: usize) -> Vec<i64> {
-        self.suffix_draft_scored(i, k).0
-    }
-
-    /// The suffix draft and the index's expected number of its tokens accepted.
     fn suffix_draft_scored(&mut self, i: usize, k: usize) -> (Vec<i64>, f32) {
-        let cfg = self.suffix_cfg;
         let a = &mut self.active[i];
-        let ix = a.suffix.get_or_insert_with(|| {
-            let mut ix = SuffixIndex::default();
-            ix.extend(a.req.tokens[..a.orig_len].iter().map(|&t| t as i32));
-            ix.extend(a.generated.iter().copied());
-            ix
-        });
-        let n = a.orig_len + a.generated.len();
-        let skip = n.saturating_sub(cfg.max_depth + 1);
-        let tail: Vec<i32> =
-            a.req.tokens[..a.orig_len].iter().map(|&t| t as i32).chain(a.generated.iter().copied()).skip(skip).collect();
-        let own = ix.draft(&tail, k, &cfg);
-        let global = self.suffix_global.draft(&tail, k, &cfg);
-        let best = if global.1 > own.1 { global } else { own };
-        (best.0.into_iter().map(i64::from).collect(), best.1)
+        self.suffix.propose(&mut a.suffix, &a.req.tokens[..a.orig_len], a.generated.iter().copied(), k)
     }
 
     /// Suffix decoding: a finished output joins the earlier outputs.
@@ -1949,16 +1921,8 @@ impl Loop {
     }
 
     fn keep_output(&mut self, a: &Active) {
-        if (self.cfg.spec_method == SpecMethod::Suffix && self.cfg.spec_tokens > 0 || self.cfg.suffix_assist > 0) && !a.generated.is_empty() {
-            self.suffix_global.extend(a.generated.iter().copied());
-            self.suffix_global.end_seq();
-            // rebuilt once the corpus passes the limit by a quarter, down to three quarters of it: one rebuild per
-            // half a limit of new output, not one per request (it runs on this thread, every stream waits for it)
-            if self.suffix_global.len() > SUFFIX_GLOBAL_TOKENS + SUFFIX_GLOBAL_TOKENS / 4 {
-                let t0 = Instant::now();
-                self.suffix_global.trim(SUFFIX_GLOBAL_TOKENS * 3 / 4);
-                eprintln!("blaze: suffix corpus trimmed to {} tokens in {:.0} ms", self.suffix_global.len(), t0.elapsed().as_secs_f64() * 1e3);
-            }
+        if self.cfg.spec_method == SpecMethod::Suffix && self.cfg.spec_tokens > 0 || self.cfg.suffix_assist > 0 {
+            self.suffix.keep(a.generated.iter().copied());
         }
     }
 
@@ -2255,7 +2219,7 @@ fn idx_k(items: &[(usize, crate::eagle::DraftItem)], active: &[Active]) -> usize
     items.iter().map(|(i, _)| active[*i].eagle_k).max().unwrap_or(1)
 }
 
-pub use crate::speculation::propose;
+pub use crate::speculation::{LookupDraft, propose};
 
 /// Logprob of the chosen token from its row's candidates (OpenAI logprobs), with `top` alternatives.
 /// Logprobs as the API shows them: -inf (a token the grammar or a bias ruled out) is -9999 as in vLLM, since JSON has

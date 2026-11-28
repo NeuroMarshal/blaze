@@ -10,6 +10,7 @@ use crate::expert_runtime::MoeEngine;
 use crate::gpu;
 use crate::kv::KvRow;
 use crate::prefix_cache::{PrefixCache, SnapKind};
+use crate::speculation::LookupDraft;
 use crate::weights::{Checkpoint, Dtype};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
@@ -484,6 +485,7 @@ impl Sequence {
 pub struct Options {
     pub graphs: bool,
     pub draft: Option<std::path::PathBuf>,
+    pub lookup_draft: Option<LookupDraft>,
     pub dspark_tokens: usize,
     pub dspark_head_vocab: usize,
     pub device: i32,
@@ -517,6 +519,8 @@ pub struct Model {
     executor: resident::Executor,
     draft: Option<Draft>,
     dflash: Option<super::dflash::Draft>,
+    lookup_draft: Option<LookupDraft>,
+    verify_limit: usize,
     ckpt: Checkpoint,
     cfg: Shape,
     loops: InklingLoop,
@@ -546,6 +550,7 @@ impl Model {
         let Options {
             graphs,
             draft: draft_path,
+            lookup_draft,
             dspark_tokens,
             dspark_head_vocab,
             device,
@@ -579,7 +584,9 @@ impl Model {
             "DSpark supports up to seven drafts and needs a prefill chunk larger than the draft count");
         ensure!(draft_path.is_none() || dspark_tokens == 0 && prefill_chunk >= 8,
             "Inkling DFlash needs a chunk of at least eight tokens and its own draft checkpoint");
-        let verify_limit = if draft_path.is_some() { 4 } else { dspark_tokens };
+        ensure!(lookup_draft.is_none_or(|draft| draft.limit() < prefill_chunk && draft_path.is_none() && dspark_tokens == 0),
+            "lookup drafting needs a chunk larger than its draft count and exclusive use of verification");
+        let verify_limit = if draft_path.is_some() { 4 } else { lookup_draft.map_or(dspark_tokens, LookupDraft::limit) };
         let dflash_config = draft_path.as_deref().map(crate::dflash::DFlashConfig::load).transpose()?;
         let capture = if let Some(dflash) = &dflash_config {
             ensure!(dflash.block == 8, "this target requires DFlash blocks of eight tokens");
@@ -673,7 +680,7 @@ impl Model {
         let head = Dense::load(&ckpt, "model.llm.unembed.weight", s.vocab, s.hidden)?;
         let draft = (dspark_tokens > 0).then(|| {
             ensure!(s.hidden == 2304 && visits.len() == 48 && context < i32::MAX as usize - 8, "unsupported DSpark target");
-            Draft::load(&ckpt, &root["mtp_config"], dspark_tokens, s.vocab, dspark_head_vocab)
+            Draft::load(&ckpt, &root["mtp_config"], s.vocab, dspark_head_vocab)
         }).transpose()?;
         let vision = if max_image_tokens == 0 {
             None
@@ -755,6 +762,8 @@ impl Model {
             executor,
             draft,
             dflash,
+            lookup_draft,
+            verify_limit,
             ckpt,
             cfg: s,
             loops: loops.clone(),
@@ -994,11 +1003,15 @@ impl Model {
     }
 
     pub(super) fn draft_limit(&self) -> usize {
-        if self.dflash.is_some() { 4 } else { self.draft.as_ref().map_or(0, |draft| draft.limit) }
+        self.verify_limit
     }
 
     pub(super) fn draft_name(&self) -> &'static str {
-        if self.dflash.is_some() { "DFlash2" } else { "DSpark" }
+        if let Some(lookup) = self.lookup_draft { lookup.name() } else if self.dflash.is_some() { "DFlash2" } else { "DSpark" }
+    }
+
+    pub(super) fn lookup_draft(&self) -> Option<LookupDraft> {
+        self.lookup_draft
     }
 
     pub(super) fn draft_tokens(&mut self, seq: &Sequence, anchor: u32, limit: usize) -> Result<Vec<u32>> {

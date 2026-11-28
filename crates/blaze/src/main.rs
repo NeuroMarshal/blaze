@@ -701,7 +701,7 @@ fn main() -> Result<()> {
                 }))?
             };
             let mut engine = blaze::inkling::Model::load(&model, blaze::inkling::Options {
-                graphs: true, device, gpus, context, max_seqs: 1, cache_rows: 0, expert_cache_mib, expert_threads, host_kv, kv_dtype: kv_cache_dtype, prefill_attention, draft, dspark_tokens, dspark_head_vocab, prefill_chunk, max_image_tokens: if images.is_empty() { 0 } else { 1024 },
+                graphs: true, device, gpus, context, max_seqs: 1, cache_rows: 0, expert_cache_mib, expert_threads, host_kv, kv_dtype: kv_cache_dtype, prefill_attention, draft, lookup_draft: None, dspark_tokens, dspark_head_vocab, prefill_chunk, max_image_tokens: if images.is_empty() { 0 } else { 1024 },
             })?;
             let ids = blaze::inkling::tokenize_prompt(&engine, &text, &rendered, &images)?;
             let params = blaze::sampler::SamplingParams { temperature, seed, ..Default::default() };
@@ -993,6 +993,7 @@ fn main() -> Result<()> {
                 expert_threads: engine.expert_threads,
                 draft: engine.draft_model.as_deref(),
                 speculation: &spec_method,
+                lookup_tokens: spec_ngram.unwrap_or(4).min(engine.max_verify.unwrap_or(usize::MAX).saturating_sub(1)),
                 vision,
             }.resolve(&engine.model)?;
             effective["sampling"] = serde_json::to_value(&defaults)?;

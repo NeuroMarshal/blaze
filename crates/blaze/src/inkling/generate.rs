@@ -2,6 +2,8 @@ use super::{Model, Options};
 use super::forward::{Prediction, Readout};
 use crate::execution::PrefillLayout;
 use crate::sampler::{Rng, SamplingParams};
+use crate::speculation::{self, LookupDraft};
+use crate::suffix::{SuffixCorpus, SuffixIndex};
 use crate::text::Text;
 use anyhow::{Context, Result, ensure};
 use crate::sched::{Finish, GenEvent, GenRequest, SchedStats, Scheduler, TokenTiming};
@@ -74,7 +76,8 @@ pub fn generate(
     ensure!(!cancelled(), "request cancelled");
     let mut state = GenerationState::open(model, prompt, max_tokens, sampling, 0, false)?
         .context("sequence did not fit")?;
-    while state.advance(model, prompt, sampling, |id| text.eos.contains(&id), &cancelled, &mut publish)? {}
+    let suffix = SuffixCorpus::default();
+    while state.advance(model, prompt, sampling, &suffix, |id| text.eos.contains(&id), &cancelled, &mut publish)? {}
     state.result(model).context("request cancelled")
 }
 
@@ -87,6 +90,8 @@ struct GenerationState {
     pending: Option<u32>,
     rng: Rng,
     ids: Vec<u32>,
+    lookup_prompt: Vec<i64>,
+    suffix: Option<SuffixIndex>,
     stopped: bool,
     start: Instant,
     prompt_elapsed: Option<Duration>,
@@ -112,16 +117,23 @@ impl GenerationState {
         }).collect();
         let Some(seq) = model.sequence(capacity, &keys, row, may_wait)? else { return Ok(None) };
         let cached_tokens = seq.len();
+        let lookup_prompt = if model.lookup_draft().is_some() {
+            prompt.iter().map(|input| match input {
+                Input::Token(id) => i64::from(*id),
+                Input::Image(_) => i64::MAX,
+            }).collect()
+        } else { Vec::new() };
         Ok(Some(Self {
             seq, layout, keys, cached_tokens, max_tokens,
             pending: None, rng: sampling.seed.map_or_else(Rng::from_time, Rng::new), ids: Vec::new(),
+            lookup_prompt, suffix: None,
             stopped: false, start, prompt_elapsed: None, draft_time: Duration::ZERO, verify_time: Duration::ZERO,
             drafted: 0, accepted: 0,
         }))
     }
 
     fn advance(
-        &mut self, model: &mut Model, prompt: &[Input], sampling: &SamplingParams,
+        &mut self, model: &mut Model, prompt: &[Input], sampling: &SamplingParams, suffix: &SuffixCorpus,
         is_stop: impl Fn(u32) -> bool, cancelled: impl Fn() -> bool, mut publish: impl FnMut(u32) -> bool,
     ) -> Result<bool> {
         if cancelled() {
@@ -159,7 +171,17 @@ impl GenerationState {
         }
 
         let start = Instant::now();
-        let draft = model.draft_tokens(&self.seq, anchor, limit)?;
+        let draft = if let Some(lookup) = model.lookup_draft() {
+            let mut draft = match lookup {
+                LookupDraft::Ngram(_) => speculation::ngram_draft(&self.lookup_prompt, &self.ids, limit),
+                LookupDraft::Suffix(_) => suffix.propose(&mut self.suffix, &self.lookup_prompt,
+                    self.ids.iter().map(|&id| id as i32), limit).0,
+            };
+            speculation::truncate_at_non_token(&mut draft);
+            draft.into_iter().map(|id| id as u32).collect()
+        } else {
+            model.draft_tokens(&self.seq, anchor, limit)?
+        };
         self.draft_time += start.elapsed();
         let start = Instant::now();
         let sample = (!sampling.greedy()).then_some(super::forward::SampleRow { params: sampling, rng: &mut self.rng });
@@ -178,6 +200,9 @@ impl GenerationState {
 
     fn emit(&mut self, token: u32, is_stop: &impl Fn(u32) -> bool, publish: &mut impl FnMut(u32) -> bool) -> bool {
         self.ids.push(token);
+        if let Some(suffix) = &mut self.suffix {
+            suffix.push(token as i32);
+        }
         self.stopped = is_stop(token);
         !self.stopped && publish(token)
     }
@@ -271,11 +296,11 @@ pub(crate) async fn start_worker(
             let stage = crate::logging::stage("model weights and CUDA buffers");
             let model = Model::with_metadata(&path, options, &metadata)?;
             stage.done("ready");
-            Ok(model)
+            Ok((model, SuffixCorpus::default()))
         },
-        move |model, job| start_job(model, &text, job),
-        open_job,
-        advance_job,
+        move |(model, _), job| start_job(model, &text, job),
+        |(model, _), job, work, row, may_wait| open_job(model, job, work, row, may_wait),
+        |(model, suffix), job, work, stop, stats| advance_job(model, suffix, job, work, stop, stats),
     ).await
 }
 
@@ -302,7 +327,7 @@ fn open_job(model: &mut Model, job: &GenRequest, work: &mut ActiveRequest, row: 
 }
 
 fn advance_job(
-    model: &mut Model, job: &mut GenRequest, work: &mut ActiveRequest, stop: &AtomicBool, stats: &SchedStats,
+    model: &mut Model, suffix: &mut SuffixCorpus, job: &mut GenRequest, work: &mut ActiveRequest, stop: &AtomicBool, stats: &SchedStats,
 ) -> Result<Option<Finish>> {
     let cancelled = || stop.load(Ordering::Relaxed) || job.abandoned();
     let prompt_tokens = work.input.len();
@@ -325,7 +350,7 @@ fn advance_job(
     let generated = state.ids.len();
     let prefill = state.prompt_elapsed.is_none();
     let start = Instant::now();
-    let pending = state.advance(model, &work.input, &job.params,
+    let pending = state.advance(model, &work.input, &job.params, suffix,
         |id| job.stop_ids.contains(&(id as i32)), cancelled, &mut publish)?;
     let elapsed = start.elapsed();
     work.cpu_routes += model.cpu_expert_routes() - cpu_before;
@@ -353,6 +378,9 @@ fn advance_job(
     };
     if result.stop && let Some(&token) = result.ids.last() {
         publish(token);
+    }
+    if matches!(model.lookup_draft(), Some(LookupDraft::Suffix(_))) {
+        suffix.keep(result.ids.iter().map(|&id| id as i32));
     }
     let prefilled = prompt_tokens - result.cached_tokens;
     crate::eprintln!(

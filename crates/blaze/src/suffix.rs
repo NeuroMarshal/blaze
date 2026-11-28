@@ -23,6 +23,7 @@ impl Hasher for PairHasher {
 }
 
 const SEP: i32 = -1;
+const CORPUS_TOKENS: usize = 1 << 20;
 
 /// Suffix drafting limits (vLLM's suffix_decoding_* options).
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +51,43 @@ pub struct SuffixIndex {
     pairs: HashMap<u64, Vec<u32>, BuildHasherDefault<PairHasher>>,
 }
 
+#[derive(Default)]
+pub(crate) struct SuffixCorpus(SuffixIndex);
+
+impl SuffixCorpus {
+    pub(crate) fn propose(
+        &self, local: &mut Option<SuffixIndex>, prompt: &[i64],
+        output: impl ExactSizeIterator<Item = i32> + Clone, limit: usize,
+    ) -> (Vec<i64>, f32) {
+        let cfg = SuffixConfig::default();
+        let prompt = prompt.iter().map(|&id| i32::try_from(id).unwrap_or(SEP));
+        let skip = (prompt.len() + output.len()).saturating_sub(cfg.max_depth + 1);
+        let index = local.get_or_insert_with(|| {
+            let mut index = SuffixIndex::default();
+            index.extend(prompt.clone().chain(output.clone()));
+            index
+        });
+        let tail: Vec<_> = prompt.chain(output).skip(skip).collect();
+        let own = index.draft(&tail, limit, &cfg);
+        let global = self.0.draft(&tail, limit, &cfg);
+        let (tokens, score) = if global.1 > own.1 { global } else { own };
+        (tokens.into_iter().map(i64::from).collect(), score)
+    }
+
+    pub(crate) fn keep(&mut self, output: impl ExactSizeIterator<Item = i32>) {
+        if output.len() == 0 {
+            return;
+        }
+        self.0.extend(output);
+        self.0.end_seq();
+        if self.0.len() > CORPUS_TOKENS + CORPUS_TOKENS / 4 {
+            let start = std::time::Instant::now();
+            self.0.trim(CORPUS_TOKENS * 3 / 4);
+            crate::eprintln!("blaze: suffix corpus trimmed to {} tokens in {:.0} ms", self.0.len(), start.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+}
+
 fn key(a: i32, b: i32) -> u64 {
     ((a as u32 as u64) << 32) | b as u32 as u64
 }
@@ -65,7 +103,7 @@ impl SuffixIndex {
 
     pub fn push(&mut self, t: i32) {
         if let Some(&p) = self.tokens.last()
-            && p != SEP
+            && p != SEP && t != SEP
         {
             self.pairs.entry(key(p, t)).or_default().push(self.tokens.len() as u32);
         }
@@ -165,6 +203,16 @@ impl SuffixIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corpus_can_continue_prior_output_without_crossing_an_image() {
+        let mut corpus = SuffixCorpus::default();
+        let prompt = [10, 11, (1 << 62) + 17, 42, 10, 11];
+        let mut local = None;
+        assert!(corpus.propose(&mut local, &prompt, [].into_iter(), 4).0.is_empty());
+        corpus.keep([10, 11, 20, 21].into_iter());
+        assert_eq!(corpus.propose(&mut local, &prompt, [].into_iter(), 4).0, [20, 21]);
+    }
 
     #[test]
     fn repeats_a_seen_continuation() {

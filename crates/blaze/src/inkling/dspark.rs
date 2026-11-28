@@ -57,7 +57,6 @@ pub(super) struct Draft {
     no_sink: DevBuf,
     open_gate: DevBuf,
     scale: DevBuf,
-    pub limit: usize,
     pub head_vocab: usize,
 }
 
@@ -105,7 +104,6 @@ impl Draft {
     pub fn load(
         c: &Checkpoint,
         cfg: &Value,
-        limit: usize,
         vocab: usize,
         head_vocab: usize,
     ) -> Result<Self> {
@@ -189,7 +187,6 @@ impl Draft {
         Ok(Self {
             layers,
             fuse,
-            limit,
             head_vocab,
             mask: read_float(c, "mask_embed", &[H])?,
             final_norm: read_float(c, "norm.weight", &[H])?,

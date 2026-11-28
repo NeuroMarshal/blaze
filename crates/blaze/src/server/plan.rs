@@ -23,6 +23,7 @@ pub struct LaunchOptions<'a> {
     pub expert_threads: usize,
     pub draft: Option<&'a Path>,
     pub speculation: &'a str,
+    pub lookup_tokens: usize,
     pub vision: VisionMode,
 }
 
@@ -75,15 +76,21 @@ impl LaunchOptions<'_> {
                 ensure!(self.vision != VisionMode::Cpu, "this checkpoint requires --vision gpu, auto or off");
                 ensure!(self.yarn_factor.is_none_or(|factor| factor == 1.0),
                     "YaRN cannot scale this checkpoint's relative attention");
-                ensure!(matches!(self.speculation, "auto" | "none" | "draft" | "dflash"),
-                    "this checkpoint supports DFlash2 via --draft-model");
-                let draft = self.draft.filter(|_| self.speculation != "none");
+                ensure!(!matches!(self.speculation, "eagle" | "mtp"),
+                    "this execution plan does not support --spec-method {}", self.speculation);
+                let draft = self.draft.filter(|_| matches!(self.speculation, "auto" | "draft" | "dflash"));
                 let context = self.context.unwrap_or(model.max_positions);
                 ensure!((2..=model.max_positions).contains(&context) && context < i32::MAX as usize,
                     "context must be within 2..={}", model.max_positions);
                 ensure!((1..=2048).contains(&self.chunk), "this checkpoint requires --chunk in 1..=2048");
                 ensure!(draft.is_none() || self.chunk >= 8, "DFlash2 needs a chunk of at least eight tokens");
                 crate::inkling::validate_kv_dtype(self.kv_dtype)?;
+                let limit = self.lookup_tokens.min(self.chunk - 1);
+                let lookup_draft = match self.speculation {
+                    "ngram" if limit > 0 => Some(crate::sched::LookupDraft::Ngram(limit)),
+                    "suffix" if limit > 0 => Some(crate::sched::LookupDraft::Suffix(limit)),
+                    _ => None,
+                };
                 effective["context"] = json!(context);
                 effective["drafter"] = json!(draft);
                 Executor::Looped(crate::inkling::Options {
@@ -99,6 +106,7 @@ impl LaunchOptions<'_> {
                     kv_dtype: self.kv_dtype,
                     prefill_attention: self.attention,
                     draft: draft.map(Path::to_owned),
+                    lookup_draft,
                     dspark_tokens: 0,
                     dspark_head_vocab: 0,
                     prefill_chunk: self.chunk,
@@ -119,7 +127,7 @@ mod tests {
             graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, cache_rows: 4,
             context: Some(8192), yarn_factor: None, chunk: 1024,
             kv_dtype: KvDtype::Nvfp4FourOverSix, kv_host: false, attention: PrefillAttention::Auto,
-            expert_threads: 8, draft: Some(Path::new("draft")), speculation: "auto", vision: VisionMode::Off,
+            expert_threads: 8, draft: Some(Path::new("draft")), speculation: "auto", lookup_tokens: 4, vision: VisionMode::Off,
         }
     }
 
@@ -150,6 +158,10 @@ mod tests {
         assert_eq!(opts.cache_rows, 4);
         assert_eq!(opts.kv_dtype, crate::inkling::KvDtype::Nvfp4FourOverSix);
         assert_eq!(opts.prefill_attention, PrefillAttention::Auto);
+        assert!(opts.draft.is_none());
+        let plan = LaunchOptions { speculation: "ngram", chunk: 3, ..options() }.bind(looped()?)?;
+        let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
+        assert_eq!(opts.lookup_draft, Some(crate::sched::LookupDraft::Ngram(2)));
         assert!(opts.draft.is_none());
         assert!(LaunchOptions { pp: 3, ..options() }.bind(looped()?).is_ok());
         assert!(LaunchOptions { pp: 4, ..options() }.bind(looped()?).is_err());
