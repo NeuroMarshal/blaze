@@ -476,17 +476,17 @@ impl VerifyAttention {
 }
 
 pub use crate::kv::KvDtype;
+use crate::kv::{self, KvRow};
 
 /// The KV pools of the `n_full` softmax layers ([K codes, V codes, K scales, V scales] each) and the QSA index keys,
 /// for opts.max_tokens tokens of this rank's heads.
-fn alloc_kv(opts: &Options, cfg: &ModelConfig, dims: &Dims, n_full: usize, s: &Stream) -> Result<(Vec<[DevBuf; 4]>, Vec<DevBuf>)> {
-    let (code_bytes, scale_bytes) = opts.kv_dtype.bytes();
+fn alloc_kv(opts: &Options, cfg: &ModelConfig, row: KvRow, n_full: usize, s: &Stream) -> Result<(Vec<[DevBuf; 4]>, Vec<DevBuf>)> {
+    let KvRow { codes, scales } = row.pools(opts.max_tokens)?;
+    let scales = scales.max(16);
     let host = opts.kv_host && cfg.qsa.is_some();
     let buf = |b: usize| if host { DevBuf::host_mapped(b) } else { DevBuf::zeroed(b, s) };
     let mut kv = Vec::new();
     for _ in 0..n_full {
-        let values = (opts.max_tokens * dims.kv_heads * cfg.attn.head_dim) as f64;
-        let (codes, scales) = ((values * code_bytes) as usize, ((values * scale_bytes) as usize).max(16));
         kv.push([buf(codes)?, buf(codes)?, buf(scales)?, buf(scales)?]);
     }
     let mut qsa_comp = Vec::new();
@@ -499,8 +499,8 @@ fn alloc_kv(opts: &Options, cfg: &ModelConfig, dims: &Dims, n_full: usize, s: &S
 }
 
 /// The KV pools as row buffers (rows: slots) for the draft-tree commit's moves.
-fn kv_row_bufs(kv: &[[DevBuf; 4]], values: usize, code_bytes: f64, scale_bytes: f64) -> Vec<sys::blz_row_buf> {
-    let (codes, scales) = ((values as f64 * code_bytes) as i64, (values as f64 * scale_bytes) as i64);
+fn kv_row_bufs(kv: &[[DevBuf; 4]], row: KvRow) -> Vec<sys::blz_row_buf> {
+    let (codes, scales) = (row.codes as i64, row.scales as i64);
     let mut kvb = Vec::new();
     for pool in kv {
         kvb.push(sys::blz_row_buf { ptr: pool[0].ptr(), row_bytes: codes });
@@ -1198,8 +1198,8 @@ impl Model {
         let buffers = if r == 0 { logging::stage("KV cache, recurrent states, activation buffers") } else { Stage::none() };
 
         // KV pools for every softmax layer, GDN states for every linear layer, this rank's heads.
-        let (code_bytes, scale_bytes) = opts.kv_dtype.bytes();
-        let (kv, qsa_comp) = alloc_kv(&opts, &cfg, &dims, n_full, s)?;
+        let kv_row = KvRow::new(opts.kv_dtype, dims.kv_heads, hd)?;
+        let (kv, qsa_comp) = alloc_kv(&opts, &cfg, kv_row, n_full, s)?;
         let kv_global = DevBuf::from_slice(&[1.0f32])?;
         let mut qsa_ring = Vec::new();
         let (mut qsa_record, mut qsa_ring_save) = (Vec::new(), Vec::new());
@@ -1308,7 +1308,7 @@ impl Model {
                     rows.push(sys::blz_row_buf { ptr: beta.ptr(), row_bytes: (dims.v_heads * 4) as i64 });
                 }
             }
-            let kvb = kv_row_bufs(&kv, dims.kv_heads * hd, code_bytes, scale_bytes);
+            let kvb = kv_row_bufs(&kv, kv_row);
             if rows.iter().chain(&kvb).any(|b| b.row_bytes % 4 != 0) {
                 bail!("draft trees: a row of a moved buffer is not a multiple of 4 bytes");
             }
@@ -1578,9 +1578,8 @@ impl Model {
         }
         let s = &self.stream;
         let q = self.cfg.qsa.as_ref().unwrap();
-        let (code_bytes, scale_bytes) = self.opts.kv_dtype.bytes();
-        let values = (self.dims.kv_heads * self.cfg.attn.head_dim) as f64;
-        let (row_codes, row_scales) = ((values * code_bytes) as usize, (values * scale_bytes) as usize);
+        let KvRow { codes: row_codes, scales: row_scales } =
+            KvRow::new(self.opts.kv_dtype, self.dims.kv_heads, self.cfg.attn.head_dim)?;
         let lines = (4 * q.budget * self.opts.max_seqs.max(1)).next_power_of_two();
         let mut caches = Vec::new();
         for _ in 0..self.kv.len() {
@@ -1624,12 +1623,10 @@ impl Model {
 
     /// Bytes of KV cache state one token takes on this rank (pools, QSA index keys, its req_to_token entry while the
     /// context grows, QSA score rows; with --kv-host the pools are host memory and count apart, `host_kv_token_bytes`).
-    fn kv_token_bytes(&self) -> usize {
-        let (code_bytes, scale_bytes) = self.opts.kv_dtype.bytes();
-        let values = (self.dims.kv_heads * self.cfg.attn.head_dim) as f64;
+    fn kv_token_bytes(&self, pool_bytes: usize) -> usize {
         let n_full = self.kv.len();
         let pools = if self.opts.kv_host && self.cfg.qsa.is_some() { 0.0 } else { 1.0 };
-        let mut b = pools * n_full as f64 * 2.0 * values * (code_bytes + scale_bytes);
+        let mut b = pools * pool_bytes as f64;
         if let Some(q) = &self.cfg.qsa {
             b += (n_full * q.head_dim * 2) as f64 / q.compress_ratio as f64 + (QSA_SCORE_ROWS * 4) as f64 / q.compress_ratio as f64;
         }
@@ -1655,7 +1652,9 @@ impl Model {
         // the probe pools are given back: they count as free
         let probe: usize = self.kv.iter().flatten().map(DevBuf::owned_bytes).sum::<usize>() + self.qsa_comp.iter().map(DevBuf::bytes).sum::<usize>();
         let budget = (free + probe).saturating_sub(later + reserve);
-        let per_token = self.kv_token_bytes();
+        let kv_row = KvRow::new(self.opts.kv_dtype, self.dims.kv_heads, self.cfg.attn.head_dim)?;
+        let pool_bytes = kv_row.pools(self.kv.len())?.paired_bytes()?;
+        let per_token = self.kv_token_bytes(pool_bytes);
         let positions = self.cfg.max_positions;
         // contexts the pools serve at most: every live sequence and every prompt-cache snapshot at full length
         let cap = (self.opts.max_seqs + self.opts.cache_rows).max(1) * positions;
@@ -1664,13 +1663,11 @@ impl Model {
         if host {
             // pools in pinned RAM: every live sequence at full length, within an eighth of the available RAM (the
             // experts' pinned copies take the most of it)
-            let (code_bytes, scale_bytes) = self.opts.kv_dtype.bytes();
-            let host_token = (self.kv.len() as f64 * 2.0 * (self.dims.kv_heads * self.cfg.attn.head_dim) as f64 * (code_bytes + scale_bytes)) as usize;
             let avail = std::fs::read_to_string("/proc/meminfo")
                 .ok()
                 .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<usize>().ok())
                 .map_or(16usize << 30, |kib| kib << 10);
-            tokens = tokens.min(self.opts.max_seqs.max(1) * positions).min(avail / 8 / host_token.max(1));
+            tokens = tokens.min(self.opts.max_seqs.max(1) * positions).min(avail / 8 / pool_bytes.max(1));
         } else if moe {
             // every GiB of expert slots speeds up every token, KV beyond the contexts in use none: MOE_AUTO_CONTEXT
             // tokens shared by the sequences (pages are taken as they grow), within half of what is left
@@ -1695,7 +1692,7 @@ impl Model {
         self.kv.clear();
         self.qsa_comp.clear();
         let n_full = self.layers.iter().filter(|l| l.attn.is_some()).count();
-        let (kv, qsa_comp) = alloc_kv(&self.opts, &self.cfg, &self.dims, n_full, s)?;
+        let (kv, qsa_comp) = alloc_kv(&self.opts, &self.cfg, kv_row, n_full, s)?;
         self.kv = kv;
         self.qsa_comp = qsa_comp;
         let ctx = self.ctx_stride();
@@ -1704,8 +1701,7 @@ impl Model {
             self.work.qsa_scores = Some(DevBuf::zeroed(QSA_SCORE_ROWS * (ctx / q.compress_ratio + 1) * 4, s)?);
         }
         if self.tree_kv_bufs.is_some() {
-            let (code_bytes, scale_bytes) = self.opts.kv_dtype.bytes();
-            let kvb = kv_row_bufs(&self.kv, self.dims.kv_heads * self.cfg.attn.head_dim, code_bytes, scale_bytes);
+            let kvb = kv_row_bufs(&self.kv, kv_row);
             self.tree_kv_bufs = Some((DevBuf::from_slice(&kvb)?, kvb.len()));
         }
         s.sync()?;
@@ -2843,24 +2839,13 @@ impl Model {
         }
         let pool = &self.kv[layer.slot];
         let kvd = self.opts.kv_dtype;
-        check(
-            unsafe {
-                match kvd {
-                    KvDtype::Nvfp4FourOverSix | KvDtype::Nvfp4 => sys::blz_nvfp4_kv_store(
-                        k.cast(), v.cast(), ld as i64, ld as i64, sys::BLZ_BF16, self.meta_ptr::<i64>(m.locs).cast(),
-                        sys::BLZ_I64, t as i64, kvh as c_int, hd as c_int, pool[0].ptr(), pool[1].ptr(), pool[2].ptr(),
-                        pool[3].ptr(), self.kv_global.ptr(), self.kv_global.ptr(),
-                        (kvd == KvDtype::Nvfp4FourOverSix) as c_int, s.0),
-                    KvDtype::Tq3 => sys::blz_tq3_kv_store(k.cast(), v.cast(), ld as i64, ld as i64, self.meta_ptr::<i64>(m.locs).cast(),
-                                                         sys::BLZ_I64, t as i64, kvh as c_int, hd as c_int, pool[0].ptr(), pool[1].ptr(),
-                                                         pool[2].ptr(), pool[3].ptr(), s.0),
-                    _ => sys::blz_kv_store_dense(k.cast(), v.cast(), ld as i64, ld as i64, self.meta_ptr::<i64>(m.locs).cast(),
-                                                 sys::BLZ_I64, t as i64, kvh as c_int, hd as c_int, kvd.format(), pool[0].ptr(),
-                                                 pool[1].ptr(), self.kv_global.ptr(), self.kv_global.ptr(), s.0),
-                }
-            },
-            "kv_store",
-        )?;
+        unsafe {
+            kv::store(
+                kvd, [k, v], ld,
+                sys::blz_index_ptr { ptr: self.meta_ptr::<i64>(m.locs).cast(), kind: sys::BLZ_I64 },
+                t, kvh, hd, pool.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), s,
+            )?;
+        }
         if let Some(h) = &self.host_kv {
             // the rewritten slots' cached rows are stale
             check(

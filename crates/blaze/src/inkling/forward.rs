@@ -8,6 +8,7 @@ use crate::config::{InklingLoop, MlpConfig, ModelConfig};
 use crate::expert_rg16;
 use crate::expert_runtime::MoeEngine;
 use crate::gpu;
+use crate::kv::KvRow;
 use crate::weights::{Checkpoint, Dtype};
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
@@ -645,6 +646,7 @@ impl Model {
         let residual_walk = crate::layer_walk::residual_visits(&loops.visits, loops.core.start, s.block)?;
         let executor = resident::Executor::new(&devices_by_rank, &placement, &layers, &s, prefill_chunk,
             capture, &loops.visits, &norm_embed, &norm_final, &query_final)?;
+        let kv_row = KvRow::new(kv_dtype, s.kv_heads, s.dim)?;
         let mut expert_layer_start = 0;
         for (rank, &id) in devices_by_rank.iter().enumerate() {
             gpu::set_device(id)?;
@@ -665,7 +667,7 @@ impl Model {
                 } else {
                     context
                 };
-                kv_bytes += slots * Kv::row_bytes(s.kv_heads, kv_dtype) * 2;
+                kv_bytes = kv_bytes.checked_add(kv_row.pools(slots)?.paired_bytes()?).context("KV budget overflows")?;
             }
             let vision_reserve = if rank == last_device && vision.is_some() {
                 max_image_tokens * 4 * 32768
@@ -673,7 +675,7 @@ impl Model {
                 0
             };
             let (free, _) = gpu::mem_info()?;
-            let draft_reserve = if draft.is_some() && rank == last_device { DraftCache::bytes(context, kv_dtype) } else { 0 };
+            let draft_reserve = if draft.is_some() && rank == last_device { DraftCache::bytes(context, kv_dtype)? } else { 0 };
             let dflash_reserve = if rank == last_device && let Some(path) = &draft_path {
                 crate::drafter::vram_estimate(path, 1, None)?
             } else { 0 };
@@ -768,7 +770,7 @@ impl Model {
             let rows = |length: usize| self.loops.visits.iter().map(|visit| {
                 if self.loops.is_local(visit.layer) { length.min(self.loops.window + kv_slack) } else { length }
             }).sum::<usize>();
-            let bytes = 2 * Kv::row_bytes(s.kv_heads, self.kv_dtype);
+            let bytes = KvRow::new(self.kv_dtype, s.kv_heads, s.dim)?.paired_bytes()?;
             gpu::set_device(self.devices[0].id)?;
             self.devices[0].compute.use_idle_kv_budget(rows(capacity) * bytes, rows(self.context) * bytes)?;
         }

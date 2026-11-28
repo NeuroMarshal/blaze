@@ -4,6 +4,7 @@ use crate::graph::GraphCache;
 #[cfg(test)]
 use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{DevBuf, HostMapped, Stream, check};
+use crate::kv::{self, KvRow};
 use crate::matmul::{Bf16Kernel, Matmul};
 use anyhow::{Context, Result, ensure};
 use blaze_sys as sys;
@@ -985,29 +986,19 @@ const MAX_TILES: usize = 256;
 // A power-of-two global scale keeps the E4M3 step usable for small blocks while covering
 // both the model's clipped K heads and its RMS-normalized V heads.
 const KV_GLOBAL_SCALE: f32 = 1.0 / 16.0;
-const KV_CODE_BYTES: usize = HEAD_DIM / 2;
-const KV_SCALE_BYTES: usize = HEAD_DIM / 16;
-
 pub(super) struct Kv {
     storage: DevBuf,
     capacity: usize,
     window: usize,
     heads: usize,
     dtype: KvDtype,
+    row: KvRow,
 }
 
 impl Kv {
-    pub fn row_bytes(heads: usize, dtype: KvDtype) -> usize {
-        heads * match dtype {
-            KvDtype::Bf16 => HEAD_DIM * 2,
-            _ => KV_CODE_BYTES + KV_SCALE_BYTES,
-        }
-    }
-
     pub fn new(capacity: usize, window: usize, heads: usize, host: bool, dtype: KvDtype) -> Result<Self> {
-        let bytes = capacity
-            .checked_mul(Self::row_bytes(heads, dtype) * 2)
-            .ok_or_else(|| anyhow::anyhow!("Inkling KV size overflows"))?;
+        let row = KvRow::new(dtype, heads, HEAD_DIM)?;
+        let bytes = row.pools(capacity)?.paired_bytes()?;
         let alloc = if host { DevBuf::host_mapped } else { DevBuf::new };
         Ok(Self {
             storage: alloc(bytes)?,
@@ -1015,30 +1006,25 @@ impl Kv {
             window,
             heads,
             dtype,
+            row,
         })
     }
 
     pub(super) fn pointers(&self, slot: usize) -> [*mut u8; 4] {
-        if self.dtype == KvDtype::Bf16 {
-            let row_bytes = Self::row_bytes(self.heads, self.dtype);
-            return [
-                self.storage.at(slot * row_bytes),
-                self.storage.at((self.capacity + slot) * row_bytes),
-                null_mut(),
-                null_mut(),
-            ];
-        }
-        let rows = self.capacity * self.heads;
-        let code_pool = rows * KV_CODE_BYTES;
-        let scale_pool = rows * KV_SCALE_BYTES;
-        let row = slot * self.heads;
-        let codes = row * KV_CODE_BYTES;
-        let scales = row * KV_SCALE_BYTES;
+        let code_pool = self.capacity * self.row.codes;
+        let scale_pool = self.capacity * self.row.scales;
+        let codes = slot * self.row.codes;
+        let scales = slot * self.row.scales;
+        let [ks, vs] = if scale_pool == 0 {
+            [null_mut(); 2]
+        } else {
+            [self.storage.at(2 * code_pool + scales), self.storage.at(2 * code_pool + scale_pool + scales)]
+        };
         [
             self.storage.at(codes),
             self.storage.at(code_pool + codes),
-            self.storage.at(2 * code_pool + scales),
-            self.storage.at(2 * code_pool + scale_pool + scales),
+            ks,
+            vs,
         ]
     }
 
@@ -1061,45 +1047,13 @@ impl Kv {
 
     pub(super) fn store_strided(&self, base: usize, key: *const u16, value: *const u16, stride: usize,
         slots: *const i32, count: usize, scale: &DevBuf, stream: &Stream) -> Result<()> {
-        let [keys, values, key_scales, value_scales] = self.pointers(base);
-        let stride = stride as i64;
-        if self.dtype == KvDtype::Bf16 {
-            return check(
-                unsafe {
-                    sys::blz_kv_store_dense(
-                        key.cast(), value.cast(), stride, stride, slots.cast(), sys::BLZ_I32,
-                        count as i64, self.heads as i32, HEAD_DIM as i32, sys::BLZ_KV_BF16,
-                        keys, values, scale.ptr(), scale.ptr(), stream.0,
-                    )
-                },
-                "Inkling BF16 KV store",
-            );
+        unsafe {
+            kv::store(
+                self.dtype, [key, value], stride,
+                sys::blz_index_ptr { ptr: slots.cast(), kind: sys::BLZ_I32 },
+                count, self.heads, HEAD_DIM, self.pointers(base), scale.ptr(), stream,
+            )
         }
-        check(
-            unsafe {
-                sys::blz_nvfp4_kv_store(
-                    key.cast(),
-                    value.cast(),
-                    stride,
-                    stride,
-                    sys::BLZ_BF16,
-                    slots.cast(),
-                    sys::BLZ_I32,
-                    count as i64,
-                    self.heads as i32,
-                    HEAD_DIM as i32,
-                    keys,
-                    values,
-                    key_scales,
-                    value_scales,
-                    scale.ptr(),
-                    scale.ptr(),
-                    i32::from(self.dtype == KvDtype::Nvfp4FourOverSix),
-                    stream.0,
-                )
-            },
-            "Inkling NVFP4 KV store",
-        )
     }
 }
 

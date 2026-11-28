@@ -3,6 +3,7 @@ use super::cuda::{Compute, Dense, Kv, from_bf16, to_bf16};
 use super::forward::normalized;
 use super::weights::read_float;
 use crate::gpu::{DevBuf, check};
+use crate::kv::KvRow;
 use crate::weights::Checkpoint;
 use anyhow::{Result, ensure};
 use blaze_sys as sys;
@@ -75,10 +76,9 @@ impl Cache {
         }) + BLOCK
     }
 
-    pub fn bytes(capacity: usize, format: KvDtype) -> usize {
-        (0..3)
-            .map(|i| Self::slots(capacity, i) * 2 * Kv::row_bytes(KV_HEADS, format))
-            .sum()
+    pub fn bytes(capacity: usize, format: KvDtype) -> Result<usize> {
+        let slots = (0..3).map(|i| Self::slots(capacity, i)).sum();
+        KvRow::new(format, KV_HEADS, D)?.pools(slots)?.paired_bytes()
     }
 
     pub fn new(capacity: usize, format: KvDtype) -> Result<Self> {
