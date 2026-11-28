@@ -186,8 +186,7 @@ struct Active {
     /// health-log id and admission time
     id: u64,
     cached: usize,
-    first_token: Option<Instant>,
-    last_token: Option<Instant>,
+    token_timing: TokenTiming,
     progress: Instant,
     progress_tokens: usize,
     prefill_work: usize,
@@ -598,7 +597,49 @@ impl Scheduler {
             .expect("scheduler thread")
     }
 
-    pub(crate) fn start_worker(
+    pub(crate) async fn start_serial<T>(
+        max_requests: usize,
+        load: impl FnOnce() -> Result<T> + Send + 'static,
+        run: impl Fn(&mut T, &mut GenRequest, &AtomicBool, &SchedStats) -> Result<Finish> + Send + 'static,
+    ) -> Result<Self> {
+        let (ready, status) = tokio::sync::oneshot::channel();
+        let scheduler = Self::start_worker(max_requests, "blaze-sched", move |rx, stop, stats| {
+            let mut state = match load() {
+                Ok(state) => state,
+                Err(err) => {
+                    let _ = ready.send(Err(err));
+                    return;
+                }
+            };
+            if ready.send(Ok(())).is_err() {
+                return;
+            }
+            for mut job in rx {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if job.abandoned() {
+                    job.cancel_waiting(&stats);
+                    continue;
+                }
+                stats.running.store(1, Ordering::Relaxed);
+                stats.queue_time.observe(job.trace.received.elapsed().as_secs_f64());
+                match run(&mut state, &mut job, &stop, &stats) {
+                    Ok(reason) => job.finish(&stats, reason),
+                    Err(err) => {
+                        stats.errors.fetch_add(1, Ordering::Relaxed);
+                        let _ = job.events.send(GenEvent::Error(format!("{err:#}")));
+                        crate::eprintln!("generation failed: {err:#}");
+                    }
+                }
+                stats.running.store(0, Ordering::Relaxed);
+            }
+        })?;
+        status.await.map_err(|_| anyhow::anyhow!("model worker exited during startup"))??;
+        Ok(scheduler)
+    }
+
+    fn start_worker(
         max_requests: usize, name: &str,
         run: impl FnOnce(Receiver<GenRequest>, Arc<AtomicBool>, Arc<SchedStats>) + Send + 'static,
     ) -> std::io::Result<Self> {
@@ -919,6 +960,31 @@ mod scheduler_lifecycle_tests {
         GenRequest::new(Vec::new(), SamplingParams::default(), events, Arc::new(AtomicBool::new(false)))
     }
 
+    #[tokio::test]
+    async fn serial_scheduler_reports_cancellation_and_releases_admission() -> Result<()> {
+        let scheduler = Scheduler::start_serial(2, || Ok(0), |processed, job, _, _| {
+            *processed += 1;
+            assert_eq!(*processed, 1);
+            job.cancel.store(true, Ordering::Relaxed);
+            Ok(Finish::Cancelled)
+        }).await?;
+        for cancelled in [true, false] {
+            let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let job = GenRequest::new(vec![1], SamplingParams::default(), events, Arc::new(AtomicBool::new(cancelled)));
+            assert!(scheduler.submit(job).is_ok());
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(2), rx.recv()).await?,
+                Some(GenEvent::Done(Finish::Cancelled))
+            ));
+        }
+        scheduler.shutdown();
+        assert_eq!(scheduler.stats.outstanding.load(Ordering::Acquire), 0);
+        assert_eq!(scheduler.stats.cancelled.load(Ordering::Relaxed), 2);
+        assert_eq!(scheduler.stats.completed.load(Ordering::Relaxed), 1);
+        assert_eq!(scheduler.stats.errors.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
     #[test]
     fn shutdown_closes_and_joins_worker_and_releases_admission() {
         let (tx, rx) = channel();
@@ -969,10 +1035,43 @@ impl GenRequest {
         self.cancel_requested() || self.events.is_closed()
     }
 
+    fn cancel_waiting(&self, stats: &SchedStats) {
+        stats.cancelled.fetch_add(1, Ordering::Relaxed);
+        let _ = self.events.send(GenEvent::Done(Finish::Cancelled));
+    }
+
+    fn finish(&self, stats: &SchedStats, reason: Finish) {
+        stats.completed.fetch_add(1, Ordering::Relaxed);
+        stats.request_time.observe(self.trace.received.elapsed().as_secs_f64());
+        if reason == Finish::Cancelled {
+            stats.cancelled.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = self.events.send(GenEvent::Done(reason));
+    }
+
     pub fn new(tokens: Vec<i64>, params: SamplingParams, events: UnboundedSender<GenEvent>, cancel: Arc<AtomicBool>) -> Self {
         Self { trace: crate::logging::request_trace(0), permit: None, tokens, params, max_tokens: 1,
             stop_ids: Vec::new(), cache_points: Vec::new(), think: None, constraint: None, mm: None, images: Vec::new(),
             events, cancel, embed: false }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TokenTiming {
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl TokenTiming {
+    pub(crate) fn record(&mut self, now: Instant, received: Instant, stats: &SchedStats) -> bool {
+        if let Some(last) = self.last.replace(now) {
+            stats.inter_token.observe(now.duration_since(last).as_secs_f64());
+            false
+        } else {
+            self.first = Some(now);
+            stats.ttft.observe(now.duration_since(received).as_secs_f64());
+            true
+        }
     }
 }
 
@@ -1122,7 +1221,7 @@ impl Loop {
             if !r.abandoned() {
                 return true;
             }
-            let _ = r.events.send(GenEvent::Done(Finish::Cancelled));
+            r.cancel_waiting(&self.stats);
             n += 1;
             false
         });
@@ -1136,7 +1235,6 @@ impl Loop {
             }
         }
         if n > 0 {
-            self.stats.cancelled.fetch_add(n, Ordering::Relaxed);
             self.health.cur.cancelled += n;
         }
     }
@@ -1227,9 +1325,10 @@ impl Loop {
             return;
         }
         while let Some(req) = self.waiting.front() {
-            if req.cancel_requested() {
+            if req.abandoned() {
                 let req = self.waiting.pop_front().unwrap();
-                let _ = req.events.send(GenEvent::Done(Finish::Cancelled));
+                req.cancel_waiting(&self.stats);
+                self.health.cur.cancelled += 1;
                 continue;
             }
             if self.engine.free_rows() == 0 {
@@ -1340,8 +1439,7 @@ impl Loop {
             self.active.push(Active {
                 id,
                 cached: fed,
-                first_token: None,
-                last_token: None,
+                token_timing: TokenTiming::default(),
                 progress: Instant::now(),
                 progress_tokens: 0,
                 prefill_work: 0,
@@ -1391,9 +1489,7 @@ impl Loop {
             return (pick, Some(Finish::Cancelled));
         }
         let now = Instant::now();
-        if a.first_token.is_none() {
-            a.first_token = Some(now);
-            self.stats.ttft.observe(a.req.trace.received.elapsed().as_secs_f64());
+        if a.token_timing.record(now, a.req.trace.received, &self.stats) {
             if self.health.req_log {
                 crate::logging::event(crate::logging::Level::Info, "request.first_token", serde_json::json!({
                     "request_id":a.req.trace.id,"choice":a.req.trace.choice,"ttft_ms":a.req.trace.received.elapsed().as_secs_f64()*1e3,
@@ -1401,10 +1497,7 @@ impl Loop {
             }
             a.progress = now;
             a.progress_tokens = 1;
-        } else if let Some(last) = a.last_token {
-            self.stats.inter_token.observe(now.duration_since(last).as_secs_f64());
         }
-        a.last_token = Some(now);
         let sampled = pick;
         let mut pick = pick;
         if let Some(tb) = a.req.think.clone() {
@@ -1970,15 +2063,13 @@ impl Loop {
     /// hold them).
     fn retire_as(&mut self, a: Active, reason: Finish, keep: bool) {
         self.health.cur.requests += 1;
-        self.stats.completed.fetch_add(1, Ordering::Relaxed);
-        self.stats.request_time.observe(a.req.trace.received.elapsed().as_secs_f64());
         match reason {
             Finish::Length => self.health.cur.lengths += 1,
             Finish::Cancelled => self.health.cur.cancelled += 1,
             _ => {}
         }
         if self.health.req_log {
-            let decode = a.first_token.zip(a.last_token).map_or(0.0, |(first,last)|last.duration_since(first).as_secs_f64());
+            let decode = a.token_timing.first.zip(a.token_timing.last).map_or(0.0, |(first,last)|last.duration_since(first).as_secs_f64());
             crate::logging::event(crate::logging::Level::Info,"request.finished",serde_json::json!({"request_id":a.req.trace.id,"choice":a.req.trace.choice,
                 "finish_reason":format!("{reason:?}"),"prompt_tokens":a.orig_len,"cached_tokens":a.cached,"output_tokens":a.generated.len(),
                 "e2e_ms":a.req.trace.received.elapsed().as_secs_f64()*1e3,"prefill_ms":a.prefill_secs*1e3,"decode_ms":decode*1e3,
@@ -1991,10 +2082,7 @@ impl Loop {
             tokens.extend(a.generated[..a.generated.len().saturating_sub(1)].iter().map(|&t| t as i64));
             self.remember(&a.seq, tokens, SnapKind::Finish, false);
         }
-        if reason == Finish::Cancelled {
-            self.stats.cancelled.fetch_add(1, Ordering::Relaxed);
-        }
-        let _ = a.req.events.send(GenEvent::Done(reason));
+        a.req.finish(&self.stats, reason);
         self.keep_output(&a);
         self.engine.close(a.seq);
     }
