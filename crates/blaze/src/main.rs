@@ -406,55 +406,6 @@ enum Command {
     },
     /// Describe a checkpoint: architecture, layers, weight formats per module.
     Inspect { model: PathBuf },
-    /// Run a looped checkpoint locally and report prefill and decode time.
-    RunLooped {
-        #[arg(long)]
-        model: PathBuf,
-        #[arg(long)]
-        prompt: String,
-        #[arg(long)]
-        raw: bool,
-        #[arg(long, conflicts_with = "raw")]
-        image: Option<PathBuf>,
-        #[arg(long, default_value = "none")]
-        reasoning_effort: String,
-        #[arg(long, default_value_t = 32768)]
-        context: usize,
-        #[arg(long, default_value_t = 32)]
-        max_tokens: usize,
-        #[arg(long, default_value_t = 0)]
-        device: i32,
-        #[arg(long, default_value_t = 0)]
-        expert_cache_mib: usize,
-        /// Keep cold experts in RAM and compute them on CPU. Zero selects every available CPU.
-        #[arg(long)]
-        expert_threads: Option<usize>,
-        #[arg(long)]
-        host_kv: bool,
-        /// Format for both local and global attention KV.
-        #[arg(long, default_value = "bf16")]
-        kv_cache_dtype: blaze::inkling::KvDtype,
-        /// Looped prefill uses scalar attention or tensor cores with FP16 probabilities and FP32 accumulation.
-        #[arg(long, value_enum, default_value = "split")]
-        prefill_attention: blaze::inkling::PrefillAttention,
-        /// Number of native DSpark draft tokens per block (0 disables drafting).
-        #[arg(long, default_value_t = 0)]
-        dspark_tokens: usize,
-        /// DFlash2 draft checkpoint.
-        #[arg(long)]
-        draft: Option<PathBuf>,
-        /// Number of vocabulary rows scored by the draft head. Zero uses the full vocabulary.
-        #[arg(long, default_value_t = 0)]
-        dspark_head_vocab: usize,
-        #[arg(long, default_value_t = 32)]
-        prefill_chunk: usize,
-        #[arg(long, default_value_t = 1)]
-        gpus: usize,
-        #[arg(long, default_value_t = 1.0)]
-        temperature: f32,
-        #[arg(long)]
-        seed: Option<u64>,
-    },
     /// Teacher-forced scoring of a text file: per position the log-probability of the next token and the argmax,
     /// as JSON lines (for comparisons against a reference engine).
     Score {
@@ -711,30 +662,6 @@ fn main() -> Result<()> {
             blaze::engine::remote::serve(&listen, &engine.model, opts, !engine.no_graphs)
         }
         Command::Inspect { model } => blaze::inspect::run(&model),
-        Command::RunLooped { model, prompt, raw, image, reasoning_effort, context, max_tokens, device, gpus, expert_cache_mib, expert_threads, host_kv, kv_cache_dtype, prefill_attention, draft, dspark_tokens, dspark_head_vocab, prefill_chunk, temperature, seed } => {
-            anyhow::ensure!(temperature.is_finite() && temperature >= 0.0, "--temperature must be finite and nonnegative");
-            let text = blaze::text::Text::load(&model)?;
-            let images = image.map(std::fs::read).transpose()?.into_iter().collect::<Vec<_>>();
-            let rendered = if raw { prompt } else {
-                let content = if images.is_empty() { serde_json::json!(prompt) } else {
-                    serde_json::json!([{"type": "image"}, {"type": "text", "text": prompt}])
-                };
-                blaze_chat::MessageTemplate::load(&model.join("chat_template.jinja"))?.render(&serde_json::json!({
-                    "messages": [{"role": "user", "content": content}], "reasoning_effort": reasoning_effort,
-                }))?
-            };
-            let mut engine = blaze::inkling::Model::load(&model, blaze::inkling::Options {
-                graphs: true, device, gpus, context, max_seqs: 1, cache_rows: 0, expert_cache_mib, expert_threads, host_kv, kv_dtype: kv_cache_dtype, prefill_attention, draft, lookup_draft: None, dspark_tokens, dspark_head_vocab, prefill_chunk, max_image_tokens: if images.is_empty() { 0 } else { 1024 },
-            })?;
-            let ids = blaze::inkling::tokenize_prompt(&engine, &text, &rendered, &images)?;
-            let params = blaze::sampler::SamplingParams { temperature, seed, ..Default::default() };
-            let generated = blaze::inkling::generate(&mut engine, &text, &ids, max_tokens, &params, || false, |_| true)?;
-            let visible: Vec<_> = generated.ids.iter().copied().filter(|id| !text.eos.contains(id)).collect();
-            println!("{}", text.decode(&visible)?);
-            eprintln!("{} prompt tokens in {:.3}s, {} generated tokens in {:.3}s, {} CPU expert routes",
-                ids.len(), generated.prompt_elapsed.as_secs_f64(), generated.ids.len(), generated.decode_elapsed.as_secs_f64(), engine.cpu_expert_routes());
-            Ok(())
-        }
         Command::VisionCheck { model, reference, gpu, cpu, threads, image } => {
             blaze::vision::check_reference(&model, &reference, gpu, cpu, threads, image.as_deref())
         }
