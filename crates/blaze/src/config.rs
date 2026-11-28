@@ -123,19 +123,13 @@ impl InklingLoop {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutionKind {
-    Layered,
-    Looped,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum CheckpointLayout {
     Qwen35,
     Qwen4Exp,
     Inkling2Loop,
 }
 
-impl ExecutionKind {
+impl CheckpointLayout {
     fn resolve(root: &Value) -> Result<(Self, &str)> {
         use CheckpointLayout::*;
         let fields = [("text_config.model_type", &root["text_config"]["model_type"]), ("model_type", &root["model_type"])];
@@ -169,8 +163,7 @@ impl ExecutionKind {
             }
         }
         match found {
-            Some((_, name, Inkling2Loop)) => Ok((Self::Looped, class.unwrap_or(name))),
-            Some((_, name, Qwen35 | Qwen4Exp)) => Ok((Self::Layered, class.unwrap_or(name))),
+            Some((_, name, layout)) => Ok((layout, class.unwrap_or(name))),
             None if identities.is_empty() => bail!("config.json is missing model_type and architectures"),
             None => {
                 let fields = identities.iter().map(|(key, value)| format!("{key}={value:?}")).collect::<Vec<_>>();
@@ -178,19 +171,11 @@ impl ExecutionKind {
             }
         }
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Layered => "layered",
-            Self::Looped => "looped",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub architecture: String,
-    pub execution: ExecutionKind,
     pub hidden: usize,
     pub layers: Vec<LayerKind>,
     pub(crate) walk: LayerWalk,
@@ -284,11 +269,11 @@ impl ModelConfig {
     }
 
     pub fn from_json(root: &Value) -> Result<Self> {
-        let (execution, architecture) = ExecutionKind::resolve(root)?;
+        let (layout, architecture) = CheckpointLayout::resolve(root)?;
         let t = root.get("text_config").unwrap_or(root).clone();
         let hidden = need(&t, "hidden_size")?;
         let n = need(&t, "num_hidden_layers")?;
-        let inkling_loop = (execution == ExecutionKind::Looped).then(|| InklingLoop::parse(&t, n)).transpose()?;
+        let inkling_loop = (layout == CheckpointLayout::Inkling2Loop).then(|| InklingLoop::parse(&t, n)).transpose()?;
         let layers = match t.get("layer_types").and_then(Value::as_array) {
             Some(kinds) => kinds
                 .iter()
@@ -388,7 +373,6 @@ impl ModelConfig {
         let eos = t.get("eos_token_id").or_else(|| root.get("eos_token_id")).and_then(Value::as_i64);
         Ok(Self {
             architecture: architecture.to_owned(),
-            execution,
             hidden,
             layers,
             walk,
@@ -463,24 +447,24 @@ mod tests {
     #[test]
     fn resolves_nested_types_and_architecture_aliases() {
         use serde_json::json;
-        assert_eq!(ExecutionKind::resolve(&json!({
+        assert_eq!(CheckpointLayout::resolve(&json!({
             "model_type": "vision_wrapper",
             "text_config": {"model_type": "qwen3_5_moe_text"},
             "architectures": ["UnknownOuterClass", "Qwen3_5MoeForConditionalGeneration"],
-        })).unwrap(), (ExecutionKind::Layered, "Qwen3_5MoeForConditionalGeneration"));
-        assert_eq!(ExecutionKind::resolve(&json!({
+        })).unwrap(), (CheckpointLayout::Qwen35, "Qwen3_5MoeForConditionalGeneration"));
+        assert_eq!(CheckpointLayout::resolve(&json!({
             "architectures": ["UnknownOuterClass", "Inkling2LoopForCausalLM"],
-        })).unwrap(), (ExecutionKind::Looped, "Inkling2LoopForCausalLM"));
-        assert!(ExecutionKind::resolve(&json!({"model_type": "unknown"})).is_err());
-        assert!(ExecutionKind::resolve(&json!({
+        })).unwrap(), (CheckpointLayout::Inkling2Loop, "Inkling2LoopForCausalLM"));
+        assert!(CheckpointLayout::resolve(&json!({"model_type": "unknown"})).is_err());
+        assert!(CheckpointLayout::resolve(&json!({
             "model_type": "inkling2_loop",
             "text_config": {"model_type": "qwen3_5_text"},
         })).unwrap_err().to_string().contains("conflicting checkpoint architectures"));
-        assert!(ExecutionKind::resolve(&json!({
+        assert!(CheckpointLayout::resolve(&json!({
             "model_type": "qwen4_exp",
             "text_config": {"model_type": "qwen3_5_text"},
         })).unwrap_err().to_string().contains("text_config.model_type"));
-        assert!(ExecutionKind::resolve(&json!({
+        assert!(CheckpointLayout::resolve(&json!({
             "model_type": "qwen3",
             "architectures": ["DFlash2DraftModel"],
         })).is_err());

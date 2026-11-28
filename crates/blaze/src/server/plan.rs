@@ -1,4 +1,4 @@
-use crate::config::{CheckpointMetadata, ExecutionKind};
+use crate::config::CheckpointMetadata;
 use crate::attention::PrefillAttention;
 use crate::kv::KvDtype;
 use crate::vision::VisionMode;
@@ -49,7 +49,7 @@ impl LaunchOptions<'_> {
         ensure!(!matches!(self.speculation, "draft" | "eagle" | "dflash") || self.draft.is_some(),
             "--spec-method {} needs --draft-model", self.speculation);
         let mut effective = json!({
-            "kind": model.execution.name(),
+            "kind": if model.inkling_loop.is_some() { "looped" } else { "layered" },
             "architecture": model.architecture,
             "tensor_parallel": self.tp,
             "pipeline_stages": self.pp,
@@ -61,15 +61,15 @@ impl LaunchOptions<'_> {
         });
         model.validate_tensor_parallel(self.tp)?;
         model.walk.pipeline(self.pp, self.tp)?;
-        let executor = match model.execution {
-            ExecutionKind::Layered => {
+        let executor = match &model.inkling_loop {
+            None => {
                 let mut configured = model.clone();
                 configured.configure_context(self.yarn_factor, self.context)?;
                 effective["context"] = json!(configured.max_positions);
                 effective["drafter"] = json!(self.draft.filter(|_| self.speculation != "none"));
                 Executor::Layered
             }
-            ExecutionKind::Looped => {
+            Some(_) => {
                 ensure!(self.max_seqs == 1, "this checkpoint supports --max-seqs 1");
                 ensure!(!self.remote_stage, "this checkpoint requires local pipeline stages");
                 ensure!(self.vision != VisionMode::Cpu, "this checkpoint requires --vision gpu, auto or off");

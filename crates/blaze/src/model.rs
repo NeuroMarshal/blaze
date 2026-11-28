@@ -947,8 +947,8 @@ impl Model {
     /// The token embedding of a checkpoint as a pinned host table (shared by every rank; the GPUs read the rows
     /// they need over PCIe instead of keeping 1-2.5 GB in VRAM).
     pub(crate) fn load_embedding(dir: &Path, cfg: &ModelConfig) -> Result<HostMapped> {
-        if cfg.execution == crate::config::ExecutionKind::Looped {
-            bail!("This checkpoint requires the looped executor. Use blaze serve --model <PATH>.");
+        if cfg.inkling_loop.is_some() {
+            bail!("This embedding loader does not support recurrent residuals. Use blaze serve --model <PATH>.");
         }
         let ckpt = Checkpoint::open(dir)?;
         let name = format!("{}embed_tokens.weight", ckpt.text_prefix());
