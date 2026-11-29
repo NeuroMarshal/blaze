@@ -513,13 +513,8 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         let executor = &model.executor;
         let workspace = &executor.workspace[active];
         let stream = &model.devices[active].compute.stream;
-        queue_copy(
-            stream,
-            workspace.input.ptr(),
-            executor.staging.host_ptr().cast::<u8>(),
-            values * 2 + rows,
-            sys::MEMCPY_H2D,
-        )?;
+        // Completing the step or draining it on error fences reuse of the staging buffer.
+        unsafe { executor.staging.upload_regions(&workspace.input, [(0, values * 2 + rows)], stream) }?;
         check(
             unsafe {
                 sys::blz_inkling_embed_rows(

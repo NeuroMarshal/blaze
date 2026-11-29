@@ -297,20 +297,11 @@ impl Runner {
             Some(e) => e,
             None => crate::gpu::Event::new()?,
         };
-        let s = self.model.stream.0;
-        let dev = self.model.meta_buffer().ptr::<u8>();
-        let host = self.staging[slot].host_ptr().cast::<u8>();
-        for (at, bytes) in std::iter::once((0, m.base_bytes)).chain(tail).filter(|&(_, b)| b > 0) {
-            // SAFETY: offsets and sizes lie within the staging and device metadata buffers (checked above).
-            let result = check(
-                unsafe { sys::cudaMemcpyAsync(dev.add(at).cast(), host.add(at).cast(), bytes, sys::MEMCPY_H2D, s) },
-                "meta copy",
-            );
-            if let Err(err) = result {
-                let _ = self.model.stream.sync();
-                return Err(err);
-            }
-        }
+        let stream = &self.model.stream;
+        // The copy event below prevents this slot from being overwritten while CUDA reads it.
+        unsafe { self.staging[slot].upload_regions(
+            self.model.meta_buffer(), std::iter::once((0, m.base_bytes)).chain(tail), stream,
+        ) }?;
         let n = meta.logit_rows.len();
         let key = graph_key(meta, verify);
         let graphable = if verify {
@@ -335,7 +326,7 @@ impl Runner {
                           self.graphs.keys().filter(|k| k.3).count());
             }
         }
-        if let Err(err) = check(unsafe { sys::cudaEventRecord(copied.0, s) }, "meta copy event") {
+        if let Err(err) = check(unsafe { sys::cudaEventRecord(copied.0, stream.0) }, "meta copy event") {
             let _ = self.model.stream.sync();
             return Err(err);
         }

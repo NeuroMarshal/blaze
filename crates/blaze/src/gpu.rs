@@ -1,6 +1,6 @@
 //! Owned CUDA buffers, pinned host allocations and streams for the blaze-sys C ABI.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use blaze_sys as sys;
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::ptr::null_mut;
@@ -521,11 +521,53 @@ impl HostMapped {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// The caller must keep both buffers alive and leave the host regions unchanged until the stream passes the upload.
+    pub(crate) unsafe fn upload_regions(
+        &self, dst: &DevBuf, regions: impl IntoIterator<Item = (usize, usize)>, stream: &Stream,
+    ) -> Result<()> {
+        let capacity = self.bytes.min(dst.bytes());
+        let src = self.host_ptr().cast::<u8>();
+        let dst = dst.ptr::<u8>();
+        let queued = (|| {
+            for (offset, bytes) in regions.into_iter().filter(|&(_, bytes)| bytes > 0) {
+                ensure!(offset <= capacity && bytes <= capacity - offset, "pinned upload exceeds buffer capacity");
+                check(unsafe {
+                    sys::cudaMemcpyAsync(dst.add(offset).cast(), src.add(offset).cast(), bytes, sys::MEMCPY_H2D, stream.0)
+                }, "pinned upload")?;
+            }
+            Ok(())
+        })();
+        if queued.is_err() {
+            let _ = stream.sync();
+        }
+        queued
+    }
 }
 
 impl Drop for HostMapped {
     fn drop(&mut self) {
         unsafe { sys::cudaFreeHost(self.host) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn pinned_upload_fences_valid_regions_before_reporting_an_invalid_one() -> Result<()> {
+        set_device(0)?;
+        let stream = Stream::new()?;
+        let mut host = HostMapped::new(8)?;
+        host.host_slice_mut().copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let device = DevBuf::from_slice(&[0u8; 8])?;
+        let result = unsafe { host.upload_regions(&device, [(2, 3), (7, 2)], &stream) };
+        assert!(result.is_err());
+        host.host_slice_mut().fill(0);
+        assert_eq!(device.download::<u8>(8)?, [0, 0, 3, 4, 5, 0, 0, 0]);
+        Ok(())
     }
 }
 
