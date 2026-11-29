@@ -3,7 +3,7 @@
 
 use crate::attention::paged::{Pages, PagedAttention, PagedStep, PREFILL_KERNEL_ROWS, QueryGroup};
 use crate::config::{QSA_TABLE_STRIDE, LayerKind, MlpConfig, ModelConfig, RopeScaling};
-use crate::graph::{Capture, CudaGraph};
+use crate::graph::GraphCache;
 use crate::gpu::{Collective, DevBuf, Event, HostMapped, Stream, check, stream_after};
 use std::cell::{Cell, RefCell};
 use crate::linear::{Cut, LinCtx, Linear};
@@ -871,7 +871,7 @@ pub struct Model {
     tree_kv_bufs: Option<(DevBuf, usize)>,
     tree_pairs: DevBuf,
     /// CUDA graph of the GDN commit replay per verify slot
-    commit_graphs: std::cell::RefCell<std::collections::HashMap<usize, CudaGraph>>,
+    commit_graphs: GraphCache<usize>,
     /// Captured hidden states [max_tokens, capture_layers, hidden] bf16.
     pub aux: Option<DevBuf>,
     work: Work,
@@ -1735,7 +1735,7 @@ impl Model {
             tree_row_bufs,
             tree_kv_bufs,
             tree_pairs,
-            commit_graphs: Default::default(),
+            commit_graphs: GraphCache::new(if opts.draft_graphs { opts.max_seqs } else { 0 }),
             aux,
             work,
             meta,
@@ -3259,16 +3259,7 @@ impl Model {
         // the replay reads rows [offset, offset + accepted) of the records and writes state row `row`, all through the
         // slot's commit metadata: the kernels' arguments are the same every round, so one CUDA graph per verify slot
         self.commit_meta.upload_at(k * 16, &[offset as i32, (offset + accepted) as i32, row as i32])?;
-        if let Some(g) = self.commit_graphs.borrow().get(&k) {
-            return g.launch(s);
-        }
-        if !self.opts.draft_graphs {
-            return self.commit_replay(k);
-        }
-        let graph = Capture::record(s, || self.commit_replay(k))?.instantiate()?;
-        graph.launch(s)?;
-        self.commit_graphs.borrow_mut().insert(k, graph);
-        Ok(())
+        self.commit_graphs.launch_required(k, s, || self.commit_replay(k))
     }
 
     /// The GDN part of a commit (verify slot `k`): conv and recurrent replay of the slot's accepted rows.

@@ -1501,12 +1501,11 @@ impl Engine {
         ensure!(seqs.len() == rows.len() && seqs.len() == self.last_verify.len(), "commit must cover the verified sequences");
         let mut items = Vec::with_capacity(seqs.len());
         for (seq, selection) in seqs.iter().zip(rows) {
-            let acc = selection.len();
             let span = self.last_verify.iter().find(|v| v.span.row == seq.row)
                 .ok_or_else(|| anyhow!("commit without a verify"))?;
             let (start, offset) = (span.span.start(), span.span.offset);
             ensure!(seq.len() == span.span.kv_len, "verified sequence length changed before commit");
-            selection.validate(span.span.len, span.parents.as_deref())?;
+            let committed = selection.committed_span(span.span, span.parents.as_deref())?;
             let mut moves = None;
             let mut tokens = span.tokens.clone();
             if let CommitRows::Path(path) = selection
@@ -1522,7 +1521,7 @@ impl Engine {
                 moves = Some((rows, slots));
                 tokens = Arc::new(path.iter().map(|&r| span.tokens[r]).collect());
             }
-            items.push(CommitItem { row: span.span.row, accepted: acc, start, tokens, k: span.slot, offset, moves });
+            items.push(CommitItem { row: committed.row, accepted: committed.len, start, tokens, k: span.slot, offset, moves });
         }
         let page = self.info.page;
         for (seq, item) in seqs.iter_mut().zip(&items) {
@@ -1820,5 +1819,6 @@ mod tests {
         assert!(CommitRows::Path(&[0, 1, 2]).validate(4, Some(&parents)).is_err());
         assert!(CommitRows::Path(&[0, 1, 3]).validate(4, Some(&parents)).is_ok());
         assert!(CommitRows::Path(&[0, 2]).validate(4, None).is_err());
+        assert!(CommitRows::Path(&[0, 1]).validate(4, Some(&parents[..1])).is_err());
     }
 }

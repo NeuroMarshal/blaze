@@ -1,3 +1,4 @@
+use crate::execution::Span;
 use clap::ValueEnum;
 use crate::gpu::{DevBuf, HostMapped, Stream, check};
 use anyhow::{Context, Result, ensure};
@@ -206,6 +207,12 @@ impl CommitRows<'_> {
         }
     }
 
+    pub(crate) fn committed_span(&self, verified: Span, parents: Option<&[i32]>) -> Result<Span> {
+        self.validate(verified.len, parents)?;
+        let len = self.len();
+        Ok(Span { len, kv_len: verified.start() + len, ..verified })
+    }
+
     pub(crate) fn validate(&self, available: usize, parents: Option<&[i32]>) -> Result<()> {
         ensure!(self.len() <= available, "commit has {} rows, only {available} were verified", self.len());
         if let Self::Path(rows) = self {
@@ -216,6 +223,7 @@ impl CommitRows<'_> {
         }
         let row = |index| match self { Self::Prefix(_) => index, Self::Path(rows) => rows[index] };
         if let Some(parents) = parents {
+            ensure!(parents.len() == available, "parent count must match verification rows");
             ensure!((1..self.len()).all(|j| parents[row(j)] == row(j - 1) as i32),
                 "commit rows must be an ancestor path of the verified tree");
         } else if let Self::Path(rows) = self {

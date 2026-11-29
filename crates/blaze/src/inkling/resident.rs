@@ -427,24 +427,28 @@ pub(in crate::inkling) struct Step<'a> {
     seq: &'a mut Sequence,
     input: &'a [Input],
     readout: Readout<'a>,
+    output_offset: usize,
+    committed: Span,
     skip_features: usize,
     pub(in crate::inkling) result: Option<Prediction>,
 }
 
 impl<'a> Step<'a> {
     pub(in crate::inkling) fn new(shape: &mut BatchShape, limits: &BatchShape, seq: &'a mut Sequence, input: &'a [Input], readout: Readout<'a>, skip_features: usize) -> Result<Self> {
-        let span = shape.append(seq.row, seq.position, input.len(), seq.capacity, readout.kind(), limits)?;
         if let Readout::Verify { draft, .. } = &readout {
-            ensure!(!draft.is_empty() && draft.len() + 1 == span.len, "verification requires one row per draft plus its anchor");
+            ensure!(!draft.is_empty() && draft.len() + 1 == input.len(), "verification requires one row per draft plus its anchor");
         }
-        Ok(Self { span, seq, input, readout, skip_features, result: None })
+        let output_offset = shape.outputs;
+        let span = shape.append(seq.row, seq.position, input.len(), seq.capacity, readout.kind(), limits)?;
+        Ok(Self { span, seq, input, readout, output_offset, committed: span, skip_features, result: None })
     }
 
-    fn consumed(&self) -> usize {
-        match self.result {
-            Some(Prediction::Verified(kept, _)) => CommitRows::accepted_drafts(kept).len(),
-            _ => self.span.len,
+    fn set_result(&mut self, result: Option<Prediction>) -> Result<()> {
+        if let Some(Prediction::Verified(kept, _)) = result {
+            self.committed = CommitRows::accepted_drafts(kept).committed_span(self.span, None)?;
         }
+        self.result = result;
+        Ok(())
     }
 
     fn sample(&mut self) -> Option<&mut super::SampleRow<'a>> {
@@ -464,7 +468,7 @@ struct RecurrentStep<'a, 'b, 'input> {
     chunk: Chunk,
     decode: bool,
     capture: bool,
-    has_readout: bool,
+    output_rows: usize,
     skip_features: usize,
     active: usize,
     depth: usize,
@@ -857,7 +861,7 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         let steps = &mut *self.steps;
         let chunk = self.chunk;
         let values = chunk.values();
-        let has_readout = self.has_readout;
+        let output_rows = self.output_rows;
         let skip_features = self.skip_features;
         let skip_values = skip_features * s.hidden;
         let feature_values = values - skip_values;
@@ -868,7 +872,7 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         let device = &model.devices[active];
         let w = &executor.workspace[active];
         let stream = &device.compute.stream;
-        if features.is_some() || has_readout {
+        if features.is_some() || output_rows > 0 {
             chunk.normalize(stream, w.hidden.ptr(), null(), w.current.ptr(), null_mut())?;
             chunk.mix(
                 stream,
@@ -889,16 +893,11 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
             )?;
             features.capture(stream, 3, w.current.at(skip_values), feature_values, values)?;
         }
-        model.read_outputs(steps, chunk, w, device, has_readout)?;
-        for item in steps.iter() {
-            if let Some(Prediction::Verified(kept, _)) = item.result {
-                CommitRows::accepted_drafts(kept).validate(item.span.len, None)?;
-            }
-        }
+        model.read_outputs(steps, chunk, w, device, output_rows)?;
         if let Some(features) = features {
             for item in steps.iter_mut() {
-                let span = item.span;
-                let consumed = item.consumed();
+                let span = item.committed;
+                let consumed = span.len;
                 let skip = item.skip_features.min(consumed);
                 if skip == consumed {
                     continue;
@@ -926,11 +925,10 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
             }
         }
         for item in steps {
-            let consumed = item.consumed();
             if matches!(item.result, Some(Prediction::Verified(..))) {
-                model.commit_verified_history(item.seq, consumed)?;
+                model.commit_verified_history(item.seq, item.committed.len)?;
             }
-            item.seq.position += consumed;
+            item.seq.position = item.committed.kv_len;
         }
         Ok(())
     }
@@ -1057,7 +1055,6 @@ impl Model {
     fn enqueue_forward(&mut self, steps: &mut [Step<'_>], shape: BatchShape) -> Result<()> {
         ensure!(shape.sequences > 0, "an execution step needs at least one span");
         let rows = shape.rows;
-        let has_readout = shape.outputs > 0;
         let batch = shape.sequences > 1;
         let decode = steps.iter().all(|item| item.span.len == 1);
         let windows = if decode {
@@ -1070,27 +1067,25 @@ impl Model {
         let capture = steps.iter().any(|item| item.skip_features < item.span.len);
         let active = self.walk.input_stage();
         execution::forward(&mut RecurrentStep {
-            model: self, steps, windows, chunk, decode, capture, has_readout, skip_features, active, depth: 0,
+            model: self, steps, windows, chunk, decode, capture, output_rows: shape.outputs, skip_features, active, depth: 0,
         })
     }
 
-    fn read_outputs(&self, steps: &mut [Step<'_>], chunk: Chunk, w: &Workspace, device: &super::Device, has_readout: bool) -> Result<()> {
+    fn read_outputs(&self, steps: &mut [Step<'_>], chunk: Chunk, w: &Workspace, device: &super::Device, rows: usize) -> Result<()> {
         let stream = &device.compute.stream;
-        if !has_readout {
+        if rows == 0 {
             return stream.sync();
         }
-        let ranges = steps.iter().map(|item| item.span.output_rows(item.readout.kind()));
-        let rows: usize = ranges.clone().map(|range| range.len()).sum();
         let norm = self.executor.norm_final.ptr();
         if rows == chunk.rows {
             chunk.normalize(stream, w.mixed.ptr(), norm, null_mut(), w.input.ptr())?;
         } else {
-            let mut offset = 0;
-            for range in ranges {
+            for item in steps.iter() {
+                let range = item.span.output_rows(item.readout.kind());
                 if range.is_empty() { continue; }
                 let part = Chunk { rows: range.len(), ..chunk };
-                part.normalize(stream, w.mixed.at(range.start * chunk.width), norm, null_mut(), w.input.at(offset * chunk.width))?;
-                offset += range.len();
+                part.normalize(stream, w.mixed.at(range.start * chunk.width), norm, null_mut(),
+                    w.input.at(item.output_offset * chunk.width))?;
             }
         }
         let s = &self.cfg;
@@ -1113,12 +1108,11 @@ impl Model {
             } else {
                 Prediction::Token(picks.next().unwrap())
             };
-            item.result = Some(result);
-            return Ok(());
+            return item.set_result(Some(result));
         }
         let mut programs = Vec::<SamplingRow>::new();
         for item in steps.iter_mut() {
-            let rows = item.span.output_rows(item.readout.kind()).len();
+            let rows = item.readout.kind().count(item.span.len);
             if let Some(sample) = item.sample() {
                 let mut rng = sample.rng.clone();
                 programs.extend((0..rows).map(|_| sample.params.row(rng.next_f32())));
@@ -1130,12 +1124,11 @@ impl Model {
         } else {
             device.compute.sample_device_programs(&self.head, w.input.ptr(), s.unpadded_vocab, &programs, s.logit_cap)?
         };
-        let mut offset = 0;
         for item in steps {
-            let count = item.span.output_rows(item.readout.kind()).len();
+            let count = item.readout.kind().count(item.span.len);
+            let offset = item.output_offset;
             let next = &picks[offset..offset + count];
-            offset += count;
-            item.result = match &item.readout {
+            let result = match &item.readout {
                 Readout::None => None,
                 Readout::Greedy | Readout::Sample(_) => Some(Prediction::Token(next[0])),
                 Readout::Verify { draft, .. } => {
@@ -1143,7 +1136,8 @@ impl Model {
                     Some(Prediction::Verified(kept, next))
                 }
             };
-            let consumed = if matches!(item.result, Some(Prediction::Verified(..))) { item.consumed() } else { count };
+            item.set_result(result)?;
+            let consumed = if matches!(item.result, Some(Prediction::Verified(..))) { item.committed.len } else { count };
             if let Some(sample) = item.sample() {
                 for _ in 0..consumed { sample.rng.next_f32(); }
             }

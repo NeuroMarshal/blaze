@@ -73,6 +73,14 @@ impl<K: Eq + Hash> GraphCache<K> {
     }
 
     pub(crate) fn launch(&self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>) -> Result<()> {
+        self.launch_inner(key, stream, enqueue, false)
+    }
+
+    pub(crate) fn launch_required(&self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>) -> Result<()> {
+        self.launch_inner(key, stream, enqueue, true)
+    }
+
+    fn launch_inner(&self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>, required: bool) -> Result<()> {
         if self.limit == 0 {
             return enqueue();
         }
@@ -83,10 +91,18 @@ impl<K: Eq + Hash> GraphCache<K> {
         if graphs.len() >= self.limit {
             return enqueue();
         }
-        let graph = Capture::record(stream, &enqueue).and_then(Capture::instantiate).ok();
+        let captured = Capture::record(stream, &enqueue).and_then(Capture::instantiate);
+        let graph = if required { Some(captured?) } else { captured.ok() };
         let result = graph.as_ref().map_or_else(enqueue, |graph| graph.launch(stream));
-        graphs.insert(key, graph);
+        if !required || result.is_ok() {
+            graphs.insert(key, graph);
+        }
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_graphs(&self) -> bool {
+        self.graphs.borrow().values().any(Option::is_some)
     }
 }
 

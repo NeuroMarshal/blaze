@@ -4,8 +4,6 @@ use crate::attention::relative::{MAX_TILES, RelativeAttention, RelativeRows};
 use crate::execution::Span;
 use crate::expert_runtime::MoeEngine;
 use crate::graph::GraphCache;
-#[cfg(test)]
-use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{DevBuf, HostMapped, Stream, check};
 use crate::kv::RingKv;
 use crate::matmul::{Bf16Kernel, Matmul};
@@ -13,8 +11,6 @@ use anyhow::{Context, Result, ensure};
 use blaze_sys as sys;
 #[cfg(test)]
 use std::borrow::Cow;
-#[cfg(test)]
-use std::collections::HashMap;
 use std::ptr::null_mut;
 
 pub(super) use crate::linear::Bf16Matrix as Dense;
@@ -150,7 +146,7 @@ pub(super) struct Compute {
     #[cfg(test)]
     recurrent_batch: Option<RecurrentBatch>,
     #[cfg(test)]
-    projection_graphs: Option<HashMap<ProjectionKey, Option<CudaGraph>>>,
+    projection_graphs: GraphCache<ProjectionKey>,
     tiled_skinny: bool,
     pub(super) tensor_prefill: bool,
 }
@@ -195,9 +191,9 @@ impl Compute {
             #[cfg(test)]
             recurrent_batch,
             #[cfg(test)]
-            projection_graphs: std::env::var_os("BLAZE_INKLING_GRAPHS")
-                .filter(|value| value == "1")
-                .map(|_| HashMap::new()),
+            projection_graphs: GraphCache::new(if std::env::var_os("BLAZE_INKLING_GRAPHS").is_some_and(|value| value == "1") {
+                MAX_PROJECTION_GRAPHS
+            } else { 0 }),
             tiled_skinny: prefill_chunk >= 256,
             tensor_prefill: false,
         })
@@ -363,19 +359,8 @@ impl Compute {
     }
 
     #[cfg(test)]
-    fn run_projection(&mut self, key: ProjectionKey, enqueue: impl Fn(&Self) -> Result<()>) -> Result<()> {
-        let Some(graphs) = &self.projection_graphs else { return enqueue(self) };
-        if let Some(cached) = graphs.get(&key) {
-            return cached.as_ref().map_or_else(|| enqueue(self), |graph| graph.launch(&self.stream));
-        }
-        if graphs.len() >= MAX_PROJECTION_GRAPHS {
-            return enqueue(self);
-        }
-        let captured = Capture::record(&self.stream, || enqueue(self))
-            .and_then(Capture::instantiate).ok();
-        let result = captured.as_ref().map_or_else(|| enqueue(self), |graph| graph.launch(&self.stream));
-        self.projection_graphs.as_mut().unwrap().insert(key, captured);
-        result
+    fn run_projection(&self, key: ProjectionKey, enqueue: impl Fn(&Self) -> Result<()>) -> Result<()> {
+        self.projection_graphs.launch(key, &self.stream, || enqueue(self))
     }
 
     #[cfg(test)]
@@ -991,7 +976,7 @@ impl Compute {
 impl Drop for Compute {
     fn drop(&mut self) {
         #[cfg(test)]
-        self.projection_graphs.take();
+        { self.projection_graphs = GraphCache::new(0); }
         unsafe { sys::blz_gemm_destroy(self.gemm) };
     }
 }
@@ -1724,7 +1709,7 @@ mod tests {
         crate::gpu::set_device(0).unwrap();
         let width = 2304;
         let mut gpu = Compute::new(2 * width, 4 * width, width, 8).unwrap();
-        gpu.projection_graphs = Some(HashMap::new());
+        gpu.projection_graphs = GraphCache::new(MAX_PROJECTION_GRAPHS);
         let values = |len, scale: f32| (0..len).map(|i: usize| {
             (((i * 47 % 179) as f32 - 89.0) / (9 + i % 31) as f32) * scale
         }).collect::<Vec<_>>();
@@ -1778,7 +1763,7 @@ mod tests {
         if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) { return; }
         crate::gpu::set_device(0).unwrap();
         let mut gpu = Compute::new(96, 128, 96, 3).unwrap();
-        gpu.projection_graphs = Some(HashMap::new());
+        gpu.projection_graphs = GraphCache::new(MAX_PROJECTION_GRAPHS);
         let values = |i: usize| to_bf16(((i * 31 % 113) as f32 - 50.0) / (3 + i % 19) as f32);
         let weights: Vec<_> = (0..11 * 96).map(values).collect();
         let dense = Dense::from_bf16(&weights, 11, 96).unwrap();
@@ -1829,7 +1814,7 @@ mod tests {
     fn convolution_taps_share_key_value_inputs() {
         crate::gpu::set_device(0).unwrap();
         let mut gpu = Compute::new(32, 512, 32, 3).unwrap();
-        gpu.projection_graphs = Some(HashMap::new());
+        gpu.projection_graphs = GraphCache::new(MAX_PROJECTION_GRAPHS);
         let weights: Vec<_> = (0..32 * 32).map(|i| to_bf16((i % 37) as f32 * 0.031 - 0.5)).collect();
         let projection = Dense::from_bf16(&weights, 32, 32).unwrap();
         let taps = Dense::from_bf16(&weights[..8 * 32], 8, 32).unwrap();
@@ -1862,12 +1847,12 @@ mod tests {
             let x = [value; 32];
             gpu.project_group([&matrix; 3], [&[x.as_slice()]; 3]).unwrap()
         }).collect();
-        gpu.projection_graphs = Some(HashMap::new());
+        gpu.projection_graphs = GraphCache::new(MAX_PROJECTION_GRAPHS);
         for (value, expected) in [1.0, 2.0].into_iter().zip(expected) {
             let x = [value; 32];
             assert_eq!(gpu.project_group([&matrix; 3], [&[x.as_slice()]; 3]).unwrap(), expected);
         }
-        assert!(gpu.projection_graphs.as_ref().unwrap().values().any(Option::is_some));
+        assert!(gpu.projection_graphs.has_graphs());
     }
 
     #[test]
