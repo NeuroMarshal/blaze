@@ -144,7 +144,7 @@ pub(super) struct Compute {
     next_id: DevBuf,
     sampler: std::cell::RefCell<Option<crate::sampler::DeviceSampler>>,
     controller_graphs: GraphCache<[usize; 8]>,
-    qkv_controller_graphs: GraphCache<[usize; 13]>,
+    pub(super) qkv_controller_graphs: GraphCache<usize>,
     pub(super) moe_graphs: GraphCache<usize>,
     experts: Option<MoeEngine>,
     #[cfg(test)]
@@ -853,28 +853,11 @@ impl Compute {
             .min(self.gate.bytes() / (3 * 64 * 2))
     }
 
-    pub(super) fn enqueue_qkv_controllers(&self, down: [&Dense; 3], up: [&Dense; 3],
+    pub(super) fn enqueue_qkv_controller_ops(&self, down: [&Dense; 3], up: [&Dense; 3],
         x: *const f32, message: *const f32, norm: *const f32, output: *mut u16,
         width: usize, rows: usize, stride: usize, eps: f32,
     ) -> Result<()> {
         ensure!((1..=self.qkv_controller_rows(width)).contains(&rows), "Inkling QKV controller exceeds scratch");
-        let enqueue = || self.enqueue_qkv_controller_ops(down, up, x, message, norm, output, width, rows, stride, eps);
-        if rows != 1 {
-            return enqueue();
-        }
-        let key = [
-            down[0].weight.ptr::<u16>() as usize, down[1].weight.ptr::<u16>() as usize,
-            down[2].weight.ptr::<u16>() as usize, up[0].weight.ptr::<u16>() as usize,
-            up[1].weight.ptr::<u16>() as usize, up[2].weight.ptr::<u16>() as usize,
-            x as usize, message as usize, norm as usize, output as usize, width, stride, eps.to_bits() as usize,
-        ];
-        self.qkv_controller_graphs.launch(key, &self.stream, enqueue)
-    }
-
-    fn enqueue_qkv_controller_ops(&self, down: [&Dense; 3], up: [&Dense; 3],
-        x: *const f32, message: *const f32, norm: *const f32, output: *mut u16,
-        width: usize, rows: usize, stride: usize, eps: f32,
-    ) -> Result<()> {
         check(unsafe {
             sys::blz_inkling_controller_inputs(x, message, self.input.ptr(), width as i32,
                 (3 * rows) as i32, eps, self.stream.0)

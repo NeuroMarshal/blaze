@@ -615,15 +615,12 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         let controller = (visit.pass > 0).then(|| layer.loop_inputs.as_ref().unwrap());
         let block_start = step.bank_slot.is_some();
         let mut offsets = [0usize; 5];
-        if id != 0 {
-            chunk.normalize(
-                stream,
-                workspace.hidden.ptr(),
-                null(),
-                workspace.current.ptr(),
-                null_mut(),
-            )?;
-        }
+        let normalize_current = || -> Result<()> {
+            if id != 0 {
+                chunk.normalize(stream, workspace.hidden.ptr(), null(), workspace.current.ptr(), null_mut())?;
+            }
+            Ok(())
+        };
         let groups = if (id == 0 || layer.local) && controller.is_none() {
             1
         } else {
@@ -635,9 +632,7 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
             let queries = weights.messages.as_ref().unwrap();
             let down = std::array::from_fn(|i| &c.controllers[i].down);
             let up = std::array::from_fn(|i| &c.controllers[i].up);
-            for (first, count) in windows.iter().flat_map(|window| window.clone().step_by(controller_batch)
-                .map(move |first| (first, (window.end - first).min(controller_batch)))) {
-                let offset = first * s.hidden;
+            let mix_inputs = |offset, count| -> Result<()> {
                 check(unsafe {
                     sys::blz_mix_normalized_batch(workspace.bank.at::<f32>(offset),
                         workspace.current.at::<f32>(offset), weights.qkv_query.ptr(), workspace.mixed.ptr(),
@@ -649,12 +644,35 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
                         queries.ptr(), workspace.message.ptr(), step.messages as i32, rows as i32,
                         count as i32, s.hidden as i32, 3, s.hidden as i32, stream.0)
                 }, "Inkling batched QKV message mix")?;
-                compute.enqueue_qkv_controllers(down, up, workspace.mixed.ptr(), workspace.message.ptr(),
-                    weights.qkv_norm.ptr(), workspace.input.at(offset), s.hidden, count, rows, s.eps)?;
+                Ok(())
+            };
+            let controller_ops = |offset, count| {
+                compute.enqueue_qkv_controller_ops(down, up, workspace.mixed.ptr(), workspace.message.ptr(),
+                    weights.qkv_norm.ptr(), workspace.input.at(offset), s.hidden, count, rows, s.eps)
+            };
+            if rows == 1 && device.resident_moe {
+                compute.qkv_controller_graphs.launch(index, stream, || {
+                    normalize_current()?;
+                    mix_inputs(0, 1)?;
+                    controller_ops(0, 1)
+                })?;
+            } else {
+                normalize_current()?;
+                for (first, count) in windows.iter().flat_map(|window| window.clone().step_by(controller_batch)
+                    .map(move |first| (first, (window.end - first).min(controller_batch)))) {
+                    let offset = first * s.hidden;
+                    mix_inputs(offset, count)?;
+                    if rows == 1 {
+                        compute.qkv_controller_graphs.launch(index, stream, || controller_ops(offset, count))?;
+                    } else {
+                        controller_ops(offset, count)?;
+                    }
+                }
             }
             offsets[1] = values;
             offsets[2] = 2 * values;
         } else {
+            normalize_current()?;
             for group in 0..groups {
                 let input = if id == 0 {
                     workspace.hidden.ptr()
