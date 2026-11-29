@@ -269,20 +269,21 @@ impl EngineArgs {
 
     fn load_with(
         &self, chunk: Option<usize>, full_logits: bool, vision_vram: usize, vision_gpu: bool,
-        prepared: Option<(blaze::config::CheckpointMetadata, blaze::launch::RuntimeDefaults)>,
+        prepared: Option<(blaze::launch::PreparedCheckpoint, blaze::launch::RuntimeDefaults)>,
     ) -> Result<blaze::engine::Engine> {
-        let (metadata, runtime) = match prepared {
+        let (checkpoint, runtime) = match prepared {
             Some(prepared) => prepared,
             None => {
                 let metadata = blaze::config::CheckpointMetadata::load(&self.model)?;
                 let runtime = self.runtime_overrides().resolve(&metadata.model)?;
-                (metadata, runtime)
+                let checkpoint = blaze::launch::PreparedCheckpoint::new(metadata, self.pp.max(1), self.tp.max(1))?;
+                (checkpoint, runtime)
             }
         };
         let (opts, world) = self.options(chunk, full_logits, vision_vram, vision_gpu, runtime)?;
         let name = self.model.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let stage = blaze::logging::stage(format!("engine: {name} on {world} GPU{}", if world > 1 { "s" } else { "" }));
-        let e = blaze::engine::Engine::with_metadata(&self.model, metadata, opts, world, !self.no_graphs)?;
+        let e = blaze::engine::Engine::with_prepared(&self.model, checkpoint, opts, world, !self.no_graphs)?;
         stage.done(format!("KV pool {} tokens, context {}", e.info.max_tokens, e.info.ctx_stride));
         Ok(e)
     }

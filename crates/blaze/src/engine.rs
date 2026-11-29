@@ -758,7 +758,20 @@ impl Engine {
     }
 
     pub fn with_metadata(
-        dir: &Path, metadata: crate::config::CheckpointMetadata, mut opts: Options, world: usize, use_graphs: bool,
+        dir: &Path, metadata: crate::config::CheckpointMetadata, opts: Options, world: usize, use_graphs: bool,
+    ) -> Result<Self> {
+        Self::load(dir, metadata, None, opts, world, use_graphs)
+    }
+
+    pub fn with_prepared(
+        dir: &Path, checkpoint: crate::launch::PreparedCheckpoint, opts: Options, world: usize, use_graphs: bool,
+    ) -> Result<Self> {
+        Self::load(dir, checkpoint.metadata, Some(checkpoint.pipeline), opts, world, use_graphs)
+    }
+
+    fn load(
+        dir: &Path, metadata: crate::config::CheckpointMetadata, pipeline: Option<crate::layer_walk::PipelineLayout>,
+        mut opts: Options, world: usize, use_graphs: bool,
     ) -> Result<Self> {
         ensure!(world > 0, "execution requires a rank");
         let stages = opts.pp_stages.max(1);
@@ -772,7 +785,13 @@ impl Engine {
             "--pp-remote: give --kv-tokens (the stages on two machines must hold the same pool)");
         let devices: Arc<[i32]> = gpu::rank_devices(0, world, &opts.pp_remote)?.into();
         let cfg = &metadata.model;
-        let layout = cfg.walk.pipeline(stages, tp)?;
+        let layout = match pipeline {
+            Some(layout) => {
+                layout.validate_shape(stages, tp)?;
+                layout
+            }
+            None => cfg.walk.pipeline(stages, tp)?,
+        };
         if let Some(d) = &opts.draft {
             opts.capture_layers = crate::drafter::capture_layers(d)?;
         } else if opts.mtp_window > 0 {

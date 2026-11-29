@@ -251,6 +251,12 @@ impl PipelineLayout {
         stage * self.ranks_per_stage..(stage + 1) * self.ranks_per_stage
     }
 
+    pub(crate) fn validate_shape(&self, stages: usize, ranks_per_stage: usize) -> Result<()> {
+        ensure!(self.layers_by_stage.len() == stages && self.ranks_per_stage == ranks_per_stage,
+            "prepared device placement does not match {stages} pipeline stages with {ranks_per_stage} tensor ranks");
+        Ok(())
+    }
+
     pub(crate) fn rank_location(&self, rank: usize) -> (usize, usize) {
         (rank / self.ranks_per_stage, rank % self.ranks_per_stage)
     }

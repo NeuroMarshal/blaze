@@ -629,6 +629,16 @@ impl Model {
     }
 
     pub fn with_metadata(path: &Path, opts: Options, metadata: &CheckpointMetadata) -> Result<Self> {
+        let layout = metadata.model.walk.pipeline(opts.gpus, opts.tensor_ranks)?;
+        Self::load_model(path, opts, metadata, &layout)
+    }
+
+    pub(crate) fn with_prepared(path: &Path, opts: Options, checkpoint: &crate::launch::PreparedCheckpoint) -> Result<Self> {
+        checkpoint.pipeline.validate_shape(opts.gpus, opts.tensor_ranks)?;
+        Self::load_model(path, opts, &checkpoint.metadata, &checkpoint.pipeline)
+    }
+
+    fn load_model(path: &Path, opts: Options, metadata: &CheckpointMetadata, layout: &crate::layer_walk::PipelineLayout) -> Result<Self> {
         let Options {
             graphs,
             draft: draft_path,
@@ -654,7 +664,6 @@ impl Model {
         let cfg = &metadata.model;
         let loops = cfg.inkling_loop.as_ref().context("expected an Inkling 2 loop checkpoint")?;
         let visits = &cfg.walk.visits;
-        let layout = cfg.walk.pipeline(gpus, tensor_ranks)?;
         let world = gpus * tensor_ranks;
         let rank_devices = gpu::rank_devices(device, world, &[])?;
         let devices_by_rank: Vec<_> = (0..gpus).map(|stage| rank_devices[layout.ranks(stage).start]).collect();
@@ -684,7 +693,7 @@ impl Model {
         } else {
             resident::CapturePlacement::None
         };
-        let walk = cfg.walk.bind(&layout, &cfg.layers, capture.visits());
+        let walk = cfg.walk.bind(layout, &cfg.layers, capture.visits());
         ensure!(
             context > 1 && context <= cfg.max_positions && context < i32::MAX as usize,
             "context must be within 2..={}",
@@ -794,7 +803,7 @@ impl Model {
         let norm_final = read_float(&ckpt, "model.llm.norm.weight", &[s.hidden])?;
         let query_final = read_float(&ckpt, "model.llm.attn_res.output_query", &[s.hidden])?;
         let residual_walk = crate::layer_walk::residual_visits(visits, loops.core.start, s.block)?;
-        let executor = resident::Executor::new(&devices_by_rank, &layout, &layers, &s, prefill_chunk,
+        let executor = resident::Executor::new(&devices_by_rank, layout, &layers, &s, prefill_chunk,
             capture, &walk, &norm_embed, &norm_final, &query_final)?;
         let mut expert_layer_start = 0;
         let make_scratch = |shape: &RankShape| -> Result<AttentionScratch> {

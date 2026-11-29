@@ -317,7 +317,7 @@ pub(super) fn draw(logits: &[f32], p: &SamplingParams, rng: &mut Rng) -> u32 {
 }
 
 pub(crate) async fn start_worker(
-    path: PathBuf, mut options: Options, metadata: crate::config::CheckpointMetadata, text: Arc<Text>, queue: usize,
+    path: PathBuf, mut options: Options, checkpoint: crate::launch::PreparedCheckpoint, text: Arc<Text>, queue: usize,
 ) -> Result<Scheduler> {
     options.max_seqs = options.max_seqs.min(queue.max(1));
     Scheduler::start_steps(
@@ -325,7 +325,7 @@ pub(crate) async fn start_worker(
         options.max_seqs,
         move || {
             let stage = crate::logging::stage("model weights and CUDA buffers");
-            let model = Model::with_metadata(&path, options, &metadata)?;
+            let model = Model::with_prepared(&path, options, &checkpoint)?;
             stage.done("ready");
             Ok((model, SuffixCorpus::default(), EmbedCache::default()))
         },

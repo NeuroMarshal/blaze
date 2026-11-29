@@ -5,6 +5,7 @@ use crate::text::Text;
 use crate::config::{CheckpointMetadata, ModelConfig};
 use crate::attention::PrefillAttention;
 use crate::kv::{KvDtype, KvLayout};
+use crate::layer_walk::PipelineLayout;
 pub use crate::speculation::Method;
 use crate::vision::{self, EncoderBatch, VisionMode};
 use anyhow::{Result, ensure};
@@ -68,8 +69,20 @@ enum Executor {
     Looped(crate::inkling::Options),
 }
 
+pub struct PreparedCheckpoint {
+    pub(crate) metadata: CheckpointMetadata,
+    pub(crate) pipeline: PipelineLayout,
+}
+
+impl PreparedCheckpoint {
+    pub fn new(metadata: CheckpointMetadata, stages: usize, tensor_ranks: usize) -> Result<Self> {
+        let pipeline = metadata.model.walk.pipeline(stages, tensor_ranks)?;
+        Ok(Self { metadata, pipeline })
+    }
+}
+
 pub struct LaunchPlan {
-    pub checkpoint: CheckpointMetadata,
+    checkpoint: PreparedCheckpoint,
     executor: Executor,
     pub effective: Value,
     pub runtime: RuntimeDefaults,
@@ -103,7 +116,8 @@ impl LaunchOptions<'_> {
         } else {
             model.validate_tensor_parallel(self.tp)?;
         }
-        model.walk.pipeline(self.pp, self.tp)?;
+        let checkpoint = PreparedCheckpoint::new(checkpoint, self.pp, self.tp)?;
+        let model = &checkpoint.metadata.model;
         let executor = match looped {
             false => {
                 let mut configured = model.clone();
@@ -143,12 +157,12 @@ impl LaunchPlan {
 
     pub fn prepare_serving(
         self, runtime: &tokio::runtime::Runtime, path: &Path, options: ServingOptions<'_>,
-        load_layered: impl FnOnce(CheckpointMetadata, RuntimeDefaults, usize) -> Result<Engine>,
+        load_layered: impl FnOnce(PreparedCheckpoint, RuntimeDefaults, usize) -> Result<Engine>,
         scheduler_config: impl FnOnce(&Engine, &Text) -> Result<SchedConfig>,
     ) -> Result<ServingModel> {
         let stage = crate::logging::stage("tokenizer and chat template");
         let text = Arc::new(Text::load(path)?);
-        let vocab = self.checkpoint.model.vocab;
+        let vocab = self.checkpoint.metadata.model.vocab;
         stage.done(format!("vocabulary {vocab}, end tokens {:?}", text.eos));
 
         match self.executor {
@@ -231,13 +245,13 @@ impl LaunchPlan {
 
     pub fn generate(
         self, path: &Path, text: &Text, prompt: &str, max_tokens: usize, logits: bool,
-        load_layered: impl FnOnce(CheckpointMetadata, RuntimeDefaults) -> Result<Engine>,
+        load_layered: impl FnOnce(PreparedCheckpoint, RuntimeDefaults) -> Result<Engine>,
     ) -> Result<()> {
         if let Executor::Looped(mut options) = self.executor {
             anyhow::ensure!(!logits, "--logits requires a readout with vocabulary scores");
             options.max_seqs = 1;
             options.cache_rows = 0;
-            let mut model = crate::inkling::Model::with_metadata(path, options, &self.checkpoint)?;
+            let mut model = crate::inkling::Model::with_prepared(path, options, &self.checkpoint)?;
             let ids = crate::inkling::tokenize_prompt(&model, text, prompt, &[])?;
             let params = crate::sampler::SamplingParams { temperature: 0.0, ..Default::default() };
             let output = crate::inkling::generate(&mut model, text, &ids, max_tokens, &params, || false, |_| true)?;
@@ -369,10 +383,16 @@ mod tests {
         assert!(CheckpointMetadata::from_json(json!({"model_type": "inkling2_loop", "text_config": invalid})).is_err());
         let plan = LaunchOptions { tp: 2, pp: 1, ..options() }.bind(layered)?;
         assert!(matches!(plan.executor, Executor::Layered));
+        plan.checkpoint.pipeline.validate_shape(1, 2)?;
+        assert!(plan.checkpoint.pipeline.validate_shape(2, 1).is_err());
+        let model = &plan.checkpoint.metadata.model;
+        let walk = model.walk.bind(&plan.checkpoint.pipeline, &model.layers, &[]);
+        assert_eq!(walk.stages, [0..6]);
         assert_eq!(plan.effective["context"], 8192);
         assert_eq!(plan.runtime.kv_layout, KvLayout::Paged);
 
         let plan = LaunchOptions { speculation: Method::None, ..options() }.bind(looped()?)?;
+        plan.checkpoint.pipeline.validate_shape(2, 1)?;
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.gpus, 2);
         assert_eq!(plan.runtime.kv_layout, KvLayout::Ring);
