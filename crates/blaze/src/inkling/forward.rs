@@ -463,6 +463,7 @@ impl Layer {
 
 struct VisitState {
     decode_graph: crate::graph::GraphCache<()>,
+    stage_graph: crate::graph::GraphCache<(usize, bool)>,
     kv: RingKv,
     history: [gpu::DevBuf; 4],
     verification: Option<[gpu::DevBuf; 4]>,
@@ -1029,6 +1030,7 @@ impl Model {
                 let (slots, window) = self.visit_capacity(capacity, slack, local);
                 Ok(VisitState {
                     decode_graph: crate::graph::GraphCache::new(1),
+                    stage_graph: crate::graph::GraphCache::new(4),
                     kv: RingKv::new(slots, window, rank.shape.kv.len(), self.cfg.dim, tier.in_host(local), self.kv_dtype)?,
                     history: resident::histories(rank.shape.widths, self.cfg.conv - 1)?,
                     verification: (slack > 0).then(|| resident::histories(rank.shape.widths, self.cfg.conv + slack)).transpose()?,

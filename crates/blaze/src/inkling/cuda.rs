@@ -131,7 +131,7 @@ enum ProjectionKey {
 #[cfg(test)]
 const MAX_PROJECTION_GRAPHS: usize = 256;
 
-pub(super) type AttentionGraph<'a> = Option<(&'a GraphCache<()>, *const i32)>;
+pub(super) type AttentionGraph<'a> = Option<(Option<&'a GraphCache<()>>, *const i32)>;
 
 pub(super) struct Compute {
     pub(super) graphs: bool,
@@ -1198,7 +1198,7 @@ impl AttentionScratch {
             }
             Ok(())
         };
-        if let Some((cache, _)) = graph {
+        if let Some((Some(cache), _)) = graph {
             cache.launch((), &gpu.stream, enqueue)
         } else {
             enqueue()

@@ -2,6 +2,8 @@ use super::super::cpu;
 use super::super::cuda::{AttentionClip, AttentionConv, AttentionGraph, AttentionOutput, AttentionResidual, AttentionScratch, Compute, copy_device, save_history};
 use super::{Controller, Input, Layer, Model, Prediction, Readout, RelativeAttention, Sequence, Shape, from_bf16};
 use crate::execution::{self, BatchShape, ForwardOps, Readout as OutputRows, Span};
+use std::cell::Cell;
+use std::ops::Range;
 use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
 use crate::kv::RingKv;
 use crate::layer_walk::{BoundVisit, LoopEntry};
@@ -200,6 +202,7 @@ pub(super) struct Executor {
     handoff: Vec<DeviceTransfer>,
     staging: HostMapped,
     position: HostMapped,
+    local_end: Vec<usize>,
     features: Option<CapturedFeatures>,
     norm_embed: DevBuf,
     norm_final: DevBuf,
@@ -264,12 +267,24 @@ impl Executor {
                 Some(CapturedFeatures::Drafter([tap(first)?, tap(middle)?, tap(last)?, final_output]))
             }
         };
+        let mut local_end = vec![0; walk.visits.len()];
+        for stage in &walk.stages {
+            let mut end = stage.end;
+            for index in stage.clone().rev() {
+                if layers[walk.visits[index].layer].local {
+                    local_end[index] = end;
+                } else {
+                    end = index;
+                }
+            }
+        }
         Ok(Self {
             layers: weights,
             workspace,
             handoff,
             staging: HostMapped::new(chunk * (2 * s.hidden + 1))?,
             position: HostMapped::new(size_of::<i32>())?,
+            local_end,
             features,
             norm_embed,
             norm_final: DevBuf::from_slice(norm_final)?,
@@ -489,7 +504,7 @@ struct RecurrentStep<'a, 'b, 'input> {
     skip_features: usize,
     active: usize,
     depth: usize,
-    position_stage: Option<usize>,
+    position_stage: Cell<Option<usize>>,
 }
 
 impl ForwardOps for RecurrentStep<'_, '_, '_> {
@@ -584,7 +599,84 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         Ok(())
     }
 
+    fn run_stage(&mut self, visits: Range<usize>) -> Result<()> {
+        let first = self.model.walk.visits[visits.start];
+        let device = &self.model.devices[first.stage];
+        let position = self.steps[0].span.start();
+        let local_full = position + 1 >= self.model.loops.window;
+        if self.chunk.rows != 1 || !device.compute.graphs || !device.resident_moe || device.parallel.is_some()
+            || !local_full || position < self.model.cfg.conv - 1
+        {
+            self.enqueue_visits(visits.clone(), false)?;
+            self.depth = self.depth_after(visits.end - 1);
+            return Ok(());
+        }
+
+        let fixed_global_grid = position >= (crate::attention::relative::MAX_TILES - 1) * 64;
+        let mut start = visits.start;
+        while start < visits.end {
+            let end = if fixed_global_grid { visits.end } else { self.model.executor.local_end[start] };
+            if end > start + 1 {
+                self.upload_position(first.stage)?;
+                let visit = self.model.walk.visits[start];
+                let state = &self.steps[0].seq.visits[device.rank][visit.slot];
+                state.stage_graph.launch_or(
+                    (end, self.capture), &device.compute.stream,
+                    || self.enqueue_visits(start..end, true),
+                    || self.enqueue_visits(start..end, false),
+                )?;
+                start = end;
+            } else {
+                self.enqueue_visits(start..start + 1, false)?;
+                start += 1;
+            }
+        }
+        self.depth = self.depth_after(visits.end - 1);
+        Ok(())
+    }
+
     fn mix(&mut self, visit: BoundVisit) -> Result<usize> {
+        self.mix_visit(visit, false)
+    }
+
+    fn feed_forward(&mut self, _: usize, visit: BoundVisit, depth: usize) -> Result<()> {
+        self.feed_visit(visit, depth, false)?;
+        self.depth = depth;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.finish_step()
+    }
+}
+
+impl RecurrentStep<'_, '_, '_> {
+    fn enqueue_visits(&self, visits: Range<usize>, recording: bool) -> Result<()> {
+        for index in visits {
+            let visit = self.model.walk.visits[index];
+            let depth = self.mix_visit(visit, recording)?;
+            self.feed_visit(visit, depth, recording)?;
+        }
+        Ok(())
+    }
+
+    fn depth_after(&self, visit: usize) -> usize {
+        let residual = self.model.residual_walk[visit];
+        residual.depth + usize::from(residual.bank_slot.is_some())
+    }
+
+    fn upload_position(&self, stage: usize) -> Result<()> {
+        if self.position_stage.get() != Some(stage) {
+            let executor = &self.model.executor;
+            let stream = &self.model.devices[stage].compute.stream;
+            // A step completes before the host scalar can be overwritten.
+            unsafe { executor.position.upload_regions(&executor.workspace[stage].position, [(0, size_of::<i32>())], stream) }?;
+            self.position_stage.set(Some(stage));
+        }
+        Ok(())
+    }
+
+    fn mix_visit(&self, visit: BoundVisit, recording: bool) -> Result<usize> {
         let model = &*self.model;
         let s = &model.cfg;
         let steps = &*self.steps;
@@ -753,7 +845,7 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
             }
             Ok(())
         };
-        if graph_input {
+        if graph_input && !recording {
             compute.attention_input_graphs.launch(index, stream, prepare_input)?;
         } else {
             prepare_input()?;
@@ -765,24 +857,21 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
             output: workspace.residual.ptr(),
         };
         let mut attention_graph = None;
-        if rows == 1 && layer.local && device.parallel.is_none() && compute.graphs && device.resident_moe {
+        if recording || (rows == 1 && layer.local && device.parallel.is_none() && compute.graphs && device.resident_moe) {
             let item = &steps[0];
             let state = &item.seq.visits[device.rank][visit.slot];
             let pos = item.span.start();
-            if pos + 1 >= state.kv.window() && pos >= s.conv - 1 {
-                if self.position_stage != Some(rank) {
-                    // Every read of the shared staging scalar is fenced by step completion.
-                    unsafe { executor.position.upload_regions(&workspace.position, [(0, size_of::<i32>())], stream) }?;
-                    self.position_stage = Some(rank);
-                }
-                attention_graph = Some((&state.decode_graph, workspace.position.ptr::<i32>().cast_const()));
+            if recording || (pos + 1 >= state.kv.window() && pos >= s.conv - 1) {
+                self.upload_position(rank)?;
+                let cache = (!recording).then_some(&state.decode_graph);
+                attention_graph = Some((cache, workspace.position.ptr::<i32>().cast_const()));
             }
         }
         model.attention_step(&visit, steps, &workspace.input, offsets, rows, decode, residual, attention_graph)?;
         Ok(depth + usize::from(block_start))
     }
 
-    fn feed_forward(&mut self, _: usize, visit: BoundVisit, depth: usize) -> Result<()> {
+    fn feed_visit(&self, visit: BoundVisit, depth: usize, recording: bool) -> Result<()> {
         let model = &*self.model;
         let s = &model.cfg;
         let steps = &*self.steps;
@@ -835,7 +924,7 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
             }
             Ok(())
         };
-        if graph_moe {
+        if graph_moe && !recording {
             compute.moe_graphs.launch(index, stream, enqueue)?;
         } else {
             enqueue()?;
@@ -897,11 +986,10 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
             )?;
         }
         chunk.expand(stream, workspace.rounded.ptr(), workspace.hidden.ptr())?;
-        self.depth = depth;
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
+    fn finish_step(&mut self) -> Result<()> {
         let model = &mut *self.model;
         let s = &model.cfg;
         let steps = &mut *self.steps;
@@ -1113,7 +1201,7 @@ impl Model {
         let capture = steps.iter().any(|item| item.skip_features < item.span.len);
         let active = self.walk.input_stage();
         execution::forward(&mut RecurrentStep {
-            model: self, steps, windows, chunk, decode, capture, output_rows: shape.outputs, skip_features, active, depth: 0, position_stage: None,
+            model: self, steps, windows, chunk, decode, capture, output_rows: shape.outputs, skip_features, active, depth: 0, position_stage: Cell::new(None),
         })
     }
 

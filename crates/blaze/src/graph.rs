@@ -73,27 +73,35 @@ impl<K: Eq + Hash> GraphCache<K> {
     }
 
     pub(crate) fn launch(&self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>) -> Result<()> {
-        self.launch_inner(key, stream, enqueue, false)
+        self.launch_inner(key, stream, &enqueue, &enqueue, false)
     }
 
     pub(crate) fn launch_required(&self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>) -> Result<()> {
-        self.launch_inner(key, stream, enqueue, true)
+        self.launch_inner(key, stream, &enqueue, &enqueue, true)
     }
 
-    fn launch_inner(&self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>, required: bool) -> Result<()> {
+    pub(crate) fn launch_or(
+        &self, key: K, stream: &Stream, capture: impl FnOnce() -> Result<()>, eager: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.launch_inner(key, stream, capture, eager, false)
+    }
+
+    fn launch_inner(
+        &self, key: K, stream: &Stream, capture: impl FnOnce() -> Result<()>, eager: impl FnOnce() -> Result<()>, required: bool,
+    ) -> Result<()> {
         if self.limit == 0 {
-            return enqueue();
+            return eager();
         }
         let mut graphs = self.graphs.borrow_mut();
         if let Some(graph) = graphs.get(&key) {
-            return graph.as_ref().map_or_else(enqueue, |graph| graph.launch(stream));
+            return graph.as_ref().map_or_else(eager, |graph| graph.launch(stream));
         }
         if graphs.len() >= self.limit {
-            return enqueue();
+            return eager();
         }
-        let captured = Capture::record(stream, &enqueue).and_then(Capture::instantiate);
+        let captured = Capture::record(stream, capture).and_then(Capture::instantiate);
         let graph = if required { Some(captured?) } else { captured.ok() };
-        let result = graph.as_ref().map_or_else(enqueue, |graph| graph.launch(stream));
+        let result = graph.as_ref().map_or_else(eager, |graph| graph.launch(stream));
         if !required || result.is_ok() {
             graphs.insert(key, graph);
         }
