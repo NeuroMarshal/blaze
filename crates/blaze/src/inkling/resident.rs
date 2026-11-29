@@ -1,5 +1,5 @@
 use super::super::cpu;
-use super::super::cuda::{AttentionClip, AttentionConv, AttentionOutput, AttentionResidual, AttentionScratch, Compute, copy_device, save_history};
+use super::super::cuda::{AttentionClip, AttentionConv, AttentionGraph, AttentionOutput, AttentionResidual, AttentionScratch, Compute, copy_device, save_history};
 use super::{Controller, Input, Layer, Model, Prediction, Readout, RelativeAttention, Sequence, Shape, from_bf16};
 use crate::execution::{self, BatchShape, ForwardOps, Readout as OutputRows, Span};
 use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
@@ -39,7 +39,7 @@ impl AttentionWeights {
 impl RelativeAttention {
     fn project<'a>(
         &self, weights: &AttentionWeights, shape: &Shape, local: bool, scratch: &AttentionScratch, gpu: &Compute,
-        input: &DevBuf, offsets: [usize; 5], destination: AttentionOutput<'_>, decode: bool,
+        input: &DevBuf, offsets: [usize; 5], destination: AttentionOutput<'_>, decode: bool, graph: AttentionGraph<'_>,
         segments: impl ExactSizeIterator<Item = (Span, &'a RingKv, &'a [DevBuf; 4], Option<&'a [DevBuf; 4]>)>,
     ) -> Result<()> {
         let conv = AttentionConv {
@@ -57,10 +57,10 @@ impl RelativeAttention {
         };
         if let (Some(k), Some(v)) = (&self.k_conv.dynamic, &self.v_conv.dynamic) {
             scratch.project_attention_segments(gpu, [&self.query, &self.key, &self.value, k, v],
-                input, offsets, &self.bias, &self.output, &conv, &clip, destination, decode, segments)
+                input, offsets, &self.bias, &self.output, &conv, &clip, destination, decode, graph, segments)
         } else {
             scratch.project_attention_segments(gpu, [&self.query, &self.key, &self.value],
-                input, offsets, &self.bias, &self.output, &conv, &clip, destination, decode, segments)
+                input, offsets, &self.bias, &self.output, &conv, &clip, destination, decode, graph, segments)
         }
     }
 }
@@ -100,6 +100,7 @@ impl LayerWeights {
 }
 
 struct Workspace {
+    position: DevBuf,
     hidden: DevBuf,
     bank: DevBuf,
     entry: DevBuf,
@@ -119,6 +120,7 @@ impl Workspace {
     fn new(s: &Shape, chunk: usize, depth: usize) -> Result<Self> {
         let values = s.hidden * chunk;
         Ok(Self {
+            position: DevBuf::new(size_of::<i32>())?,
             hidden: DevBuf::new(values * 4)?,
             bank: DevBuf::new(values * depth * 4)?,
             entry: DevBuf::new(values * 4)?,
@@ -197,6 +199,7 @@ pub(super) struct Executor {
     workspace: Vec<Workspace>,
     handoff: Vec<DeviceTransfer>,
     staging: HostMapped,
+    position: HostMapped,
     features: Option<CapturedFeatures>,
     norm_embed: DevBuf,
     norm_final: DevBuf,
@@ -266,6 +269,7 @@ impl Executor {
             workspace,
             handoff,
             staging: HostMapped::new(chunk * (2 * s.hidden + 1))?,
+            position: HostMapped::new(size_of::<i32>())?,
             features,
             norm_embed,
             norm_final: DevBuf::from_slice(norm_final)?,
@@ -476,6 +480,7 @@ struct RecurrentStep<'a, 'b, 'input> {
     skip_features: usize,
     active: usize,
     depth: usize,
+    position_stage: Option<usize>,
 }
 
 impl ForwardOps for RecurrentStep<'_, '_, '_> {
@@ -495,6 +500,9 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         gpu::set_device(model.devices[active].id)?;
         let width_bytes = 2 * s.hidden;
         let embedding = model.ckpt.bytes("model.llm.embed.weight")?;
+        if rows == 1 {
+            model.executor.position.host_slice_mut().copy_from_slice(&(steps[0].span.start() as i32).to_ne_bytes());
+        }
         let (staging, image_flags) = model.executor.staging.host_slice_mut().split_at_mut(values * 2);
         for ((item, row), flag) in steps.iter().flat_map(|step| step.input)
             .zip(staging.chunks_exact_mut(width_bytes))
@@ -542,6 +550,31 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         Ok(())
     }
 
+    fn stages(&self) -> Option<&[std::ops::Range<usize>]> {
+        Some(&self.model.walk.stages)
+    }
+
+    fn enter_stage(&mut self, visit: BoundVisit) -> Result<()> {
+        let model = &*self.model;
+        let executor = &model.executor;
+        let rank = visit.stage;
+        let values = self.chunk.values();
+        if let Some(handoff) = visit.handoff {
+            let source = &executor.workspace[self.active];
+            let destination = &executor.workspace[rank];
+            executor.handoff[handoff].enqueue(
+                &model.devices[self.active].compute.stream,
+                &model.devices[rank].compute.stream,
+                &[
+                    (&source.hidden, &destination.hidden, values * 4),
+                    (&source.bank, &destination.bank, values * self.depth * 4),
+                ],
+            )?;
+            self.active = rank;
+        }
+        Ok(())
+    }
+
     fn mix(&mut self, visit: BoundVisit) -> Result<usize> {
         let model = &*self.model;
         let s = &model.cfg;
@@ -559,19 +592,6 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         let id = visit.layer;
         let step = &model.residual_walk[index];
         let rank = visit.stage;
-        if let Some(handoff) = visit.handoff {
-            let source = &executor.workspace[self.active];
-            let destination = &executor.workspace[rank];
-            executor.handoff[handoff].enqueue(
-                &model.devices[self.active].compute.stream,
-                &model.devices[rank].compute.stream,
-                &[
-                    (&source.hidden, &destination.hidden, values * 4),
-                    (&source.bank, &destination.bank, values * self.depth * 4),
-                ],
-            )?;
-            self.active = rank;
-        }
         let device = &model.devices[rank];
         let compute = &device.compute;
         let stream = &compute.stream;
@@ -602,7 +622,7 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         };
         let controller_batch = compute.qkv_controller_rows(s.hidden)
             .min(workspace.mixed.bytes() / (3 * s.hidden * size_of::<f32>()));
-        let batched_controller = controller.filter(|_| controller_batch > 0 && (rows <= 16 || compute.tensor_prefill));
+        let batched_controller = controller.filter(|_| controller_batch > 0 && (rows <= 16 || compute.wide_controller));
         let offsets = if groups == 3 || batched_controller.is_some() {
             [0, values, 2 * values, values, 2 * values]
         } else {
@@ -735,7 +755,21 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
             previous: if block_start { null() } else { workspace.hidden.ptr::<f32>().cast_const() },
             output: workspace.residual.ptr(),
         };
-        model.attention_step(&visit, steps, &workspace.input, offsets, rows, decode, residual)?;
+        let mut attention_graph = None;
+        if rows == 1 && layer.local && device.parallel.is_none() && compute.graphs && device.resident_moe {
+            let item = &steps[0];
+            let state = &item.seq.visits[device.rank][visit.slot];
+            let pos = item.span.start();
+            if pos + 1 >= state.kv.window() && pos >= s.conv - 1 {
+                if self.position_stage != Some(rank) {
+                    // Every read of the shared staging scalar is fenced by step completion.
+                    unsafe { executor.position.upload_regions(&workspace.position, [(0, size_of::<i32>())], stream) }?;
+                    self.position_stage = Some(rank);
+                }
+                attention_graph = Some((&state.decode_graph, workspace.position.ptr::<i32>().cast_const()));
+            }
+        }
+        model.attention_step(&visit, steps, &workspace.input, offsets, rows, decode, residual, attention_graph)?;
         Ok(depth + usize::from(block_start))
     }
 
@@ -940,7 +974,7 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
 impl Model {
     fn attention_step(
         &self, visit: &crate::layer_walk::BoundVisit, steps: &[Step<'_>], input: &DevBuf, offsets: [usize; 5],
-        rows: usize, decode: bool, residual: AttentionResidual<'_>,
+        rows: usize, decode: bool, residual: AttentionResidual<'_>, graph: AttentionGraph<'_>,
     ) -> Result<()> {
         let shape = &self.cfg;
         let stage = &self.devices[visit.stage];
@@ -953,7 +987,7 @@ impl Model {
         });
         let Some(group) = &stage.parallel else {
             return layer.attention.project(weights, shape, layer.local, &stage.scratch, &stage.compute,
-                input, offsets, AttentionOutput::Residual(residual), decode, segments(stage.rank));
+                input, offsets, AttentionOutput::Residual(residual), decode, graph, segments(stage.rank));
         };
         let elements = rows * shape.hidden;
         let input_bytes = (elements + offsets[..3].iter().copied().max().unwrap_or(0)) * 2;
@@ -962,12 +996,12 @@ impl Model {
         }
         gpu::set_device(stage.id)?;
         layer.attention.project(weights, shape, layer.local, &stage.scratch, &stage.compute, input, offsets,
-            AttentionOutput::Partial(group.partial.ptr()), decode, segments(stage.rank))?;
+            AttentionOutput::Partial(group.partial.ptr()), decode, None, segments(stage.rank))?;
         for peer in &group.peers {
             let (attention, weights) = &peer.layers[&visit.layer];
             gpu::set_device(peer.id)?;
             attention.project(weights, shape, layer.local, &peer.scratch, &peer.compute, &peer.input, offsets,
-                AttentionOutput::Partial(peer.partial.ptr()), decode, segments(peer.rank))?;
+                AttentionOutput::Partial(peer.partial.ptr()), decode, None, segments(peer.rank))?;
         }
         for (index, peer) in group.peers.iter().enumerate() {
             peer.receive_partial.enqueue(&peer.compute.stream, &stage.compute.stream, &[(&peer.partial, &group.incoming, elements * 4)])?;
@@ -1070,7 +1104,7 @@ impl Model {
         let capture = steps.iter().any(|item| item.skip_features < item.span.len);
         let active = self.walk.input_stage();
         execution::forward(&mut RecurrentStep {
-            model: self, steps, windows, chunk, decode, capture, output_rows: shape.outputs, skip_features, active, depth: 0,
+            model: self, steps, windows, chunk, decode, capture, output_rows: shape.outputs, skip_features, active, depth: 0, position_stage: None,
         })
     }
 

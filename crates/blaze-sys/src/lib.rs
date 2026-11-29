@@ -648,7 +648,7 @@ unsafe extern "C" {
     pub fn blz_mix_normalized_batch(bank: *const f32, current: *const f32, queries: *const f32,
         output: *mut f32, depth: c_int, bank_rows: c_int, rows: c_int, width: c_int, groups: c_int,
         query_stride: c_int, stream: cudaStream_t) -> cudaError_t;
-    pub fn blz_inkling_kv_slots(slots: *mut i32, start: c_int, capacity: c_int, rows: c_int, stream: cudaStream_t) -> cudaError_t;
+    pub fn blz_inkling_kv_slots(slots: *mut i32, start: c_int, capacity: c_int, rows: c_int, position: *const i32, stream: cudaStream_t) -> cudaError_t;
     pub fn blz_inkling_controller_qkv(gates: *const f32, x: *const f32, msg: *const f32, norms: *const f32,
                                       out: *mut u16, width: c_int, tokens: c_int, projection_stride: c_int, eps: f32,
                                       stream: cudaStream_t) -> cudaError_t;
@@ -670,6 +670,10 @@ unsafe extern "C" {
                                  gate: *const u16, out: *mut u16, scratch: *mut f32, heads: c_int,
                                  kv_heads: c_int, capacity: c_int, window: c_int, position: c_int, extent: c_int,
                                  tiles: c_int, global_scale: f32, stream: cudaStream_t) -> cudaError_t;
+    pub fn blz_relative_decode_window(q: *const u16, keys: *const u8, values: *const u8, ks: *const u8,
+        vs: *const u8, bias: *const u16, sinks: *const u16, gate: *const u16, out: *mut u16,
+        scratch: *mut f32, heads: c_int, kv_heads: c_int, capacity: c_int, window: c_int,
+        position: *const i32, extent: c_int, tiles: c_int, scale: f32, stream: cudaStream_t) -> cudaError_t;
     pub fn blz_inkling_prefill_attention(q: *const u16, keys: *const u8, values: *const u8, ks: *const u8,
                                          vs: *const u8, relative: *const u16, sinks: *const u16, gate: *const u16,
                                          out: *mut u16, scratch: *mut f32, heads: c_int, kv_heads: c_int,
@@ -682,7 +686,7 @@ unsafe extern "C" {
     pub fn blz_inkling_split_projection(projected: *const u16, weights: *const f32, query: *mut u16,
         gate: *mut u16, relative: *mut u16, sink: *mut u16, rows: c_int, heads: c_int,
         rel_width: c_int, start: c_int, clip: f32, rel_clip: f32, log_floor: f32, log_alpha: f32,
-        stream: cudaStream_t) -> cudaError_t;
+        position: *const i32, stream: cudaStream_t) -> cudaError_t;
     pub fn blz_inkling_residual_conv(raw: *const u16, previous: *const u16, weights: *const f32, out: *mut f32,
         width: c_int, taps: c_int, history: c_int, rows: c_int, scale: f32, stream: cudaStream_t) -> cudaError_t;
     pub fn blz_inkling_mlp_residual_conv(routed: *const u16, residual: *const f32, history: *const u16,

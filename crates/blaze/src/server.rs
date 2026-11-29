@@ -4,8 +4,6 @@
 mod chat;
 mod completions;
 mod media;
-mod inkling;
-pub use inkling::prepare_looped;
 mod embeddings;
 mod messages;
 mod responses;
@@ -13,6 +11,7 @@ mod tokenize;
 mod control;
 
 pub use media::{MmConfig, parse_limit};
+pub(crate) use media::ImageDecoder;
 
 use crate::sampler::SamplingParams;
 use crate::sched::{Finish, GenEvent, GenRequest, Scheduler, ThinkBudget, TokenLogprob};
@@ -257,34 +256,61 @@ pub struct ServingModel {
 }
 
 impl ServingModel {
-    pub fn new(sched: Scheduler, text: Arc<Text>, grammars: Option<Grammars>, max_context: usize, vocab: usize, mm: MmConfig) -> Self {
-        Self { sched, text, grammars, max_context, vocab, mm, adapters: RequestAdapters { token_chat: None, embeddings: true } }
+    pub(crate) fn new(
+        sched: Scheduler, text: Arc<Text>, grammars: Option<Grammars>, max_context: usize, vocab: usize,
+        mm: MmConfig, adapters: ChatAdapters,
+    ) -> Self {
+        Self { sched, text, grammars, max_context, vocab, mm, adapters }
     }
 }
 
-struct RequestAdapters {
+pub(crate) struct ChatAdapters {
+    formatter: Option<blaze_chat::ChatFormatter>,
     token_chat: Option<chat::TokenChat>,
+    developer_as_system: bool,
     embeddings: bool,
 }
 
-pub async fn serve(early: Early, model_dir: &std::path::Path, cfg: ServeConfig, loaded: ServingModel) -> Result<()> {
+impl ChatAdapters {
+    pub(crate) fn standard(model_dir: &std::path::Path) -> Self {
+        let template = model_dir.join("chat_template.jinja");
+        let config = model_dir.join("tokenizer_config.json");
+        let formatter = blaze_chat::load_chat_formatter(
+            config.exists().then(|| config.to_string_lossy().into_owned()).as_deref(),
+            Some(&model_dir.to_string_lossy()),
+            None,
+            template.exists().then(|| template.to_string_lossy().into_owned()).as_deref(),
+        )
+        .map_err(|e| eprintln!("blaze: chat completions disabled: {e}"))
+        .ok();
+        Self { formatter, token_chat: None, developer_as_system: Self::developer_as_system(&template, &config), embeddings: true }
+    }
+
+    pub(crate) fn token_chat(
+        model_dir: &std::path::Path, markers: Result<blaze_chat::TokenChatMarkers>, decode_image: Option<media::ImageDecoder>,
+    ) -> Self {
+        let template = model_dir.join("chat_template.jinja");
+        let token_chat = chat::TokenChat { template: blaze_chat::MessageTemplate::load(&template), markers, decode_image };
+        Self {
+            formatter: None,
+            token_chat: Some(token_chat),
+            developer_as_system: Self::developer_as_system(&template, &model_dir.join("tokenizer_config.json")),
+            embeddings: false,
+        }
+    }
+
+    fn developer_as_system(template: &std::path::Path, config: &std::path::Path) -> bool {
+        let template_text = std::fs::read_to_string(template).ok().or_else(|| {
+            let config: Value = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
+            Some(config.get("chat_template")?.to_string())
+        });
+        template_text.is_some_and(|text| !text.contains("developer"))
+    }
+}
+
+pub async fn serve(early: Early, cfg: ServeConfig, loaded: ServingModel) -> Result<()> {
     let ServingModel { sched, text, grammars, max_context, vocab, mm, adapters } = loaded;
-    let template = model_dir.join("chat_template.jinja");
-    let config = model_dir.join("tokenizer_config.json");
-    let formatter = adapters.token_chat.is_none().then(|| blaze_chat::load_chat_formatter(
-        config.exists().then(|| config.to_string_lossy().into_owned()).as_deref(),
-        Some(&model_dir.to_string_lossy()),
-        None,
-        template.exists().then(|| template.to_string_lossy().into_owned()).as_deref(),
-    )
-    .map_err(|e| eprintln!("blaze: chat completions disabled: {e}"))
-    .ok()).flatten();
-    // the template's text: chat_template.jinja, else tokenizer_config.json's chat_template (one or a list of named ones)
-    let template_text = std::fs::read_to_string(&template).ok().or_else(|| {
-        let c: Value = serde_json::from_str(&std::fs::read_to_string(&config).ok()?).ok()?;
-        Some(c.get("chat_template")?.to_string())
-    });
-    let developer_as_system = template_text.is_some_and(|t| !t.contains("developer"));
+    let ChatAdapters { formatter, token_chat, developer_as_system, embeddings } = adapters;
     let body_limit = cfg.body_limit;
     let state = Arc::new(AppState {
         http_slots: Arc::new(tokio::sync::Semaphore::new(cfg.max_concurrent_requests)),
@@ -293,7 +319,7 @@ pub async fn serve(early: Early, model_dir: &std::path::Path, cfg: ServeConfig, 
         sched,
         text,
         formatter,
-        token_chat: adapters.token_chat,
+        token_chat,
         cfg,
         max_context,
         vocab,
@@ -319,7 +345,7 @@ pub async fn serve(early: Early, model_dir: &std::path::Path, cfg: ServeConfig, 
         .route("/v1/responses/{id}", get(responses::get_one))
         .route("/tokenize", post(tokenize::tokenize))
         .route("/detokenize", post(tokenize::detokenize));
-    let app = if adapters.embeddings {
+    let app = if embeddings {
         app.route("/v1/embeddings", post(embeddings::embeddings))
     } else {
         app
@@ -333,7 +359,7 @@ pub async fn serve(early: Early, model_dir: &std::path::Path, cfg: ServeConfig, 
     let Early { app: slot, mut serving, stop, mut signal, listen, started } = early;
     let _ = slot.set(app);
     let mut endpoints = vec!["/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"];
-    if adapters.embeddings {
+    if embeddings {
         endpoints.push("/v1/embeddings");
     }
     if crate::logging::options().format == crate::logging::Format::Json {

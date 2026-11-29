@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use std::ops::Range;
 use crate::layer_walk::BoundVisit;
 
 pub(crate) trait ForwardOps {
@@ -6,6 +7,16 @@ pub(crate) trait ForwardOps {
 
     fn visits(&self) -> &[BoundVisit];
     fn begin(&mut self) -> Result<()>;
+    fn stages(&self) -> Option<&[Range<usize>]> { None }
+    fn enter_stage(&mut self, _first: BoundVisit) -> Result<()> { Ok(()) }
+    fn run_stage(&mut self, visits: Range<usize>) -> Result<()> {
+        for index in visits {
+            let visit = self.visits()[index];
+            let mixed = self.mix(visit)?;
+            self.feed_forward(index, visit, mixed)?;
+        }
+        Ok(())
+    }
     fn mix(&mut self, visit: BoundVisit) -> Result<Self::MixerOutput>;
     fn feed_forward(&mut self, index: usize, visit: BoundVisit, mixed: Self::MixerOutput) -> Result<()>;
     fn finish(&mut self) -> Result<()>;
@@ -13,10 +24,14 @@ pub(crate) trait ForwardOps {
 
 pub(crate) fn forward(ops: &mut impl ForwardOps) -> Result<()> {
     ops.begin()?;
-    for index in 0..ops.visits().len() {
-        let visit = ops.visits()[index];
-        let mixed = ops.mix(visit)?;
-        ops.feed_forward(index, visit, mixed)?;
+    if let Some(count) = ops.stages().map(|stages| stages.len()) {
+        for stage in 0..count {
+            let visits = ops.stages().unwrap()[stage].clone();
+            ops.enter_stage(ops.visits()[visits.start])?;
+            ops.run_stage(visits)?;
+        }
+    } else {
+        ops.run_stage(0..ops.visits().len())?;
     }
     ops.finish()
 }
@@ -59,16 +74,26 @@ impl BatchShape {
         Some(offset)
     }
 
-    pub(crate) fn fitting_prefix(
-        candidates: impl IntoIterator<Item = Option<(usize, Readout)>>, limits: &Self,
+    pub(crate) fn select<T>(
+        candidates: impl IntoIterator<Item = (T, usize, Readout)>,
+        limits: &Self,
+        mut accept: impl FnMut(T),
     ) -> Self {
         let mut batch = Self::default();
-        for (rows, readout) in candidates.into_iter().map_while(|candidate| candidate) {
+        for (id, rows, readout) in candidates {
             if batch.try_push(rows, readout, limits).is_none() {
                 break;
             }
+            accept(id);
         }
         batch
+    }
+
+    pub(crate) fn fitting_prefix(
+        candidates: impl IntoIterator<Item = Option<(usize, Readout)>>, limits: &Self,
+    ) -> Self {
+        Self::select(candidates.into_iter().map_while(|candidate| candidate).map(|(rows, readout)| ((), rows, readout)),
+            limits, |_| {})
     }
 
     pub(crate) fn prefill_budget(&self, target: usize, limits: &Self) -> usize {

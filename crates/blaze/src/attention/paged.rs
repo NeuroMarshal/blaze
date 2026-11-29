@@ -1,3 +1,4 @@
+use super::{AttentionOperation, PrefillAttention, PrefillKernel};
 use crate::execution::Span;
 use crate::gpu::{Stream, check};
 use anyhow::Result;
@@ -36,12 +37,36 @@ pub(crate) struct PagedStep {
     pub request_ids: *const i32,
     pub lengths: *const i32,
     pub tree_mask: Option<*const u64>,
-    pub flash_prefill: bool,
+    pub prefill: PrefillKernel,
     pub fp16_accumulate: bool,
     pub verify_mode: i32,
 }
 
+pub(crate) struct PagedBatch<'a, Splits, Mode> {
+    pub step: PagedStep,
+    pub spans: &'a [Span],
+    pub splits: Splits,
+    pub mode: Mode,
+}
+
+impl<'a, Splits, Mode> AttentionOperation<PagedBatch<'a, Splits, Mode>> for PagedAttention<'_>
+where
+    Splits: FnMut(usize, usize, bool) -> Result<usize>,
+    Mode: FnMut(usize) -> Option<i32>,
+{
+    unsafe fn enqueue(self, batch: PagedBatch<'a, Splits, Mode>) -> Result<()> {
+        unsafe { self.run(batch.step, batch.spans, batch.splits, batch.mode) }
+    }
+}
+
 impl PagedAttention<'_> {
+    pub(crate) fn bind_prefill(mode: PrefillAttention, dtype: crate::kv::KvDtype, dim: usize, heads: usize, kv_heads: usize) -> PrefillKernel {
+        mode.bind(mode == PrefillAttention::Auto
+            && dtype.format() == sys::BLZ_KV_NVFP4
+            && dim == 256
+            && unsafe { sys::blz_nvfp4_mha_prefill_group_ok(heads as i32, kv_heads as i32) } != 0)
+    }
+
     pub(crate) fn at(self, offset: usize) -> Self {
         let offset = offset * self.heads * self.dim;
         Self {
@@ -87,14 +112,15 @@ impl PagedAttention<'_> {
     }
 
     /// All step buffers must be valid on this stream for the entire set of spans.
-    pub(crate) unsafe fn run(
+    unsafe fn run(
         self, step: PagedStep, spans: &[Span],
         mut splits: impl FnMut(usize, usize, bool) -> Result<usize>,
         mut mode: impl FnMut(usize) -> Option<i32>,
     ) -> Result<()> {
         for (first, count, query_len, offset) in query_groups(spans) {
             let rows = self.at(offset);
-            if step.flash_prefill && step.tree_mask.is_none() && query_len >= PREFILL_KERNEL_ROWS {
+            let kernel = step.prefill.for_step(step.tree_mask.is_none() && query_len >= PREFILL_KERNEL_ROWS);
+            if kernel == PrefillKernel::Flash {
                 unsafe { rows.prefill(step.pages, spans[first], step.fp16_accumulate) }?;
                 continue;
             }

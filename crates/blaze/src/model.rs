@@ -1,7 +1,8 @@
 //! Model graphs with Gated DeltaNet, softmax attention and dense or MoE MLPs.
 //! Projections with a shared input are stacked at load time.
 
-use crate::attention::paged::{Pages, PagedAttention, PagedStep, PREFILL_KERNEL_ROWS, QueryGroup};
+use crate::attention::{AttentionOperation, PrefillKernel};
+use crate::attention::paged::{Pages, PagedAttention, PagedBatch, PagedStep, PREFILL_KERNEL_ROWS, QueryGroup};
 use crate::config::{QSA_TABLE_STRIDE, LayerKind, MlpConfig, ModelConfig, RopeScaling};
 use crate::graph::GraphCache;
 use crate::gpu::{Collective, DevBuf, Event, HostMapped, Stream, check, stream_after};
@@ -886,7 +887,7 @@ pub struct Model {
     num_sms: usize,
     /// prefill attention accumulates in FP16 (Options::attn_f16_acc resolved for this GPU)
     attn_f16: bool,
-    flash_prefill: bool,
+    prefill_kernel: PrefillKernel,
     decode_f16: bool,
     verify_mode: c_int,
     /// The verify kernel and splits of each query length of one request measured at load (attn_tune.rs; index
@@ -1682,7 +1683,7 @@ impl Model {
         if !matches!(opts.kv_rotate, KvRotate::Off | KvRotate::Auto) && kv_rotate.is_none() && tp.rank == 0 {
             eprintln!("blaze: --kv-rotate needs dense softmax layers with a power-of-two head of 64..512: off");
         }
-        let flash_prefill = opts.prefill_attention.paged_flash(opts.kv_dtype, cfg.attn.head_dim, dims.heads, dims.kv_heads);
+        let prefill_kernel = PagedAttention::bind_prefill(opts.prefill_attention, opts.kv_dtype, cfg.attn.head_dim, dims.heads, dims.kv_heads);
         let mut model = Self {
             cfg,
             dims,
@@ -1748,7 +1749,7 @@ impl Model {
             opts,
             num_sms: num_sms.max(1) as usize,
             attn_f16,
-            flash_prefill,
+            prefill_kernel,
             decode_f16,
             attn_policy: Vec::new(),
             kv_rotate,
@@ -1774,7 +1775,7 @@ impl Model {
         let measured = model.tune_attention()?;
         if model.tp.rank == 0 {
             let (major, minor) = crate::gpu::compute_capability();
-            let fa2 = model.flash_prefill && model.cfg.qsa.is_none();
+            let fa2 = model.prefill_kernel == PrefillKernel::Flash && model.cfg.qsa.is_none();
             let prefill_f16 = if fa2 { model.attn_f16 } else { model.decode_f16 };
             let prefill_path = if model.cfg.qsa.is_some() { "QSA selection + split decode path" }
                 else if fa2 { "FlashAttention-2 for spans >= 64 tokens" } else { "split decode path" };
@@ -2995,13 +2996,15 @@ impl Model {
             pages: Pages { pool: view, table: self.req_to_token.ptr(), stride: self.ctx_stride() },
             request_ids: self.meta_ptr(m.req_idx), lengths: self.meta_ptr(m.kv_lens),
             tree_mask: tree.then(|| self.meta_ptr::<u64>(m.tree_mask).cast_const()),
-            flash_prefill: self.flash_prefill && !verify, fp16_accumulate: self.attn_f16,
+            prefill: self.prefill_kernel.for_step(!verify), fp16_accumulate: self.attn_f16,
             verify_mode: self.verify_mode,
         };
-        unsafe {
-            attention.run(step, spans, |count, rows, tree| self.attn_splits(count, rows, tree, None),
-                |rows| self.attn_policy.get(rows).copied().flatten().map(|choice| choice.mode))
-        }?;
+        let batch = PagedBatch {
+            step, spans,
+            splits: |count, rows, tree| self.attn_splits(count, rows, tree, None),
+            mode: |rows: usize| self.attn_policy.get(rows).copied().flatten().map(|choice| choice.mode),
+        };
+        unsafe { attention.enqueue(batch) }?;
         // (in the cache's rotated basis under --kv-rotate)
         self.dump(&format!("attn_core_{}", slot), w.attn.ptr(), t, heads * hd)?;
         self.attn_gate(t)?;

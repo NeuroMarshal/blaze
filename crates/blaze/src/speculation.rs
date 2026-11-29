@@ -164,6 +164,10 @@ pub(crate) fn truncate_at_non_token(draft: &mut Vec<i64>) {
     }
 }
 
+pub(crate) fn verify_tokens<T: Copy>(anchor: T, draft: &[T]) -> impl Iterator<Item = T> + '_ {
+    std::iter::once(anchor).chain(draft.iter().copied())
+}
+
 pub(crate) fn match_picks<T: Eq + Copy>(
     draft: &[T],
     picks: impl IntoIterator<Item = T>,

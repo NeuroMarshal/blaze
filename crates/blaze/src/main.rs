@@ -120,8 +120,11 @@ struct EngineArgs {
     mtp_model: Option<PathBuf>,
     /// KV cache of the softmax layers: nvfp4_4over6, nvfp4, fp8 (E4M3), bf16, or tq3 (TurboQuant-style 3 bits a value
     /// of the rotated rows: KV 32% smaller than NVFP4, coarser)
-    #[arg(long, default_value = "bf16")]
-    kv_cache_dtype: blaze::model::KvDtype,
+    #[arg(long)]
+    kv_cache_dtype: Option<blaze::model::KvDtype>,
+    /// KV allocation layout. Defaults to paged unless the checkpoint's operations require ring.
+    #[arg(long, value_enum)]
+    kv_layout: Option<blaze::kv::KvLayout>,
     /// keep K and V rotated in the cache, Q rotated the same way and the output rotated back (outlier channels spread
     /// before quantization; dense attention models): auto (hadamard where the model takes it), off, hadamard (QuaRot /
     /// TurboQuant; the flag alone), planar, iso, rotor (RotorQuant's block rotations)
@@ -150,8 +153,8 @@ struct EngineArgs {
     #[arg(long, default_value = "auto")]
     attn_f16_acc: String,
     /// prefill kernel: auto (FA2 for supported NVFP4 spans), split (split decode path)
-    #[arg(long, value_enum, env = "BLAZE_PREFILL_ATTN", default_value = "auto")]
-    prefill_attention: blaze::model::PrefillAttention,
+    #[arg(long, value_enum, env = "BLAZE_PREFILL_ATTN")]
+    prefill_attention: Option<blaze::model::PrefillAttention>,
     /// dense causal NVFP4 verify kernel; pair32/pair16 are experimental and require GPU validation
     #[arg(long, value_enum, env = "BLAZE_VERIFY_ATTN", default_value = "auto")]
     verify_attention: blaze::model::VerifyAttention,
@@ -233,6 +236,14 @@ impl EngineArgs {
         self.load_with(chunk, full_logits, 0, false, None)
     }
 
+    fn runtime_overrides(&self) -> blaze::launch::RuntimeOverrides {
+        blaze::launch::RuntimeOverrides {
+            kv_layout: self.kv_layout,
+            kv_dtype: self.kv_cache_dtype,
+            attention: self.prefill_attention,
+        }
+    }
+
     fn launch_plan(&self, speculation: Method, lookup_tokens: usize, vision: blaze::vision::VisionMode) -> Result<blaze::launch::LaunchPlan> {
         blaze::launch::LaunchOptions {
             graphs: !self.no_graphs,
@@ -244,9 +255,8 @@ impl EngineArgs {
             context: self.max_model_len,
             yarn_factor: self.yarn_factor,
             chunk: self.chunk,
-            kv_dtype: self.kv_cache_dtype,
+            runtime: self.runtime_overrides(),
             kv_host: self.kv_host,
-            attention: self.prefill_attention,
             expert_threads: self.expert_threads,
             draft: self.draft_model.as_deref(),
             mtp_model: self.mtp_model.as_deref(),
@@ -259,21 +269,26 @@ impl EngineArgs {
 
     fn load_with(
         &self, chunk: Option<usize>, full_logits: bool, vision_vram: usize, vision_gpu: bool,
-        metadata: Option<blaze::config::CheckpointMetadata>,
+        prepared: Option<(blaze::config::CheckpointMetadata, blaze::launch::RuntimeDefaults)>,
     ) -> Result<blaze::engine::Engine> {
-        let (opts, world) = self.options(chunk, full_logits, vision_vram, vision_gpu)?;
+        let (metadata, runtime) = match prepared {
+            Some(prepared) => prepared,
+            None => {
+                let metadata = blaze::config::CheckpointMetadata::load(&self.model)?;
+                let runtime = self.runtime_overrides().resolve(&metadata.model)?;
+                (metadata, runtime)
+            }
+        };
+        let (opts, world) = self.options(chunk, full_logits, vision_vram, vision_gpu, runtime)?;
         let name = self.model.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let stage = blaze::logging::stage(format!("engine: {name} on {world} GPU{}", if world > 1 { "s" } else { "" }));
-        let e = match metadata {
-            Some(metadata) => blaze::engine::Engine::with_metadata(&self.model, metadata, opts, world, !self.no_graphs)?,
-            None => blaze::engine::Engine::new(&self.model, opts, world, !self.no_graphs)?,
-        };
+        let e = blaze::engine::Engine::with_metadata(&self.model, metadata, opts, world, !self.no_graphs)?;
         stage.done(format!("KV pool {} tokens, context {}", e.info.max_tokens, e.info.ctx_stride));
         Ok(e)
     }
 
     /// The engine options of these arguments and the GPUs they take.
-    fn options(&self, chunk: Option<usize>, full_logits: bool, vision_vram: usize, vision_gpu: bool) -> Result<(blaze::model::Options, usize)> {
+    fn options(&self, chunk: Option<usize>, full_logits: bool, vision_vram: usize, vision_gpu: bool, runtime: blaze::launch::RuntimeDefaults) -> Result<(blaze::model::Options, usize)> {
         self.validate()?;
         anyhow::ensure!(chunk.is_none_or(|n|n>0), "chunk size must be positive");
         let head_vram = match self.draft_head_vram.as_str() {
@@ -347,7 +362,7 @@ impl EngineArgs {
                 ple_threads: self.ple_threads,
                 ple_cache_gib: self.ple_cache_gib,
                 max_verify: self.spec_defaults()?.0,
-                kv_dtype: self.kv_cache_dtype,
+                kv_dtype: runtime.kv_dtype,
                 kv_rotate: self.kv_rotate,
                 prefill_a16: self.prefill_a16,
                 gemm: self.gemm,
@@ -357,7 +372,7 @@ impl EngineArgs {
                     "off" | "false" | "0" => Some(false),
                     v => anyhow::bail!("--attn-f16-acc {v}: auto, on or off"),
                 },
-                prefill_attention: self.prefill_attention,
+                prefill_attention: runtime.attention,
                 verify_attention: self.verify_attention,
                 pp_stages: self.pp,
                 pp_tp: self.tp.max(1),
@@ -600,7 +615,7 @@ fn exit_on_thread_panic() {
 
 /// The serving configuration at the top of the log: what will load, where it listens, the request defaults.
 #[allow(clippy::too_many_arguments)]
-fn startup_summary(engine: &EngineArgs, service: &blaze::service::ServiceArgs, sampling: &blaze::sampler::SamplingParams,
+fn startup_summary(engine: &EngineArgs, runtime: blaze::launch::RuntimeDefaults, service: &blaze::service::ServiceArgs, sampling: &blaze::sampler::SamplingParams,
                    instruct: Option<&blaze::sampler::SamplingParams>, host: &str, port: u16, served: Option<&str>, spec_method: Method,
                    thinking_budget: Option<usize>, max_tokens: usize, step_tokens: usize, vision: blaze::vision::VisionMode) {
     let compact = |p: &blaze::sampler::SamplingParams| {
@@ -626,10 +641,10 @@ fn startup_summary(engine: &EngineArgs, service: &blaze::service::ServiceArgs, s
         }),
         ("context".to_string(), format!("{}{}", engine.max_model_len.map_or("the checkpoint's".to_string(), |n| n.to_string()),
                                         engine.yarn_factor.map_or(String::new(), |f| format!(" (YaRN x{})", blaze::logging::num(f))))),
-        ("KV cache".to_string(), format!("{} · {} · {}", match engine.kv_tokens.as_str() {
+        ("KV cache".to_string(), format!("{} · {} · {} · {}", match engine.kv_tokens.as_str() {
             "auto" | "" => "auto (what the VRAM holds after the weights)".to_string(),
             n => format!("{n} tokens"),
-        }, engine.kv_cache_dtype.name(),
+        }, runtime.kv_layout.name(), runtime.kv_dtype.name(),
                                          if engine.kv_host { "in pinned host RAM" } else { "in VRAM" })),
         ("batching".to_string(), format!("{} sequence{} · prefill chunk {} · step {} tokens · prefix cache {} snapshots",
                                          engine.max_seqs, if engine.max_seqs == 1 { "" } else { "s" }, engine.chunk, step_tokens,
@@ -657,7 +672,9 @@ fn main() -> Result<()> {
     let (cli, mut effective) = blaze::cli::parse::<Cli>()?;
     match cli.command {
         Command::StageWorker { engine, listen } => {
-            let (opts, _) = engine.options(None, false, 0, false)?;
+            let metadata = blaze::config::CheckpointMetadata::load(&engine.model)?;
+            let runtime = engine.runtime_overrides().resolve(&metadata.model)?;
+            let (opts, _) = engine.options(None, false, 0, false, runtime)?;
             blaze::engine::remote::serve(&listen, &engine.model, opts, !engine.no_graphs)
         }
         Command::Inspect { model } => blaze::inspect::run(&model),
@@ -936,7 +953,7 @@ fn main() -> Result<()> {
                     "max_model_len":engine.max_model_len,"max_queued_requests":service.max_queued_requests,
                     "request_timeout_s":service.request_timeout,"sampling":defaults,"execution":effective["execution"]}));
             } else {
-                startup_summary(&engine, &service, &defaults, instruct_defaults.as_ref(), &host, port, served_model_name.as_deref(),
+                startup_summary(&engine, plan.runtime, &service, &defaults, instruct_defaults.as_ref(), &host, port, served_model_name.as_deref(),
                                 spec_method, thinking_budget, max_tokens, step_tokens, vision);
             }
             blaze::logging::event(blaze::logging::Level::Debug, "startup.config", serde_json::json!({"config":effective}));
@@ -1003,7 +1020,7 @@ fn main() -> Result<()> {
                     fetch_max_bytes: image_fetch_max_mib << 20,
                     media_domains,
                 },
-                |checkpoint, vram| engine.load_with(None, false, vram, vision == blaze::vision::VisionMode::Gpu, Some(checkpoint)),
+                |checkpoint, runtime, vram| engine.load_with(None, false, vram, vision == blaze::vision::VisionMode::Gpu, Some((checkpoint, runtime))),
                 |e, text| {
                     let drafter = e.info.draft_window > 0;
                     let drafts = if spec_method == Method::None { 0 } else { spec_ngram.unwrap_or(engine.spec_defaults()?.2) };
@@ -1039,7 +1056,7 @@ fn main() -> Result<()> {
                     })
                 },
             )?;
-            rt.block_on(blaze::server::serve(early, &engine.model, cfg, model))
+            rt.block_on(blaze::server::serve(early, cfg, model))
         }
         Command::Generate { engine, prompt, prompt_file, max_tokens, logits } => {
             let prompt = match prompt_file {
@@ -1050,8 +1067,8 @@ fn main() -> Result<()> {
             let speculation = if engine.mtp_window > 0 { Method::Mtp } else if engine.draft_model.is_some() { Method::Draft } else { Method::None };
             let plan = engine.launch_plan(speculation, 3, blaze::vision::VisionMode::Off)?;
             engine.validate()?;
-            plan.generate(&engine.model, &text, &prompt, max_tokens, logits, |checkpoint| {
-                engine.load_with(None, logits, 0, false, Some(checkpoint))
+            plan.generate(&engine.model, &text, &prompt, max_tokens, logits, |checkpoint, runtime| {
+                engine.load_with(None, logits, 0, false, Some((checkpoint, runtime)))
             })
         }
     }

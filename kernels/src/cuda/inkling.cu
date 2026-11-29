@@ -225,7 +225,8 @@ __global__ void mix_normalized(const float* bank, const float* current, const fl
     }
 }
 
-__global__ void kv_slots(int* slots, int start, int capacity, int rows) {
+__global__ void kv_slots(int* slots, int start, int capacity, int rows, const int* position) {
+    if (position) start = *position;
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row < rows) slots[row] = (start + row) % capacity;
 }
@@ -278,8 +279,8 @@ extern "C" cudaError_t blz_mix_normalized_batch(const float* bank, const float* 
         width, query_stride);
     return cudaGetLastError();
 }
-extern "C" cudaError_t blz_inkling_kv_slots(int* slots, int start, int capacity, int rows, cudaStream_t stream) {
-    kv_slots<<<(rows + 127) / 128, 128, 0, stream>>>(slots, start, capacity, rows);
+extern "C" cudaError_t blz_inkling_kv_slots(int* slots, int start, int capacity, int rows, const int* position, cudaStream_t stream) {
+    kv_slots<<<(rows + 127) / 128, 128, 0, stream>>>(slots, start, capacity, rows, position);
     return cudaGetLastError();
 }
 
@@ -349,13 +350,14 @@ __device__ __forceinline__ float4 unpack_fp4(uint16_t codes) {
                        blaze::e2m1_value((codes >> 8) & 15), blaze::e2m1_value(codes >> 12));
 }
 
-template <bool Packed, bool Causal = false>
+template <bool Packed, bool Causal = false, bool Dynamic = false>
 __global__ void attention_tiles(const __nv_bfloat16* q, const uint8_t* keys, const uint8_t* values,
                                 const uint8_t* key_scales, const uint8_t* value_scales,
                                 const __nv_bfloat16* relative, const __nv_bfloat16* sinks,
                                 const __nv_bfloat16* gate, __nv_bfloat16* output,
                                 float* scratch, int kv_heads, int capacity, int window, int position,
-                                int extent, int tile, float global_scale, int query_stride) {
+                                int extent, int tile, float global_scale, int query_stride, const int* step_position = nullptr) {
+    if constexpr (Dynamic) position = *step_position;
     const int query_row = Causal ? blockIdx.y : blockIdx.z;
     const int split = Causal ? blockIdx.z : blockIdx.y;
     const int stride = Causal ? gridDim.z : gridDim.y;
@@ -477,10 +479,11 @@ __global__ void attention_tiles(const __nv_bfloat16* q, const uint8_t* keys, con
     }
 }
 
-template <bool Causal = false, bool PerQuery = Causal>
+template <bool Causal = false, bool PerQuery = Causal, bool Dynamic = false>
 __global__ void attention_merge(const float* scratch, const __nv_bfloat16* sinks,
                                 const __nv_bfloat16* gate, __nv_bfloat16* out, int stride,
-                                int position = 0, int window = 0) {
+                                int position = 0, int window = 0, const int* step_position = nullptr) {
+    if constexpr (Dynamic) position = *step_position;
     const int head = blockIdx.x;
     const int col = threadIdx.x;
     scratch += size_t(blockIdx.z) * gridDim.x * stride * (HEAD_DIM + 2);
@@ -552,6 +555,35 @@ extern "C" cudaError_t blz_inkling_attention(const uint16_t* q, const uint8_t* k
         int tiles, float scale, cudaStream_t stream) {
     return launch_inkling_attention(q, keys, values, ks, vs, relative, sinks, gate, out, scratch, heads, kv_heads,
                                     capacity, window, position, extent, tiles, scale, 1, 0, stream);
+}
+
+template<bool Packed>
+static cudaError_t launch_decode_window(const uint16_t* q, const uint8_t* k, const uint8_t* v,
+        const uint8_t* ks, const uint8_t* vs, const uint16_t* bias, const uint16_t* sink,
+        const uint16_t* gate, uint16_t* out, float* partial, int heads, int kv_heads,
+        int capacity, int window, const int* position, int extent, int tiles, float scale, cudaStream_t stream) {
+    attention_tiles<Packed, true, true><<<dim3(heads, 1, tiles), HEAD_DIM, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(q), k, v, ks, vs,
+        reinterpret_cast<const __nv_bfloat16*>(bias), reinterpret_cast<const __nv_bfloat16*>(sink),
+        reinterpret_cast<const __nv_bfloat16*>(gate), reinterpret_cast<__nv_bfloat16*>(out), partial,
+        kv_heads, capacity, window, 0, extent, 0, scale, heads * HEAD_DIM, position);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess || tiles == 1) return status;
+    attention_merge<true, true, true><<<heads, HEAD_DIM, 0, stream>>>(partial,
+        reinterpret_cast<const __nv_bfloat16*>(sink), reinterpret_cast<const __nv_bfloat16*>(gate),
+        reinterpret_cast<__nv_bfloat16*>(out), tiles, 0, window, position);
+    return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_relative_decode_window(const uint16_t* q, const uint8_t* k, const uint8_t* v,
+        const uint8_t* ks, const uint8_t* vs, const uint16_t* bias, const uint16_t* sink,
+        const uint16_t* gate, uint16_t* out, float* partial, int heads, int kv_heads, int capacity,
+        int window, const int* position, int extent, int tiles, float scale, cudaStream_t stream) {
+    if (!position || kv_heads < 1 || heads < 1 || heads % kv_heads || window < 1 || window > capacity || tiles < 1 || tiles > 256)
+        return cudaErrorInvalidValue;
+    const auto launch = ks ? launch_decode_window<true> : launch_decode_window<false>;
+    return launch(q, k, v, ks, vs, bias, sink, gate, out, partial, heads, kv_heads,
+        capacity, window, position, extent, tiles, scale, stream);
 }
 
 extern "C" cudaError_t blz_dspark_attention(const uint16_t* q, int stride, int rows, const uint8_t* keys,
@@ -661,7 +693,8 @@ template<bool Relative>
 __global__ void split_clipped_projection(
     const __nv_bfloat16* projected, const float* weights, __nv_bfloat16* clipped,
     __nv_bfloat16* gates, __nv_bfloat16* sinks, int relative, int start,
-    float threshold, float log_floor, float log_alpha) {
+    float threshold, float log_floor, float log_alpha, const int* position) {
+    if (position) start = *position;
     const int heads = gridDim.x;
     const int head = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
     const int q_width = heads * HEAD_DIM;
@@ -711,19 +744,19 @@ __global__ void split_clipped_projection(
 
 extern "C" cudaError_t blz_inkling_split_projection(const uint16_t* projected, const float* weights,
         uint16_t* query, uint16_t* gate, uint16_t* relative, uint16_t* sink, int rows, int heads,
-        int rel_width, int start, float clip, float rel_clip, float log_floor, float log_alpha, cudaStream_t stream) {
+        int rel_width, int start, float clip, float rel_clip, float log_floor, float log_alpha, const int* position, cudaStream_t stream) {
     if (rows < 1 || rows > 65535 || heads < 1 || rel_width < 1 || rel_width >= 32) return cudaErrorInvalidValue;
     const dim3 grid(heads, rows);
     const auto* source = reinterpret_cast<const __nv_bfloat16*>(projected);
     auto* sinks = reinterpret_cast<__nv_bfloat16*>(sink);
     split_clipped_projection<false><<<grid, 8, 0, stream>>>(source, weights,
         reinterpret_cast<__nv_bfloat16*>(query), reinterpret_cast<__nv_bfloat16*>(gate), sinks,
-        rel_width, start, clip, log_floor, log_alpha);
+        rel_width, start, clip, log_floor, log_alpha, position);
     const auto status = cudaGetLastError();
     if (status != cudaSuccess) return status;
     split_clipped_projection<true><<<grid, 1, 0, stream>>>(source, weights + heads * HEAD_DIM,
         reinterpret_cast<__nv_bfloat16*>(relative), nullptr, sinks,
-        rel_width, start, rel_clip, log_floor, log_alpha);
+        rel_width, start, rel_clip, log_floor, log_alpha, position);
     return cudaGetLastError();
 }
 

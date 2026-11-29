@@ -14,6 +14,60 @@ pub(crate) use vision::decode_image;
 pub use crate::kv::KvDtype;
 pub use crate::attention::PrefillAttention;
 
+impl Options {
+    pub(crate) fn from_launch(
+        launch: &crate::launch::LaunchOptions<'_>, runtime: crate::launch::RuntimeDefaults,
+        model: &crate::config::ModelConfig,
+    ) -> anyhow::Result<Self> {
+        use crate::speculation::Method;
+        use crate::vision::VisionMode;
+        use anyhow::ensure;
+
+        ensure!(!launch.remote_stage, "this checkpoint requires local pipeline stages");
+        ensure!(launch.vision != VisionMode::Cpu, "this checkpoint requires --vision gpu, auto or off");
+        ensure!(launch.yarn_factor.is_none_or(|factor| factor == 1.0),
+            "YaRN cannot scale this checkpoint's relative attention");
+        ensure!(launch.speculation != Method::Eagle,
+            "this execution plan does not support --spec-method {}", launch.speculation);
+        let draft = launch.draft.filter(|_| matches!(launch.speculation, Method::Auto | Method::Draft | Method::Dflash));
+        let context = launch.context.unwrap_or(model.max_positions);
+        ensure!((2..=model.max_positions).contains(&context) && context < i32::MAX as usize,
+            "context must be within 2..={}", model.max_positions);
+        ensure!((1..=2048).contains(&launch.chunk), "this checkpoint requires --chunk in 1..=2048");
+        ensure!(draft.is_none() || launch.chunk >= 8, "DFlash2 needs a chunk of at least eight tokens");
+        validate_kv_dtype(runtime.kv_dtype)?;
+        let limit = launch.lookup_tokens.min(launch.chunk - 1);
+        let dspark_tokens = if launch.speculation == Method::Mtp {
+            ensure!(launch.draft.is_none() && launch.mtp_model.is_none(),
+                "this MTP operation uses the draft tensors in the target checkpoint");
+            ensure!(model.mtp_layers > 0, "the checkpoint has no MTP layers");
+            limit.min(7)
+        } else {
+            0
+        };
+        Ok(Self {
+            graphs: launch.graphs,
+            device: 0,
+            gpus: launch.pp,
+            tensor_ranks: launch.tp,
+            context,
+            max_seqs: launch.max_seqs,
+            cache_rows: launch.cache_rows,
+            expert_cache_mib: 0,
+            expert_threads: Some(launch.expert_threads),
+            host_kv: launch.kv_host,
+            kv_dtype: runtime.kv_dtype,
+            prefill_attention: runtime.attention,
+            draft: draft.map(std::path::Path::to_owned),
+            lookup_draft: launch.speculation.lookup(limit),
+            dspark_tokens,
+            dspark_head_vocab: launch.mtp_head_vocab,
+            prefill_chunk: launch.chunk,
+            max_image_tokens: if launch.vision == VisionMode::Off { 0 } else { 1024 },
+        })
+    }
+}
+
 pub(crate) fn chat_markers(text: &crate::text::Text) -> anyhow::Result<blaze_chat::TokenChatMarkers> {
     let id = |token| text.token_id(token).ok_or_else(|| anyhow::anyhow!("tokenizer is missing {token}"));
     Ok(blaze_chat::TokenChatMarkers {

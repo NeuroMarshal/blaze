@@ -38,7 +38,7 @@ impl LayerWalk {
     pub(crate) fn bind(&self, layout: &PipelineLayout, layers: &[LayerKind], taps: &[usize]) -> BoundWalk {
         let (inputs, handoffs) = layout.visit_handoffs(&self.visits);
         let mut state = vec![StateSlots::default(); layout.layers_by_stage.len()];
-        let visits = self.visits.iter().zip(inputs).enumerate().map(|(index, (visit, handoff))| {
+        let visits: Vec<_> = self.visits.iter().zip(inputs).enumerate().map(|(index, (visit, handoff))| {
             let stage = layout.stage_by_layer[visit.layer];
             let count = if layers[visit.layer].uses_kv() { &mut state[stage].kv } else { &mut state[stage].recurrent };
             let slot = *count;
@@ -48,7 +48,16 @@ impl LayerWalk {
                 capture: taps.iter().position(|&tap| tap == index),
             }
         }).collect();
-        BoundWalk { visits, handoffs, state }
+        let mut stages = Vec::new();
+        let mut start = 0;
+        for (index, visit) in visits.iter().enumerate().skip(1) {
+            if visit.stage != visits[start].stage {
+                stages.push(start..index);
+                start = index;
+            }
+        }
+        stages.push(start..visits.len());
+        BoundWalk { visits, stages, handoffs, state }
     }
 }
 
@@ -71,6 +80,7 @@ pub(crate) struct StateSlots {
 
 pub(crate) struct BoundWalk {
     pub(crate) visits: Vec<BoundVisit>,
+    pub(crate) stages: Vec<Range<usize>>,
     pub(crate) handoffs: Vec<(usize, usize)>,
     pub(crate) state: Vec<StateSlots>,
 }
@@ -314,6 +324,8 @@ mod tests {
     fn pipeline_schedules_transfers_in_visit_order() -> Result<()> {
         let walk = LayerWalk::new(8, Some((2..6, 3)))?;
         let two = walk.pipeline(2, 1)?;
+        let bound = walk.bind(&two, &[LayerKind::Full; 8], &[]);
+        assert_eq!(bound.stages, [0..2, 2..14, 14..16]);
         let (inputs, edges) = two.visit_handoffs(&walk.visits);
         assert_eq!(edges, [(1, 0), (0, 1)]);
         assert_eq!(inputs.iter().enumerate().filter_map(|(i, &edge)| edge.map(|e| (i, e))).collect::<Vec<_>>(),

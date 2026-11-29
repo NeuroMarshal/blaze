@@ -1,3 +1,4 @@
+use super::{AttentionOperation, PrefillKernel};
 use crate::gpu::{Stream, check};
 use crate::kv::RingKv;
 use anyhow::Result;
@@ -23,6 +24,24 @@ pub(crate) struct RelativeRows {
     pub output: *mut u16,
 }
 
+pub(crate) enum RelativeStep {
+    Decode { position: usize },
+    DecodeWindow { position: *const i32, tile_limit: usize },
+    Prefill { start: usize, count: usize, kernel: PrefillKernel },
+}
+
+impl AttentionOperation<(RelativeRows, RelativeStep)> for RelativeAttention<'_> {
+    unsafe fn enqueue(self, (rows, step): (RelativeRows, RelativeStep)) -> Result<()> {
+        unsafe {
+            match step {
+                RelativeStep::Decode { position } => self.decode(rows, position),
+                RelativeStep::DecodeWindow { position, tile_limit } => self.decode_window(rows, position, tile_limit),
+                RelativeStep::Prefill { start, count, kernel } => self.prefill(rows, start, count, kernel),
+            }
+        }
+    }
+}
+
 impl RelativeAttention<'_> {
     /// The projected rows, logits bias, and workspace must be valid on the attention stream.
     pub(crate) unsafe fn decode(&self, rows: RelativeRows, position: usize) -> Result<()> {
@@ -35,14 +54,24 @@ impl RelativeAttention<'_> {
         }, "relative decode attention")
     }
 
+    /// Position is a device scalar. The tile limit must cover the live window on every replay.
+    pub(crate) unsafe fn decode_window(&self, rows: RelativeRows, position: *const i32, tile_limit: usize) -> Result<()> {
+        let [keys, values, ks, vs] = self.kv.pointers(0);
+        check(unsafe {
+            sys::blz_relative_decode_window(rows.query, keys, values, ks, vs, rows.bias, rows.sink, rows.gate,
+                rows.output, self.partial, self.heads as i32, self.kv_heads as i32, self.kv.capacity() as i32,
+                self.kv.window() as i32, position, self.extent as i32, tile_limit as i32, self.scale, self.stream.0)
+        }, "relative window decode")
+    }
+
     /// The projected rows, logits bias, and workspace must be valid on the attention stream.
-    pub(crate) unsafe fn prefill(&self, rows: RelativeRows, start: usize, count: usize, tensor: bool) -> Result<()> {
+    pub(crate) unsafe fn prefill(&self, rows: RelativeRows, start: usize, count: usize, kernel: PrefillKernel) -> Result<()> {
         let [keys, values, ks, vs] = self.kv.pointers(0);
         check(unsafe {
             sys::blz_inkling_prefill_attention(rows.query, keys, values, ks, vs, rows.bias, rows.sink, rows.gate,
                 rows.output, self.partial, self.heads as i32, self.kv_heads as i32, self.kv.capacity() as i32,
                 self.kv.window() as i32, start as i32, self.extent as i32, count as i32, self.scale,
-                i32::from(tensor && !self.kv.is_host()), self.stream.0)
+                i32::from(kernel.for_step(!self.kv.is_host()) == PrefillKernel::Flash), self.stream.0)
         }, "relative prefill attention")
     }
 }

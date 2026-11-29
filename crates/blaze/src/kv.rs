@@ -3,6 +3,22 @@ use anyhow::{Context, Result, bail, ensure};
 use blaze_sys as sys;
 use std::ffi::c_int;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum KvLayout {
+    #[default]
+    Paged,
+    Ring,
+}
+
+impl KvLayout {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Paged => "paged",
+            Self::Ring => "ring",
+        }
+    }
+}
+
 pub(crate) fn reclaim<T>(
     cache: &mut T, mut fits: impl FnMut(&T) -> Result<bool>, mut evict: impl FnMut(&mut T) -> bool,
 ) -> Result<bool> {

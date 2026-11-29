@@ -462,6 +462,7 @@ impl Layer {
 }
 
 struct VisitState {
+    decode_graph: crate::graph::GraphCache<()>,
     kv: RingKv,
     history: [gpu::DevBuf; 4],
     verification: Option<[gpu::DevBuf; 4]>,
@@ -831,7 +832,7 @@ impl Model {
                         Ok((layer, (attention, weights)))
                     }).collect::<Result<BTreeMap<_, _>>>()?;
                     let mut compute = Compute::new(s.hidden * 2, projection_rows(peer_shape), s.hidden, prefill_chunk)?;
-                    compute.tensor_prefill = prefill_attention.permits_optimized();
+                    compute.wide_controller = true;
                     if !graphs {
                         compute.disable_graphs();
                     }
@@ -893,7 +894,7 @@ impl Model {
                 s.hidden,
                 prefill_chunk,
             )?;
-            compute.tensor_prefill = prefill_attention.permits_optimized();
+            compute.wide_controller = true;
             if !graphs {
                 compute.disable_graphs();
             }
@@ -902,7 +903,7 @@ impl Model {
             let all_resident = expert_bytes + secondary.map_or(0, |(_, reserved)| reserved) >= all_experts;
             let stream_gpu_only = expert_threads.is_none() && !all_resident;
             let engine = MoeEngine::packed(&store, expert_layer_start..end, id, expert_bytes, secondary, s.top_k,
-                threads, prefill_chunk, stream_gpu_only, all_resident, true, (s.gate_cap, s.up_cap), compute.tensor_prefill)?;
+                threads, prefill_chunk, stream_gpu_only, all_resident, true, (s.gate_cap, s.up_cap))?;
             compute.attach_expert_engine(engine);
             expert_layer_start = end;
             devices.push(Device {
@@ -961,7 +962,7 @@ impl Model {
     }
 
     pub(super) fn prefill_wide_min(&self) -> usize {
-        if self.devices[0].compute.tensor_prefill { self.prefill_chunk.clamp(32, 256) } else { 1 }
+        if self.devices[0].compute.wide_controller { self.prefill_chunk.clamp(32, 256) } else { 1 }
     }
 
     pub(super) fn prefix_boundary(&self, layout: &crate::execution::PrefillLayout) -> usize {
@@ -1003,6 +1004,7 @@ impl Model {
                 let local = self.loops.is_local(visit.layer);
                 let (slots, window) = self.visit_capacity(capacity, slack, local);
                 Ok(VisitState {
+                    decode_graph: crate::graph::GraphCache::new(1),
                     kv: RingKv::new(slots, window, rank.shape.kv.len(), self.cfg.dim, tier.in_host(local), self.kv_dtype)?,
                     history: resident::histories(rank.shape.widths, self.cfg.conv - 1)?,
                     verification: (slack > 0).then(|| resident::histories(rank.shape.widths, self.cfg.conv + slack)).transpose()?,
@@ -1214,7 +1216,7 @@ impl Model {
         sample: Option<SampleRow<'a>>,
     ) -> Result<(usize, u32)> {
         if !draft.is_empty() {
-            let input: Vec<_> = std::iter::once(anchor).chain(draft.iter().copied()).map(Input::Token).collect();
+            let input: Vec<_> = crate::speculation::verify_tokens(anchor, draft).map(Input::Token).collect();
             return match self.forward_gpu(seq, &input, Readout::Verify { draft, sample }, 0)? {
                 Some(Prediction::Verified(kept, next)) => Ok((kept, next)),
                 _ => anyhow::bail!("missing Inkling target verdict"),

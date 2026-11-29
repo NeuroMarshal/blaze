@@ -1,6 +1,12 @@
 pub(crate) mod paged;
 pub(crate) mod relative;
 
+// Each implementation binds its own buffers. The executor submits the bound operation on its stream.
+pub(crate) trait AttentionOperation<Step> {
+    /// The bound buffers and the step's metadata must remain live until the stream completes.
+    unsafe fn enqueue(self, step: Step) -> anyhow::Result<()>;
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum PrefillAttention {
     #[default]
@@ -10,15 +16,25 @@ pub enum PrefillAttention {
     Split,
 }
 
-impl PrefillAttention {
-    pub(crate) fn permits_optimized(self) -> bool {
-        self == Self::Auto
-    }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PrefillKernel {
+    #[default]
+    Split,
+    Flash,
+}
 
-    pub(crate) fn paged_flash(self, dtype: crate::kv::KvDtype, dim: usize, heads: usize, kv_heads: usize) -> bool {
-        self.permits_optimized()
-            && dtype.format() == blaze_sys::BLZ_KV_NVFP4
-            && dim == 256
-            && unsafe { blaze_sys::blz_nvfp4_mha_prefill_group_ok(heads as i32, kv_heads as i32) } != 0
+impl PrefillKernel {
+    #[inline]
+    pub(crate) fn for_step(self, supports_flash: bool) -> Self {
+        if supports_flash { self } else { Self::Split }
+    }
+}
+
+impl PrefillAttention {
+    pub(crate) fn bind(self, supports_flash: bool) -> PrefillKernel {
+        match self {
+            Self::Auto if supports_flash => PrefillKernel::Flash,
+            Self::Auto | Self::Split => PrefillKernel::Split,
+        }
     }
 }

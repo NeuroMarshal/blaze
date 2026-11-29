@@ -137,6 +137,16 @@ enum CheckpointLayout {
 }
 
 impl CheckpointLayout {
+    fn runtime_defaults(self) -> crate::launch::RuntimeDefaults {
+        match self {
+            Self::Qwen35 | Self::Qwen4Exp => crate::launch::RuntimeDefaults::default(),
+            Self::Inkling2Loop => crate::launch::RuntimeDefaults {
+                kv_layout: crate::kv::KvLayout::Ring,
+                ..Default::default()
+            },
+        }
+    }
+
     fn resolve(root: &Value) -> Result<(Self, &str)> {
         use CheckpointLayout::*;
         let fields = [("text_config.model_type", &root["text_config"]["model_type"]), ("model_type", &root["model_type"])];
@@ -183,6 +193,7 @@ impl CheckpointLayout {
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub architecture: String,
+    checkpoint_layout: CheckpointLayout,
     pub hidden: usize,
     pub layers: Vec<LayerKind>,
     pub(crate) walk: LayerWalk,
@@ -238,6 +249,26 @@ fn need(v: &Value, key: &str) -> Result<usize> {
 }
 
 impl ModelConfig {
+    pub(crate) fn runtime_defaults(&self) -> crate::launch::RuntimeDefaults {
+        self.checkpoint_layout.runtime_defaults()
+    }
+
+    pub(crate) fn uses_looped_executor(&self) -> bool {
+        match self.checkpoint_layout {
+            CheckpointLayout::Qwen35 | CheckpointLayout::Qwen4Exp => false,
+            CheckpointLayout::Inkling2Loop => true,
+        }
+    }
+
+    pub(crate) fn validate_kv_layout(&self, layout: crate::kv::KvLayout) -> Result<()> {
+        use crate::kv::KvLayout;
+        match (self.uses_looped_executor(), layout) {
+            (true, KvLayout::Paged) => anyhow::bail!("--kv-layout paged is not implemented for this relative attention backend"),
+            (false, KvLayout::Ring) => anyhow::bail!("--kv-layout ring is not implemented for the layered KV executor"),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn validate_tensor_parallel(&self, ranks: usize) -> Result<()> {
         self.tensor_shards(0, ranks).map(|_| ())
     }
@@ -413,6 +444,7 @@ impl ModelConfig {
         let eos = t.get("eos_token_id").or_else(|| root.get("eos_token_id")).and_then(Value::as_i64);
         Ok(Self {
             architecture: architecture.to_owned(),
+            checkpoint_layout: layout,
             hidden,
             layers,
             walk,

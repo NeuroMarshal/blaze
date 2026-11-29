@@ -1,10 +1,10 @@
 use crate::engine::Engine;
 use crate::sched::{SchedConfig, Scheduler};
-use crate::server::{self, MmConfig, ServingModel};
+use crate::server::{self, ChatAdapters, MmConfig, ServingModel};
 use crate::text::Text;
-use crate::config::CheckpointMetadata;
+use crate::config::{CheckpointMetadata, ModelConfig};
 use crate::attention::PrefillAttention;
-use crate::kv::KvDtype;
+use crate::kv::{KvDtype, KvLayout};
 pub use crate::speculation::Method;
 use crate::vision::{self, EncoderBatch, VisionMode};
 use anyhow::{Result, ensure};
@@ -14,6 +14,33 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RuntimeDefaults {
+    pub kv_layout: KvLayout,
+    pub kv_dtype: KvDtype,
+    pub attention: PrefillAttention,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct RuntimeOverrides {
+    pub kv_layout: Option<KvLayout>,
+    pub kv_dtype: Option<KvDtype>,
+    pub attention: Option<PrefillAttention>,
+}
+
+impl RuntimeOverrides {
+    pub fn resolve(self, model: &ModelConfig) -> Result<RuntimeDefaults> {
+        let defaults = model.runtime_defaults();
+        let kv_layout = self.kv_layout.unwrap_or(defaults.kv_layout);
+        model.validate_kv_layout(kv_layout)?;
+        Ok(RuntimeDefaults {
+            kv_layout,
+            kv_dtype: self.kv_dtype.unwrap_or(defaults.kv_dtype),
+            attention: self.attention.unwrap_or(defaults.attention),
+        })
+    }
+}
 
 pub struct LaunchOptions<'a> {
     pub graphs: bool,
@@ -25,9 +52,8 @@ pub struct LaunchOptions<'a> {
     pub context: Option<usize>,
     pub yarn_factor: Option<f64>,
     pub chunk: usize,
-    pub kv_dtype: KvDtype,
+    pub runtime: RuntimeOverrides,
     pub kv_host: bool,
-    pub attention: PrefillAttention,
     pub expert_threads: usize,
     pub draft: Option<&'a Path>,
     pub mtp_model: Option<&'a Path>,
@@ -46,6 +72,7 @@ pub struct LaunchPlan {
     pub checkpoint: CheckpointMetadata,
     executor: Executor,
     pub effective: Value,
+    pub runtime: RuntimeDefaults,
 }
 
 impl LaunchOptions<'_> {
@@ -57,25 +84,27 @@ impl LaunchOptions<'_> {
         let model = &checkpoint.model;
         ensure!(!self.speculation.needs_checkpoint() || self.draft.is_some(),
             "--spec-method {} needs --draft-model", self.speculation);
-        let relative = model.relative_attention();
+        let looped = model.uses_looped_executor();
+        let runtime = self.runtime.resolve(model)?;
         let mut effective = json!({
-            "kind": if relative { "looped" } else { "layered" },
+            "kind": if looped { "looped" } else { "layered" },
             "architecture": model.architecture,
             "tensor_parallel": self.tp,
             "pipeline_stages": self.pp,
             "prefill_chunk": self.chunk,
-            "prefill_attention": self.attention.to_possible_value().map(|v| v.get_name().to_owned()),
-            "kv_dtype": self.kv_dtype.name(),
+            "prefill_attention": runtime.attention.to_possible_value().map(|v| v.get_name().to_owned()),
+            "kv_dtype": runtime.kv_dtype.name(),
+            "kv_layout": runtime.kv_layout.name(),
             "kv_host_requested": self.kv_host,
             "graphs_requested": self.graphs,
         });
-        if relative {
+        if looped {
             crate::layer_walk::attention_shards(model.attn.heads, model.attn.kv_heads, 0, self.tp)?;
         } else {
             model.validate_tensor_parallel(self.tp)?;
         }
         model.walk.pipeline(self.pp, self.tp)?;
-        let executor = match relative {
+        let executor = match looped {
             false => {
                 let mut configured = model.clone();
                 configured.configure_context(self.yarn_factor, self.context)?;
@@ -84,54 +113,13 @@ impl LaunchOptions<'_> {
                 Executor::Layered
             }
             true => {
-                ensure!(!self.remote_stage, "this checkpoint requires local pipeline stages");
-                ensure!(self.vision != VisionMode::Cpu, "this checkpoint requires --vision gpu, auto or off");
-                ensure!(self.yarn_factor.is_none_or(|factor| factor == 1.0),
-                    "YaRN cannot scale this checkpoint's relative attention");
-                ensure!(self.speculation != Method::Eagle,
-                    "this execution plan does not support --spec-method {}", self.speculation);
-                let draft = self.draft.filter(|_| matches!(self.speculation, Method::Auto | Method::Draft | Method::Dflash));
-                let context = self.context.unwrap_or(model.max_positions);
-                ensure!((2..=model.max_positions).contains(&context) && context < i32::MAX as usize,
-                    "context must be within 2..={}", model.max_positions);
-                ensure!((1..=2048).contains(&self.chunk), "this checkpoint requires --chunk in 1..=2048");
-                ensure!(draft.is_none() || self.chunk >= 8, "DFlash2 needs a chunk of at least eight tokens");
-                crate::inkling::validate_kv_dtype(self.kv_dtype)?;
-                let limit = self.lookup_tokens.min(self.chunk - 1);
-                let lookup_draft = self.speculation.lookup(limit);
-                let dspark_tokens = if self.speculation == Method::Mtp {
-                    ensure!(self.draft.is_none() && self.mtp_model.is_none(),
-                        "this MTP operation uses the draft tensors in the target checkpoint");
-                    ensure!(model.mtp_layers > 0, "the checkpoint has no MTP layers");
-                    limit.min(7)
-                } else {
-                    0
-                };
-                effective["context"] = json!(context);
-                effective["drafter"] = json!(draft);
-                Executor::Looped(crate::inkling::Options {
-                    graphs: self.graphs,
-                    device: 0,
-                    gpus: self.pp,
-                    tensor_ranks: self.tp,
-                    context,
-                    max_seqs: self.max_seqs,
-                    cache_rows: self.cache_rows,
-                    expert_cache_mib: 0,
-                    expert_threads: Some(self.expert_threads),
-                    host_kv: self.kv_host,
-                    kv_dtype: self.kv_dtype,
-                    prefill_attention: self.attention,
-                    draft: draft.map(Path::to_owned),
-                    lookup_draft,
-                    dspark_tokens,
-                    dspark_head_vocab: self.mtp_head_vocab,
-                    prefill_chunk: self.chunk,
-                    max_image_tokens: if self.vision == VisionMode::Off { 0 } else { 1024 },
-                })
+                let options = crate::inkling::Options::from_launch(&self, runtime, model)?;
+                effective["context"] = json!(options.context);
+                effective["drafter"] = json!(options.draft.as_deref());
+                Executor::Looped(options)
             }
         };
-        Ok(LaunchPlan { checkpoint, executor, effective })
+        Ok(LaunchPlan { checkpoint, executor, effective, runtime })
     }
 }
 
@@ -155,7 +143,7 @@ impl LaunchPlan {
 
     pub fn prepare_serving(
         self, runtime: &tokio::runtime::Runtime, path: &Path, options: ServingOptions<'_>,
-        load_layered: impl FnOnce(CheckpointMetadata, usize) -> Result<Engine>,
+        load_layered: impl FnOnce(CheckpointMetadata, RuntimeDefaults, usize) -> Result<Engine>,
         scheduler_config: impl FnOnce(&Engine, &Text) -> Result<SchedConfig>,
     ) -> Result<ServingModel> {
         let stage = crate::logging::stage("tokenizer and chat template");
@@ -170,7 +158,15 @@ impl LaunchPlan {
                 };
                 let media = MmConfig::new(None, Default::default(), images, 0, options.fetch_timeout,
                     options.fetch_max_bytes, options.media_domains);
-                runtime.block_on(server::prepare_looped(path, text, model, self.checkpoint, options.queue, media))
+                let context = model.context;
+                let decode_image = (model.max_image_tokens > 0)
+                    .then_some(crate::inkling::decode_image as server::ImageDecoder);
+                let sched = runtime.block_on(crate::inkling::start_worker(
+                    path.to_owned(), model, self.checkpoint, text.clone(), options.queue,
+                ))?;
+                let markers = crate::inkling::chat_markers(&text);
+                let chat = ChatAdapters::token_chat(path, markers, decode_image);
+                Ok(ServingModel::new(sched, text, None, context, vocab, media, chat))
             }
             Executor::Layered => {
                 // the grammar compiler of structured outputs and forced tool calls (llguidance's token trie: about 1.5 s for a
@@ -187,7 +183,8 @@ impl LaunchPlan {
                         .map_err(|e| anyhow::anyhow!("--mm-processor-kwargs: {e}"))?,
                     None => Default::default(),
                 };
-                let e = load_layered(self.checkpoint, vision::vram_need(path, options.vision, mm_kwargs.max_pixels))?;
+                let vision_bytes = vision::vram_need(path, options.vision, mm_kwargs.max_pixels);
+                let e = load_layered(self.checkpoint, self.runtime, vision_bytes)?;
                 // Auto checks remaining VRAM after the target model loads.
                 let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
                 let st = (options.vision != VisionMode::Off).then(|| crate::logging::stage(format!("vision tower ({})", format!("{:?}", options.vision).to_lowercase())));
@@ -227,14 +224,14 @@ impl LaunchPlan {
                         }
                     }
                 };
-                Ok(ServingModel::new(sched, text, grammars, max_context, vocab, mm))
+                Ok(ServingModel::new(sched, text, grammars, max_context, vocab, mm, ChatAdapters::standard(path)))
             }
         }
     }
 
     pub fn generate(
         self, path: &Path, text: &Text, prompt: &str, max_tokens: usize, logits: bool,
-        load_layered: impl FnOnce(CheckpointMetadata) -> Result<Engine>,
+        load_layered: impl FnOnce(CheckpointMetadata, RuntimeDefaults) -> Result<Engine>,
     ) -> Result<()> {
         if let Executor::Looped(mut options) = self.executor {
             anyhow::ensure!(!logits, "--logits requires a readout with vocabulary scores");
@@ -257,7 +254,7 @@ impl LaunchPlan {
                 prompt_tokens as f64 / prefill, tokens as f64 / decode);
             return Ok(());
         }
-        let mut e = load_layered(self.checkpoint)?;
+        let mut e = load_layered(self.checkpoint, self.runtime)?;
         let ids: Vec<i64> = text.encode(prompt)?.into_iter().map(i64::from).collect();
         let mut seq = e.open()?;
         let t1 = Instant::now();
@@ -336,7 +333,7 @@ mod tests {
         LaunchOptions {
             graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, cache_rows: 4,
             context: Some(8192), yarn_factor: None, chunk: 1024,
-            kv_dtype: KvDtype::Nvfp4FourOverSix, kv_host: false, attention: PrefillAttention::Auto,
+            runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Nvfp4FourOverSix), ..Default::default() }, kv_host: false,
             expert_threads: 8, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0,
             speculation: Method::Auto, lookup_tokens: 4, vision: VisionMode::Off,
         }
@@ -359,16 +356,28 @@ mod tests {
         assert_eq!(layered.model.walk.visits.len(), 6);
         assert_eq!(layered.model.walk.pipeline(2, 2)?.layers_by_stage, [vec![0..1], vec![1..4]]);
         assert!(looped()?.model.relative_attention());
+        let defaults = RuntimeOverrides::default().resolve(&looped()?.model)?;
+        assert_eq!(defaults.kv_layout, KvLayout::Ring);
+        assert_eq!(defaults.kv_dtype, KvDtype::Bf16);
+        assert_eq!(defaults.attention, PrefillAttention::Auto);
+        let split = RuntimeOverrides { attention: Some(PrefillAttention::Split), ..Default::default() }
+            .resolve(&looped()?.model)?;
+        assert_eq!(split.kv_layout, KvLayout::Ring);
+        assert_eq!(split.attention, PrefillAttention::Split);
         let mut invalid = text.clone();
         invalid["layer_types"] = json!(["attention", "linear_attention", "attention", "attention"]);
         assert!(CheckpointMetadata::from_json(json!({"model_type": "inkling2_loop", "text_config": invalid})).is_err());
         let plan = LaunchOptions { tp: 2, pp: 1, ..options() }.bind(layered)?;
         assert!(matches!(plan.executor, Executor::Layered));
         assert_eq!(plan.effective["context"], 8192);
+        assert_eq!(plan.runtime.kv_layout, KvLayout::Paged);
 
         let plan = LaunchOptions { speculation: Method::None, ..options() }.bind(looped()?)?;
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.gpus, 2);
+        assert_eq!(plan.runtime.kv_layout, KvLayout::Ring);
+        assert!(LaunchOptions { runtime: RuntimeOverrides { kv_layout: Some(KvLayout::Paged), ..Default::default() },
+            ..options() }.bind(looped()?).is_err());
         assert_eq!(opts.context, 8192);
         assert_eq!(opts.cache_rows, 4);
         assert_eq!(opts.kv_dtype, crate::inkling::KvDtype::Nvfp4FourOverSix);
@@ -394,7 +403,7 @@ mod tests {
         let plan = LaunchOptions { draft: None, speculation: Method::Mtp, lookup_tokens: 9, ..options() }.bind(checkpoint)?;
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.dspark_tokens, 7);
-        assert!(LaunchOptions { kv_dtype: KvDtype::Fp8, ..options() }.bind(looped()?).is_err());
+        assert!(LaunchOptions { runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Fp8), ..Default::default() }, ..options() }.bind(looped()?).is_err());
         Ok(())
     }
 }

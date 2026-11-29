@@ -1,6 +1,7 @@
 #[cfg(test)]
 use super::KvDtype;
-use crate::attention::relative::{MAX_TILES, RelativeAttention, RelativeRows};
+use crate::attention::{AttentionOperation, PrefillKernel};
+use crate::attention::relative::{MAX_TILES, RelativeAttention, RelativeRows, RelativeStep};
 use crate::execution::Span;
 use crate::expert_runtime::MoeEngine;
 use crate::graph::GraphCache;
@@ -130,7 +131,10 @@ enum ProjectionKey {
 #[cfg(test)]
 const MAX_PROJECTION_GRAPHS: usize = 256;
 
+pub(super) type AttentionGraph<'a> = Option<(&'a GraphCache<()>, *const i32)>;
+
 pub(super) struct Compute {
+    pub(super) graphs: bool,
     pub stream: Stream,
     gemm: *mut sys::blz_gemm,
     input: DevBuf,
@@ -148,11 +152,12 @@ pub(super) struct Compute {
     #[cfg(test)]
     projection_graphs: GraphCache<ProjectionKey>,
     tiled_skinny: bool,
-    pub(super) tensor_prefill: bool,
+    pub(super) wide_controller: bool,
 }
 
 impl Compute {
     pub(super) fn disable_graphs(&mut self) {
+        self.graphs = false;
         self.controller_graphs = GraphCache::new(0);
         self.attention_input_graphs = GraphCache::new(0);
         self.moe_graphs = GraphCache::new(0);
@@ -176,6 +181,7 @@ impl Compute {
         let mut gemm = null_mut();
         check(unsafe { sys::blz_gemm_create(&mut gemm) }, "Inkling cuBLAS handle")?;
         Ok(Self {
+            graphs: true,
             stream,
             gemm,
             input,
@@ -195,7 +201,7 @@ impl Compute {
                 MAX_PROJECTION_GRAPHS
             } else { 0 }),
             tiled_skinny: prefill_chunk >= 256,
-            tensor_prefill: false,
+            wide_controller: false,
         })
     }
 
@@ -806,7 +812,7 @@ impl Compute {
         } else {
             down.run_decode_rows(self, self.input.ptr(), self.gate.ptr(), rows)?;
         }
-        if self.tensor_prefill && rows >= 32 {
+        if self.wide_controller && rows >= 32 {
             let product = Matmul { input: self.gate.ptr(), output: self.result.ptr::<f32>(),
                 rows, columns: up.rows, inner: up.cols, input_stride: up.cols, output_stride: up.rows };
             unsafe { product.bf16_f32(self.gemm, up.weight.ptr(), &self.stream) }?;
@@ -863,7 +869,7 @@ impl Compute {
                 unsafe { product.bf16(self.gemm, matrix.weight.ptr(), kernel, &self.stream) }?;
             }
         }
-        if self.tensor_prefill && rows >= 32 {
+        if self.wide_controller && rows >= 32 {
             for (group, matrix) in up.iter().enumerate() {
                 let product = Matmul { input: self.gate.at(group * matrix.cols),
                     output: self.result.at::<f32>(group * matrix.rows), rows, columns: matrix.rows,
@@ -1053,7 +1059,7 @@ pub(super) struct AttentionScratch {
     batch: usize,
     projection_batch: usize,
     filtered_rows: usize,
-    tensor_prefill: bool,
+    prefill_kernel: PrefillKernel,
     heads: usize,
     kv_heads: usize,
 }
@@ -1080,20 +1086,20 @@ impl AttentionScratch {
             batch,
             projection_batch,
             filtered_rows,
-            tensor_prefill: false,
+            prefill_kernel: PrefillKernel::Split,
             heads,
             kv_heads,
         })
     }
 
     pub fn set_prefill_attention(&mut self, mode: super::PrefillAttention) {
-        self.tensor_prefill = mode.permits_optimized();
+        self.prefill_kernel = mode.bind(true);
     }
 
     pub fn project_attention_segments<'a, const N: usize>(
         &self, gpu: &Compute, matrices: [&Dense; N], qkv: &DevBuf, offsets: [usize; 5],
         bias: &Dense, output: &Dense, conv: &AttentionConv<'_>, clip: &AttentionClip<'_>,
-        destination: AttentionOutput<'_>, decode: bool,
+        destination: AttentionOutput<'_>, decode: bool, graph: AttentionGraph<'_>,
         segments: impl ExactSizeIterator<Item = (Span, &'a RingKv, &'a [DevBuf; 4], Option<&'a [DevBuf; 4]>)>,
     ) -> Result<()> {
         let rows = segments.len();
@@ -1102,7 +1108,7 @@ impl AttentionScratch {
                 let offsets = offsets.map(|base| base + span.offset * matrices[0].cols);
                 let offset = span.offset * output.rows;
                 self.project_attention_device(gpu, kv, matrices, qkv, offsets, bias, output, span.start(), span.len,
-                    conv, clip, histories, candidate, destination.at(offset))?;
+                    conv, clip, histories, candidate, destination.at(offset), graph)?;
             }
             return Ok(());
         }
@@ -1111,7 +1117,7 @@ impl AttentionScratch {
             let ptrs: [_; N] = std::array::from_fn(|i| projections[i].wrapping_add(span.offset * matrices[i].rows));
             let at = span.offset * output.rows;
             self.project_decode_attention(gpu, kv, &ptrs, bias, output, span.start(), conv, clip, histories,
-                destination.at(at))?;
+                destination.at(at), None)?;
         }
         Ok(())
     }
@@ -1119,7 +1125,7 @@ impl AttentionScratch {
     fn project_attention_device<const N: usize>(
         &self, gpu: &Compute, kv: &RingKv, matrices: [&Dense; N], qkv: &DevBuf, offsets: [usize; 5],
         bias: &Dense, output: &Dense, start: usize, rows: usize, conv: &AttentionConv<'_>, clip: &AttentionClip<'_>,
-        histories: &[DevBuf; 4], candidate: Option<&[DevBuf; 4]>, destination: AttentionOutput<'_>,
+        histories: &[DevBuf; 4], candidate: Option<&[DevBuf; 4]>, destination: AttentionOutput<'_>, graph: AttentionGraph<'_>,
     ) -> Result<()> {
         let verify = candidate.is_some();
         let history = (conv.taps - 1).min(start);
@@ -1138,7 +1144,7 @@ impl AttentionScratch {
         let raw_attn = gpu.input.at::<u16>(attention_history);
         if rows == 1 {
             return self.project_decode_attention(gpu, kv, &projections, bias, output, start, conv, clip, histories,
-                destination);
+                destination, graph);
         }
         for (i, &raw) in projections[1..3].iter().enumerate() {
             let full = raw.wrapping_sub(history_values);
@@ -1146,10 +1152,10 @@ impl AttentionScratch {
             save_history(&gpu.stream, &histories[i], candidate.map(|buffers| &buffers[i]),
                 full, history_values, rows * width, (conv.taps - 1) * width)?;
         }
-        check(unsafe { sys::blz_inkling_kv_slots(slots, start as i32, kv.capacity() as i32, rows as i32, gpu.stream.0) },
+        check(unsafe { sys::blz_inkling_kv_slots(slots, start as i32, kv.capacity() as i32, rows as i32, std::ptr::null(), gpu.stream.0) },
             "Inkling device KV slots")?;
-        let batch_output = self.tensor_prefill && !verify && rows >= 32;
-        self.attend_tiles(gpu, kv, &projections, slots, bias, start, rows, conv, clip, None, verify, batch_output,
+        let batch_output = self.prefill_kernel.for_step(!verify && rows >= 32) == PrefillKernel::Flash;
+        self.attend_tiles(gpu, kv, &projections, slots, bias, start, rows, conv, clip, None, verify, batch_output, std::ptr::null(),
             |attended, first, count| {
                 if let AttentionOutput::Partial(partial) = destination {
                     return Self::project_partial(gpu, output, attended, partial.wrapping_add(first * output.rows), count);
@@ -1177,18 +1183,26 @@ impl AttentionScratch {
 
     fn project_decode_attention(
         &self, gpu: &Compute, kv: &RingKv, projections: &[*mut u16], bias: &Dense, output: &Dense, start: usize,
-        conv: &AttentionConv<'_>, clip: &AttentionClip<'_>, histories: &[DevBuf; 4], destination: AttentionOutput<'_>,
+        conv: &AttentionConv<'_>, clip: &AttentionClip<'_>, histories: &[DevBuf; 4], destination: AttentionOutput<'_>, graph: AttentionGraph<'_>,
     ) -> Result<()> {
-        let raw = gpu.input.ptr::<u16>();
-        self.attend_tiles(gpu, kv, projections, std::ptr::null(), bias, start, 1, conv, clip, Some(histories), false, false,
-            |attended, _, _| match destination {
-                AttentionOutput::Residual(_) => output.run(gpu, attended, raw, 1),
-                AttentionOutput::Partial(partial) => Self::project_partial(gpu, output, attended, partial, 1),
-            })?;
-        if let AttentionOutput::Residual(residual) = destination {
-            Self::finish_attention(gpu, raw, output.rows, conv.taps, start, 1, histories, None, residual)?;
+        let position = graph.map_or(std::ptr::null(), |(_, position)| position);
+        let enqueue = || {
+            let raw = gpu.input.ptr::<u16>();
+            self.attend_tiles(gpu, kv, projections, std::ptr::null(), bias, start, 1, conv, clip, Some(histories), false, false, position,
+                |attended, _, _| match destination {
+                    AttentionOutput::Residual(_) => output.run(gpu, attended, raw, 1),
+                    AttentionOutput::Partial(partial) => Self::project_partial(gpu, output, attended, partial, 1),
+                })?;
+            if let AttentionOutput::Residual(residual) = destination {
+                Self::finish_attention(gpu, raw, output.rows, conv.taps, start, 1, histories, None, residual)?;
+            }
+            Ok(())
+        };
+        if let Some((cache, _)) = graph {
+            cache.launch((), &gpu.stream, enqueue)
+        } else {
+            enqueue()
         }
-        Ok(())
     }
 
     fn project_partial(gpu: &Compute, output: &Dense, input: *const u16, partial: *mut f32, rows: usize) -> Result<()> {
@@ -1228,7 +1242,7 @@ impl AttentionScratch {
         &self, gpu: &Compute, kv: &RingKv, projections: &[*mut u16], slots: *const i32,
         bias: &Dense, start: usize, rows: usize,
         conv: &AttentionConv<'_>, clip: &AttentionClip<'_>, device_history: Option<&[DevBuf; 4]>,
-        verify: bool, collect_rows: bool,
+        verify: bool, collect_rows: bool, position: *const i32,
         mut emit: impl FnMut(*const u16, usize, usize) -> Result<()>,
     ) -> Result<()> {
         let width = self.kv_heads * HEAD_DIM;
@@ -1242,7 +1256,7 @@ impl AttentionScratch {
         check(unsafe {
             sys::blz_inkling_split_projection(projections[0], clip.weights.ptr(), q, gate, relative, sink,
                 rows as i32, self.heads as i32, clip.relative as i32, start as i32,
-                clip.threshold, clip.relative_threshold, clip.log_floor, clip.log_alpha, gpu.stream.0)
+                clip.threshold, clip.relative_threshold, clip.log_floor, clip.log_alpha, position, gpu.stream.0)
         }, "Inkling Q and relative clipping")?;
 
         if rows == 1 {
@@ -1257,9 +1271,17 @@ impl AttentionScratch {
             } else {
                 self.convolve_kv(gpu, conv, projections, history, 0, history, 1)?;
             }
-            kv.store(start, self.filtered.ptr(), self.filtered.at(self.filtered_rows * width),
-                &self.zero, &self.kv_scale, &gpu.stream)?;
-            self.attend_one(gpu, kv, [q, gate, sink, relative], bias, start)?;
+            let keys = self.filtered.ptr();
+            let values = self.filtered.at(self.filtered_rows * width);
+            if position.is_null() {
+                kv.store(start, keys, values, &self.zero, &self.kv_scale, &gpu.stream)?;
+            } else {
+                let slots = self.input.at::<i32>((2 * q_values + rel_values + self.heads).div_ceil(2));
+                check(unsafe { sys::blz_inkling_kv_slots(slots, 0, kv.capacity() as i32, 1, position, gpu.stream.0) },
+                    "relative decode KV slot")?;
+                kv.store_rows(0, keys, values, slots, 1, &self.kv_scale, &gpu.stream)?;
+            }
+            self.attend_one(gpu, kv, [q, gate, sink, relative], bias, start, position)?;
             return emit(self.attended.ptr(), 0, 1);
         }
 
@@ -1331,14 +1353,22 @@ impl AttentionScratch {
     ) -> Result<()> {
         bias.run(gpu, relative, self.relative.ptr(), count * self.heads)?;
         let rows = RelativeRows { query, gate, sink, bias: self.relative.ptr(), output };
-        unsafe { self.relative_attention(gpu, kv, bias.rows).prefill(rows, pos, count, self.tensor_prefill && !verify) }
+        let attention = self.relative_attention(gpu, kv, bias.rows);
+        let step = RelativeStep::Prefill { start: pos, count, kernel: self.prefill_kernel.for_step(!verify) };
+        unsafe { attention.enqueue((rows, step)) }
     }
 
     fn attend_one(&self, gpu: &Compute, kv: &RingKv, [query, gate, sink, relative]: [*const u16; 4],
-        bias: &Dense, position: usize) -> Result<()> {
+        bias: &Dense, position: usize, device_position: *const i32) -> Result<()> {
         bias.run(gpu, relative, self.relative.ptr(), self.heads)?;
         let rows = RelativeRows { query, gate, sink, bias: self.relative.ptr(), output: self.attended.ptr() };
-        unsafe { self.relative_attention(gpu, kv, bias.rows).decode(rows, position) }
+        let attention = self.relative_attention(gpu, kv, bias.rows);
+        let step = if device_position.is_null() {
+            RelativeStep::Decode { position }
+        } else {
+            RelativeStep::DecodeWindow { position: device_position, tile_limit: kv.window().div_ceil(64).min(MAX_TILES) }
+        };
+        unsafe { attention.enqueue((rows, step)) }
     }
 
     #[cfg(test)]
@@ -1472,7 +1502,7 @@ impl AttentionScratch {
                 "Inkling attention inputs",
             )?;
             kv.store(position, key, value, &self.zero, &self.kv_scale, &gpu.stream)?;
-            self.attend_one(gpu, kv, [q, gate, sink, relative], bias, position)?;
+            self.attend_one(gpu, kv, [q, gate, sink, relative], bias, position, std::ptr::null())?;
             output.run(gpu, self.attended.ptr(), gpu.result.ptr(), 1)?;
 
             gpu.queue_result::<u16>(gpu.result.ptr(), output.rows)
@@ -1615,7 +1645,7 @@ mod tests {
             }).collect();
             let actual = scratch.run_rows(&mut gpu, &batch, &rows, &bias, &output, 0, None, true).unwrap();
             assert_eq!(actual, expected, "{dtype:?}");
-            scratch.tensor_prefill = true;
+            scratch.prefill_kernel = PrefillKernel::Flash;
             let tensor = scratch.run_rows(&mut gpu, &batch, &rows, &bias, &output, 0, None, false).unwrap();
             for (row, (&actual, &expected)) in tensor.iter().zip(&expected).enumerate() {
                 assert!((actual - expected).abs() < 0.002, "{dtype:?} at {row}: {actual} vs {expected}");
@@ -1881,6 +1911,45 @@ mod tests {
         }, "tiled skinny projection").unwrap();
         stream.sync().unwrap();
         assert_eq!(eager.download::<u16>(rows * output_stride).unwrap(), tiled.download::<u16>(rows * output_stride).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn relative_window_graph_replays_current_position_through_ring_wrap() -> Result<()> {
+        crate::gpu::set_device(0)?;
+        let stream = Stream::new()?;
+        let position = DevBuf::from_slice(&[0i32])?;
+        let query = DevBuf::from_slice(&[to_bf16(0.5); HEAD_DIM])?;
+        let gate = DevBuf::from_slice(&[0u16; HEAD_DIM])?;
+        let bias = DevBuf::from_slice(&vec![0u16; 129])?;
+        let sink = DevBuf::from_slice(&[0u16])?;
+        let output = DevBuf::new(HEAD_DIM * 2)?;
+        let partial = DevBuf::new(MAX_TILES * (HEAD_DIM + 2) * 4)?;
+        let zero = DevBuf::from_slice(&[0i32])?;
+        let scale = DevBuf::from_slice(&[KV_GLOBAL_SCALE])?;
+        let values = DevBuf::new(HEAD_DIM * 2)?;
+        for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
+            let kv = RingKv::new(133, 129, 1, HEAD_DIM, false, dtype)?;
+            let attention = RelativeAttention { stream: &stream, kv: &kv, heads: 1, kv_heads: 1, extent: 129,
+                scale: KV_GLOBAL_SCALE, partial: partial.ptr() };
+            let rows = || RelativeRows { query: query.ptr(), gate: gate.ptr(), sink: sink.ptr(), bias: bias.ptr(), output: output.ptr() };
+            let graph = GraphCache::new(1);
+            for step in 0..137 {
+                values.upload(&[to_bf16((step % 13) as f32 * 0.25); HEAD_DIM])?;
+                kv.store(step, query.ptr(), values.ptr(), &zero, &scale, &stream)?;
+                stream.sync()?;
+                if step < 128 { continue; }
+                position.upload(&[step as i32])?;
+                unsafe { attention.decode(rows(), step)?; }
+                stream.sync()?;
+                let expected = output.download::<u16>(HEAD_DIM)?;
+                graph.launch_required((), &stream, || unsafe { attention.decode_window(rows(), position.ptr(), 129usize.div_ceil(64)) })?;
+                stream.sync()?;
+                assert_eq!(output.download::<u16>(HEAD_DIM)?, expected, "{dtype:?} at {step}");
+            }
+            assert!(graph.has_graphs());
+        }
+        Ok(())
     }
 
     #[test]

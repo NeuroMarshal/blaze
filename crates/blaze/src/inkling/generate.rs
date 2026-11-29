@@ -447,7 +447,7 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
         state.emit(anchor, &|id| job.stop_ids.contains(&(id as i32)), &mut |id| publish(job, &mut work.timing, stats, id));
         let remaining = state.max_tokens - state.ids.len();
         let draft = state.propose(model, anchor, model.draft_limit().min(remaining), suffix)?;
-        let input: Vec<_> = std::iter::once(anchor).chain(draft.iter().copied()).map(Input::Token).collect();
+        let input: Vec<_> = crate::speculation::verify_tokens(anchor, &draft).map(Input::Token).collect();
         inputs.push((input, draft));
     }
     let mut shape = BatchShape::default();

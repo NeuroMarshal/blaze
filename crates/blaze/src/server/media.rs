@@ -205,7 +205,7 @@ async fn load_for_prompt<T: Send + 'static>(
     }).await.map_err(|err| error(StatusCode::INTERNAL_SERVER_ERROR, format!("image loading failed: {err}")))?
 }
 
-pub(super) type ImageDecoder = fn(&[u8]) -> Result<RgbImage>;
+pub(crate) type ImageDecoder = fn(&[u8]) -> Result<RgbImage>;
 
 pub(super) async fn decode_for_prompt(
     st: &Arc<AppState>,
