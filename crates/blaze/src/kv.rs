@@ -142,6 +142,25 @@ pub(crate) enum KvPosition {
     Device(*const i32),
 }
 
+/// A row pool and the address mapping for one sequence. Indexed slots use absolute token positions.
+#[derive(Clone, Copy)]
+pub(crate) struct KvRead {
+    pub(crate) planes: [*mut u8; 4],
+    pub(crate) capacity: usize,
+    pub(crate) window: usize,
+    pub(crate) slots: *const i32,
+    pub(crate) is_host: bool,
+}
+
+pub(crate) fn pool_view(
+    [k_data, v_data, k_scale, v_scale]: [*mut u8; 4], scale: *const f32, heads: usize, dim: usize, format: c_int,
+) -> sys::blz_nvfp4_pool {
+    sys::blz_nvfp4_pool {
+        k_data, v_data, k_scale, v_scale, k_g: scale, v_g: scale,
+        heads: heads as c_int, dim: dim as c_int, format,
+    }
+}
+
 impl RingKv {
     pub(crate) fn new(capacity: usize, window: usize, heads: usize, dim: usize, host: bool, dtype: KvDtype) -> Result<Self> {
         ensure!(window > 0 && window <= capacity, "invalid KV window {window} for capacity {capacity}");
@@ -169,6 +188,13 @@ impl RingKv {
 
     pub(crate) fn is_host(&self) -> bool {
         self.storage.is_host()
+    }
+
+    pub(crate) fn read_view(&self) -> KvRead {
+        KvRead {
+            planes: self.pointers(0), capacity: self.capacity, window: self.window,
+            slots: std::ptr::null(), is_host: self.is_host(),
+        }
     }
 
     /// The output and optional device position must live on the stream until the kernel completes.

@@ -1,6 +1,6 @@
 use super::{AttentionOperation, PrefillKernel};
 use crate::gpu::{Stream, check};
-use crate::kv::RingKv;
+use crate::kv::KvRead;
 use anyhow::Result;
 use blaze_sys as sys;
 
@@ -8,7 +8,7 @@ pub(crate) const MAX_TILES: usize = 256;
 
 pub(crate) struct RelativeAttention<'a> {
     pub stream: &'a Stream,
-    pub kv: &'a RingKv,
+    pub kv: KvRead,
     pub heads: usize,
     pub kv_heads: usize,
     pub extent: usize,
@@ -45,33 +45,33 @@ impl AttentionOperation<(RelativeRows, RelativeStep)> for RelativeAttention<'_> 
 impl RelativeAttention<'_> {
     /// The projected rows, logits bias, and workspace must be valid on the attention stream.
     pub(crate) unsafe fn decode(&self, rows: RelativeRows, position: usize) -> Result<()> {
-        let tiles = self.kv.window().min(position + 1).div_ceil(64).clamp(1, MAX_TILES);
-        let [keys, values, ks, vs] = self.kv.pointers(0);
+        let tiles = self.kv.window.min(position + 1).div_ceil(64).clamp(1, MAX_TILES);
+        let [keys, values, ks, vs] = self.kv.planes;
         check(unsafe {
             sys::blz_inkling_attention(rows.query, keys, values, ks, vs, rows.bias, rows.sink, rows.gate,
-                rows.output, self.partial, self.heads as i32, self.kv_heads as i32, self.kv.capacity() as i32,
-                self.kv.window() as i32, position as i32, self.extent as i32, tiles as i32, self.scale, self.stream.0)
+                rows.output, self.partial, self.heads as i32, self.kv_heads as i32, self.kv.capacity as i32,
+                self.kv.window as i32, position as i32, self.extent as i32, tiles as i32, self.scale, self.kv.slots, self.stream.0)
         }, "relative decode attention")
     }
 
     /// Position is a device scalar. The tile limit must cover the live window on every replay.
     pub(crate) unsafe fn decode_window(&self, rows: RelativeRows, position: *const i32, tile_limit: usize) -> Result<()> {
-        let [keys, values, ks, vs] = self.kv.pointers(0);
+        let [keys, values, ks, vs] = self.kv.planes;
         check(unsafe {
             sys::blz_relative_decode_window(rows.query, keys, values, ks, vs, rows.bias, rows.sink, rows.gate,
-                rows.output, self.partial, self.heads as i32, self.kv_heads as i32, self.kv.capacity() as i32,
-                self.kv.window() as i32, position, self.extent as i32, tile_limit as i32, self.scale, self.stream.0)
+                rows.output, self.partial, self.heads as i32, self.kv_heads as i32, self.kv.capacity as i32,
+                self.kv.window as i32, position, self.extent as i32, tile_limit as i32, self.scale, self.kv.slots, self.stream.0)
         }, "relative window decode")
     }
 
     /// The projected rows, logits bias, and workspace must be valid on the attention stream.
     pub(crate) unsafe fn prefill(&self, rows: RelativeRows, start: usize, count: usize, kernel: PrefillKernel) -> Result<()> {
-        let [keys, values, ks, vs] = self.kv.pointers(0);
+        let [keys, values, ks, vs] = self.kv.planes;
         check(unsafe {
             sys::blz_inkling_prefill_attention(rows.query, keys, values, ks, vs, rows.bias, rows.sink, rows.gate,
-                rows.output, self.partial, self.heads as i32, self.kv_heads as i32, self.kv.capacity() as i32,
-                self.kv.window() as i32, start as i32, self.extent as i32, count as i32, self.scale,
-                i32::from(kernel.for_step(!self.kv.is_host()) == PrefillKernel::Flash), self.stream.0)
+                rows.output, self.partial, self.heads as i32, self.kv_heads as i32, self.kv.capacity as i32,
+                self.kv.window as i32, start as i32, self.extent as i32, count as i32, self.scale,
+                i32::from(kernel.for_step(!self.kv.is_host) == PrefillKernel::Flash), self.kv.slots, self.stream.0)
         }, "relative prefill attention")
     }
 }

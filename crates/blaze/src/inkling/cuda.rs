@@ -1338,9 +1338,9 @@ impl AttentionScratch {
         }, "Inkling prefill KV convolution")
     }
 
-    fn relative_attention<'a>(&self, gpu: &'a Compute, kv: &'a RingKv, extent: usize) -> RelativeAttention<'a> {
+    fn relative_attention<'a>(&self, gpu: &'a Compute, kv: &RingKv, extent: usize) -> RelativeAttention<'a> {
         RelativeAttention {
-            stream: &gpu.stream, kv, heads: self.heads, kv_heads: self.kv_heads,
+            stream: &gpu.stream, kv: kv.read_view(), heads: self.heads, kv_heads: self.kv_heads,
             extent, scale: KV_GLOBAL_SCALE, partial: self.tiles.ptr(),
         }
     }
@@ -1540,26 +1540,26 @@ mod tests {
 
     #[test]
     #[ignore = "requires a CUDA GPU"]
-    fn tensor_prefill_matches_scalar_for_multiple_query_tiles_and_tail() -> Result<()> {
+    fn relative_attention_preserves_math_with_indexed_or_ring_slots() -> Result<()> {
         crate::gpu::set_device(0)?;
         let stream = Stream::new()?;
         let (heads, rows, window, extent, start) = (3usize, 47usize, 192usize, 64usize, 250usize);
         let capacity = window + rows - 1;
-        let kv = RingKv::new(capacity, window, 1, HEAD_DIM, false, KvDtype::Nvfp4FourOverSix)?;
         let values = |count: usize, salt: usize| -> Result<DevBuf> {
             let data: Vec<u16> = (0..count)
                 .map(|i| to_bf16(((i.wrapping_mul(7919).wrapping_add(i / 31 * salt) % 509) as f32 - 254.0) / 512.0))
                 .collect();
             DevBuf::from_slice(&data)
         };
-        let slots: Vec<i32> = (start + 1 - window..start + rows)
-            .map(|pos| (pos % capacity) as i32)
-            .collect();
-        let slots = DevBuf::from_slice(&slots)?;
+        let first = start + 1 - window;
+        let ring_slots: Vec<i32> = (first..start + rows).map(|pos| (pos % capacity) as i32).collect();
+        let mapped_slots: Vec<i32> = (0..start + rows).map(|pos| ((5 * pos + 19) % capacity) as i32).collect();
+        let ring_writes = DevBuf::from_slice(&ring_slots)?;
+        let indexed_writes = DevBuf::from_slice(&mapped_slots[first..])?;
+        let table = DevBuf::from_slice(&mapped_slots)?;
         let scale = DevBuf::from_slice(&[KV_GLOBAL_SCALE])?;
         let keys = values(capacity * HEAD_DIM, 19)?;
         let vals = values(capacity * HEAD_DIM, 23)?;
-        kv.store_rows(0, keys.ptr(), vals.ptr(), slots.ptr(), capacity, &scale, &stream)?;
         let count = rows * heads * HEAD_DIM;
         let query = values(count, 29)?;
         let gate = values(count, 31)?;
@@ -1567,20 +1567,41 @@ mod tests {
         let relative = values(rows * heads * extent, 41)?;
         let partial = DevBuf::new(rows * heads * MAX_TILES * (HEAD_DIM + 2) * 4)?;
         let output = DevBuf::new(count * 2)?;
-        let [k, v, ks, vs] = kv.pointers(0);
-        let run = |tensor| -> Result<Vec<u16>> {
-            check(unsafe {
-                sys::blz_inkling_prefill_attention(query.ptr(), k, v, ks, vs, relative.ptr(), sink.ptr(),
-                    gate.ptr(), output.ptr(), partial.ptr(), heads as i32, 1, capacity as i32, window as i32,
-                    start as i32, extent as i32, rows as i32, KV_GLOBAL_SCALE, tensor, stream.0)
-            }, "test tiled Inkling attention")?;
-            stream.sync()?;
-            output.download(count)
+        let position = DevBuf::from_slice(&[start as i32])?;
+        let tensors = || RelativeRows {
+            query: query.ptr(), gate: gate.ptr(), sink: sink.ptr(), bias: relative.ptr(), output: output.ptr(),
         };
-        let scalar = run(0)?;
-        let tensor = run(1)?;
-        for (index, (&expected, &actual)) in scalar.iter().zip(&tensor).enumerate() {
-            assert!((from_bf16(expected) - from_bf16(actual)).abs() < 0.002, "score at {index}");
+        for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
+            let ring = RingKv::new(capacity, window, 1, HEAD_DIM, false, dtype)?;
+            let indexed = RingKv::new(capacity, window, 1, HEAD_DIM, false, dtype)?;
+            ring.store_rows(0, keys.ptr(), vals.ptr(), ring_writes.ptr(), capacity, &scale, &stream)?;
+            indexed.store_rows(0, keys.ptr(), vals.ptr(), indexed_writes.ptr(), capacity, &scale, &stream)?;
+            let mut indexed_view = indexed.read_view();
+            indexed_view.slots = table.ptr();
+            let run = |kv, step, count| -> Result<Vec<u16>> {
+                let attention = RelativeAttention { stream: &stream, kv, heads, kv_heads: 1, extent,
+                    scale: KV_GLOBAL_SCALE, partial: partial.ptr() };
+                unsafe { attention.enqueue((tensors(), step)) }?;
+                stream.sync()?;
+                output.download(count)
+            };
+            let split = || RelativeStep::Prefill { start, count: rows, kernel: PrefillKernel::Split };
+            let flash = || RelativeStep::Prefill { start, count: rows, kernel: PrefillKernel::Flash };
+            let scalar = run(ring.read_view(), split(), count)?;
+            let tensor = run(ring.read_view(), flash(), count)?;
+            assert_eq!(scalar, run(indexed_view, split(), count)?, "{dtype:?} split");
+            assert_eq!(tensor, run(indexed_view, flash(), count)?, "{dtype:?} tensor");
+            for (index, (&expected, &actual)) in scalar.iter().zip(&tensor).enumerate() {
+                assert!((from_bf16(expected) - from_bf16(actual)).abs() < 0.002, "{dtype:?} score at {index}");
+            }
+            for step in [start, start + rows - 1] {
+                position.upload(&[step as i32])?;
+                let decode = || RelativeStep::Decode { position: step };
+                let dynamic = || RelativeStep::DecodeWindow { position: position.ptr(), tile_limit: window.div_ceil(64) };
+                let expected = run(ring.read_view(), decode(), heads * HEAD_DIM)?;
+                assert_eq!(expected, run(indexed_view, decode(), heads * HEAD_DIM)?, "{dtype:?} decode");
+                assert_eq!(expected, run(indexed_view, dynamic(), heads * HEAD_DIM)?, "{dtype:?} dynamic decode");
+            }
         }
         Ok(())
     }
@@ -1928,7 +1949,7 @@ mod tests {
         let values = DevBuf::new(HEAD_DIM * 2)?;
         for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
             let kv = RingKv::new(133, 129, 1, HEAD_DIM, false, dtype)?;
-            let attention = RelativeAttention { stream: &stream, kv: &kv, heads: 1, kv_heads: 1, extent: 129,
+            let attention = RelativeAttention { stream: &stream, kv: kv.read_view(), heads: 1, kv_heads: 1, extent: 129,
                 scale: KV_GLOBAL_SCALE, partial: partial.ptr() };
             let rows = || RelativeRows { query: query.ptr(), gate: gate.ptr(), sink: sink.ptr(), bias: bias.ptr(), output: output.ptr() };
             let graph = GraphCache::new(1);
@@ -2008,6 +2029,7 @@ mod tests {
                             2,
                             tiles,
                             KV_GLOBAL_SCALE,
+                            std::ptr::null(),
                             s.0,
                         )
                     },

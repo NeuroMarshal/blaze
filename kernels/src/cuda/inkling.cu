@@ -339,13 +339,14 @@ __device__ __forceinline__ float4 unpack_fp4(uint16_t codes) {
                        blaze::e2m1_value((codes >> 8) & 15), blaze::e2m1_value(codes >> 12));
 }
 
-template <bool Packed, bool Causal = false, bool Dynamic = false>
+template <bool Packed, bool Causal = false, bool Dynamic = false, bool Indexed = false>
 __global__ void attention_tiles(const __nv_bfloat16* q, const uint8_t* keys, const uint8_t* values,
                                 const uint8_t* key_scales, const uint8_t* value_scales,
                                 const __nv_bfloat16* relative, const __nv_bfloat16* sinks,
                                 const __nv_bfloat16* gate, __nv_bfloat16* output,
                                 float* scratch, int kv_heads, int capacity, int window, int position,
-                                int extent, int tile, float global_scale, int query_stride, const int* step_position = nullptr) {
+                                int extent, int tile, float global_scale, int query_stride, const int* step_position = nullptr,
+                                const int* slots = nullptr) {
     if constexpr (Dynamic) position = *step_position;
     const int query_row = Causal ? blockIdx.y : blockIdx.z;
     const int split = Causal ? blockIdx.z : blockIdx.y;
@@ -377,11 +378,14 @@ __global__ void attention_tiles(const __nv_bfloat16* q, const uint8_t* keys, con
 
     float max_logit = -CUDART_INF_F;
     float sum = 0.0f;
-    int slot = (first + warp) % capacity;
+    int slot = Indexed ? 0 : (first + warp) % capacity;
     for (int t = first + warp; t < end; t += WARPS) {
+        if constexpr (Indexed) slot = slots[t];
         const size_t row = size_t(slot) * kv_heads + kv_head;
-        slot += WARPS;
-        if (slot >= capacity) slot -= capacity;
+        if constexpr (!Indexed) {
+            slot += WARPS;
+            if (slot >= capacity) slot -= capacity;
+        }
         float dot = 0.0f;
         if constexpr (Packed) {
             constexpr int codes = HEAD_DIM / 2;
@@ -507,12 +511,13 @@ __global__ void attention_merge(const float* scratch, const __nv_bfloat16* sinks
 
 } // namespace
 
+template<bool Indexed>
 static cudaError_t launch_inkling_attention(const uint16_t* q, const uint8_t* keys, const uint8_t* values,
                                             const uint8_t* key_scales, const uint8_t* value_scales,
                                             const uint16_t* relative, const uint16_t* sinks, const uint16_t* gate,
                                             uint16_t* out, float* scratch, int heads, int kv_heads, int capacity,
                                             int window, int position, int extent, int tiles, float global_scale,
-                                            int queries, int query_stride, cudaStream_t stream) {
+                                            int queries, int query_stride, const int* slots, cudaStream_t stream) {
     if (kv_heads < 1 || heads < 1 || heads % kv_heads != 0 || window < 1 || window > capacity || position < 0 || tiles < 1)
         return cudaErrorInvalidValue;
     const int valid = min(window, position + 1);
@@ -526,11 +531,11 @@ static cudaError_t launch_inkling_attention(const uint16_t* q, const uint8_t* ke
     auto gated = reinterpret_cast<const __nv_bfloat16*>(gate);
     auto result = reinterpret_cast<__nv_bfloat16*>(out);
     if (key_scales) {
-        attention_tiles<true><<<grid, HEAD_DIM, 0, stream>>>(query, keys, values, key_scales, value_scales,
-            biases, sink, gated, result, scratch, kv_heads, capacity, window, position, extent, tile, global_scale, query_stride);
+        attention_tiles<true, false, false, Indexed><<<grid, HEAD_DIM, 0, stream>>>(query, keys, values, key_scales, value_scales,
+            biases, sink, gated, result, scratch, kv_heads, capacity, window, position, extent, tile, global_scale, query_stride, nullptr, slots);
     } else {
-        attention_tiles<false><<<grid, HEAD_DIM, 0, stream>>>(query, keys, values, nullptr, nullptr,
-            biases, sink, gated, result, scratch, kv_heads, capacity, window, position, extent, tile, global_scale, query_stride);
+        attention_tiles<false, false, false, Indexed><<<grid, HEAD_DIM, 0, stream>>>(query, keys, values, nullptr, nullptr,
+            biases, sink, gated, result, scratch, kv_heads, capacity, window, position, extent, tile, global_scale, query_stride, nullptr, slots);
     }
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess || blocks == 1) return err;
@@ -541,21 +546,22 @@ static cudaError_t launch_inkling_attention(const uint16_t* q, const uint8_t* ke
 extern "C" cudaError_t blz_inkling_attention(const uint16_t* q, const uint8_t* keys, const uint8_t* values,
         const uint8_t* ks, const uint8_t* vs, const uint16_t* relative, const uint16_t* sinks, const uint16_t* gate,
         uint16_t* out, float* scratch, int heads, int kv_heads, int capacity, int window, int position, int extent,
-        int tiles, float scale, cudaStream_t stream) {
-    return launch_inkling_attention(q, keys, values, ks, vs, relative, sinks, gate, out, scratch, heads, kv_heads,
-                                    capacity, window, position, extent, tiles, scale, 1, 0, stream);
+        int tiles, float scale, const int* slots, cudaStream_t stream) {
+    const auto launch = slots ? launch_inkling_attention<true> : launch_inkling_attention<false>;
+    return launch(q, keys, values, ks, vs, relative, sinks, gate, out, scratch, heads, kv_heads,
+                  capacity, window, position, extent, tiles, scale, 1, 0, slots, stream);
 }
 
-template<bool Packed>
+template<bool Packed, bool Indexed>
 static cudaError_t launch_decode_window(const uint16_t* q, const uint8_t* k, const uint8_t* v,
         const uint8_t* ks, const uint8_t* vs, const uint16_t* bias, const uint16_t* sink,
         const uint16_t* gate, uint16_t* out, float* partial, int heads, int kv_heads,
-        int capacity, int window, const int* position, int extent, int tiles, float scale, cudaStream_t stream) {
-    attention_tiles<Packed, true, true><<<dim3(heads, 1, tiles), HEAD_DIM, 0, stream>>>(
+        int capacity, int window, const int* position, int extent, int tiles, float scale, const int* slots, cudaStream_t stream) {
+    attention_tiles<Packed, true, true, Indexed><<<dim3(heads, 1, tiles), HEAD_DIM, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q), k, v, ks, vs,
         reinterpret_cast<const __nv_bfloat16*>(bias), reinterpret_cast<const __nv_bfloat16*>(sink),
         reinterpret_cast<const __nv_bfloat16*>(gate), reinterpret_cast<__nv_bfloat16*>(out), partial,
-        kv_heads, capacity, window, 0, extent, 0, scale, heads * HEAD_DIM, position);
+        kv_heads, capacity, window, 0, extent, 0, scale, heads * HEAD_DIM, position, slots);
     const auto status = cudaGetLastError();
     if (status != cudaSuccess || tiles == 1) return status;
     attention_merge<true, true, true><<<heads, HEAD_DIM, 0, stream>>>(partial,
@@ -567,27 +573,30 @@ static cudaError_t launch_decode_window(const uint16_t* q, const uint8_t* k, con
 extern "C" cudaError_t blz_relative_decode_window(const uint16_t* q, const uint8_t* k, const uint8_t* v,
         const uint8_t* ks, const uint8_t* vs, const uint16_t* bias, const uint16_t* sink,
         const uint16_t* gate, uint16_t* out, float* partial, int heads, int kv_heads, int capacity,
-        int window, const int* position, int extent, int tiles, float scale, cudaStream_t stream) {
+        int window, const int* position, int extent, int tiles, float scale, const int* slots, cudaStream_t stream) {
     if (!position || kv_heads < 1 || heads < 1 || heads % kv_heads || window < 1 || window > capacity || tiles < 1 || tiles > 256)
         return cudaErrorInvalidValue;
-    const auto launch = ks ? launch_decode_window<true> : launch_decode_window<false>;
+    const auto launch = slots
+        ? (ks ? launch_decode_window<true, true> : launch_decode_window<false, true>)
+        : (ks ? launch_decode_window<true, false> : launch_decode_window<false, false>);
     return launch(q, k, v, ks, vs, bias, sink, gate, out, partial, heads, kv_heads,
-        capacity, window, position, extent, tiles, scale, stream);
+        capacity, window, position, extent, tiles, scale, slots, stream);
 }
 
 extern "C" cudaError_t blz_dspark_attention(const uint16_t* q, int stride, int rows, const uint8_t* keys,
         const uint8_t* values, const uint8_t* ks, const uint8_t* vs, const uint16_t* sinks, const uint16_t* gate,
         uint16_t* out, float* scratch, int heads, int kv_heads, int capacity, int position, int tiles, float scale,
         cudaStream_t stream) {
-    return launch_inkling_attention(q, keys, values, ks, vs, nullptr, sinks, gate, out, scratch, heads, kv_heads,
-                                    capacity, capacity, position, 0, tiles, scale, rows, stride, stream);
+    return launch_inkling_attention<false>(q, keys, values, ks, vs, nullptr, sinks, gate, out, scratch, heads, kv_heads,
+                                    capacity, capacity, position, 0, tiles, scale, rows, stride, nullptr, stream);
 }
 
-extern "C" cudaError_t blz_inkling_prefill_attention(
+template<bool Indexed>
+static cudaError_t launch_relative_prefill(
         const uint16_t* q, const uint8_t* keys, const uint8_t* values, const uint8_t* ks, const uint8_t* vs,
         const uint16_t* relative, const uint16_t* sinks, const uint16_t* gate, uint16_t* out, float* scratch,
         int heads, int kv_heads, int capacity, int window, int start, int extent, int rows, float scale, int tensor,
-        cudaStream_t stream) {
+        const int* slots, cudaStream_t stream) {
     if (heads < 1 || kv_heads < 1 || heads % kv_heads || window < 1 || window > capacity || start < 0 || rows < 1)
         return cudaErrorInvalidValue;
     const int tiles = min(256, (min(window, start + rows) + 63) / 64);
@@ -603,25 +612,35 @@ extern "C" cudaError_t blz_inkling_prefill_attention(
         const int span = max(128, ((valid + 256 * blaze::fa::kPromptKeys - 1) / (256 * blaze::fa::kPromptKeys)) * blaze::fa::kPromptKeys);
         const int splits = (valid + span - 1) / span;
         const auto err = ks
-            ? blaze::fa::launch_window_prefill<HEAD_DIM, true>(query, keys, values, ks, vs, biases, scratch,
-                heads, kv_heads, capacity, window, start, extent, span, splits, rows, scale, stream)
-            : blaze::fa::launch_window_prefill<HEAD_DIM, false>(query, keys, values, nullptr, nullptr, biases, scratch,
-                heads, kv_heads, capacity, window, start, extent, span, splits, rows, scale, stream);
+            ? blaze::fa::launch_window_prefill<HEAD_DIM, true, Indexed>(query, keys, values, ks, vs, biases, scratch,
+                heads, kv_heads, capacity, window, start, extent, span, splits, rows, scale, slots, stream)
+            : blaze::fa::launch_window_prefill<HEAD_DIM, false, Indexed>(query, keys, values, nullptr, nullptr, biases, scratch,
+                heads, kv_heads, capacity, window, start, extent, span, splits, rows, scale, slots, stream);
         if (err != cudaSuccess) return err;
         attention_merge<false, true><<<dim3(heads, 1, rows), HEAD_DIM, 0, stream>>>(scratch, sink, gated, result, splits);
         return cudaGetLastError();
     }
     if (ks) {
-        attention_tiles<true, true><<<grid, HEAD_DIM, 0, stream>>>(query, keys, values, ks, vs, biases, sink,
-            gated, result, scratch, kv_heads, capacity, window, start, extent, 0, scale, heads * HEAD_DIM);
+        attention_tiles<true, true, false, Indexed><<<grid, HEAD_DIM, 0, stream>>>(query, keys, values, ks, vs, biases, sink,
+            gated, result, scratch, kv_heads, capacity, window, start, extent, 0, scale, heads * HEAD_DIM, nullptr, slots);
     } else {
-        attention_tiles<false, true><<<grid, HEAD_DIM, 0, stream>>>(query, keys, values, nullptr, nullptr, biases,
-            sink, gated, result, scratch, kv_heads, capacity, window, start, extent, 0, scale, heads * HEAD_DIM);
+        attention_tiles<false, true, false, Indexed><<<grid, HEAD_DIM, 0, stream>>>(query, keys, values, nullptr, nullptr, biases,
+            sink, gated, result, scratch, kv_heads, capacity, window, start, extent, 0, scale, heads * HEAD_DIM, nullptr, slots);
     }
     const auto err = cudaGetLastError();
     if (err != cudaSuccess || tiles == 1) return err;
     attention_merge<true><<<dim3(heads, 1, rows), HEAD_DIM, 0, stream>>>(scratch, sink, gated, result, tiles, start, window);
     return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_inkling_prefill_attention(
+        const uint16_t* q, const uint8_t* keys, const uint8_t* values, const uint8_t* ks, const uint8_t* vs,
+        const uint16_t* relative, const uint16_t* sinks, const uint16_t* gate, uint16_t* out, float* scratch,
+        int heads, int kv_heads, int capacity, int window, int start, int extent, int rows, float scale, int tensor,
+        const int* slots, cudaStream_t stream) {
+    const auto launch = slots ? launch_relative_prefill<true> : launch_relative_prefill<false>;
+    return launch(q, keys, values, ks, vs, relative, sinks, gate, out, scratch, heads, kv_heads, capacity,
+                  window, start, extent, rows, scale, tensor, slots, stream);
 }
 
 namespace {

@@ -15,10 +15,11 @@ __device__ inline float warp_sum(float x) {
 constexpr int kPromptQueries = 16;
 constexpr int kPromptKeys = 32;
 
-template<int HeadDim, bool Packed, int Group>
+template<int HeadDim, bool Packed, int Group, bool Indexed>
 __global__ void window_prefill(const __nv_bfloat16* q, const uint8_t* keys, const uint8_t* values,
         const uint8_t* ks, const uint8_t* vs, const __nv_bfloat16* relative, float* scratch, int heads,
-        int kv_heads, int capacity, int window, int start, int extent, int span, int rows, float scale) {
+        int kv_heads, int capacity, int window, int start, int extent, int span, int rows, float scale,
+        const int* slots) {
     static_assert(HeadDim == 128);
     constexpr int kLeading = HeadDim + 8;
     constexpr int kGroups = HeadDim / blaze::kNvfp4Block;
@@ -52,7 +53,7 @@ __global__ void window_prefill(const __nv_bfloat16* q, const uint8_t* keys, cons
             const int row = (i / kChunks) % kPromptKeys;
             const int off = (i % kChunks) * 16;
             const bool valid = base + row < end;
-            const size_t slot = valid ? size_t((base + row) % capacity) * kv_heads + kv_head : 0;
+            const size_t slot = valid ? size_t(Indexed ? slots[base + row] : (base + row) % capacity) * kv_heads + kv_head : 0;
             cp16(&raw[side][row][off], (side ? values : keys) + slot * kRawBytes + off, valid);
             if (off == 0) {
                 *reinterpret_cast<uint64_t*>(scales[side][row]) = valid
@@ -87,8 +88,9 @@ __global__ void window_prefill(const __nv_bfloat16* q, const uint8_t* keys, cons
                 const int row = (i / HeadDim) % kPromptKeys;
                 const int col = i % HeadDim;
                 const auto* data = reinterpret_cast<const __nv_bfloat16*>(side ? values : keys);
-                const size_t slot = size_t((base + row) % capacity) * kv_heads + kv_head;
-                kv_tile[side][row][col] = __float2half(base + row < end ? __bfloat162float(data[slot * HeadDim + col]) : 0.0f);
+                const bool valid = base + row < end;
+                const size_t slot = valid ? size_t(Indexed ? slots[base + row] : (base + row) % capacity) * kv_heads + kv_head : 0;
+                kv_tile[side][row][col] = __float2half(valid ? __bfloat162float(data[slot * HeadDim + col]) : 0.0f);
             }
         }
         __syncthreads();
@@ -193,18 +195,18 @@ __global__ void window_prefill(const __nv_bfloat16* q, const uint8_t* keys, cons
     }
 }
 
-template<int HeadDim, bool Packed>
+template<int HeadDim, bool Packed, bool Indexed>
 cudaError_t launch_window_prefill(const __nv_bfloat16* q, const uint8_t* keys, const uint8_t* values,
         const uint8_t* ks, const uint8_t* vs, const __nv_bfloat16* relative, float* scratch, int heads,
         int kv_heads, int capacity, int window, int start, int extent, int span, int splits, int rows,
-        float scale, cudaStream_t stream) {
+        float scale, const int* slots, cudaStream_t stream) {
     const int queries = (rows + kPromptQueries - 1) / kPromptQueries;
     if (heads / kv_heads == 3) {
-        window_prefill<HeadDim, Packed, 3><<<dim3(kv_heads, splits, queries), 96, 0, stream>>>(
-            q, keys, values, ks, vs, relative, scratch, heads, kv_heads, capacity, window, start, extent, span, rows, scale);
+        window_prefill<HeadDim, Packed, 3, Indexed><<<dim3(kv_heads, splits, queries), 96, 0, stream>>>(
+            q, keys, values, ks, vs, relative, scratch, heads, kv_heads, capacity, window, start, extent, span, rows, scale, slots);
     } else {
-        window_prefill<HeadDim, Packed, 1><<<dim3(heads, splits, queries), 32, 0, stream>>>(
-            q, keys, values, ks, vs, relative, scratch, heads, kv_heads, capacity, window, start, extent, span, rows, scale);
+        window_prefill<HeadDim, Packed, 1, Indexed><<<dim3(heads, splits, queries), 32, 0, stream>>>(
+            q, keys, values, ks, vs, relative, scratch, heads, kv_heads, capacity, window, start, extent, span, rows, scale, slots);
     }
     return cudaGetLastError();
 }

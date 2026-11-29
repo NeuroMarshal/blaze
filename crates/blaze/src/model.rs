@@ -677,20 +677,6 @@ impl HostKv {
     }
 }
 
-fn pool_view(b: &[DevBuf; 4], g: &DevBuf, heads: usize, dim: usize, format: c_int) -> sys::blz_nvfp4_pool {
-    sys::blz_nvfp4_pool {
-        k_data: b[0].ptr(),
-        v_data: b[1].ptr(),
-        k_scale: b[2].ptr(),
-        v_scale: b[3].ptr(),
-        k_g: g.ptr(),
-        v_g: g.ptr(),
-        heads: heads as c_int,
-        dim: dim as c_int,
-        format,
-    }
-}
-
 /// Activations of one forward of up to max_chunk tokens.
 struct Work {
     residual: DevBuf,
@@ -2887,17 +2873,7 @@ impl Model {
                 "row cache invalidate",
             )?;
         }
-        let view = sys::blz_nvfp4_pool {
-            k_data: pool[0].ptr(),
-            v_data: pool[1].ptr(),
-            k_scale: pool[2].ptr(),
-            v_scale: pool[3].ptr(),
-            k_g: self.kv_global.ptr(),
-            v_g: self.kv_global.ptr(),
-            heads: kvh as c_int,
-            dim: hd as c_int,
-            format: kvd.format(),
-        };
+        let view = kv::pool_view(pool.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), kvh, hd, kvd.format());
         let attention = PagedAttention {
             stream: s, query: w.q.ptr(), output: w.attn.ptr(), heads, dim: hd,
             partial_output: w.partial_o.ptr(), partial_stats: w.partial_ml.ptr(),
@@ -2946,8 +2922,8 @@ impl Model {
                 }
                 Some(h) => {
                     let format = view.format;
-                    let compact = pool_view(&h.compact, &self.kv_global, kvh, hd, format);
-                    let stage = pool_view(&h.stage, &self.kv_global, kvh, hd, format);
+                    let compact = kv::pool_view(h.compact.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), kvh, hd, format);
+                    let stage = kv::pool_view(h.stage.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), kvh, hd, format);
                     let no_cache = sys::blz_nvfp4_row_cache { tag: null_mut(), k_data: null_mut(), v_data: null_mut(), k_scale: null_mut(), v_scale: null_mut(), lines: 0 };
                     // BLAZE_KV_HOST_NOCACHE / BLAZE_KV_HOST_STAGE_ALL (checks): gathers without the row cache, every span staged
                     let dbg = |k: &str| std::env::var_os(k).is_some();
@@ -3062,7 +3038,7 @@ impl Model {
         let d_req = DevBuf::from_slice(&[0i32])?;
         let d_len = DevBuf::from_slice(&[ctx as i32])?;
         let pool = &self.kv[0];
-        let view = pool_view(pool, &self.kv_global, kvh, hd, format);
+        let view = kv::pool_view(pool.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), kvh, hd, format);
         let w = &self.work;
         let cap = (w.partial_o.bytes() / (heads * hd * 4)).min(w.partial_ml.bytes() / (heads * 2 * 4));
         let group = heads / kvh;

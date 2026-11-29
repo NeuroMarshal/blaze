@@ -149,3 +149,60 @@ fn query_groups(spans: &[Span]) -> impl Iterator<Item = (usize, usize, usize, us
     (decode > 0).then_some((0, decode, 1, 0)).into_iter()
         .chain(spans.iter().enumerate().skip(decode).map(|(index, span)| (index, 1, span.len, span.offset)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::DevBuf;
+    use crate::kv::{KvDtype, KvPosition, RingKv, pool_view};
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn standard_attention_reads_a_wrapped_ring_through_its_slot_table() -> Result<()> {
+        let (rows, capacity, dim, heads) = (75, 83, 256, 2);
+        let stream = Stream::new()?;
+        let dtype = KvDtype::Nvfp4FourOverSix;
+        let scale = DevBuf::from_slice(&[1.0f32])?;
+        let data = |count: usize, salt: usize| -> Result<DevBuf> {
+            let values: Vec<u16> = (0..count).map(|i| {
+                half::bf16::from_f32((((i * salt + i / 17) % 127) as f32 - 63.0) / 128.0).to_bits()
+            }).collect();
+            DevBuf::from_slice(&values)
+        };
+        let keys = data(rows * dim, 17)?;
+        let values = data(rows * dim, 29)?;
+        let query = data(rows * heads * dim, 37)?;
+        let output = DevBuf::new(rows * heads * dim * size_of::<u16>())?;
+        let parts = unsafe { sys::blz_nvfp4_mha_parts(heads as i32, 1, 1, 1) } as usize;
+        let partial_output = DevBuf::new(parts * heads * dim * size_of::<f32>())?;
+        let partial_stats = DevBuf::new(parts * heads * 2 * size_of::<f32>())?;
+        let table = DevBuf::new(rows * size_of::<i32>())?;
+        let req = DevBuf::from_slice(&[0i32])?;
+        let lengths = DevBuf::from_slice(&[rows as i32])?;
+        let span = Span::append(0, 0, 0, rows, rows)?;
+        let attention = PagedAttention {
+            stream: &stream, query: query.ptr(), output: output.ptr(), heads, dim,
+            partial_output: partial_output.ptr(), partial_stats: partial_stats.ptr(),
+        };
+        let run = |first| -> Result<(Vec<u16>, Vec<u16>)> {
+            let kv = RingKv::new(capacity, rows, 1, dim, false, dtype)?;
+            unsafe { kv.enqueue_slots(table.ptr(), KvPosition::Host(first), rows, &stream) }?;
+            kv.store_rows(0, keys.ptr(), values.ptr(), table.ptr(), rows, &scale, &stream)?;
+            let pages = Pages {
+                pool: pool_view(kv.read_view().planes, scale.ptr(), 1, dim, dtype.format()),
+                table: table.ptr(), stride: rows,
+            };
+            unsafe { attention.prefill(pages, span, false) }?;
+            stream.sync()?;
+            let prefill = output.download::<u16>(rows * heads * dim)?;
+            let index = |b: &DevBuf| sys::blz_index_ptr { ptr: b.ptr::<i32>().cast(), kind: sys::BLZ_I32 };
+            let group = QueryGroup { rows: index(&req), lengths: index(&lengths), sequences: 1, query_len: 1, splits: 1 };
+            unsafe { attention.at(rows - 1).split(pages, group, None) }?;
+            stream.sync()?;
+            let decode = output.download::<u16>(rows * heads * dim)?.split_off((rows - 1) * heads * dim);
+            Ok((prefill, decode))
+        };
+        assert_eq!(run(0)?, run(41)?);
+        Ok(())
+    }
+}
