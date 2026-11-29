@@ -1,7 +1,7 @@
 use super::super::cpu;
 use super::super::cuda::{AttentionClip, AttentionConv, AttentionOutput, AttentionResidual, AttentionScratch, Compute, copy_device, save_history};
 use super::{Controller, Input, Layer, Model, Prediction, Readout, RelativeAttention, Sequence, Shape, from_bf16};
-use crate::execution::{self, ForwardOps, Readout as OutputRows, Span};
+use crate::execution::{self, BatchShape, ForwardOps, Readout as OutputRows, Span};
 use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
 use crate::kv::RingKv;
 use crate::layer_walk::{BoundVisit, LoopEntry};
@@ -1031,10 +1031,15 @@ impl Model {
     }
 
     fn enqueue_forward(&mut self, steps: &mut [Step<'_>]) -> Result<()> {
-        let rows = steps.iter().map(|step| step.span.len).sum();
-        ensure!((1..=self.prefill_chunk).contains(&rows), "step exceeds the prefill workspace");
-        let has_readout = steps.iter().any(|item| item.readout.kind() != OutputRows::None);
-        let batch = steps.len() > 1;
+        let limits = BatchShape { rows: self.prefill_chunk, outputs: self.prefill_chunk, sequences: steps.len() };
+        let mut shape = BatchShape::default();
+        for item in steps.iter() {
+            shape.span(item.span, item.readout.kind(), &limits)?;
+        }
+        ensure!(shape.sequences > 0, "an execution step needs at least one span");
+        let rows = shape.rows;
+        let has_readout = shape.outputs > 0;
+        let batch = shape.sequences > 1;
         let decode = steps.iter().all(|item| item.span.len == 1);
         let windows = if decode {
             std::iter::once(0..rows).collect()

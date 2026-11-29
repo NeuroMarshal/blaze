@@ -1,6 +1,6 @@
 use super::{Model, Options};
 use super::forward::{Prediction, Readout, SampleRow, Step};
-use crate::execution::PrefillLayout;
+use crate::execution::{BatchShape, PrefillLayout, Readout as OutputRows};
 use crate::mm::{EmbedCache, image_hash, image_row_key};
 use crate::sampler::{Rng, SamplingParams};
 use crate::speculation::LookupDraft;
@@ -365,10 +365,8 @@ fn advance_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveStep
     }
     let greedy = jobs[0].1.params.greedy();
     let prefill = jobs[0].2.generation.as_ref().unwrap().prompt_elapsed.is_none();
-    let mut rows_left = model.prefill_chunk();
-    let mut outputs_left = model.readout_rows();
-    let mut outputs = 0;
-    let mut count = 0;
+    let limits = BatchShape { rows: model.prefill_chunk(), outputs: model.readout_rows(), sequences: jobs.len() };
+    let mut batch = BatchShape::default();
     for (_, job, work) in jobs.iter() {
         let state = work.generation.as_ref().unwrap();
         if state.prompt_elapsed.is_none() != prefill || job.abandoned() || job.params.greedy() != greedy
@@ -378,7 +376,7 @@ fn advance_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveStep
         let (rows, readout) = if prefill {
             let start = state.seq.len();
             let end = state.layout.end(start);
-            (end - start, usize::from(end == work.input.len()))
+            (end - start, if end == work.input.len() { OutputRows::Last } else { OutputRows::None })
         } else {
             if state.ids.len() + 1 >= state.max_tokens || state.stopped
                 || state.pending.is_none_or(|id| job.stop_ids.contains(&(id as i32))) {
@@ -386,19 +384,16 @@ fn advance_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveStep
             }
             let remaining = state.max_tokens - state.ids.len() - 1;
             let rows = 1 + model.draft_limit().min(remaining);
-            (rows, rows)
+            (rows, OutputRows::Verify)
         };
-        if rows > rows_left || readout > outputs_left { break; }
-        rows_left -= rows;
-        outputs_left -= readout;
-        outputs += readout;
-        count += 1;
+        if batch.try_push(rows, readout, &limits).is_none() { break; }
     }
+    let count = batch.sequences;
     if count < 2 {
         return (0, Ok(()));
     }
-    if !greedy && outputs > 0 {
-        match model.reserve_sampling(outputs) {
+    if !greedy && batch.outputs > 0 {
+        match model.reserve_sampling(batch.outputs) {
             Ok(true) => {}
             Ok(false) => return (0, Ok(())),
             Err(err) => return (count, Err(err)),

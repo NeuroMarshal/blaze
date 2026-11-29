@@ -1,7 +1,7 @@
 //! GPU rank workers own model shards, step staging buffers and CUDA graphs.
 //! The engine coordinates sequence rows, KV slots and step commands.
 
-use crate::execution::{Readout, Span, prefill_chunks};
+use crate::execution::{BatchShape, Readout, Span, prefill_chunks};
 use crate::graph::{Capture, CudaGraph};
 use crate::gpu::{self, HostMapped, check};
 use crate::model::{Model, Options, Tp};
@@ -1238,9 +1238,11 @@ impl Engine {
             "execution needs one input span per sequence (max {})", self.info.max_seqs);
         let page = self.info.page;
         let mut pages = 0;
-        let mut rows = 0;
+        let max_rows = self.info.step_capacity();
+        let limits = BatchShape { rows: max_rows, outputs: max_rows, sequences: self.info.max_seqs };
+        let mut batch = BatchShape::default();
         for (seq, tokens) in seqs.iter().zip(tokens) {
-            let span = Span::append(rows, seq.row, seq.len(), tokens.len(), self.info.ctx_stride)?;
+            let span = Span::append(batch.rows, seq.row, seq.len(), tokens.len(), self.info.ctx_stride)?;
             ensure!(seq.row < self.info.max_seqs, "invalid sequence row {}", seq.row);
             let vocab = self.info.vocab as u64;
             ensure!(tokens.iter().all(|&id| (id as u64) < vocab || seq.mm.is_some() && crate::mm::is_image_key(id)),
@@ -1249,15 +1251,13 @@ impl Engine {
                 ensure!(tokens.len() <= self.info.max_verify, "{} verify rows exceed capacity {}", tokens.len(), self.info.max_verify);
             }
             pages += span.kv_len.div_ceil(page) - span.start().div_ceil(page);
-            rows += tokens.len();
+            batch.span(span, readout, &limits)?;
         }
-        let max_rows = self.info.step_capacity();
-        ensure!(rows <= max_rows, "{rows} execution rows exceed capacity {max_rows}");
         if self.free_pages.len() < pages {
             bail!("KV cache full: {} free pages for {pages}", self.free_pages.len());
         }
         if let Some(pens) = pens {
-            let outputs = if readout == Readout::Verify { rows } else { seqs.len() };
+            let outputs = batch.outputs;
             ensure!(pens.len() == outputs, "expected {outputs} sampling rows, got {}", pens.len());
             let words = self.info.vocab.div_ceil(32);
             let mut entries = 0usize;
@@ -1289,10 +1289,10 @@ impl Engine {
         // image rows in the step need the three M-RoPE position streams for every row
         m.mrope = seqs.iter().zip(tokens).any(|(s, t)| s.mm.as_ref().is_some_and(|mm| mm.touches_image(s.len(), t.len())));
         for (seq, t) in seqs.iter_mut().zip(tokens) {
-            let kv_len = seq.len() + t.len();
-            m.sparse |= kv_len > self.info.qsa_budget;
             let offset = m.tokens.len();
-            let span = Span { offset, len: t.len(), kv_len, row: seq.row };
+            let span = Span::append(offset, seq.row, seq.len(), t.len(), stride)?;
+            let kv_len = span.kv_len;
+            m.sparse |= kv_len > self.info.qsa_budget;
             m.spans.push(span);
             let start = span.start();
             if let Some(mm) = &seq.mm {

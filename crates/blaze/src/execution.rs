@@ -28,6 +28,46 @@ pub(crate) enum Readout {
     Verify,
 }
 
+impl Readout {
+    pub(crate) fn count(self, rows: usize) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Last => 1,
+            Self::Verify => rows,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BatchShape {
+    pub(crate) rows: usize,
+    pub(crate) outputs: usize,
+    pub(crate) sequences: usize,
+}
+
+impl BatchShape {
+    pub(crate) fn try_push(&mut self, rows: usize, readout: Readout, limits: &Self) -> Option<usize> {
+        let offset = self.rows;
+        let total = offset.checked_add(rows)?;
+        let outputs = self.outputs.checked_add(readout.count(rows))?;
+        if rows == 0 || total > limits.rows || outputs > limits.outputs || self.sequences >= limits.sequences {
+            return None;
+        }
+        self.rows = total;
+        self.outputs = outputs;
+        self.sequences += 1;
+        Some(offset)
+    }
+
+    pub(crate) fn span(&mut self, span: Span, readout: Readout, limits: &Self) -> Result<()> {
+        ensure!(span.offset == self.rows, "expected step offset {}, got {}", self.rows, span.offset);
+        ensure!(self.try_push(span.len, readout, limits).is_some(),
+            "execution exceeds step capacity of {} rows, {} outputs and {} sequences",
+            limits.rows, limits.outputs, limits.sequences);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Span {
     pub offset: usize,
@@ -118,6 +158,20 @@ mod tests {
         assert!(span_end(63, 2, 64).is_err());
         assert!(span_end(0, 0, 64).is_err());
         assert!(span_end(usize::MAX, 2, usize::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn step_counts_output_rows_and_leaves_rejected_spans_unreserved() -> Result<()> {
+        let limits = BatchShape { rows: 10, outputs: 4, sequences: 3 };
+        let mut batch = BatchShape::default();
+        batch.span(Span::append(0, 2, 3, 2, 10)?, Readout::None, &limits)?;
+        assert_eq!(batch.try_push(5, Readout::Verify, &limits), None);
+        assert!(batch.span(Span::append(3, 1, 0, 1, 10)?, Readout::Last, &limits).is_err());
+        assert_eq!(batch.try_push(1, Readout::Last, &limits), Some(2));
+        assert_eq!(batch.try_push(3, Readout::Verify, &limits), Some(3));
+        assert_eq!(batch.try_push(1, Readout::None, &limits), None);
+        assert_eq!((batch.rows, batch.outputs, batch.sequences), (6, 4, 3));
         Ok(())
     }
 
