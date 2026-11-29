@@ -1,13 +1,14 @@
 //! Continuous batching with chunked prefill and recurrent-state prefix snapshots.
 //! Cached prefixes share KV pages; only the remaining prompt tokens are computed.
 
-use crate::engine::{Engine, Penalty, Seq};
+use crate::engine::{Cands, Engine, Penalty, Seq};
 use crate::execution::{BatchShape, Readout};
 use crate::prefix_cache::SnapKind;
 use crate::sampler::{Rng, SamplingParams, sample};
 use crate::speculation::{Acceptance, SpecCost};
 use crate::suffix::{SuffixCorpus, SuffixIndex};
 use anyhow::Result;
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -930,6 +931,24 @@ struct Loop {
     preempted: VecDeque<Active>,
 }
 
+enum VerifyPredictions {
+    Greedy(Vec<Vec<i32>>),
+    Sampled(Vec<Vec<Cands>>),
+}
+
+impl VerifyPredictions {
+    fn pick(&self, batch_row: usize, row: usize, request: &mut Active) -> Option<(i32, Option<TokenLogprob>)> {
+        match self {
+            Self::Greedy(picks) => picks[batch_row].get(row).map(|&token| (token, None)),
+            Self::Sampled(candidates) => {
+                let candidate = candidates[batch_row].get(row)?;
+                let token = sample(candidate, &request.req.params, &mut request.rng);
+                Some((token, logprob_of(candidate, token, request.req.params.logprobs)))
+            }
+        }
+    }
+}
+
 fn log_snapshot_error(err: anyhow::Error) {
     eprintln!("blaze: snapshot failed: {err:#}");
 }
@@ -1322,6 +1341,48 @@ impl Loop {
         self.eagle_on() && self.engine.info.tree_width > 1
     }
 
+    fn verify_edits<'a>(
+        &mut self, order: &[usize], row_count: impl Fn(usize) -> usize,
+        path: impl Fn(usize, usize) -> Cow<'a, [i64]>,
+    ) -> Option<Vec<Penalty>> {
+        if !order.iter().any(|&index| {
+            let req = &self.active[index].req;
+            req.params.needs_candidates() || req.constraint.is_some()
+        }) {
+            return Some(Vec::new());
+        }
+        let words = self.engine.info.vocab.div_ceil(32);
+        let mut edits = Vec::new();
+        for &index in order {
+            for row in 0..row_count(index) {
+                let mut edit = self.edits_for(index, &path(index, row));
+                let req = &mut self.active[index].req;
+                if let Some(constraint) = req.constraint.as_mut() {
+                    edit.mask = constraint.mask(words).unwrap_or_else(|err| {
+                        eprintln!("blaze: grammar dropped: {err}");
+                        req.constraint = None;
+                        None
+                    });
+                }
+                edits.push(edit);
+            }
+        }
+        self.pens_fit(&edits).then_some(edits)
+    }
+
+    fn verify_predictions(
+        &mut self, order: &[usize], tokens: &[&[i64]], parents: Option<&[&[i32]]>, edits: &[Penalty],
+    ) -> Result<VerifyPredictions> {
+        let mut seq_ptrs: Vec<*mut Seq> = order.iter().map(|&i| &mut self.active[i].seq as *mut Seq).collect();
+        // SAFETY: Both callers sort distinct active request indices into verification order.
+        let mut seqs: Vec<&mut Seq> = seq_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
+        if edits.is_empty() {
+            self.engine.verify_many_tree(&mut seqs, tokens, parents).map(VerifyPredictions::Greedy)
+        } else {
+            self.engine.verify_many_tree_sampled(&mut seqs, tokens, parents, edits).map(VerifyPredictions::Sampled)
+        }
+    }
+
     /// Speculative step of every active request (all decoding): drafts verified in one step, each request keeps its
     /// matched drafts and one more token. False: no request has a draft worth verifying (a plain step runs).
     fn spec_step(&mut self) -> Result<bool> {
@@ -1361,45 +1422,13 @@ impl Loop {
         order.sort_by_key(|&i| drafts[i].len());
         let rows: Vec<Vec<i64>> = order
             .iter()
-            .map(|&i| std::iter::once(self.active[i].pending.unwrap() as i64).chain(drafts[i].iter().copied()).collect())
+            .map(|&i| crate::speculation::verify_tokens(self.active[i].pending.unwrap() as i64, &drafts[i]).collect())
             .collect();
-        let sampled = order.iter().any(|&i| self.active[i].req.params.needs_candidates() || self.active[i].req.constraint.is_some());
-        let words = self.engine.info.vocab.div_ceil(32);
-        let mut pens: Vec<Penalty> = Vec::new();
-        if sampled {
-            for &i in &order {
-                for j in 0..=drafts[i].len() {
-                    let mut p = self.edits_for(i, &drafts[i][..j]);
-                    // grammar requests never draft: their one row gets the mask
-                    let a = &mut self.active[i];
-                    if let Some(c) = a.req.constraint.as_mut() {
-                        p.mask = c.mask(words).unwrap_or_else(|e| {
-                            eprintln!("blaze: grammar dropped: {e}");
-                            a.req.constraint = None;
-                            None
-                        });
-                    }
-                    pens.push(p);
-                }
-            }
-            if !self.pens_fit(&pens) {
-                return Ok(false); // a plain step, which splits the requests if their edits still do not fit
-            }
-        }
-        let mut seq_ptrs: Vec<*mut Seq> = order.iter().map(|&i| &mut self.active[i].seq as *mut Seq).collect();
-        // SAFETY: `order` holds distinct indices, so the pointers are distinct and live for these calls.
-        let mut seqs: Vec<&mut Seq> = seq_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
+        let Some(edits) = self.verify_edits(&order, |i| drafts[i].len() + 1,
+            |i, row| Cow::Borrowed(&drafts[i][..row])) else { return Ok(false) };
+        let sampled = !edits.is_empty();
         let row_refs: Vec<&[i64]> = rows.iter().map(Vec::as_slice).collect();
-        enum Predictions {
-            Sampled(Vec<Vec<crate::engine::Cands>>),
-            Greedy(Vec<Vec<i32>>),
-        }
-        let predictions = if sampled {
-            Predictions::Sampled(self.engine.verify_many_sampled(&mut seqs, &row_refs, &pens)?)
-        } else {
-            Predictions::Greedy(self.engine.verify_many(&mut seqs, &row_refs)?)
-        };
-        drop(seqs);
+        let predictions = self.verify_predictions(&order, &row_refs, None, &edits)?;
         let mut accepted = Vec::with_capacity(n);
         let mut finished = Vec::new();
         for (batch_row, &i) in order.iter().enumerate() {
@@ -1407,15 +1436,7 @@ impl Loop {
             let mut finish = None;
             let mut row = 0;
             let emitted = crate::speculation::visit_verified_chain(draft, || {
-                let (pick, logprob) = match &predictions {
-                    Predictions::Greedy(picks) => (*picks[batch_row].get(row)?, None),
-                    Predictions::Sampled(candidates) => {
-                        let candidate = candidates[batch_row].get(row)?;
-                        let a = &mut self.active[i];
-                        let pick = sample(candidate, &a.req.params, &mut a.rng);
-                        (pick, logprob_of(candidate, pick, a.req.params.logprobs))
-                    }
-                };
+                let (pick, logprob) = predictions.pick(batch_row, row, &mut self.active[i])?;
                 row += 1;
                 let (token, stop) = self.emit(i, pick, logprob);
                 finish = stop;
@@ -1439,7 +1460,7 @@ impl Loop {
         }
         // keep the rows whose inputs were accepted: the pending token and the matched drafts
         let mut seq_ptrs: Vec<*mut Seq> = order.iter().map(|&i| &mut self.active[i].seq as *mut Seq).collect();
-        // SAFETY: as above.
+        // SAFETY: `order` only contains distinct active request indices.
         let mut seqs: Vec<&mut Seq> = seq_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
         self.engine.commit_many(&mut seqs, &accepted)?;
         drop(seqs);
@@ -1537,62 +1558,21 @@ impl Loop {
         // decode-only rows first (the engine attends to leading one-row spans in one call)
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&i| rows[i].len());
-        let sampled = order.iter().any(|&i| self.active[i].req.params.needs_candidates() || self.active[i].req.constraint.is_some());
-        let words = self.engine.info.vocab.div_ceil(32);
-        let mut pens: Vec<Penalty> = Vec::new();
-        if sampled {
-            for &i in &order {
-                for r in 0..rows[i].len() {
-                    let mut p = self.edits_for(i, &rows[i].path_tokens(r));
-                    let a = &mut self.active[i];
-                    if let Some(c) = a.req.constraint.as_mut() {
-                        p.mask = c.mask(words).unwrap_or_else(|e| {
-                            eprintln!("blaze: grammar dropped: {e}");
-                            a.req.constraint = None;
-                            None
-                        });
-                    }
-                    pens.push(p);
-                }
-            }
-            if !self.pens_fit(&pens) {
-                return Ok(false);
-            }
-        }
+        let Some(edits) = self.verify_edits(&order, |i| rows[i].len(),
+            |i, row| Cow::Owned(rows[i].path_tokens(row))) else { return Ok(false) };
         let tok_rows: Vec<&[i64]> = order.iter().map(|&i| rows[i].tokens.as_slice()).collect();
         let parent_rows: Vec<&[i32]> = order.iter().map(|&i| rows[i].parents.as_slice()).collect();
-        let mut seq_ptrs: Vec<*mut Seq> = order.iter().map(|&i| &mut self.active[i].seq as *mut Seq).collect();
-        // SAFETY: `order` holds distinct indices, so the pointers are distinct and live for these calls.
-        let mut seqs: Vec<&mut Seq> = seq_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
-        // per request, per row: the greedy pick, or the sampling candidates
-        enum Picks {
-            Greedy(Vec<i32>),
-            Sampled(Vec<crate::engine::Cands>),
-        }
         let tv = Instant::now();
-        let picks: Vec<Picks> = if sampled {
-            let c = self.engine.verify_many_tree_sampled(&mut seqs, &tok_rows, Some(&parent_rows), &pens)?;
-            c.into_iter().map(Picks::Sampled).collect()
-        } else {
-            let p = self.engine.verify_many_tree(&mut seqs, &tok_rows, Some(&parent_rows))?;
-            p.into_iter().map(Picks::Greedy).collect()
-        };
-        drop(seqs);
+        let predictions = self.verify_predictions(&order, &tok_rows, Some(&parent_rows), &edits)?;
         let t_verify = tv.elapsed().as_secs_f64();
         let mut paths = Vec::with_capacity(n);
         let mut finished = Vec::new();
-        for (&i, pk) in order.iter().zip(picks) {
+        for (batch_row, &i) in order.iter().enumerate() {
             let v = &rows[i];
             let mut finish = None;
             let path = v.accept(|r| {
-                let (x, lp) = match &pk {
-                    Picks::Greedy(p) => (p[r], None),
-                    Picks::Sampled(cs) => {
-                        let a = &mut self.active[i];
-                        let x = sample(&cs[r], &a.req.params, &mut a.rng);
-                        (x, logprob_of(&cs[r], x, a.req.params.logprobs))
-                    }
-                };
+                let (x, lp) = predictions.pick(batch_row, r, &mut self.active[i])
+                    .expect("one target prediction per verified tree row");
                 let (tok, f) = self.emit(i, x, lp);
                 let stop = f.is_some();
                 finish = f;
@@ -1617,7 +1597,7 @@ impl Loop {
             paths.push(path);
         }
         let mut seq_ptrs: Vec<*mut Seq> = order.iter().map(|&i| &mut self.active[i].seq as *mut Seq).collect();
-        // SAFETY: as above.
+        // SAFETY: `order` only contains distinct active request indices.
         let mut seqs: Vec<&mut Seq> = seq_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
         let tc = Instant::now();
         self.engine.commit_many_tree(&mut seqs, &paths)?;
@@ -1868,18 +1848,17 @@ impl Loop {
         let t0 = Instant::now();
         let capacity = self.engine.info.step_capacity();
         let limits = BatchShape { rows: capacity, outputs: capacity, sequences: self.engine.info.max_seqs };
-        let mut batch = BatchShape::default();
         let mut prefill = None;
         let mut order = Vec::new();
-        for (index, active) in self.active.iter().enumerate() {
+        let candidates = self.active.iter().enumerate().filter_map(|(index, active)| {
             if active.pending.is_some() {
-                if batch.try_push(1, Readout::Last, &limits).is_some() {
-                    order.push(index);
-                }
-            } else if prefill.is_none() {
-                prefill = Some(index);
+                Some((index, 1, Readout::Last))
+            } else {
+                prefill.get_or_insert(index);
+                None
             }
-        }
+        });
+        let batch = BatchShape::select(candidates, &limits, |index| order.push(index));
         let budget = batch.prefill_budget(self.cfg.step_tokens, &limits);
         let mut chunk_len = 0;
         if let Some(i) = prefill.filter(|_| budget > 0) {

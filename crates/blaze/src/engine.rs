@@ -1414,9 +1414,7 @@ impl Engine {
     /// `verify_many` of draft trees: `parents[i][r]` is the parent row of row r of item i (row 0, the pending token,
     /// -1). Each row sees its ancestors and gets the greedy pick after them; `commit_many_tree` keeps one path.
     pub fn verify_many_tree(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], parents: Option<&[&[i32]]>) -> Result<Vec<Vec<i32>>> {
-        let spans = self.validate_step(seqs, tokens, Readout::Verify, None)?;
-        let meta = Arc::new(self.plan(seqs, tokens, spans, Readout::Verify, parents)?);
-        self.stage_verify(&meta.spans, tokens, parents);
+        let meta = self.prepare_verification(seqs, tokens, parents, None)?;
         let picks = match self.broadcast(|| Cmd::Step(meta.clone(), true, true))? {
             Reply::Tokens(t) => t,
             _ => unreachable!(),
@@ -1434,13 +1432,8 @@ impl Engine {
     pub fn verify_many_tree_sampled(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], parents: Option<&[&[i32]]>,
                                     pens: &[Penalty]) -> Result<Vec<Vec<Cands>>> {
         let need_lse = pens.iter().any(|p| p.need_lse);
-        let spans = self.validate_step(seqs, tokens, Readout::Verify, Some(pens))?;
-        let mut m = self.plan(seqs, tokens, spans, Readout::Verify, parents)?;
-        self.stage_verify(&m.spans, tokens, parents);
-        m.sample = true;
-        fill_edits(&mut m, pens);
-        let n = m.logit_rows.len();
-        let meta = Arc::new(m);
+        let meta = self.prepare_verification(seqs, tokens, parents, Some(pens))?;
+        let n = meta.logit_rows.len();
         let pairs = match self.broadcast(|| Cmd::Step(meta.clone(), true, true))? {
             Reply::Cands(p) => p,
             _ => unreachable!(),
@@ -1454,6 +1447,19 @@ impl Engine {
 
     pub fn verify_sampled(&mut self, seq: &mut Seq, tokens: &[i64], pens: &[Penalty]) -> Result<Vec<Cands>> {
         Ok(self.verify_many_sampled(&mut [seq], &[tokens], pens)?.remove(0))
+    }
+
+    fn prepare_verification(
+        &mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], parents: Option<&[&[i32]]>, edits: Option<&[Penalty]>,
+    ) -> Result<Arc<StepMeta>> {
+        let spans = self.validate_step(seqs, tokens, Readout::Verify, edits)?;
+        let mut meta = self.plan(seqs, tokens, spans, Readout::Verify, parents)?;
+        if let Some(edits) = edits {
+            meta.sample = true;
+            fill_edits(&mut meta, edits);
+        }
+        self.stage_verify(&meta.spans, tokens, parents);
+        Ok(Arc::new(meta))
     }
 
     /// Save what the verify overwrites (per verify slot) and remember its rows for the commit.
