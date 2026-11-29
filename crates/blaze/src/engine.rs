@@ -992,10 +992,10 @@ impl Engine {
         let sizes: Vec<usize> = (14..=21).map(|e| 1usize << e).collect(); // 16 KiB .. 2 MiB
         let s = Arc::new(sizes.clone());
         let Reply::Logits(t) = self.broadcast(|| Cmd::TimeAllReduce(s.clone()))? else { unreachable!() };
-        // the smallest size from which DMA is faster at every larger size measured
+        // Near ties can flip between starts. Keep zero-copy until DMA has a clear lead.
         let mut threshold = i64::MAX;
         for i in (0..sizes.len()).rev() {
-            if t[2 * i + 1] < t[2 * i] {
+            if t[2 * i + 1] < 0.95 * t[2 * i] {
                 threshold = sizes[i] as i64;
             } else {
                 break;
