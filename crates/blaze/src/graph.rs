@@ -1,9 +1,9 @@
-//! CUDA capture and replay. Graph keys, warmup and memory budgets belong to the executor.
+//! CUDA capture, replay and cache lifetimes. Executors supply compatible graph keys.
 
 use crate::gpu::{Stream, check};
 use anyhow::{Result, ensure};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use blaze_sys as sys;
 use std::ptr::null_mut;
@@ -87,5 +87,136 @@ impl<K: Eq + Hash> GraphCache<K> {
         let result = graph.as_ref().map_or_else(enqueue, |graph| graph.launch(stream));
         graphs.insert(key, graph);
         result
+    }
+}
+
+/// One eager run per key, then capture and replay. New shapes run eagerly once the cache is full.
+pub(crate) struct WarmGraphCache<K> {
+    graphs: RefCell<HashMap<K, CudaGraph>>,
+    warmed: RefCell<HashSet<K>>,
+    limit: usize,
+}
+
+impl<K: Eq + Hash + Clone> WarmGraphCache<K> {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { graphs: RefCell::new(HashMap::new()), warmed: RefCell::new(HashSet::new()), limit }
+    }
+
+    pub(crate) fn launch(&self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>) -> Result<()> {
+        let mut graphs = self.graphs.borrow_mut();
+        if let Some(graph) = graphs.get(&key) {
+            return graph.launch(stream);
+        }
+        if graphs.len() >= self.limit || self.warmed.borrow_mut().insert(key.clone()) {
+            return enqueue();
+        }
+        stream.sync()?;
+        let graph = Capture::record(stream, enqueue)?.instantiate()?;
+        graph.launch(stream)?;
+        graphs.insert(key, graph);
+        Ok(())
+    }
+}
+
+pub(crate) struct StageGraphs<K> {
+    graphs: HashMap<K, CudaGraph>,
+    warmed: HashSet<K>,
+    no_graph: HashSet<K>,
+    bytes: HashMap<K, (usize, u64)>,
+    budget: Option<usize>,
+    tick: u64,
+}
+
+impl<K> Default for StageGraphs<K> {
+    fn default() -> Self {
+        Self { graphs: HashMap::new(), warmed: HashSet::new(), no_graph: HashSet::new(),
+            bytes: HashMap::new(), budget: None, tick: 0 }
+    }
+}
+
+impl<K: Eq + Hash + Clone> StageGraphs<K> {
+    pub(crate) fn contains(&self, key: &K) -> bool { self.graphs.contains_key(key) }
+    pub(crate) fn warmed(&self, key: &K) -> bool { self.warmed.contains(key) }
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> { self.graphs.keys() }
+
+    pub(crate) fn launch(&mut self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>) -> Result<()> {
+        self.tick += 1;
+        if let Some(g) = self.graphs.get(&key) {
+            if let Some(b) = self.bytes.get_mut(&key) {
+                b.1 = self.tick;
+            }
+            return g.launch(stream);
+        }
+        if self.no_graph.contains(&key) || self.warmed.insert(key.clone()) {
+            return enqueue();
+        }
+        // The step's own metadata copy is already enqueued; capture after it completes (and earlier replays: graphs
+        // may go below).
+        stream.sync()?;
+        let free0 = crate::gpu::mem_info()?.0;
+        let budget = *self.budget.get_or_insert(free0 / 2);
+        let capture = Capture::record(stream, &enqueue)?;
+        let Ok(graph) = capture.instantiate() else {
+            // This shape falls back to eager execution when its graph cannot be instantiated.
+            if self.no_graph.is_empty() {
+                eprintln!("blaze: a CUDA graph did not instantiate ({:.0} MiB free): its step shape runs eagerly", free0 as f64 / 1048576.0);
+            }
+            self.no_graph.insert(key);
+            return enqueue();
+        };
+        let used = free0.saturating_sub(crate::gpu::mem_info()?.0);
+        graph.launch(stream)?;
+        self.graphs.insert(key.clone(), graph);
+        self.bytes.insert(key.clone(), (used, self.tick));
+        // past the budget: the least recently replayed graphs go (all of them finished: the stream was synchronized)
+        let mut total: usize = self.bytes.values().map(|b| b.0).sum();
+        while total > budget {
+            let Some(old) = self.bytes.iter().filter(|(k, _)| **k != key).min_by_key(|(_, b)| b.1).map(|(k, _)| k.clone()) else { break };
+            total -= self.bytes.remove(&old).map_or(0, |b| b.0);
+            self.graphs.remove(&old);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::{DevBuf, set_device};
+    use std::cell::Cell;
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn warmed_caches_replay_against_current_device_data() -> Result<()> {
+        set_device(0)?;
+        let stream = Stream::new()?;
+        let input = DevBuf::from_slice(&[0u32])?;
+        let output = DevBuf::from_slice(&[0u32])?;
+        let enqueues = Cell::new(0);
+        let enqueue = || {
+            enqueues.set(enqueues.get() + 1);
+            check(unsafe { sys::cudaMemcpyAsync(output.ptr(), input.ptr(), size_of::<u32>(), sys::MEMCPY_D2D, stream.0) },
+                "test graph device copy")
+        };
+
+        let draft = WarmGraphCache::new(1);
+        let mut stage = StageGraphs::default();
+        for index in 0..3 {
+            let value = index + 1u32;
+            input.upload(&[value])?;
+            draft.launch(0, &stream, enqueue)?;
+            stream.sync()?;
+            assert_eq!(output.download::<u32>(1)?, [value]);
+            input.upload(&[value + 3])?;
+            stage.launch(0, &stream, enqueue)?;
+            stream.sync()?;
+            assert_eq!(output.download::<u32>(1)?, [value + 3]);
+        }
+        assert_eq!(enqueues.get(), 4);
+        draft.launch(1, &stream, enqueue)?;
+        draft.launch(1, &stream, enqueue)?;
+        stream.sync()?;
+        assert_eq!(enqueues.get(), 6);
+        Ok(())
     }
 }

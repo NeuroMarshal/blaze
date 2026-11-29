@@ -189,6 +189,42 @@ pub(crate) fn visit_verified_chain<T: Eq>(draft: &[T], mut read: impl FnMut() ->
     emitted
 }
 
+pub(crate) enum CommitRows<'a> {
+    Prefix(usize),
+    Path(&'a [usize]),
+}
+
+impl CommitRows<'_> {
+    pub(crate) fn accepted_drafts(matched: usize) -> Self {
+        Self::Prefix(matched + 1)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Prefix(n) => *n,
+            Self::Path(rows) => rows.len(),
+        }
+    }
+
+    pub(crate) fn validate(&self, available: usize, parents: Option<&[i32]>) -> Result<()> {
+        ensure!(self.len() <= available, "commit has {} rows, only {available} were verified", self.len());
+        if let Self::Path(rows) = self {
+            ensure!(rows.last().is_none_or(|&end| end < available)
+                && rows.first().is_none_or(|&first| first == 0)
+                && rows.windows(2).all(|p| p[0] < p[1]),
+                "tree path {rows:?} must start at 0 and increase within {available} rows");
+        }
+        let row = |index| match self { Self::Prefix(_) => index, Self::Path(rows) => rows[index] };
+        if let Some(parents) = parents {
+            ensure!((1..self.len()).all(|j| parents[row(j)] == row(j - 1) as i32),
+                "commit rows must be an ancestor path of the verified tree");
+        } else if let Self::Path(rows) = self {
+            ensure!(rows.iter().enumerate().all(|(j, &r)| r == j), "a verified chain can only commit a prefix");
+        }
+        Ok(())
+    }
+}
+
 /// Draft acceptance of one request by depth: decayed counts of the draft tokens at depth j that were compared (all
 /// before them accepted) and accepted. Copying is bursty (a draft that starts right tends to stay right), so the
 /// chance at depth j given j - 1 is tracked per depth, shrunk towards the depth before when j has few samples.

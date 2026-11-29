@@ -59,12 +59,14 @@ impl BatchShape {
         Some(offset)
     }
 
-    pub(crate) fn span(&mut self, span: Span, readout: Readout, limits: &Self) -> Result<()> {
-        ensure!(span.offset == self.rows, "expected step offset {}, got {}", self.rows, span.offset);
+    pub(crate) fn append(
+        &mut self, row: usize, position: usize, rows: usize, context: usize, readout: Readout, limits: &Self,
+    ) -> Result<Span> {
+        let span = Span::append(self.rows, row, position, rows, context)?;
         ensure!(self.try_push(span.len, readout, limits).is_some(),
             "execution exceeds step capacity of {} rows, {} outputs and {} sequences",
             limits.rows, limits.outputs, limits.sequences);
-        Ok(())
+        Ok(span)
     }
 }
 
@@ -165,11 +167,14 @@ mod tests {
     fn step_counts_output_rows_and_leaves_rejected_spans_unreserved() -> Result<()> {
         let limits = BatchShape { rows: 10, outputs: 4, sequences: 3 };
         let mut batch = BatchShape::default();
-        batch.span(Span::append(0, 2, 3, 2, 10)?, Readout::None, &limits)?;
+        let prefill = batch.append(2, 3, 2, 10, Readout::None, &limits)?;
+        assert_eq!((prefill.offset, prefill.start(), prefill.kv_len, prefill.row), (0, 3, 5, 2));
+        assert!(prefill.output_rows(Readout::None).is_empty());
         assert_eq!(batch.try_push(5, Readout::Verify, &limits), None);
-        assert!(batch.span(Span::append(3, 1, 0, 1, 10)?, Readout::Last, &limits).is_err());
+        assert!(batch.append(1, 10, 1, 10, Readout::Last, &limits).is_err());
         assert_eq!(batch.try_push(1, Readout::Last, &limits), Some(2));
-        assert_eq!(batch.try_push(3, Readout::Verify, &limits), Some(3));
+        let verify = batch.append(0, 4, 3, 10, Readout::Verify, &limits)?;
+        assert_eq!(verify.output_rows(Readout::Verify), 3..6);
         assert_eq!(batch.try_push(1, Readout::None, &limits), None);
         assert_eq!((batch.rows, batch.outputs, batch.sequences), (6, 4, 3));
         Ok(())

@@ -407,7 +407,8 @@ fn advance_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveStep
 fn prefill_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>, count: usize, stats: &SchedStats) -> Result<()> {
     let t0 = Instant::now();
     let before = model.cpu_expert_routes();
-    let mut offset = 0;
+    let mut shape = BatchShape::default();
+    let limits = model.batch_limits(count);
     let mut steps = Vec::with_capacity(count);
     for (_, job, work) in jobs.iter_mut().take(count) {
         begin_request(job, work, stats);
@@ -417,10 +418,10 @@ fn prefill_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>, count
         let end = state.layout.end(start);
         let readout = if end == prompt.len() { Readout::next(&job.params, &mut state.rng) } else { Readout::None };
         let skip = model.prefill_skip_features(prompt.len(), start, end - start);
-        steps.push(Step::new(offset, &mut state.seq, &prompt[start..end], readout, skip)?);
-        offset += end - start;
+        steps.push(Step::new(&mut shape, &limits, &mut state.seq, &prompt[start..end], readout, skip)?);
     }
-    model.forward_steps(&mut steps)?;
+    let rows = shape.rows;
+    model.forward_steps(&mut steps, shape)?;
     let picks: Vec<_> = steps.into_iter().map(|step| step.result).collect();
     for ((_, _, work), prediction) in jobs.iter_mut().zip(picks) {
         let state = work.generation.as_mut().unwrap();
@@ -429,7 +430,7 @@ fn prefill_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>, count
     }
     let elapsed = t0.elapsed();
     account_batch_routes(jobs, count, model.cpu_expert_routes() - before);
-    stats.prefill_tokens.fetch_add(offset as u64, Ordering::Relaxed);
+    stats.prefill_tokens.fetch_add(rows as u64, Ordering::Relaxed);
     stats.prefill_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
     stats.prefill_step.observe(elapsed.as_secs_f64());
     stats.cache_entries.store(model.cached_prefixes(), Ordering::Relaxed);
@@ -449,17 +450,17 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
         let input: Vec<_> = std::iter::once(anchor).chain(draft.iter().copied()).map(Input::Token).collect();
         inputs.push((input, draft));
     }
-    let mut offset = 0;
+    let mut shape = BatchShape::default();
+    let limits = model.batch_limits(count);
     let mut steps = Vec::with_capacity(count);
     for ((_, job, work), (input, draft)) in jobs.iter_mut().zip(&inputs) {
         let state = work.generation.as_mut().unwrap();
         let readout = if draft.is_empty() { Readout::next(&job.params, &mut state.rng) }
             else { Readout::Verify { draft, sample: (!job.params.greedy()).then_some(SampleRow { params: &job.params, rng: &mut state.rng }) } };
-        steps.push(Step::new(offset, &mut state.seq, input, readout, 0)?);
-        offset += input.len();
+        steps.push(Step::new(&mut shape, &limits, &mut state.seq, input, readout, 0)?);
     }
     let verify_start = Instant::now();
-    model.forward_steps(&mut steps)?;
+    model.forward_steps(&mut steps, shape)?;
     let verify_elapsed = verify_start.elapsed();
     let picks: Vec<_> = steps.into_iter().map(|step| step.result).collect();
     let mut emitted = count;

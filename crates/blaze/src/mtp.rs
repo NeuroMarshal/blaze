@@ -2,7 +2,7 @@
 //! A BF16 KV ring bounds draft context; target verification decides which tokens are accepted.
 
 use crate::eagle::MAX_CHAIN;
-use crate::graph::{Capture, CudaGraph};
+use crate::graph::WarmGraphCache;
 use crate::gpu::{DevBuf, HostMapped, check};
 use crate::linear::{Cut, Linear};
 use crate::model::{HcBlock, Model, load_hc};
@@ -169,8 +169,7 @@ pub struct Mtp {
     record: DevBuf,
     staging: HostMapped,
     meta: DevBuf,
-    graphs: std::collections::HashMap<(usize, usize, bool), CudaGraph>,
-    warmed: std::collections::HashSet<(usize, usize, bool)>,
+    graphs: WarmGraphCache<(usize, usize, bool)>,
     dumped: bool,
 }
 
@@ -423,8 +422,7 @@ impl Mtp {
             record: b(MAX_CHAIN * max_items * 8)?,
             staging: HostMapped::new(meta_bytes)?,
             meta: b(meta_bytes)?,
-            graphs: Default::default(),
-            warmed: Default::default(),
+            graphs: WarmGraphCache::new(MAX_GRAPHS),
             dumped: false,
             cfg,
         };
@@ -596,7 +594,7 @@ impl Mtp {
         }
         let key = (plan.k, n_items, self.use_cands);
         let enqueue = if model.opts.draft_graphs {
-            self.graphed(model, key, |d| d.chain(model, n_items, &fwds[n_ext..]))
+            self.graphs.launch(key, &model.stream, || self.chain(model, n_items, &fwds[n_ext..]))
         } else {
             self.chain(model, n_items, &fwds[n_ext..])
         };
@@ -667,22 +665,6 @@ impl Mtp {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Run `body` through a CUDA graph per `key`: one eager run, then the capture, then replays.
-    fn graphed(&mut self, model: &Model, key: (usize, usize, bool), body: impl Fn(&Self) -> Result<()>) -> Result<()> {
-        let s = &model.stream;
-        if let Some(g) = self.graphs.get(&key) {
-            return g.launch(s);
-        }
-        if self.graphs.len() >= MAX_GRAPHS || self.warmed.insert(key) {
-            return body(self);
-        }
-        s.sync()?;
-        let graph = Capture::record(s, || body(self))?.instantiate()?;
-        graph.launch(s)?;
-        self.graphs.insert(key, graph);
         Ok(())
     }
 

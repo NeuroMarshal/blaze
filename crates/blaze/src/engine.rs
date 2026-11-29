@@ -2,13 +2,13 @@
 //! The engine coordinates sequence rows, KV slots and step commands.
 
 use crate::execution::{BatchShape, Readout, Span, prefill_chunks};
-use crate::graph::{Capture, CudaGraph};
+use crate::graph::StageGraphs;
 use crate::gpu::{self, HostMapped, check};
 use crate::model::{Model, Options, Tp};
+use crate::speculation::CommitRows;
 use crate::prefix_cache::{PrefixCache, PrefixHit, SnapKind};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use blaze_sys as sys;
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::ops::Range;
@@ -93,44 +93,10 @@ struct CommitItem {
     moves: Option<(Vec<(i32, i32)>, Vec<(i32, i32)>)>,
 }
 
-enum CommitRows<'a> {
-    Prefix(usize),
-    Path(&'a [usize]),
-}
-
-impl CommitRows<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Prefix(n) => *n,
-            Self::Path(rows) => rows.len(),
-        }
-    }
-
-    fn validate(&self, available: usize, parents: Option<&[i32]>) -> Result<()> {
-        ensure!(self.len() <= available, "commit has {} rows, only {available} were verified", self.len());
-        if let Self::Path(rows) = self {
-            ensure!(rows.last().is_none_or(|&end| end < available)
-                && rows.first().is_none_or(|&first| first == 0)
-                && rows.windows(2).all(|p| p[0] < p[1]),
-                "tree path {rows:?} must start at 0 and increase within {available} rows");
-        }
-        let row = |index| match self { Self::Prefix(_) => index, Self::Path(rows) => rows[index] };
-        if let Some(parents) = parents {
-            ensure!((1..self.len()).all(|j| parents[row(j)] == row(j - 1) as i32),
-                "commit rows must be an ancestor path of the verified tree");
-        } else if let Self::Path(rows) = self {
-            ensure!(rows.iter().enumerate().all(|(j, &r)| r == j), "a verified chain can only commit a prefix");
-        }
-        Ok(())
-    }
-}
-
 struct VerifiedSpan {
-    row: usize,
+    span: Span,
     slot: usize,
-    start: usize,
     tokens: Arc<Vec<i64>>,
-    offset: usize,
     parents: Option<Vec<i32>>,
 }
 
@@ -211,15 +177,7 @@ struct Runner {
     /// the hang report's view of this rank: (the engine's watch, this rank)
     watch: Option<(Arc<Watch>, usize)>,
     meta_copied: [Option<crate::gpu::Event>; 2],
-    graphs: HashMap<GraphKey, CudaGraph>,
-    warmed: HashSet<GraphKey>,
-    /// The graphs' device memory, measured at each instantiation, within a budget of half the VRAM free at the first
-    /// capture: past it the least recently replayed graphs go (their shapes are captured again when they come back);
-    /// a shape whose graph does not instantiate (out of memory) runs eagerly from then on.
-    graph_bytes: HashMap<GraphKey, (usize, u64)>,
-    graph_budget: Option<usize>,
-    graph_tick: u64,
-    no_graph: HashSet<GraphKey>,
+    graphs: StageGraphs<GraphKey>,
     /// BLAZE_GRAPH_LOG=n (rank 0): how verify steps ran, printed every n of them: [graph replay, first sight (eager),
     /// capture, eager past the graph limit]
     graph_log: Option<(usize, [usize; 4])>,
@@ -315,16 +273,16 @@ impl Runner {
         let key = graph_key(meta, verify);
         let graphable = if verify {
             // verify shapes repeat (the draft lengths), each captured on its second sight
-            self.graphs.contains_key(&key) || self.graphs.keys().filter(|k| k.3).count() < MAX_VERIFY_GRAPHS
+            self.graphs.contains(&key) || self.graphs.keys().filter(|k| k.3).count() < MAX_VERIFY_GRAPHS
         } else {
             meta.spans.iter().all(|sp| sp.len == 1) && !meta.mrope && meta.segs.is_empty()
         };
         if verify && let Some((every, c)) = self.graph_log.as_mut() {
             let i = if !(allow_graph && self.use_graphs) || !graphable {
                 3
-            } else if self.graphs.contains_key(&key) {
+            } else if self.graphs.contains(&key) {
                 0
-            } else if self.warmed.contains(&key) {
+            } else if self.graphs.warmed(&key) {
                 2
             } else {
                 1
@@ -342,7 +300,9 @@ impl Runner {
         self.meta_copied[slot] = Some(copied);
         self.staging_slot ^= usize::from(self.staging.len() == 2);
         if allow_graph && self.use_graphs && graphable {
-            self.run_graph(key, n, &meta.spans)?;
+            self.graphs.launch(key, &self.model.stream, || {
+                self.model.forward(&meta.spans, n, verify, meta.sample, meta.sparse, meta.tree, meta.need_lse, meta.sampling_execution)
+            })?;
         } else {
             self.model.forward(&meta.spans, n, verify, meta.sample, meta.sparse, meta.tree, meta.need_lse, meta.sampling_execution)?;
         }
@@ -355,52 +315,6 @@ impl Runner {
             return Ok(if meta.sample { Reply::Cands(Vec::new()) } else { Reply::Tokens(Vec::new()) });
         }
         if meta.sample { Ok(Reply::Cands(self.model.candidates(n)?)) } else { Ok(Reply::Tokens(self.model.next_tokens(n)?)) }
-    }
-
-    /// Decode step of `n` sequences through its CUDA graph (one per batch size and head mode): one eager run to load
-    /// every kernel, then the capture, then replays. Every rank takes the same path for the same key, so their
-    /// all-reduces stay paired.
-    fn run_graph(&mut self, key: GraphKey, n: usize, spans: &[Span]) -> Result<()> {
-        let (sample, sparse, verify, tree, need_lse) = (key.1, key.2, key.3, key.4, key.5);
-        let execution = key.6;
-        self.graph_tick += 1;
-        if let Some(g) = self.graphs.get(&key) {
-            if let Some(b) = self.graph_bytes.get_mut(&key) {
-                b.1 = self.graph_tick;
-            }
-            return g.launch(&self.model.stream);
-        }
-        if self.no_graph.contains(&key) || self.warmed.insert(key.clone()) {
-            return self.model.forward(spans, n, verify, sample, sparse, tree, need_lse, execution);
-        }
-        // The step's own metadata copy is already enqueued; capture after it completes (and earlier replays: graphs
-        // may go below).
-        self.model.stream.sync()?;
-        let free0 = crate::gpu::mem_info()?.0;
-        let budget = *self.graph_budget.get_or_insert(free0 / 2);
-        let capture = Capture::record(&self.model.stream, || {
-            self.model.forward(spans, n, verify, sample, sparse, tree, need_lse, execution)
-        })?;
-        let Ok(graph) = capture.instantiate() else {
-            // This shape falls back to eager execution when its graph cannot be instantiated.
-            if self.no_graph.is_empty() {
-                eprintln!("blaze: a CUDA graph did not instantiate ({:.0} MiB free): its step shape runs eagerly", free0 as f64 / 1048576.0);
-            }
-            self.no_graph.insert(key);
-            return self.model.forward(spans, n, verify, sample, sparse, tree, need_lse, execution);
-        };
-        let used = free0.saturating_sub(crate::gpu::mem_info()?.0);
-        graph.launch(&self.model.stream)?;
-        self.graphs.insert(key.clone(), graph);
-        self.graph_bytes.insert(key.clone(), (used, self.graph_tick));
-        // past the budget: the least recently replayed graphs go (all of them finished: the stream was synchronized)
-        let mut total: usize = self.graph_bytes.values().map(|b| b.0).sum();
-        while total > budget {
-            let Some(old) = self.graph_bytes.iter().filter(|(k, _)| **k != key).min_by_key(|(_, b)| b.1).map(|(k, _)| k.clone()) else { break };
-            total -= self.graph_bytes.remove(&old).map_or(0, |b| b.0);
-            self.graphs.remove(&old);
-        }
-        Ok(())
     }
 
     fn handle(&mut self, cmd: Cmd) -> Result<Reply> {
@@ -783,7 +697,7 @@ fn worker_main(
             _ => None,
         };
         let graph_log = std::env::var("BLAZE_GRAPH_LOG").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0 && rank == 0).map(|n| (n, [0; 4]));
-        Ok(Runner { model, draft, staging, staging_slot: 0, watch: watch.clone().map(|w| (w, rank)), meta_copied: [None, None], graphs: HashMap::new(), warmed: HashSet::new(), graph_bytes: HashMap::new(), graph_budget: None, graph_tick: 0, no_graph: HashSet::new(), use_graphs, graph_log })
+        Ok(Runner { model, draft, staging, staging_slot: 0, watch: watch.clone().map(|w| (w, rank)), meta_copied: [None, None], graphs: StageGraphs::default(), use_graphs, graph_log })
     };
     let mut runner = match start() {
         Ok(r) => {
@@ -1196,7 +1110,7 @@ impl Engine {
     }
 
     pub fn close(&mut self, seq: Seq) {
-        self.last_verify.retain(|span| span.row != seq.row);
+        self.last_verify.retain(|span| span.span.row != seq.row);
         for pg in self.pages_of(&seq.slots).into_iter().rev() {
             self.unref(pg);
         }
@@ -1205,7 +1119,7 @@ impl Engine {
 
     pub(crate) fn cache_prefix(&mut self, seq: &Seq, tokens: Vec<i64>, kind: SnapKind, uncached_branch: bool) -> Result<()> {
         if tokens.len() != seq.len() || !seq.len().is_multiple_of(self.info.page)
-            || self.last_verify.iter().any(|span| span.row == seq.row)
+            || self.last_verify.iter().any(|span| span.span.row == seq.row)
         {
             return Ok(());
         }
@@ -1232,7 +1146,7 @@ impl Engine {
         self.free_cache_rows.push(snap.row);
     }
 
-    fn validate_step(&self, seqs: &[&mut Seq], tokens: &[&[i64]], readout: Readout, pens: Option<&[Penalty]>) -> Result<()> {
+    fn validate_step(&self, seqs: &[&mut Seq], tokens: &[&[i64]], readout: Readout, pens: Option<&[Penalty]>) -> Result<Vec<Span>> {
         ensure!(self.last_verify.is_empty(), "commit or close the verified sequences before the next execution step");
         ensure!(!seqs.is_empty() && seqs.len() == tokens.len() && seqs.len() <= self.info.max_seqs,
             "execution needs one input span per sequence (max {})", self.info.max_seqs);
@@ -1241,8 +1155,9 @@ impl Engine {
         let max_rows = self.info.step_capacity();
         let limits = BatchShape { rows: max_rows, outputs: max_rows, sequences: self.info.max_seqs };
         let mut batch = BatchShape::default();
+        let mut spans = Vec::with_capacity(seqs.len());
         for (seq, tokens) in seqs.iter().zip(tokens) {
-            let span = Span::append(batch.rows, seq.row, seq.len(), tokens.len(), self.info.ctx_stride)?;
+            let span = batch.append(seq.row, seq.len(), tokens.len(), self.info.ctx_stride, readout, &limits)?;
             ensure!(seq.row < self.info.max_seqs, "invalid sequence row {}", seq.row);
             let vocab = self.info.vocab as u64;
             ensure!(tokens.iter().all(|&id| (id as u64) < vocab || seq.mm.is_some() && crate::mm::is_image_key(id)),
@@ -1251,7 +1166,7 @@ impl Engine {
                 ensure!(tokens.len() <= self.info.max_verify, "{} verify rows exceed capacity {}", tokens.len(), self.info.max_verify);
             }
             pages += span.kv_len.div_ceil(page) - span.start().div_ceil(page);
-            batch.span(span, readout, &limits)?;
+            spans.push(span);
         }
         if self.free_pages.len() < pages {
             bail!("KV cache full: {} free pages for {pages}", self.free_pages.len());
@@ -1274,13 +1189,13 @@ impl Engine {
             }
             ensure!(masks <= self.info.max_seqs, "{masks} grammar masks exceed capacity {}", self.info.max_seqs);
         }
-        Ok(())
+        Ok(spans)
     }
 
-    fn plan(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], readout: Readout, tree: Option<&[&[i32]]>) -> Result<StepMeta> {
+    fn plan(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], spans: Vec<Span>, readout: Readout, tree: Option<&[&[i32]]>) -> Result<StepMeta> {
         let stride = self.info.ctx_stride;
         let page = self.info.page;
-        let mut m = StepMeta { seq_start: vec![0], tree: tree.is_some(), ..Default::default() };
+        let mut m = StepMeta { seq_start: vec![0], spans, tree: tree.is_some(), ..Default::default() };
         let depths = if let Some(parents) = tree {
             tree_metadata(&mut m, parents, tokens, self.info.tree_levels)?
         } else {
@@ -1288,12 +1203,10 @@ impl Engine {
         };
         // image rows in the step need the three M-RoPE position streams for every row
         m.mrope = seqs.iter().zip(tokens).any(|(s, t)| s.mm.as_ref().is_some_and(|mm| mm.touches_image(s.len(), t.len())));
-        for (seq, t) in seqs.iter_mut().zip(tokens) {
-            let offset = m.tokens.len();
-            let span = Span::append(offset, seq.row, seq.len(), t.len(), stride)?;
+        for ((seq, t), &span) in seqs.iter_mut().zip(tokens).zip(&m.spans) {
+            let offset = span.offset;
             let kv_len = span.kv_len;
             m.sparse |= kv_len > self.info.qsa_budget;
-            m.spans.push(span);
             let start = span.start();
             if let Some(mm) = &seq.mm {
                 m.segs.extend(mm.segments(start, t.len(), offset));
@@ -1345,7 +1258,7 @@ impl Engine {
     /// One step: `tokens[i]` is appended to `seqs[i]`; decode items (one token) must come first. Returns the greedy
     /// next token of every item.
     pub fn step(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]]) -> Result<Vec<i32>> {
-        self.validate_step(seqs, tokens, Readout::Last, None)?;
+        let spans = self.validate_step(seqs, tokens, Readout::Last, None)?;
         if let Some(parts) = self.pp_parts(seqs, tokens) {
             let metas = self.plan_parts(seqs, tokens, &parts, Readout::Last, None)?;
             return match self.broadcast(|| Cmd::Steps(metas.clone(), true))? {
@@ -1353,7 +1266,7 @@ impl Engine {
                 _ => unreachable!(),
             };
         }
-        let meta = Arc::new(self.plan(seqs, tokens, Readout::Last, None)?);
+        let meta = Arc::new(self.plan(seqs, tokens, spans, Readout::Last, None)?);
         match self.broadcast(|| Cmd::Step(meta.clone(), true, false))? {
             Reply::Tokens(t) => Ok(t),
             _ => unreachable!(),
@@ -1365,11 +1278,11 @@ impl Engine {
     pub fn prefill_only(&mut self, seq: &mut Seq, tokens: &[i64]) -> Result<()> {
         let seqs = &mut [seq];
         let toks = &[tokens];
-        self.validate_step(seqs, toks, Readout::None, None)?;
+        let spans = self.validate_step(seqs, toks, Readout::None, None)?;
         let metas = if let Some(parts) = self.pp_parts(seqs, toks) {
             self.plan_parts(seqs, toks, &parts, Readout::None, None)?
         } else {
-            vec![Arc::new(self.plan(seqs, toks, Readout::None, None)?)]
+            vec![Arc::new(self.plan(seqs, toks, spans, Readout::None, None)?)]
         };
         // A one-row intermediate chunk must not share a decode graph with a real output row.
         self.broadcast(|| Cmd::Steps(metas.clone(), false))?;
@@ -1378,7 +1291,7 @@ impl Engine {
 
     /// A sampled step returns each row's chosen token and up to 64 logprob alternatives.
     pub fn step_sampled(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], pens: &[Penalty]) -> Result<Vec<Cands>> {
-        self.validate_step(seqs, tokens, Readout::Last, Some(pens))?;
+        let spans = self.validate_step(seqs, tokens, Readout::Last, Some(pens))?;
         let need_lse = pens.iter().any(|p| p.need_lse);
         if let Some(parts) = self.pp_parts(seqs, tokens) {
             let metas = self.plan_parts(seqs, tokens, &parts, Readout::Last, Some(pens))?;
@@ -1392,7 +1305,7 @@ impl Engine {
         if self.pp_chunk != 0 {
             ensure!(pens.iter().map(|p| p.edits.len()).sum::<usize>() <= self.info.max_pen, "too many penalty entries");
         }
-        let mut m = self.plan(seqs, tokens, Readout::Last, None)?;
+        let mut m = self.plan(seqs, tokens, spans, Readout::Last, None)?;
         m.sample = true;
         fill_edits(&mut m, pens);
         let n = m.logit_rows.len();
@@ -1434,7 +1347,13 @@ impl Engine {
             let idx: Vec<usize> = part.iter().map(|p| p.0).collect();
             let toks: Vec<&[i64]> = part.iter().map(|(i, r)| &tokens[*i][r.clone()]).collect();
             let mut sub: Vec<&mut Seq> = seqs.iter_mut().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, s)| &mut **s).collect();
-            let mut m = self.plan(&mut sub, &toks, readout, None)?;
+            let mut offset = 0;
+            let spans = sub.iter().zip(&toks).map(|(seq, tokens)| {
+                let span = Span::append(offset, seq.row, seq.len(), tokens.len(), self.info.ctx_stride)?;
+                offset += tokens.len();
+                Ok(span)
+            }).collect::<Result<Vec<_>>>()?;
+            let mut m = self.plan(&mut sub, &toks, spans, readout, None)?;
             if readout == Readout::Last {
                 let ends = || part.iter().filter(|(i, r)| r.end == tokens[*i].len());
                 let mut keep = part.iter();
@@ -1477,8 +1396,8 @@ impl Engine {
     /// Teacher-forced logits of `tokens` appended to `seq` (one chunk): row i is the distribution after token i.
     pub fn score_chunk(&mut self, seq: &mut Seq, tokens: &[i64]) -> Result<Vec<Vec<f32>>> {
         let seqs = &mut [seq];
-        self.validate_step(seqs, &[tokens], Readout::Last, None)?;
-        let meta = Arc::new(self.plan(seqs, &[tokens], Readout::Last, None)?);
+        let spans = self.validate_step(seqs, &[tokens], Readout::Last, None)?;
+        let meta = Arc::new(self.plan(seqs, &[tokens], spans, Readout::Last, None)?);
         self.broadcast(|| Cmd::Step(meta.clone(), false, false))?;
         match self.broadcast(|| Cmd::AllLogits(tokens.len()))? {
             Reply::AllLogits(l) => Ok(l),
@@ -1496,9 +1415,9 @@ impl Engine {
     /// `verify_many` of draft trees: `parents[i][r]` is the parent row of row r of item i (row 0, the pending token,
     /// -1). Each row sees its ancestors and gets the greedy pick after them; `commit_many_tree` keeps one path.
     pub fn verify_many_tree(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], parents: Option<&[&[i32]]>) -> Result<Vec<Vec<i32>>> {
-        self.validate_step(seqs, tokens, Readout::Verify, None)?;
-        let meta = Arc::new(self.plan(seqs, tokens, Readout::Verify, parents)?);
-        self.stage_verify(seqs, tokens, parents);
+        let spans = self.validate_step(seqs, tokens, Readout::Verify, None)?;
+        let meta = Arc::new(self.plan(seqs, tokens, spans, Readout::Verify, parents)?);
+        self.stage_verify(&meta.spans, tokens, parents);
         let picks = match self.broadcast(|| Cmd::Step(meta.clone(), true, true))? {
             Reply::Tokens(t) => t,
             _ => unreachable!(),
@@ -1516,9 +1435,9 @@ impl Engine {
     pub fn verify_many_tree_sampled(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], parents: Option<&[&[i32]]>,
                                     pens: &[Penalty]) -> Result<Vec<Vec<Cands>>> {
         let need_lse = pens.iter().any(|p| p.need_lse);
-        self.validate_step(seqs, tokens, Readout::Verify, Some(pens))?;
-        let mut m = self.plan(seqs, tokens, Readout::Verify, parents)?;
-        self.stage_verify(seqs, tokens, parents);
+        let spans = self.validate_step(seqs, tokens, Readout::Verify, Some(pens))?;
+        let mut m = self.plan(seqs, tokens, spans, Readout::Verify, parents)?;
+        self.stage_verify(&m.spans, tokens, parents);
         m.sample = true;
         fill_edits(&mut m, pens);
         let n = m.logit_rows.len();
@@ -1539,17 +1458,14 @@ impl Engine {
     }
 
     /// Save what the verify overwrites (per verify slot) and remember its rows for the commit.
-    fn stage_verify(&mut self, seqs: &[&mut Seq], tokens: &[&[i64]], parents: Option<&[&[i32]]>) {
+    fn stage_verify(&mut self, spans: &[Span], tokens: &[&[i64]], parents: Option<&[&[i32]]>) {
         self.last_verify.clear();
-        let mut offset = 0;
-        let mut items = Vec::with_capacity(seqs.len());
-        for (k, (seq, t)) in seqs.iter().zip(tokens).enumerate() {
-            items.push((seq.row, k));
+        let mut items = Vec::with_capacity(spans.len());
+        for (slot, (&span, tokens)) in spans.iter().zip(tokens).enumerate() {
+            items.push((span.row, slot));
             self.last_verify.push(VerifiedSpan {
-                row: seq.row, slot: k, start: seq.len() - t.len(), tokens: Arc::new(t.to_vec()), offset,
-                parents: parents.map(|rows| rows[k].to_vec()),
+                span, slot, tokens: Arc::new(tokens.to_vec()), parents: parents.map(|rows| rows[slot].to_vec()),
             });
-            offset += t.len();
         }
         self.deferred.borrow_mut().push(Deferred::PreVerify(Arc::new(items)));
     }
@@ -1586,11 +1502,11 @@ impl Engine {
         let mut items = Vec::with_capacity(seqs.len());
         for (seq, selection) in seqs.iter().zip(rows) {
             let acc = selection.len();
-            let span = self.last_verify.iter().find(|v| v.row == seq.row)
+            let span = self.last_verify.iter().find(|v| v.span.row == seq.row)
                 .ok_or_else(|| anyhow!("commit without a verify"))?;
-            let (start, offset) = (span.start, span.offset);
-            ensure!(seq.len() == start + span.tokens.len(), "verified sequence length changed before commit");
-            selection.validate(span.tokens.len(), span.parents.as_deref())?;
+            let (start, offset) = (span.span.start(), span.span.offset);
+            ensure!(seq.len() == span.span.kv_len, "verified sequence length changed before commit");
+            selection.validate(span.span.len, span.parents.as_deref())?;
             let mut moves = None;
             let mut tokens = span.tokens.clone();
             if let CommitRows::Path(path) = selection
@@ -1606,7 +1522,7 @@ impl Engine {
                 moves = Some((rows, slots));
                 tokens = Arc::new(path.iter().map(|&r| span.tokens[r]).collect());
             }
-            items.push(CommitItem { row: span.row, accepted: acc, start, tokens, k: span.slot, offset, moves });
+            items.push(CommitItem { row: span.span.row, accepted: acc, start, tokens, k: span.slot, offset, moves });
         }
         let page = self.info.page;
         for (seq, item) in seqs.iter_mut().zip(&items) {
@@ -1626,7 +1542,7 @@ impl Engine {
 
     /// Single-sequence `commit_many` (`rows`: the verified rows, `accepted`: the kept ones).
     pub fn commit(&mut self, seq: &mut Seq, rows: usize, accepted: usize) -> Result<()> {
-        ensure!(self.last_verify.iter().any(|v| v.row == seq.row && v.tokens.len() == rows),
+        ensure!(self.last_verify.iter().any(|v| v.span.row == seq.row && v.tokens.len() == rows),
             "commit row count does not match verification");
         self.commit_many(&mut [seq], &[accepted])
     }
@@ -1887,8 +1803,9 @@ mod tests {
 
         let mut seqs = [&mut a, &mut b];
         let tokens: &[&[i64]] = &[&[1, 2], &[3, 4]];
-        engine.plan(&mut seqs, tokens, Readout::Verify, None).unwrap();
-        engine.stage_verify(&seqs, tokens, None);
+        let spans = engine.validate_step(&seqs, tokens, Readout::Verify, None).unwrap();
+        let meta = engine.plan(&mut seqs, tokens, spans, Readout::Verify, None).unwrap();
+        engine.stage_verify(&meta.spans, tokens, None);
         assert!(engine.commit_many(&mut seqs, &[0, 3]).is_err());
         assert_eq!((seqs[0].len(), seqs[1].len()), (2, 2));
         engine.commit_many(&mut seqs, &[0, 1]).unwrap();

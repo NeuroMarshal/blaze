@@ -1,7 +1,7 @@
 //! EAGLE-4 drafter (eagle-hq/EAGLE-4): target features at p and token p + 1 predict token p + 2.
 //! The draft uses a BF16 KV ring; tensor-parallel ranks share the candidate selection.
 
-use crate::graph::{Capture, CudaGraph};
+use crate::graph::WarmGraphCache;
 use crate::gpu::{DevBuf, HostMapped, check};
 use std::sync::Arc;
 use crate::linear::{Cut, Linear};
@@ -179,13 +179,12 @@ pub struct Draft {
     record: DevBuf,
     staging: HostMapped,
     meta: DevBuf,
-    graphs: std::collections::HashMap<DraftKey, CudaGraph>,
+    graphs: WarmGraphCache<DraftKey>,
     /// draft trees: (K, D) of the buffers, the device tree, the frontier's hidden inputs, every row's top-K
     tree_shape: (usize, usize),
     tree: Option<TreeBufs>,
     /// drafting calls dumped so far (BLAZE_DRAFT_DUMP)
     dumped: usize,
-    warmed: std::collections::HashSet<DraftKey>,
 }
 
 /// A captured draft call after its (eager) extend: chain length, items, the tree shape ((0, 0): a chain).
@@ -385,11 +384,10 @@ impl Draft {
             record: b(MAX_CHAIN * max_items * 8)?,
             staging: HostMapped::new(meta_bytes)?,
             meta: b(meta_bytes)?,
-            graphs: Default::default(),
+            graphs: WarmGraphCache::new(MAX_DRAFT_GRAPHS),
             tree_shape: (tk, td),
             tree,
             dumped: 0,
-            warmed: Default::default(),
             cfg,
         };
         // the drafter's GEMV launches (MXFP8 and BF16 weights) for this device
@@ -545,7 +543,7 @@ impl Draft {
         if plan.k > 0 {
             let key: DraftKey = (plan.k, n_items, (0, 0));
             if model.opts.draft_graphs {
-                self.graphed(model, key, |d| d.chain(model, n_items, &fwds[n_ext..]))?;
+                self.graphs.launch(key, &model.stream, || self.chain(model, n_items, &fwds[n_ext..]))?;
             } else {
                 self.chain(model, n_items, &fwds[n_ext..])?;
             }
@@ -580,7 +578,7 @@ impl Draft {
         self.extend(model, plan, &fwds[..n_ext], &ext_start)?;
         let key: DraftKey = (0, n_items, (k, d));
         if model.opts.draft_graphs {
-            self.graphed(model, key, |dr| dr.grow(model, n_items, &fwds[n_ext..]))?;
+            self.graphs.launch(key, &model.stream, || self.grow(model, n_items, &fwds[n_ext..]))?;
         } else {
             self.grow(model, n_items, &fwds[n_ext..])?;
         }
@@ -778,23 +776,6 @@ impl Draft {
                 }
             }
         }
-        Ok(())
-    }
-
-    /// Run `body` through a CUDA graph per `key` (as SGLang's EAGLE draft graph runner): one eager run, then the
-    /// capture, then replays; eager past MAX_DRAFT_GRAPHS shapes.
-    fn graphed(&mut self, model: &Model, key: DraftKey, body: impl Fn(&Self) -> Result<()>) -> Result<()> {
-        let s = &model.stream;
-        if let Some(g) = self.graphs.get(&key) {
-            return g.launch(s);
-        }
-        if self.graphs.len() >= MAX_DRAFT_GRAPHS || self.warmed.insert(key.clone()) {
-            return body(self);
-        }
-        s.sync()?;
-        let graph = Capture::record(s, || body(self))?.instantiate()?;
-        graph.launch(s)?;
-        self.graphs.insert(key, graph);
         Ok(())
     }
 

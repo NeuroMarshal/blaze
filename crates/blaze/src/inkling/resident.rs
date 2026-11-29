@@ -6,6 +6,7 @@ use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
 use crate::kv::RingKv;
 use crate::layer_walk::{BoundVisit, LoopEntry};
 use crate::sampler::SamplingRow;
+use crate::speculation::CommitRows;
 use anyhow::{Context, Result, ensure};
 use blaze_sys as sys;
 use std::ptr::{null, null_mut};
@@ -431,8 +432,8 @@ pub(in crate::inkling) struct Step<'a> {
 }
 
 impl<'a> Step<'a> {
-    pub(in crate::inkling) fn new(offset: usize, seq: &'a mut Sequence, input: &'a [Input], readout: Readout<'a>, skip_features: usize) -> Result<Self> {
-        let span = Span::append(offset, seq.row, seq.position, input.len(), seq.capacity)?;
+    pub(in crate::inkling) fn new(shape: &mut BatchShape, limits: &BatchShape, seq: &'a mut Sequence, input: &'a [Input], readout: Readout<'a>, skip_features: usize) -> Result<Self> {
+        let span = shape.append(seq.row, seq.position, input.len(), seq.capacity, readout.kind(), limits)?;
         if let Readout::Verify { draft, .. } = &readout {
             ensure!(!draft.is_empty() && draft.len() + 1 == span.len, "verification requires one row per draft plus its anchor");
         }
@@ -441,7 +442,7 @@ impl<'a> Step<'a> {
 
     fn consumed(&self) -> usize {
         match self.result {
-            Some(Prediction::Verified(kept, _)) => kept + 1,
+            Some(Prediction::Verified(kept, _)) => CommitRows::accepted_drafts(kept).len(),
             _ => self.span.len,
         }
     }
@@ -889,6 +890,11 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
             features.capture(stream, 3, w.current.at(skip_values), feature_values, values)?;
         }
         model.read_outputs(steps, chunk, w, device, has_readout)?;
+        for item in steps.iter() {
+            if let Some(Prediction::Verified(kept, _)) = item.result {
+                CommitRows::accepted_drafts(kept).validate(item.span.len, None)?;
+            }
+        }
         if let Some(features) = features {
             for item in steps.iter_mut() {
                 let span = item.span;
@@ -1020,13 +1026,14 @@ impl Model {
         readout: Readout<'a>,
         skip_features: usize,
     ) -> Result<Option<Prediction>> {
-        let mut step = Step::new(0, seq, input, readout, skip_features)?;
-        self.forward_steps(std::slice::from_mut(&mut step))?;
+        let mut shape = BatchShape::default();
+        let mut step = Step::new(&mut shape, &self.batch_limits(1), seq, input, readout, skip_features)?;
+        self.forward_steps(std::slice::from_mut(&mut step), shape)?;
         Ok(step.result)
     }
 
-    pub(in crate::inkling) fn forward_steps(&mut self, steps: &mut [Step<'_>]) -> Result<()> {
-        let result = self.enqueue_forward(steps);
+    pub(in crate::inkling) fn forward_steps(&mut self, steps: &mut [Step<'_>], shape: BatchShape) -> Result<()> {
+        let result = self.enqueue_forward(steps, shape);
         if result.is_err() {
             self.drain_resident();
         }
@@ -1043,12 +1050,11 @@ impl Model {
         Ok(device.compute.reserve_sampling(self.cfg.unpadded_vocab, rows))
     }
 
-    fn enqueue_forward(&mut self, steps: &mut [Step<'_>]) -> Result<()> {
-        let limits = BatchShape { rows: self.prefill_chunk, outputs: self.prefill_chunk, sequences: steps.len() };
-        let mut shape = BatchShape::default();
-        for item in steps.iter() {
-            shape.span(item.span, item.readout.kind(), &limits)?;
-        }
+    pub(in crate::inkling) fn batch_limits(&self, sequences: usize) -> BatchShape {
+        BatchShape { rows: self.prefill_chunk, outputs: self.prefill_chunk, sequences }
+    }
+
+    fn enqueue_forward(&mut self, steps: &mut [Step<'_>], shape: BatchShape) -> Result<()> {
         ensure!(shape.sequences > 0, "an execution step needs at least one span");
         let rows = shape.rows;
         let has_readout = shape.outputs > 0;
