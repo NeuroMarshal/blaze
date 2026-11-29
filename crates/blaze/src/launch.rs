@@ -1,12 +1,19 @@
+use crate::engine::Engine;
+use crate::sched::{SchedConfig, Scheduler};
+use crate::server::{self, MmConfig, ServingModel};
+use crate::text::Text;
 use crate::config::CheckpointMetadata;
 use crate::attention::PrefillAttention;
 use crate::kv::KvDtype;
 pub use crate::speculation::Method;
-use crate::vision::VisionMode;
+use crate::vision::{self, EncoderBatch, VisionMode};
 use anyhow::{Result, ensure};
 use clap::ValueEnum;
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub struct LaunchOptions<'a> {
     pub graphs: bool,
@@ -30,14 +37,14 @@ pub struct LaunchOptions<'a> {
     pub vision: VisionMode,
 }
 
-pub enum Executor {
+enum Executor {
     Layered,
     Looped(crate::inkling::Options),
 }
 
 pub struct LaunchPlan {
     pub checkpoint: CheckpointMetadata,
-    pub executor: Executor,
+    executor: Executor,
     pub effective: Value,
 }
 
@@ -126,6 +133,199 @@ impl LaunchOptions<'_> {
         };
         Ok(LaunchPlan { checkpoint, executor, effective })
     }
+}
+
+pub struct ServingOptions<'a> {
+    pub queue: usize,
+    pub vision: VisionMode,
+    pub vision_threads: Option<usize>,
+    pub processor_kwargs: Option<&'a str>,
+    pub image_limit: &'a str,
+    pub encoder_batch: EncoderBatch,
+    pub low_detail_pixels: u64,
+    pub fetch_timeout: Duration,
+    pub fetch_max_bytes: usize,
+    pub media_domains: Vec<String>,
+}
+
+impl LaunchPlan {
+    pub fn uses_layered_engine(&self) -> bool {
+        matches!(&self.executor, Executor::Layered)
+    }
+
+    pub fn prepare_serving(
+        self, runtime: &tokio::runtime::Runtime, path: &Path, options: ServingOptions<'_>,
+        load_layered: impl FnOnce(CheckpointMetadata, usize) -> Result<Engine>,
+        scheduler_config: impl FnOnce(&Engine, &Text) -> Result<SchedConfig>,
+    ) -> Result<ServingModel> {
+        let stage = crate::logging::stage("tokenizer and chat template");
+        let text = Arc::new(Text::load(path)?);
+        let vocab = self.checkpoint.model.vocab;
+        stage.done(format!("vocabulary {vocab}, end tokens {:?}", text.eos));
+
+        match self.executor {
+            Executor::Looped(model) => {
+                let images = if options.image_limit.is_empty() { 4 } else {
+                    server::parse_limit(options.image_limit).map_err(anyhow::Error::msg)?
+                };
+                let media = MmConfig::new(None, Default::default(), images, 0, options.fetch_timeout,
+                    options.fetch_max_bytes, options.media_domains);
+                runtime.block_on(server::prepare_looped(path, text, model, self.checkpoint, options.queue, media))
+            }
+            Executor::Layered => {
+                // the grammar compiler of structured outputs and forced tool calls (llguidance's token trie: about 1.5 s for a
+                // 248k vocabulary) works next to the load
+                let grammar_job = {
+                    let (path, eos) = (path.join("tokenizer.json"), text.eos.clone());
+                    std::thread::Builder::new().name("grammars".into()).spawn(move || {
+                        let t0 = Instant::now();
+                        (crate::structured::Grammars::load(&path, &eos, vocab), t0.elapsed().as_secs_f64())
+                    })?
+                };
+                let mm_kwargs: vision::Overrides = match options.processor_kwargs.filter(|s| !s.trim().is_empty()) {
+                    Some(j) => vision::Overrides::parse(&serde_json::from_str(j).map_err(|e| anyhow::anyhow!("--mm-processor-kwargs: {e}"))?)
+                        .map_err(|e| anyhow::anyhow!("--mm-processor-kwargs: {e}"))?,
+                    None => Default::default(),
+                };
+                let e = load_layered(self.checkpoint, vision::vram_need(path, options.vision, mm_kwargs.max_pixels))?;
+                // Auto checks remaining VRAM after the target model loads.
+                let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
+                let st = (options.vision != VisionMode::Off).then(|| crate::logging::stage(format!("vision tower ({})", format!("{:?}", options.vision).to_lowercase())));
+                let tower =
+                    vision::Vision::load(path, options.vision, options.vision_threads.unwrap_or((cores / 2).max(4)), e.input_device(), mm_kwargs.max_pixels,
+                                                options.encoder_batch)?;
+                if let Some(st) = st {
+                    st.done(if tower.is_some() { "" } else { "none in the checkpoint" });
+                }
+                let mm = server::MmConfig::new(
+                    tower.map(std::sync::Arc::new),
+                    mm_kwargs,
+                    server::parse_limit(options.image_limit).map_err(|e| anyhow::anyhow!(e))?,
+                    options.low_detail_pixels,
+                    options.fetch_timeout,
+                    options.fetch_max_bytes,
+                    options.media_domains,
+                );
+                let max_context = e.info.ctx_stride;
+                let vocab = e.info.vocab;
+                let cfg = scheduler_config(&e, &text)?;
+                let sched = Scheduler::start(e, cfg);
+                let grammars = {
+                    let st = (!grammar_job.is_finished()).then(|| crate::logging::stage("grammar compiler (finishing)"));
+                    let (grammars, secs) = grammar_job.join().map_err(|_| anyhow::anyhow!("the grammar compiler panicked"))?;
+                    if let Some(st) = st {
+                        st.done("");
+                    }
+                    match grammars {
+                        Ok(g) => {
+                            eprintln!("blaze: grammar compiler (structured outputs, forced tool calls) ready in {secs:.2} s, next to the load");
+                            Some(g)
+                        }
+                        Err(e) => {
+                            eprintln!("blaze: structured outputs disabled: {e}");
+                            None
+                        }
+                    }
+                };
+                Ok(ServingModel::new(sched, text, grammars, max_context, vocab, mm))
+            }
+        }
+    }
+
+    pub fn generate(
+        self, path: &Path, text: &Text, prompt: &str, max_tokens: usize, logits: bool,
+        load_layered: impl FnOnce(CheckpointMetadata) -> Result<Engine>,
+    ) -> Result<()> {
+        if let Executor::Looped(mut options) = self.executor {
+            anyhow::ensure!(!logits, "--logits requires a readout with vocabulary scores");
+            options.max_seqs = 1;
+            options.cache_rows = 0;
+            let mut model = crate::inkling::Model::with_metadata(path, options, &self.checkpoint)?;
+            let ids = crate::inkling::tokenize_prompt(&model, text, prompt, &[])?;
+            let params = crate::sampler::SamplingParams { temperature: 0.0, ..Default::default() };
+            let output = crate::inkling::generate(&mut model, text, &ids, max_tokens, &params, || false, |_| true)?;
+            let completion = text.decode(&output.ids)?;
+            if ids.len() <= 200 {
+                print!("{prompt}");
+            }
+            println!("{completion}");
+            let prefill = output.prompt_elapsed.as_secs_f64();
+            let decode = output.decode_elapsed.as_secs_f64();
+            let prompt_tokens = ids.len();
+            let tokens = output.ids.len();
+            eprintln!("blaze: prompt {prompt_tokens} tokens in {prefill:.2} s ({:.0} tok/s), {tokens} tokens decoded in {decode:.2} s ({:.1} tok/s)",
+                prompt_tokens as f64 / prefill, tokens as f64 / decode);
+            return Ok(());
+        }
+        let mut e = load_layered(self.checkpoint)?;
+        let ids: Vec<i64> = text.encode(prompt)?.into_iter().map(i64::from).collect();
+        let mut seq = e.open()?;
+        let t1 = Instant::now();
+        let next = e.prefill(&mut seq, &ids)?;
+        let prefill = t1.elapsed().as_secs_f64();
+        let mut out = vec![next as u32];
+        let stdout = std::io::stdout();
+        if ids.len() > 200 {
+            eprintln!("blaze: prompt of {} tokens", ids.len());
+            print!("{}", text.decode(&out)?);
+        } else {
+            print!("{prompt}{}", text.decode(&out)?);
+        }
+        stdout.lock().flush()?;
+        if logits {
+            show_top(&e, text)?;
+        }
+        // BLAZE_PROFILE_DECODE: profile the decode only (nsys --capture-range=cudaProfilerApi)
+        let profile = std::env::var_os("BLAZE_PROFILE_DECODE").is_some();
+        if profile {
+            crate::gpu::profiler(true)?;
+        }
+        let t2 = Instant::now();
+        // BLAZE_DECODE_LOG=N: decode speed of every N tokens on stderr
+        let every: usize = std::env::var("BLAZE_DECODE_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut lap = Instant::now();
+        while out.len() < max_tokens && !text.eos.contains(out.last().unwrap()) {
+            if every > 0 && out.len() % every == 0 && out.len() > 1 {
+                eprintln!("blaze: tokens {}..{}: {:.1} tok/s", out.len() - every, out.len(), every as f64 / lap.elapsed().as_secs_f64());
+                lap = Instant::now();
+            }
+            let last = [*out.last().unwrap() as i64];
+            let next = e.step(&mut [&mut seq], &[&last])?[0];
+            let prev = text.decode(&out)?;
+            out.push(next as u32);
+            let all = text.decode(&out)?;
+            print!("{}", &all[prev.len().min(all.len())..]);
+            stdout.lock().flush()?;
+            if logits {
+                show_top(&e, text)?;
+            }
+        }
+        let decode = t2.elapsed().as_secs_f64();
+        if profile {
+            crate::gpu::profiler(false)?;
+        }
+        println!();
+        eprintln!(
+            "blaze: prompt {} tokens in {:.2} s ({:.0} tok/s), {} tokens decoded in {:.2} s ({:.1} tok/s)",
+            ids.len(),
+            prefill,
+            ids.len() as f64 / prefill,
+            out.len() - 1,
+            decode,
+            (out.len() - 1) as f64 / decode.max(1e-9)
+        );
+        e.close(seq);
+        Ok(())
+    }
+}
+
+fn show_top(e: &Engine, text: &Text) -> Result<()> {
+    let l = e.last_logits(0)?;
+    let mut idx: Vec<usize> = (0..l.len()).collect();
+    idx.sort_by(|a, b| l[*b].partial_cmp(&l[*a]).unwrap());
+    let top: Vec<String> = idx[..5].iter().map(|&i| format!("{:?}={:.2}", text.decode(&[i as u32]).unwrap_or_default(), l[i])).collect();
+    eprintln!("  [{}]", top.join(" "));
+    Ok(())
 }
 
 #[cfg(test)]

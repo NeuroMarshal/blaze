@@ -1,6 +1,5 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 use blaze::eprintln;
@@ -927,9 +926,9 @@ fn main() -> Result<()> {
             blaze::logging::init(service.logging());
             let cli_sampling = serde_json::json!({"temperature":temperature,"top_p":top_p,"top_k":top_k,"min_p":min_p,"presence_penalty":presence_penalty});
             let defaults = service.sampling(&engine.model, &cli_sampling)?;
-            let plan = engine.launch_plan(spec_method, spec_ngram.unwrap_or(4), vision)?;
+            let mut plan = engine.launch_plan(spec_method, spec_ngram.unwrap_or(4), vision)?;
             effective["sampling"] = serde_json::to_value(&defaults)?;
-            effective["execution"] = plan.effective;
+            effective["execution"] = plan.effective.take();
             let instruct_defaults = service.instruct_sampling(&engine.model, &cli_sampling)?;
             if service.log_format == blaze::logging::Format::Json {
                 blaze::logging::event(blaze::logging::Level::Info, "startup", serde_json::json!({"version":env!("CARGO_PKG_VERSION"),
@@ -972,7 +971,7 @@ fn main() -> Result<()> {
             };
             let media_domains = allowed_media_domains.split(',').map(str::trim)
                 .filter(|domain| !domain.is_empty()).map(str::to_owned).collect();
-            if spec_method == Method::Mtp && matches!(&plan.executor, blaze::launch::Executor::Layered) {
+            if spec_method == Method::Mtp && plan.uses_layered_engine() {
                 // the checkpoint's own MTP head drafts chains
                 if engine.mtp_window == 0 {
                     engine.mtp_window = 8192;
@@ -991,57 +990,21 @@ fn main() -> Result<()> {
             // the API's port first: a port in use fails now, not after minutes of load, and until the model is ready every
             // request gets 503 with the load's progress
             let early = rt.block_on(blaze::server::listen(&cfg.host, cfg.port))?;
-            let st = blaze::logging::stage("tokenizer and chat template");
-            let text = std::sync::Arc::new(blaze::text::Text::load(&engine.model)?);
-            let vocab = plan.checkpoint.model.vocab;
-            st.done(format!("vocabulary {vocab}, end tokens {:?}", text.eos));
-            let model = match plan.executor {
-                blaze::launch::Executor::Looped(options) => {
-                    let media = blaze::server::MmConfig::new(
-                        None, Default::default(), if limit_mm_per_prompt.is_empty() { 4 } else {
-                            blaze::server::parse_limit(&limit_mm_per_prompt).map_err(|err| anyhow::anyhow!(err))?
-                        }, 0, std::time::Duration::from_secs(image_fetch_timeout), image_fetch_max_mib << 20, media_domains,
-                    );
-                    rt.block_on(blaze::server::prepare_looped(
-                        &engine.model, text, options, plan.checkpoint, service.max_queued_requests, media,
-                    ))?
-                }
-                blaze::launch::Executor::Layered => {
-                    // the grammar compiler of structured outputs and forced tool calls (llguidance's token trie: about 1.5 s for a
-                    // 248k vocabulary) works next to the load
-                    let grammar_job = {
-                        let (path, eos) = (engine.model.join("tokenizer.json"), text.eos.clone());
-                        std::thread::Builder::new().name("grammars".into()).spawn(move || {
-                            let t0 = Instant::now();
-                            (blaze::structured::Grammars::load(&path, &eos, vocab), t0.elapsed().as_secs_f64())
-                        })?
-                    };
-                    let mm_kwargs: blaze::vision::Overrides = match mm_processor_kwargs.as_deref().filter(|s| !s.trim().is_empty()) {
-                        Some(j) => blaze::vision::Overrides::parse(&serde_json::from_str(j).map_err(|e| anyhow::anyhow!("--mm-processor-kwargs: {e}"))?)
-                            .map_err(|e| anyhow::anyhow!("--mm-processor-kwargs: {e}"))?,
-                        None => Default::default(),
-                    };
-                    let e = engine.load_with(None, false, blaze::vision::vram_need(&engine.model, vision, mm_kwargs.max_pixels),
-                                             vision == blaze::vision::VisionMode::Gpu, Some(plan.checkpoint))?;
-                    // Auto checks remaining VRAM after the target model loads.
-                    let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
-                    let st = (vision != blaze::vision::VisionMode::Off).then(|| blaze::logging::stage(format!("vision tower ({})", format!("{vision:?}").to_lowercase())));
-                    let tower =
-                        blaze::vision::Vision::load(&engine.model, vision, vision_threads.unwrap_or((cores / 2).max(4)), e.input_device(), mm_kwargs.max_pixels,
-                                                    blaze::vision::EncoderBatch { patches: mm_encoder_patches, images: mm_encoder_batch })?;
-                    if let Some(st) = st {
-                        st.done(if tower.is_some() { "" } else { "none in the checkpoint" });
-                    }
-                    let mm = blaze::server::MmConfig::new(
-                        tower.map(std::sync::Arc::new),
-                        mm_kwargs,
-                        blaze::server::parse_limit(&limit_mm_per_prompt).map_err(|e| anyhow::anyhow!(e))?,
-                        mm_low_detail_pixels,
-                        std::time::Duration::from_secs(image_fetch_timeout),
-                        image_fetch_max_mib << 20,
-                        media_domains,
-                    );
-                    let max_context = e.info.ctx_stride;
+            let model = plan.prepare_serving(
+                &rt, &engine.model,
+                blaze::launch::ServingOptions {
+                    queue: service.max_queued_requests,
+                    vision, vision_threads,
+                    processor_kwargs: mm_processor_kwargs.as_deref(),
+                    image_limit: &limit_mm_per_prompt,
+                    encoder_batch: blaze::vision::EncoderBatch { patches: mm_encoder_patches, images: mm_encoder_batch },
+                    low_detail_pixels: mm_low_detail_pixels,
+                    fetch_timeout: std::time::Duration::from_secs(image_fetch_timeout),
+                    fetch_max_bytes: image_fetch_max_mib << 20,
+                    media_domains,
+                },
+                |checkpoint, vram| engine.load_with(None, false, vram, vision == blaze::vision::VisionMode::Gpu, Some(checkpoint)),
+                |e, text| {
                     let drafter = e.info.draft_window > 0;
                     let drafts = if spec_method == Method::None { 0 } else { spec_ngram.unwrap_or(engine.spec_defaults()?.2) };
                     {
@@ -1059,44 +1022,23 @@ fn main() -> Result<()> {
                     }
                     let vocab = e.info.vocab;
                     let (e_tree_width, e_max_verify) = (e.info.tree_width, e.info.max_verify);
-                    let sched = blaze::sched::Scheduler::start(
-                        e,
-                        blaze::sched::SchedConfig {
-                            step_tokens,
-                            max_requests: service.max_queued_requests,
-                            spec_tokens: drafts,
-                            spec_adaptive: !spec_fixed,
-                            suffix_assist: if drafter && e_tree_width <= 1 { engine.assist().min(e_max_verify.saturating_sub(1)) } else { 0 },
-                            draft_cands: engine.mtp_head_cands.unwrap_or(0) > 0 && engine.mtp_window > 0,
-                            frequent: if engine.mtp_head_cands.unwrap_or(0) > 0 && engine.mtp_window > 0 { text.frequent_ids(vocab, 12288, 6144, 6144, 3072) } else { Vec::new() },
-                            spec_method: match (spec_method, drafter) {
-                                (Method::Ngram | Method::None, _) => blaze::sched::SpecMethod::Ngram,
-                                (Method::Suffix, _) | (Method::Auto, false) => blaze::sched::SpecMethod::Suffix,
-                                (_, true) => blaze::sched::SpecMethod::Eagle,
-                                (_, false) => anyhow::bail!("--spec-method {spec_method} needs an active drafter"),
-                            },
+                    Ok(blaze::sched::SchedConfig {
+                        step_tokens,
+                        max_requests: service.max_queued_requests,
+                        spec_tokens: drafts,
+                        spec_adaptive: !spec_fixed,
+                        suffix_assist: if drafter && e_tree_width <= 1 { engine.assist().min(e_max_verify.saturating_sub(1)) } else { 0 },
+                        draft_cands: engine.mtp_head_cands.unwrap_or(0) > 0 && engine.mtp_window > 0,
+                        frequent: if engine.mtp_head_cands.unwrap_or(0) > 0 && engine.mtp_window > 0 { text.frequent_ids(vocab, 12288, 6144, 6144, 3072) } else { Vec::new() },
+                        spec_method: match (spec_method, drafter) {
+                            (Method::Ngram | Method::None, _) => blaze::sched::SpecMethod::Ngram,
+                            (Method::Suffix, _) | (Method::Auto, false) => blaze::sched::SpecMethod::Suffix,
+                            (_, true) => blaze::sched::SpecMethod::Eagle,
+                            (_, false) => anyhow::bail!("--spec-method {spec_method} needs an active drafter"),
                         },
-                    );
-                    let grammars = {
-                        let st = (!grammar_job.is_finished()).then(|| blaze::logging::stage("grammar compiler (finishing)"));
-                        let (grammars, secs) = grammar_job.join().map_err(|_| anyhow::anyhow!("the grammar compiler panicked"))?;
-                        if let Some(st) = st {
-                            st.done("");
-                        }
-                        match grammars {
-                            Ok(g) => {
-                                eprintln!("blaze: grammar compiler (structured outputs, forced tool calls) ready in {secs:.2} s, next to the load");
-                                Some(g)
-                            }
-                            Err(e) => {
-                                eprintln!("blaze: structured outputs disabled: {e}");
-                                None
-                            }
-                        }
-                    };
-                    blaze::server::ServingModel::new(sched, text, grammars, max_context, vocab, mm)
-                }
-            };
+                    })
+                },
+            )?;
             rt.block_on(blaze::server::serve(early, &engine.model, cfg, model))
         }
         Command::Generate { engine, prompt, prompt_file, max_tokens, logits } => {
@@ -1107,96 +1049,10 @@ fn main() -> Result<()> {
             let text = blaze::text::Text::load(&engine.model)?;
             let speculation = if engine.mtp_window > 0 { Method::Mtp } else if engine.draft_model.is_some() { Method::Draft } else { Method::None };
             let plan = engine.launch_plan(speculation, 3, blaze::vision::VisionMode::Off)?;
-            if let blaze::launch::Executor::Looped(mut options) = plan.executor {
-                anyhow::ensure!(!logits, "--logits requires a readout with vocabulary scores");
-                engine.validate()?;
-                options.max_seqs = 1;
-                options.cache_rows = 0;
-                let mut model = blaze::inkling::Model::with_metadata(&engine.model, options, &plan.checkpoint)?;
-                let ids = blaze::inkling::tokenize_prompt(&model, &text, &prompt, &[])?;
-                let params = blaze::sampler::SamplingParams { temperature: 0.0, ..Default::default() };
-                let output = blaze::inkling::generate(&mut model, &text, &ids, max_tokens, &params, || false, |_| true)?;
-                let completion = text.decode(&output.ids)?;
-                if ids.len() <= 200 {
-                    print!("{prompt}");
-                }
-                println!("{completion}");
-                let prefill = output.prompt_elapsed.as_secs_f64();
-                let decode = output.decode_elapsed.as_secs_f64();
-                let prompt_tokens = ids.len();
-                let tokens = output.ids.len();
-                eprintln!("blaze: prompt {prompt_tokens} tokens in {prefill:.2} s ({:.0} tok/s), {tokens} tokens decoded in {decode:.2} s ({:.1} tok/s)",
-                    prompt_tokens as f64 / prefill, tokens as f64 / decode);
-                return Ok(());
-            }
-            let mut e = engine.load_with(None, logits, 0, false, Some(plan.checkpoint))?;
-            let ids: Vec<i64> = text.encode(&prompt)?.into_iter().map(i64::from).collect();
-            let mut seq = e.open()?;
-            let t1 = Instant::now();
-            let next = e.prefill(&mut seq, &ids)?;
-            let prefill = t1.elapsed().as_secs_f64();
-            let mut out = vec![next as u32];
-            let stdout = std::io::stdout();
-            if ids.len() > 200 {
-                eprintln!("blaze: prompt of {} tokens", ids.len());
-                print!("{}", text.decode(&out)?);
-            } else {
-                print!("{prompt}{}", text.decode(&out)?);
-            }
-            stdout.lock().flush()?;
-            if logits {
-                show_top(&e, &text)?;
-            }
-            // BLAZE_PROFILE_DECODE: profile the decode only (nsys --capture-range=cudaProfilerApi)
-            let profile = std::env::var_os("BLAZE_PROFILE_DECODE").is_some();
-            if profile {
-                blaze::gpu::profiler(true)?;
-            }
-            let t2 = Instant::now();
-            // BLAZE_DECODE_LOG=N: decode speed of every N tokens on stderr
-            let every: usize = std::env::var("BLAZE_DECODE_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let mut lap = Instant::now();
-            while out.len() < max_tokens && !text.eos.contains(out.last().unwrap()) {
-                if every > 0 && out.len() % every == 0 && out.len() > 1 {
-                    eprintln!("blaze: tokens {}..{}: {:.1} tok/s", out.len() - every, out.len(), every as f64 / lap.elapsed().as_secs_f64());
-                    lap = Instant::now();
-                }
-                let last = [*out.last().unwrap() as i64];
-                let next = e.step(&mut [&mut seq], &[&last])?[0];
-                let prev = text.decode(&out)?;
-                out.push(next as u32);
-                let all = text.decode(&out)?;
-                print!("{}", &all[prev.len().min(all.len())..]);
-                stdout.lock().flush()?;
-                if logits {
-                    show_top(&e, &text)?;
-                }
-            }
-            let decode = t2.elapsed().as_secs_f64();
-            if profile {
-                blaze::gpu::profiler(false)?;
-            }
-            println!();
-            eprintln!(
-                "blaze: prompt {} tokens in {:.2} s ({:.0} tok/s), {} tokens decoded in {:.2} s ({:.1} tok/s)",
-                ids.len(),
-                prefill,
-                ids.len() as f64 / prefill,
-                out.len() - 1,
-                decode,
-                (out.len() - 1) as f64 / decode.max(1e-9)
-            );
-            e.close(seq);
-            Ok(())
+            engine.validate()?;
+            plan.generate(&engine.model, &text, &prompt, max_tokens, logits, |checkpoint| {
+                engine.load_with(None, logits, 0, false, Some(checkpoint))
+            })
         }
     }
-}
-
-fn show_top(e: &blaze::engine::Engine, text: &blaze::text::Text) -> Result<()> {
-    let l = e.last_logits(0)?;
-    let mut idx: Vec<usize> = (0..l.len()).collect();
-    idx.sort_by(|a, b| l[*b].partial_cmp(&l[*a]).unwrap());
-    let top: Vec<String> = idx[..5].iter().map(|&i| format!("{:?}={:.2}", text.decode(&[i as u32]).unwrap_or_default(), l[i])).collect();
-    eprintln!("  [{}]", top.join(" "));
-    Ok(())
 }
