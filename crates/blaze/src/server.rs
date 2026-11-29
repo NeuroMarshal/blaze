@@ -252,7 +252,7 @@ pub struct ServingModel {
     max_context: usize,
     vocab: usize,
     mm: MmConfig,
-    adapters: RequestAdapters,
+    adapters: ChatAdapters,
 }
 
 impl ServingModel {
