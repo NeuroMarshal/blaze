@@ -500,8 +500,7 @@ pub struct Engine {
     input_device: i32,
     last_verify: Vec<VerifiedSpan>,
     /// free KV pages and the references of every page (live sequences and snapshots)
-    free_pages: Vec<u32>,
-    page_refs: Vec<u32>,
+    pages: crate::kv::PagePool,
     free_rows: Vec<usize>,
     free_cache_rows: Vec<usize>,
     prefixes: PrefixCache<Snapshot>,
@@ -970,8 +969,7 @@ impl Engine {
             pp_chunk: if stages > 1 { opts_pp_chunk } else { 0 },
             workers,
             last_verify: Vec::new(),
-            free_pages: (0..(info.max_tokens / info.page) as u32).rev().collect(),
-            page_refs: vec![0; info.max_tokens / info.page],
+            pages: crate::kv::PagePool::new(info.max_tokens, info.page)?,
             free_rows: (0..info.max_seqs).rev().collect(),
             free_cache_rows: (info.max_seqs..info.max_seqs + info.cache_rows).rev().collect(),
             prefixes: PrefixCache::new(info.cache_rows),
@@ -1051,34 +1049,20 @@ impl Engine {
 
     /// Free KV slots (whole free pages).
     pub fn free_slots(&self) -> usize {
-        self.free_pages.len() * self.info.page
+        self.pages.free_slots()
     }
 
     pub fn free_page_count(&self) -> usize {
-        self.free_pages.len()
+        self.pages.free_pages()
     }
 
     /// New KV pages a sequence of `len` tokens takes for `rows` more.
     pub fn pages_for(&self, len: usize, rows: usize) -> usize {
-        (len + rows).div_ceil(self.info.page) - len.div_ceil(self.info.page)
+        self.pages.pages_for(len, rows)
     }
 
     pub fn free_rows(&self) -> usize {
         self.free_rows.len()
-    }
-
-    fn unref(&mut self, page: u32) {
-        let r = &mut self.page_refs[page as usize];
-        *r -= 1;
-        if *r == 0 {
-            self.free_pages.push(page);
-        }
-    }
-
-    /// The pages of a slot list (one per page-aligned position).
-    fn pages_of(&self, slots: &[u32]) -> Vec<u32> {
-        let p = self.info.page;
-        slots.iter().step_by(p).map(|&s| s / p as u32).collect()
     }
 
     pub fn open(&mut self) -> Result<Seq> {
@@ -1118,9 +1102,7 @@ impl Engine {
             return Err(err);
         }
         let slots = prefix.map_or_else(Vec::new, |snap| snap.slots.clone());
-        for &slot in slots.iter().step_by(self.info.page) {
-            self.page_refs[slot as usize / self.info.page] += 1;
-        }
+        self.pages.retain(&slots);
         if prefix.is_some() && let Some(hit) = hit {
             self.prefixes.touch(hit, new_request);
         }
@@ -1129,9 +1111,7 @@ impl Engine {
 
     pub fn close(&mut self, seq: Seq) {
         self.last_verify.retain(|item| item.reservation.span().row != seq.row);
-        for pg in self.pages_of(&seq.slots).into_iter().rev() {
-            self.unref(pg);
-        }
+        self.pages.release_tail(&seq.slots, 0);
         self.free_rows.push(seq.row);
     }
 
@@ -1150,17 +1130,13 @@ impl Engine {
             self.free_cache_rows.push(row);
             return Err(err);
         }
-        for pg in self.pages_of(&seq.slots) {
-            self.page_refs[pg as usize] += 1;
-        }
+        self.pages.retain(&seq.slots);
         self.prefixes.insert(insertion, tokens, Snapshot { row, slots: seq.slots.clone() }, kind);
         Ok(())
     }
 
     fn release_snapshot(&mut self, snap: Snapshot) {
-        for pg in self.pages_of(&snap.slots).into_iter().rev() {
-            self.unref(pg);
-        }
+        self.pages.release_tail(&snap.slots, 0);
         self.free_cache_rows.push(snap.row);
     }
 
@@ -1168,7 +1144,6 @@ impl Engine {
         ensure!(self.last_verify.is_empty(), "commit or close the verified sequences before the next execution step");
         ensure!(!seqs.is_empty() && seqs.len() == tokens.len() && seqs.len() <= self.info.max_seqs,
             "execution needs one input span per sequence (max {})", self.info.max_seqs);
-        let page = self.info.page;
         let mut pages = 0;
         let max_rows = self.info.step_capacity();
         let limits = BatchShape { rows: max_rows, outputs: max_rows, sequences: self.info.max_seqs };
@@ -1183,11 +1158,11 @@ impl Engine {
             if readout == Readout::Verify {
                 ensure!(tokens.len() <= self.info.max_verify, "{} verify rows exceed capacity {}", tokens.len(), self.info.max_verify);
             }
-            pages += span.kv_len.div_ceil(page) - span.start().div_ceil(page);
+            pages += self.pages.pages_for(span.start(), span.len);
             spans.push(span);
         }
-        if self.free_pages.len() < pages {
-            bail!("KV cache full: {} free pages for {pages}", self.free_pages.len());
+        if self.pages.free_pages() < pages {
+            bail!("KV cache full: {} free pages for {pages}", self.pages.free_pages());
         }
         if let Some(pens) = pens {
             let outputs = batch.outputs;
@@ -1212,7 +1187,6 @@ impl Engine {
 
     fn plan(&mut self, seqs: &mut [&mut Seq], tokens: &[&[i64]], spans: Vec<Span>, readout: Readout, tree: Option<&[&[i32]]>) -> Result<StepMeta> {
         let stride = self.info.ctx_stride;
-        let page = self.info.page;
         let mut m = StepMeta { seq_start: vec![0], spans, tree: tree.is_some(), ..Default::default() };
         let depths = if let Some(parents) = tree {
             tree_metadata(&mut m, parents, tokens, self.info.tree_levels)?
@@ -1231,13 +1205,7 @@ impl Engine {
             }
             for (j, &id) in t.iter().enumerate() {
                 let p = seq.len();
-                let slot = if p % page == 0 {
-                    let pg = self.free_pages.pop().unwrap();
-                    self.page_refs[pg as usize] = 1;
-                    pg * page as u32
-                } else {
-                    seq.slots[p - 1] + 1
-                };
+                let slot = self.pages.append(&mut seq.slots);
                 // an image placeholder (a prefix-cache key outside the vocabulary): any valid row, replaced by the embedding
                 m.tokens.push(if crate::mm::is_image_key(id) { 0 } else { id });
                 // a chain row sits at its own position; a tree node at its root's plus its depth (siblings share one)
@@ -1263,7 +1231,6 @@ impl Engine {
                 m.rt_index.push((seq.row * stride + p) as i64);
                 m.tok_row.push(seq.row as i32);
                 m.tok_kv_len.push(kv_len as i32);
-                seq.slots.push(slot);
             }
             m.seq_start.push(m.tokens.len() as i32);
             m.rows.push(seq.row as i32);
@@ -1553,16 +1520,10 @@ impl Engine {
             }
             items.push(CommitItem { verified, tokens, k: item.slot, moves });
         }
-        let page = self.info.page;
         for (seq, item) in seqs.iter_mut().zip(&items) {
             let keep = item.verified.accepted().kv_len;
-            // whole pages past the kept positions go back; a partly kept page stays with the sequence
-            let first_free = keep.div_ceil(page) * page;
-            let dropped: Vec<u32> = (first_free..seq.len()).step_by(page).map(|i| seq.slots[i] / page as u32).collect();
+            self.pages.release_tail(&seq.slots, keep);
             seq.slots.truncate(keep);
-            for pg in dropped.into_iter().rev() {
-                self.unref(pg);
-            }
         }
         self.deferred.borrow_mut().push(Deferred::Commit(Arc::new(items)));
         self.last_verify.clear();
@@ -1812,8 +1773,8 @@ mod tests {
     #[test]
     fn malformed_step_and_commit_leave_the_entire_batch_unchanged() {
         let mut engine = Engine {
-            workers: Vec::new(), input_device: 0, last_verify: Vec::new(), free_pages: vec![3, 2, 1, 0],
-            page_refs: vec![0; 4], free_rows: Vec::new(), free_cache_rows: Vec::new(), prefixes: PrefixCache::new(0),
+            workers: Vec::new(), input_device: 0, last_verify: Vec::new(), pages: crate::kv::PagePool::new(16, 4).unwrap(),
+            free_rows: Vec::new(), free_cache_rows: Vec::new(), prefixes: PrefixCache::new(0),
             deferred: Default::default(), lead: 0, watch: Watch::new(0, Vec::new(), 0), pp_chunk: 0,
             info: Info { max_tokens: 16, max_seqs: 2, max_chunk: 8, ctx_stride: 8, vocab: 32,
                 cache_rows: 0, page: 4, qsa_budget: usize::MAX, draft_window: 0, tree_levels: 1,
@@ -1823,7 +1784,7 @@ mod tests {
         let mut b = Seq { row: 1, slots: vec![4; 8], mm: None };
         assert!(engine.step(&mut [&mut a, &mut b], &[&[1], &[2]]).is_err());
         assert!(a.slots.is_empty());
-        assert_eq!(engine.free_pages, [3, 2, 1, 0]);
+        assert_eq!(engine.free_page_count(), 4);
 
         b.slots.clear();
         assert!(engine.verify_many_tree(&mut [&mut a, &mut b], &[&[1, 2], &[3, 4]], Some(&[&[-1, 0], &[-1, 1]])).is_err());
@@ -1839,7 +1800,7 @@ mod tests {
         assert_eq!((seqs[0].len(), seqs[1].len()), (2, 2));
         engine.commit_many(&mut seqs, &[0, 1]).unwrap();
         assert_eq!((seqs[0].len(), seqs[1].len()), (0, 1));
-        assert_eq!(engine.free_pages.len(), 3);
+        assert_eq!(engine.free_page_count(), 3);
         assert!(engine.last_verify.is_empty());
     }
 

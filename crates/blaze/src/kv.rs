@@ -19,6 +19,68 @@ impl KvLayout {
     }
 }
 
+pub(crate) struct PagePool {
+    page: usize,
+    free: Vec<u32>,
+    refs: Vec<u32>,
+}
+
+impl PagePool {
+    pub(crate) fn new(slots: usize, page: usize) -> Result<Self> {
+        ensure!(page > 0 && slots <= i32::MAX as usize, "invalid KV page capacity");
+        let pages = slots / page;
+        Ok(Self { page, free: (0..pages as u32).rev().collect(), refs: vec![0; pages] })
+    }
+
+    pub(crate) fn free_pages(&self) -> usize {
+        self.free.len()
+    }
+
+    pub(crate) fn free_slots(&self) -> usize {
+        self.free_pages() * self.page
+    }
+
+    pub(crate) fn pages_for(&self, position: usize, rows: usize) -> usize {
+        (position + rows).div_ceil(self.page) - position.div_ceil(self.page)
+    }
+
+    /// The caller reserves room for every sequence in the step before appending.
+    #[inline]
+    pub(crate) fn append(&mut self, slots: &mut Vec<u32>) -> u32 {
+        let position = slots.len();
+        let slot = if position.is_multiple_of(self.page) {
+            let page = self.free.pop().expect("reserved KV page");
+            self.refs[page as usize] = 1;
+            page * self.page as u32
+        } else {
+            debug_assert_eq!(self.refs[slots[position - 1] as usize / self.page], 1);
+            slots[position - 1] + 1
+        };
+        slots.push(slot);
+        slot
+    }
+
+    pub(crate) fn retain(&mut self, slots: &[u32]) {
+        debug_assert!(slots.len().is_multiple_of(self.page));
+        for &slot in slots.iter().step_by(self.page) {
+            self.refs[slot as usize / self.page] += 1;
+        }
+    }
+
+    pub(crate) fn release_tail(&mut self, slots: &[u32], keep: usize) {
+        let boundary = keep.div_ceil(self.page) * self.page;
+        if let Some(tail) = slots.get(boundary..) {
+            for &slot in tail.iter().step_by(self.page).rev() {
+                let page = slot as usize / self.page;
+                self.refs[page] -= 1;
+                if self.refs[page] == 0 {
+                    self.free.push(page as u32);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn reclaim<T>(
     cache: &mut T, mut fits: impl FnMut(&T) -> Result<bool>, mut evict: impl FnMut(&mut T) -> bool,
 ) -> Result<bool> {
@@ -307,6 +369,33 @@ pub(crate) unsafe fn store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paged_prefix_survives_rollback_and_reuses_released_pages() -> Result<()> {
+        let mut pool = PagePool::new(12, 4)?;
+        let mut sequence = Vec::new();
+        for _ in 0..4 {
+            pool.append(&mut sequence);
+        }
+        let prefix = sequence.clone();
+        pool.retain(&prefix);
+        assert_eq!(pool.pages_for(sequence.len(), 5), 2);
+        for _ in 0..5 {
+            pool.append(&mut sequence);
+        }
+        assert_eq!(pool.free_pages(), 0);
+        pool.release_tail(&sequence, 5);
+        sequence.truncate(5);
+        assert_eq!(pool.free_pages(), 1);
+        assert_eq!(pool.append(&mut sequence), 5);
+        pool.release_tail(&sequence, 0);
+        assert_eq!(pool.free_pages(), 2);
+        let mut other = Vec::new();
+        assert_eq!(pool.append(&mut other), 4);
+        pool.release_tail(&prefix, 0);
+        assert_eq!(pool.free_pages(), 2);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires CUDA"]
