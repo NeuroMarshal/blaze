@@ -59,6 +59,25 @@ impl BatchShape {
         Some(offset)
     }
 
+    pub(crate) fn fitting_prefix(
+        candidates: impl IntoIterator<Item = Option<(usize, Readout)>>, limits: &Self,
+    ) -> Self {
+        let mut batch = Self::default();
+        for (rows, readout) in candidates.into_iter().map_while(|candidate| candidate) {
+            if batch.try_push(rows, readout, limits).is_none() {
+                break;
+            }
+        }
+        batch
+    }
+
+    pub(crate) fn prefill_budget(&self, target: usize, limits: &Self) -> usize {
+        if self.sequences >= limits.sequences {
+            return 0;
+        }
+        target.saturating_sub(self.rows).max(1).min(limits.rows.saturating_sub(self.rows))
+    }
+
     pub(crate) fn append(
         &mut self, row: usize, position: usize, rows: usize, context: usize, readout: Readout, limits: &Self,
     ) -> Result<Span> {
@@ -178,6 +197,21 @@ mod tests {
         assert_eq!(batch.try_push(1, Readout::None, &limits), None);
         assert_eq!((batch.rows, batch.outputs, batch.sequences), (6, 4, 3));
         Ok(())
+    }
+
+    #[test]
+    fn batch_leaves_incompatible_requests_for_the_next_step() {
+        let limits = BatchShape { rows: 6, outputs: 3, sequences: 4 };
+        let batch = BatchShape::fitting_prefix([
+            Some((1, Readout::Last)), Some((2, Readout::Verify)), None, Some((1, Readout::None)),
+        ], &limits);
+        assert_eq!((batch.rows, batch.outputs, batch.sequences), (3, 3, 2));
+        assert_eq!(batch.prefill_budget(3, &limits), 1);
+
+        let batch = BatchShape::fitting_prefix([
+            Some((1, Readout::Last)), Some((4, Readout::Verify)), Some((1, Readout::None)),
+        ], &limits);
+        assert_eq!((batch.rows, batch.outputs, batch.sequences), (1, 1, 1));
     }
 
     #[test]

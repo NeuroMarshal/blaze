@@ -140,7 +140,7 @@ pub(super) struct Compute {
     next_id: DevBuf,
     sampler: std::cell::RefCell<Option<crate::sampler::DeviceSampler>>,
     controller_graphs: GraphCache<[usize; 8]>,
-    pub(super) qkv_controller_graphs: GraphCache<usize>,
+    pub(super) attention_input_graphs: GraphCache<usize>,
     pub(super) moe_graphs: GraphCache<usize>,
     experts: Option<MoeEngine>,
     #[cfg(test)]
@@ -154,7 +154,7 @@ pub(super) struct Compute {
 impl Compute {
     pub(super) fn disable_graphs(&mut self) {
         self.controller_graphs = GraphCache::new(0);
-        self.qkv_controller_graphs = GraphCache::new(0);
+        self.attention_input_graphs = GraphCache::new(0);
         self.moe_graphs = GraphCache::new(0);
     }
 
@@ -185,7 +185,7 @@ impl Compute {
             next_id,
             sampler: std::cell::RefCell::new(None),
             controller_graphs: GraphCache::new(96),
-            qkv_controller_graphs: GraphCache::new(48),
+            attention_input_graphs: GraphCache::new(48),
             moe_graphs: GraphCache::new(64),
             experts: None,
             #[cfg(test)]

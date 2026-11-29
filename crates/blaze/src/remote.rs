@@ -136,7 +136,8 @@ fn put_cmd(w: &mut W, c: &Cmd) -> Result<()> {
             w.tag(4);
             w.usize(items.len());
             for it in items.iter() {
-                for v in [it.row, it.accepted, it.start, it.k, it.offset] {
+                let span = it.verified.accepted();
+                for v in [span.row, span.len, span.start(), it.k, span.offset] {
                     w.usize(v);
                 }
                 w.bytes(&it.tokens);
@@ -206,7 +207,8 @@ fn get_cmd(r: &mut R) -> Result<Cmd> {
                 let (row, accepted, start, k, offset) = (r.usize()?, r.usize()?, r.usize()?, r.usize()?, r.usize()?);
                 let tokens = Arc::new(r.vec()?);
                 let moves = if r.bool()? { Some((r.vec()?, r.vec()?)) } else { None };
-                items.push(CommitItem { row, accepted, start, tokens, k, offset, moves });
+                let verified = VerifiedCommit::new(row, offset, start, accepted)?;
+                items.push(CommitItem { verified, tokens, k, moves });
             }
             Cmd::Commit(Arc::new(items))
         }
@@ -283,8 +285,29 @@ fn get_reply(r: &mut R) -> Result<Result<Reply>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{R, W, get_meta, put_meta};
+    use super::{Cmd, R, W, get_cmd, get_meta, put_meta};
     use crate::engine::{Span, StepMeta};
+
+    #[test]
+    fn reads_commit_from_existing_wire_layout() -> anyhow::Result<()> {
+        let mut wire = W::default();
+        wire.tag(4);
+        wire.usize(1);
+        for field in [2, 3, 7, 1, 4] {
+            wire.usize(field);
+        }
+        wire.bytes(&[11i64, 12, 13]);
+        wire.bool(false);
+        let mut reader = R { b: &wire.0, p: 0 };
+        let Cmd::Commit(items) = get_cmd(&mut reader)? else { panic!("expected commit") };
+        let item = &items[0];
+        let span = item.verified.accepted();
+        assert_eq!((span.row, span.len, span.kv_len, span.offset), (2, 3, 10, 4));
+        assert_eq!(item.k, 1);
+        assert_eq!(item.tokens.as_slice(), &[11, 12, 13]);
+        assert_eq!(reader.p, wire.0.len());
+        Ok(())
+    }
 
     #[test]
     fn meta_roundtrip_preserves_lse_and_neighbor_flags() {

@@ -5,7 +5,7 @@ use crate::execution::{BatchShape, Readout, Span, prefill_chunks};
 use crate::graph::StageGraphs;
 use crate::gpu::{self, HostMapped, check};
 use crate::model::{Model, Options, Tp};
-use crate::speculation::CommitRows;
+use crate::speculation::{CommitRows, VerifiedCommit};
 use crate::prefix_cache::{PrefixCache, PrefixHit, SnapKind};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use blaze_sys as sys;
@@ -84,12 +84,9 @@ struct StepMeta {
 /// One sequence's commit after a verify: its row, the accepted rows, its first position, the kept tokens, its verify
 /// slot and row offset in the step, and a tree's moves (rows, KV slots).
 struct CommitItem {
-    row: usize,
-    accepted: usize,
-    start: usize,
+    verified: VerifiedCommit,
     tokens: Arc<Vec<i64>>,
     k: usize,
-    offset: usize,
     moves: Option<(Vec<(i32, i32)>, Vec<(i32, i32)>)>,
 }
 
@@ -369,7 +366,9 @@ impl Runner {
                     if let Some(mv) = &c.moves {
                         self.model.tree_moves(c.k, &mv.0, &mv.1)?;
                     }
-                    self.model.commit(c.row, c.accepted, c.start, &c.tokens, c.k, c.offset)?;
+                    c.verified.apply(|span| self.model.commit(
+                        span.row, span.len, span.start(), &c.tokens, c.k, span.offset,
+                    ))?;
                 }
                 Reply::Done
             }
@@ -1505,7 +1504,7 @@ impl Engine {
                 .ok_or_else(|| anyhow!("commit without a verify"))?;
             let (start, offset) = (span.span.start(), span.span.offset);
             ensure!(seq.len() == span.span.kv_len, "verified sequence length changed before commit");
-            let committed = selection.committed_span(span.span, span.parents.as_deref())?;
+            let verified = selection.plan(span.span, span.parents.as_deref())?;
             let mut moves = None;
             let mut tokens = span.tokens.clone();
             if let CommitRows::Path(path) = selection
@@ -1521,11 +1520,11 @@ impl Engine {
                 moves = Some((rows, slots));
                 tokens = Arc::new(path.iter().map(|&r| span.tokens[r]).collect());
             }
-            items.push(CommitItem { row: committed.row, accepted: committed.len, start, tokens, k: span.slot, offset, moves });
+            items.push(CommitItem { verified, tokens, k: span.slot, moves });
         }
         let page = self.info.page;
         for (seq, item) in seqs.iter_mut().zip(&items) {
-            let keep = item.start + item.accepted;
+            let keep = item.verified.accepted().kv_len;
             // whole pages past the kept positions go back; a partly kept page stays with the sequence
             let first_free = keep.div_ceil(page) * page;
             let dropped: Vec<u32> = (first_free..seq.len()).step_by(page).map(|i| seq.slots[i] / page as u32).collect();

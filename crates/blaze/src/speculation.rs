@@ -190,6 +190,26 @@ pub(crate) fn visit_verified_chain<T: Eq>(draft: &[T], mut read: impl FnMut() ->
     emitted
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct VerifiedCommit {
+    accepted: Span,
+}
+
+impl VerifiedCommit {
+    pub(crate) fn new(row: usize, offset: usize, start: usize, len: usize) -> Result<Self> {
+        let kv_len = start.checked_add(len).context("verified commit position overflows")?;
+        Ok(Self { accepted: Span { row, offset, len, kv_len } })
+    }
+
+    pub(crate) fn accepted(self) -> Span {
+        self.accepted
+    }
+
+    pub(crate) fn apply<T>(self, write: impl FnOnce(Span) -> T) -> T {
+        write(self.accepted)
+    }
+}
+
 pub(crate) enum CommitRows<'a> {
     Prefix(usize),
     Path(&'a [usize]),
@@ -207,10 +227,9 @@ impl CommitRows<'_> {
         }
     }
 
-    pub(crate) fn committed_span(&self, verified: Span, parents: Option<&[i32]>) -> Result<Span> {
+    pub(crate) fn plan(&self, verified: Span, parents: Option<&[i32]>) -> Result<VerifiedCommit> {
         self.validate(verified.len, parents)?;
-        let len = self.len();
-        Ok(Span { len, kv_len: verified.start() + len, ..verified })
+        VerifiedCommit::new(verified.row, verified.offset, verified.start(), self.len())
     }
 
     pub(crate) fn validate(&self, available: usize, parents: Option<&[i32]>) -> Result<()> {

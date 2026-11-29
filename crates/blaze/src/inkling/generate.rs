@@ -366,12 +366,11 @@ fn advance_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveStep
     let greedy = jobs[0].1.params.greedy();
     let prefill = jobs[0].2.generation.as_ref().unwrap().prompt_elapsed.is_none();
     let limits = BatchShape { rows: model.prefill_chunk(), outputs: model.readout_rows(), sequences: jobs.len() };
-    let mut batch = BatchShape::default();
-    for (_, job, work) in jobs.iter() {
+    let candidates = jobs.iter().map(|(_, job, work)| {
         let state = work.generation.as_ref().unwrap();
         if state.prompt_elapsed.is_none() != prefill || job.abandoned() || job.params.greedy() != greedy
             || (!greedy && !job.params.uses_device_sampling()) {
-            break;
+            return None;
         }
         let (rows, readout) = if prefill {
             let start = state.seq.len();
@@ -380,14 +379,15 @@ fn advance_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveStep
         } else {
             if state.ids.len() + 1 >= state.max_tokens || state.stopped
                 || state.pending.is_none_or(|id| job.stop_ids.contains(&(id as i32))) {
-                break;
+                return None;
             }
             let remaining = state.max_tokens - state.ids.len() - 1;
             let rows = 1 + model.draft_limit().min(remaining);
             (rows, OutputRows::Verify)
         };
-        if batch.try_push(rows, readout, &limits).is_none() { break; }
-    }
+        Some((rows, readout))
+    });
+    let batch = BatchShape::fitting_prefix(candidates, &limits);
     let count = batch.sequences;
     if count < 2 {
         return (0, Ok(()));

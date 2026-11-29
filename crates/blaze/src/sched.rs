@@ -2,6 +2,7 @@
 //! Cached prefixes share KV pages; only the remaining prompt tokens are computed.
 
 use crate::engine::{Engine, Penalty, Seq};
+use crate::execution::{BatchShape, Readout};
 use crate::prefix_cache::SnapKind;
 use crate::sampler::{Rng, SamplingParams, sample};
 use crate::speculation::{Acceptance, SpecCost};
@@ -1865,11 +1866,21 @@ impl Loop {
             return Ok(());
         }
         let t0 = Instant::now();
-        // decode items first, then one prefill chunk
-        let mut order: Vec<usize> = (0..self.active.len()).filter(|&i| self.active[i].pending.is_some()).collect();
-        let budget = self.cfg.step_tokens.saturating_sub(order.len()).max(1)
-            .min(self.engine.info.step_capacity().saturating_sub(order.len()));
-        let prefill = (0..self.active.len()).find(|&i| self.active[i].pending.is_none());
+        let capacity = self.engine.info.step_capacity();
+        let limits = BatchShape { rows: capacity, outputs: capacity, sequences: self.engine.info.max_seqs };
+        let mut batch = BatchShape::default();
+        let mut prefill = None;
+        let mut order = Vec::new();
+        for (index, active) in self.active.iter().enumerate() {
+            if active.pending.is_some() {
+                if batch.try_push(1, Readout::Last, &limits).is_some() {
+                    order.push(index);
+                }
+            } else if prefill.is_none() {
+                prefill = Some(index);
+            }
+        }
+        let budget = batch.prefill_budget(self.cfg.step_tokens, &limits);
         let mut chunk_len = 0;
         if let Some(i) = prefill.filter(|_| budget > 0) {
             let a = &self.active[i];
