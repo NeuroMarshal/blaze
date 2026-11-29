@@ -3216,9 +3216,6 @@ impl Model {
     /// state, the PLE conv state and n-gram history, the QSA ring of the trailing block, as if the rows had been
     /// decoded one by one.
     pub fn commit(&self, row: usize, accepted: usize, start: usize, tokens: &[i64], k: usize, offset: usize) -> Result<()> {
-        if accepted == 0 {
-            return Ok(());
-        }
         let s = &self.stream;
         if let Some(q) = &self.cfg.qsa {
             // ring = the saved one, plus the accepted rows of the trailing block
@@ -3238,6 +3235,13 @@ impl Model {
                     )?;
                 }
             }
+        }
+        if accepted == 0 {
+            if let Some((_, hist)) = &self.ple_state {
+                s.sync()?;
+                hist.upload_at(row * 16, &self.hist_save.borrow()[k])?;
+            }
+            return Ok(());
         }
         if let (Some((conv, hist)), Some(rec), Some(pc), Some(hc)) = (&self.ple_state, &self.ple_record, &self.cfg.ple, &self.cfg.hc) {
             let ple = self.layers[pc.layers[0] - self.layer0].ple.as_ref().unwrap();

@@ -6,7 +6,7 @@ use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
 use crate::kv::RingKv;
 use crate::layer_walk::{BoundVisit, LoopEntry};
 use crate::sampler::SamplingRow;
-use crate::speculation::{CommitRows, VerifiedCommit};
+use crate::speculation::{CommitRows, Verification, VerifiedCommit};
 use anyhow::{Context, Result, ensure};
 use blaze_sys as sys;
 use std::ptr::{null, null_mut};
@@ -447,9 +447,18 @@ impl<'a> Step<'a> {
         Ok(Self { span, seq, input, readout, output_offset, verified: None, skip_features, result: None })
     }
 
-    fn set_result(&mut self, result: Option<Prediction>) -> Result<()> {
+    fn set_result(&mut self, mut result: Option<Prediction>) -> Result<()> {
         if let Some(Prediction::Verified(kept, _)) = result {
-            self.verified = Some(CommitRows::accepted_drafts(kept).plan(self.span, None)?);
+            let Readout::Verify { cancel, .. } = &self.readout else {
+                anyhow::bail!("unexpected verification verdict");
+            };
+            let selection = if cancel.requested() {
+                result = Some(Prediction::Cancelled);
+                CommitRows::Prefix(0)
+            } else {
+                CommitRows::accepted_drafts(kept)
+            };
+            self.verified = Some(Verification::new(self.span).resolve(selection, None)?);
         }
         self.result = result;
         Ok(())
@@ -962,7 +971,7 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
             }
         }
         for item in steps {
-            if let Some(commit) = item.verified {
+            if let Some(commit) = item.verified && commit.accepted().len > 0 {
                 commit.apply(|span| model.commit_verified_history(item.seq, span.len))?;
             }
             item.seq.position = item.committed().kv_len;

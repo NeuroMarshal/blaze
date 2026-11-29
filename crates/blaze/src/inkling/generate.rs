@@ -1,5 +1,5 @@
 use super::{Model, Options};
-use super::forward::{Prediction, Readout, SampleRow, Step};
+use super::forward::{Prediction, Readout, SampleRow, Step, VerifyCancellation};
 use crate::execution::{BatchShape, PrefillLayout, Readout as OutputRows};
 use crate::mm::{EmbedCache, image_hash, image_row_key};
 use crate::sampler::{Rng, SamplingParams};
@@ -182,7 +182,9 @@ impl GenerationState {
         let draft = self.propose(model, anchor, limit, suffix)?;
         let start = Instant::now();
         let sample = (!sampling.greedy()).then_some(SampleRow { params: sampling, rng: &mut self.rng });
-        let (kept, next) = model.verify(&mut self.seq, anchor, &draft, sample)?;
+        let Some((kept, next)) = model.verify(&mut self.seq, anchor, &draft, sample, &cancelled)? else {
+            return Ok(false);
+        };
         self.verify_time += start.elapsed();
         Ok(self.accept(&draft, kept, next, is_stop, cancelled, publish))
     }
@@ -254,7 +256,7 @@ impl GenerationState {
 fn predicted_token(out: Option<Prediction>) -> Result<u32> {
     match out {
         Some(Prediction::Token(id)) => Ok(id),
-        Some(Prediction::Verified(_, _)) => anyhow::bail!("unexpected speculative verdict"),
+        Some(Prediction::Verified(_, _) | Prediction::Cancelled) => anyhow::bail!("unexpected speculative verdict"),
         None => anyhow::bail!("generation step returned no prediction"),
     }
 }
@@ -456,7 +458,13 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
     for ((_, job, work), (input, draft)) in jobs.iter_mut().zip(&inputs) {
         let state = work.generation.as_mut().unwrap();
         let readout = if draft.is_empty() { Readout::next(&job.params, &mut state.rng) }
-            else { Readout::Verify { draft, sample: (!job.params.greedy()).then_some(SampleRow { params: &job.params, rng: &mut state.rng }) } };
+            else {
+                Readout::Verify {
+                    draft,
+                    sample: (!job.params.greedy()).then_some(SampleRow { params: &job.params, rng: &mut state.rng }),
+                    cancel: VerifyCancellation::Request(job, stop),
+                }
+            };
         steps.push(Step::new(&mut shape, &limits, &mut state.seq, input, readout, 0)?);
     }
     let verify_start = Instant::now();
@@ -475,6 +483,7 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
                     || stop.load(Ordering::Relaxed) || job.abandoned(), |id| publish(job, &mut work.timing, stats, id));
                 emitted += state.ids.len() - prior;
             }
+            Some(Prediction::Cancelled) => {}
             None => anyhow::bail!("decode batch returned no prediction"),
         }
     }

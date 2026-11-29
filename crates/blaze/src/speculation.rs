@@ -195,6 +195,33 @@ pub(crate) fn visit_verified_chain<T: Eq>(draft: &[T], mut read: impl FnMut() ->
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct Verification {
+    span: Span,
+}
+
+impl Verification {
+    pub(crate) fn new(span: Span) -> Self {
+        Self { span }
+    }
+
+    pub(crate) fn span(self) -> Span {
+        self.span
+    }
+
+    pub(crate) fn position_after(self, rows: usize) -> usize {
+        debug_assert!(rows <= self.span.len);
+        self.span.start() + rows
+    }
+
+    pub(crate) fn resolve(self, selection: CommitRows<'_>, parents: Option<&[i32]>) -> Result<VerifiedCommit> {
+        selection.validate(self.span.len, parents)?;
+        let len = selection.len();
+        let kv_len = self.position_after(len);
+        Ok(VerifiedCommit { accepted: Span { len, kv_len, ..self.span } })
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct VerifiedCommit {
     accepted: Span,
 }
@@ -214,6 +241,7 @@ impl VerifiedCommit {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum CommitRows<'a> {
     Prefix(usize),
     Path(&'a [usize]),
@@ -229,11 +257,6 @@ impl CommitRows<'_> {
             Self::Prefix(n) => *n,
             Self::Path(rows) => rows.len(),
         }
-    }
-
-    pub(crate) fn plan(&self, verified: Span, parents: Option<&[i32]>) -> Result<VerifiedCommit> {
-        self.validate(verified.len, parents)?;
-        VerifiedCommit::new(verified.row, verified.offset, verified.start(), self.len())
     }
 
     pub(crate) fn validate(&self, available: usize, parents: Option<&[i32]>) -> Result<()> {
@@ -445,5 +468,20 @@ mod tests {
             Some((2, true))
         });
         assert_eq!((emitted, reads), (1, 1));
+    }
+
+    #[test]
+    fn verification_counts_accepted_positions_independently_of_reserved_rows() -> Result<()> {
+        let span = Span::append(6, 1, 59, 5, 64)?;
+        let verification = Verification::new(span);
+        assert_eq!(verification.position_after(1), 60);
+        let rollback = verification.resolve(CommitRows::Prefix(0), None)?.accepted();
+        assert_eq!((rollback.row, rollback.offset, rollback.kv_len, rollback.len), (1, 6, 59, 0));
+        let parents = [-1, 0, 0, 2, 3];
+        let accepted = verification.resolve(CommitRows::Path(&[0, 2, 3]), Some(&parents))?.accepted();
+        assert_eq!((accepted.start(), accepted.kv_len, accepted.len), (59, 62, 3));
+        assert!(verification.resolve(CommitRows::Path(&[0, 1, 3]), Some(&parents)).is_err());
+        assert!(verification.resolve(CommitRows::Prefix(6), None).is_err());
+        Ok(())
     }
 }

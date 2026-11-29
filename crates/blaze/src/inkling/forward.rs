@@ -473,10 +473,24 @@ pub(super) struct SampleRow<'a> {
     pub rng: &'a mut crate::sampler::Rng,
 }
 
+pub(super) enum VerifyCancellation<'a> {
+    Callback(&'a dyn Fn() -> bool),
+    Request(&'a crate::sched::GenRequest, &'a std::sync::atomic::AtomicBool),
+}
+
+impl VerifyCancellation<'_> {
+    fn requested(&self) -> bool {
+        match self {
+            Self::Callback(check) => check(),
+            Self::Request(job, stop) => stop.load(std::sync::atomic::Ordering::Relaxed) || job.abandoned(),
+        }
+    }
+}
+
 pub(super) enum Readout<'a> {
     None,
     Greedy,
-    Verify { draft: &'a [u32], sample: Option<SampleRow<'a>> },
+    Verify { draft: &'a [u32], sample: Option<SampleRow<'a>>, cancel: VerifyCancellation<'a> },
     Sample(SampleRow<'a>),
 }
 
@@ -497,6 +511,7 @@ impl<'a> Readout<'a> {
 pub(super) enum Prediction {
     Token(u32),
     Verified(usize, u32),
+    Cancelled,
 }
 
 pub struct Sequence {
@@ -1223,17 +1238,20 @@ impl Model {
         anchor: u32,
         draft: &'a [u32],
         sample: Option<SampleRow<'a>>,
-    ) -> Result<(usize, u32)> {
+        cancel: &'a dyn Fn() -> bool,
+    ) -> Result<Option<(usize, u32)>> {
         if !draft.is_empty() {
             let input: Vec<_> = crate::speculation::verify_tokens(anchor, draft).map(Input::Token).collect();
-            return match self.forward_gpu(seq, &input, Readout::Verify { draft, sample }, 0)? {
-                Some(Prediction::Verified(kept, next)) => Ok((kept, next)),
+            let cancel = VerifyCancellation::Callback(cancel);
+            return match self.forward_gpu(seq, &input, Readout::Verify { draft, sample, cancel }, 0)? {
+                Some(Prediction::Verified(kept, next)) => Ok(Some((kept, next))),
+                Some(Prediction::Cancelled) => Ok(None),
                 _ => anyhow::bail!("missing Inkling target verdict"),
             };
         }
         let readout = sample.map_or(Readout::Greedy, Readout::Sample);
         match self.forward(seq, anchor, readout)? {
-            Some(Prediction::Token(id)) => Ok((0, id)),
+            Some(Prediction::Token(id)) => Ok(Some((0, id))),
             _ => anyhow::bail!("missing Inkling target prediction"),
         }
     }

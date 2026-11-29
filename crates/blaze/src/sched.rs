@@ -1165,7 +1165,7 @@ impl Loop {
 
     /// One generated token of active request `i`: thinking budget, counts, the event, stop conditions; the token
     /// actually emitted (the budget may replace it) and the finish reason if the request ends here.
-    fn emit(&mut self, i: usize, pick: i32, lp: Option<TokenLogprob>) -> (i32, Option<Finish>) {
+    fn emit(&mut self, i: usize, position: usize, pick: i32, lp: Option<TokenLogprob>) -> (i32, Option<Finish>) {
         let a = &mut self.active[i];
         if pick < 0 {
             let message = if pick == -2 { "nonfinite sampling distribution" } else { "empty sampling support" };
@@ -1222,12 +1222,12 @@ impl Loop {
         self.health.cur.tokens += 1;
         self.stats.generation_tokens.fetch_add(1, Ordering::Relaxed);
         if crate::logging::enabled(crate::logging::Level::Trace) {
-            crate::logging::event(crate::logging::Level::Trace, "request.token", serde_json::json!({"request_id":a.req.trace.id,"choice":a.req.trace.choice,"index":a.generated.len(),"token_id":pick,"context_tokens":a.seq.len()}));
+            crate::logging::event(crate::logging::Level::Trace, "request.token", serde_json::json!({"request_id":a.req.trace.id,"choice":a.req.trace.choice,"index":a.generated.len(),"token_id":pick,"context_tokens":position}));
         }
         let interval = crate::logging::options().progress_secs;
         if self.health.req_log && interval > 0.0 && a.progress.elapsed().as_secs_f64() >= interval {
             crate::logging::event(crate::logging::Level::Info,"request.decode",serde_json::json!({"request_id":a.req.trace.id,"choice":a.req.trace.choice,
-                "output_tokens":a.generated.len(),"context_tokens":a.seq.len(),"decode_tok_s":a.generated.len().saturating_sub(a.progress_tokens) as f64/a.progress.elapsed().as_secs_f64()}));
+                "output_tokens":a.generated.len(),"context_tokens":position,"decode_tok_s":a.generated.len().saturating_sub(a.progress_tokens) as f64/a.progress.elapsed().as_secs_f64()}));
             a.progress = now;
             a.progress_tokens = a.generated.len();
         }
@@ -1239,7 +1239,7 @@ impl Loop {
             a.req.constraint = None;
         }
         let cancel = a.req.abandoned();
-        let full = a.seq.len() + 1 >= self.engine.info.ctx_stride;
+        let full = position + 1 >= self.engine.info.ctx_stride;
         if stop || cancel || a.generated.len() >= a.req.max_tokens || full {
             let reason = if stop {
                 Finish::Stop
@@ -1276,7 +1276,8 @@ impl Loop {
         {
             return Vec::new();
         }
-        let room = (a.req.max_tokens - a.generated.len()).min(self.engine.info.ctx_stride - a.seq.len() - 1);
+        let context = self.engine.info.ctx_stride.saturating_sub(a.seq.len());
+        let room = (a.req.max_tokens - a.generated.len()).min(context.saturating_sub(1));
         let k = k.min(room.saturating_sub(1));
         if k == 0 {
             return Vec::new();
@@ -1432,13 +1433,19 @@ impl Loop {
         let mut accepted = Vec::with_capacity(n);
         let mut finished = Vec::new();
         for (batch_row, &i) in order.iter().enumerate() {
+            if self.active[i].req.abandoned() {
+                accepted.push(0);
+                finished.push((i, Finish::Cancelled));
+                continue;
+            }
+            let reservation = self.engine.verification(batch_row);
             let draft = &drafts[i];
             let mut finish = None;
             let mut row = 0;
             let emitted = crate::speculation::visit_verified_chain(draft, || {
                 let (pick, logprob) = predictions.pick(batch_row, row, &mut self.active[i])?;
                 row += 1;
-                let (token, stop) = self.emit(i, pick, logprob);
+                let (token, stop) = self.emit(i, reservation.position_after(row), pick, logprob);
                 finish = stop;
                 Some((i64::from(token), finish.is_some() || (sampled && token != pick)))
             });
@@ -1504,9 +1511,11 @@ impl Loop {
         {
             return Vec::new();
         }
-        let room = (a.req.max_tokens - a.generated.len()).min(self.engine.info.ctx_stride - a.seq.len() - 1);
+        let context = self.engine.info.ctx_stride.saturating_sub(a.seq.len());
+        let room = (a.req.max_tokens - a.generated.len()).min(context.saturating_sub(1));
         let mut r = crate::tree::ranked(t, room.saturating_sub(1));
-        r.truncate(cap);
+        // Every sibling occupies a temporary KV row, even when several nodes have the same depth.
+        r.truncate(cap.min(context.saturating_sub(1)));
         r
     }
 
@@ -1568,12 +1577,18 @@ impl Loop {
         let mut paths = Vec::with_capacity(n);
         let mut finished = Vec::new();
         for (batch_row, &i) in order.iter().enumerate() {
+            if self.active[i].req.abandoned() {
+                paths.push(Vec::new());
+                finished.push((i, Finish::Cancelled));
+                continue;
+            }
+            let reservation = self.engine.verification(batch_row);
             let v = &rows[i];
             let mut finish = None;
             let path = v.accept(|r| {
                 let (x, lp) = predictions.pick(batch_row, r, &mut self.active[i])
                     .expect("one target prediction per verified tree row");
-                let (tok, f) = self.emit(i, x, lp);
+                let (tok, f) = self.emit(i, reservation.position_after(v.depth[r] + 1), x, lp);
                 let stop = f.is_some();
                 finish = f;
                 (tok as i64, stop)
@@ -2048,7 +2063,7 @@ impl Loop {
                     continue;
                 }
             }
-            let (tok, f) = self.emit(i, pick, lp);
+            let (tok, f) = self.emit(i, self.active[i].seq.len(), pick, lp);
             let a = &mut self.active[i];
             if let Some(d) = a.shadow.take() {
                 let hit = tok as i64 == d;

@@ -5,7 +5,7 @@ use crate::execution::{BatchShape, Readout, Span, prefill_chunks};
 use crate::graph::StageGraphs;
 use crate::gpu::{self, HostMapped, check};
 use crate::model::{Model, Options, Tp};
-use crate::speculation::{CommitRows, VerifiedCommit};
+use crate::speculation::{CommitRows, Verification, VerifiedCommit};
 use crate::prefix_cache::{PrefixCache, PrefixHit, SnapKind};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use blaze_sys as sys;
@@ -91,7 +91,7 @@ struct CommitItem {
 }
 
 struct VerifiedSpan {
-    span: Span,
+    reservation: Verification,
     slot: usize,
     tokens: Arc<Vec<i64>>,
     parents: Option<Vec<i32>>,
@@ -1128,7 +1128,7 @@ impl Engine {
     }
 
     pub fn close(&mut self, seq: Seq) {
-        self.last_verify.retain(|span| span.span.row != seq.row);
+        self.last_verify.retain(|item| item.reservation.span().row != seq.row);
         for pg in self.pages_of(&seq.slots).into_iter().rev() {
             self.unref(pg);
         }
@@ -1137,7 +1137,7 @@ impl Engine {
 
     pub(crate) fn cache_prefix(&mut self, seq: &Seq, tokens: Vec<i64>, kind: SnapKind, uncached_branch: bool) -> Result<()> {
         if tokens.len() != seq.len() || !seq.len().is_multiple_of(self.info.page)
-            || self.last_verify.iter().any(|span| span.span.row == seq.row)
+            || self.last_verify.iter().any(|item| item.reservation.span().row == seq.row)
         {
             return Ok(());
         }
@@ -1488,10 +1488,15 @@ impl Engine {
         for (slot, (&span, tokens)) in spans.iter().zip(tokens).enumerate() {
             items.push((span.row, slot));
             self.last_verify.push(VerifiedSpan {
-                span, slot, tokens: Arc::new(tokens.to_vec()), parents: parents.map(|rows| rows[slot].to_vec()),
+                reservation: Verification::new(span), slot,
+                tokens: Arc::new(tokens.to_vec()), parents: parents.map(|rows| rows[slot].to_vec()),
             });
         }
         self.deferred.borrow_mut().push(Deferred::PreVerify(Arc::new(items)));
+    }
+
+    pub(crate) fn verification(&self, batch_row: usize) -> Verification {
+        self.last_verify[batch_row].reservation
     }
 
     fn merge_candidates(&self, pairs: &[f32], n: usize, need_lse: bool) -> Vec<Cands> {
@@ -1525,13 +1530,14 @@ impl Engine {
         ensure!(seqs.len() == rows.len() && seqs.len() == self.last_verify.len(), "commit must cover the verified sequences");
         let mut items = Vec::with_capacity(seqs.len());
         for (seq, selection) in seqs.iter().zip(rows) {
-            let span = self.last_verify.iter().find(|v| v.span.row == seq.row)
+            let item = self.last_verify.iter().find(|v| v.reservation.span().row == seq.row)
                 .ok_or_else(|| anyhow!("commit without a verify"))?;
-            let (start, offset) = (span.span.start(), span.span.offset);
-            ensure!(seq.len() == span.span.kv_len, "verified sequence length changed before commit");
-            let verified = selection.plan(span.span, span.parents.as_deref())?;
+            let span = item.reservation.span();
+            let (start, offset) = (span.start(), span.offset);
+            ensure!(seq.len() == span.kv_len, "verified sequence length changed before commit");
+            let verified = item.reservation.resolve(selection, item.parents.as_deref())?;
             let mut moves = None;
-            let mut tokens = span.tokens.clone();
+            let mut tokens = item.tokens.clone();
             if let CommitRows::Path(path) = selection
                 && path.iter().enumerate().any(|(j, &r)| r != j)
             {
@@ -1543,9 +1549,9 @@ impl Engine {
                     }
                 }
                 moves = Some((rows, slots));
-                tokens = Arc::new(path.iter().map(|&r| span.tokens[r]).collect());
+                tokens = Arc::new(path.iter().map(|&r| item.tokens[r]).collect());
             }
-            items.push(CommitItem { verified, tokens, k: span.slot, moves });
+            items.push(CommitItem { verified, tokens, k: item.slot, moves });
         }
         let page = self.info.page;
         for (seq, item) in seqs.iter_mut().zip(&items) {
@@ -1565,7 +1571,7 @@ impl Engine {
 
     /// Single-sequence `commit_many` (`rows`: the verified rows, `accepted`: the kept ones).
     pub fn commit(&mut self, seq: &mut Seq, rows: usize, accepted: usize) -> Result<()> {
-        ensure!(self.last_verify.iter().any(|v| v.span.row == seq.row && v.tokens.len() == rows),
+        ensure!(self.last_verify.iter().any(|v| v.reservation.span().row == seq.row && v.tokens.len() == rows),
             "commit row count does not match verification");
         self.commit_many(&mut [seq], &[accepted])
     }
