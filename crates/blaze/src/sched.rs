@@ -4,6 +4,7 @@
 use crate::engine::{Engine, Penalty, Seq};
 use crate::prefix_cache::SnapKind;
 use crate::sampler::{Rng, SamplingParams, sample};
+use crate::speculation::{Acceptance, SpecCost};
 use crate::suffix::{SuffixCorpus, SuffixIndex};
 use anyhow::Result;
 use std::collections::{HashMap, VecDeque};
@@ -123,98 +124,6 @@ struct Active {
     tree_pred: f64,
 }
 
-/// Draft acceptance of one request by depth: decayed counts of the draft tokens at depth j that were compared (all
-/// before them accepted) and accepted. Copying is bursty (a draft that starts right tends to stay right), so the
-/// chance at depth j given j - 1 is tracked per depth, shrunk towards the depth before when j has few samples.
-#[derive(Default)]
-struct Acceptance {
-    reached: [f64; 16],
-    accepted: [f64; 16],
-}
-
-impl Acceptance {
-    /// A round: the first `matched` of `tried` compared draft tokens were accepted.
-    fn note(&mut self, matched: usize, tried: usize) {
-        for j in 0..tried.min(16) {
-            self.reached[j] = 0.9 * self.reached[j] + 1.0;
-            self.accepted[j] = 0.9 * self.accepted[j] + (j < matched) as u8 as f64;
-        }
-    }
-
-    /// Chance that the draft token at depth d (from 1) is accepted given the ones before were; `prev`: the estimate
-    /// at depth d - 1 (0.5 before depth 1).
-    fn conditional(&self, d: usize, prev: f64) -> f64 {
-        let j = (d - 1).min(15);
-        (self.accepted[j] + prev) / (self.reached[j] + 1.0)
-    }
-}
-
-/// Online cost model of speculation: seconds of a one-token decode step and of a verify round of n rows (verify +
-/// commit and the next draft), as decayed means. A round with a draft of d tokens emits 1 + sum_{j=1..d} prod_{i<=j} c_i tokens on
-/// average (c_i: the request's acceptance at depth i); the draft is cut to the length with the most tokens per second,
-/// and a plain step runs instead when it is faster.
-#[derive(Default)]
-struct SpecCost {
-    /// seconds of a plain decode step including the next draft, by batch size
-    decode: Vec<f64>,
-    /// seconds of a verify round (verify + commit + next draft), by rows in the step
-    verify: Vec<f64>,
-}
-
-impl SpecCost {
-    fn note(table: &mut Vec<f64>, n: usize, t: f64) {
-        if table.len() <= n {
-            table.resize(n + 1, 0.0);
-        }
-        let x = &mut table[n];
-        *x = if *x == 0.0 { t } else { 0.8 * *x + 0.2 * t };
-    }
-
-    /// Measured value at n, else interpolated between the nearest measured sizes (constant beyond them).
-    fn lookup(table: &[f64], n: usize) -> Option<f64> {
-        if let Some(&t) = table.get(n).filter(|&&t| t > 0.0) {
-            return Some(t);
-        }
-        let known: Vec<(usize, f64)> = table.iter().enumerate().filter(|&(_, &t)| t > 0.0).map(|(i, &t)| (i, t)).collect();
-        let lo = known.iter().rev().find(|k| k.0 < n).or(known.first())?;
-        let hi = known.iter().find(|k| k.0 > n).or(known.last())?;
-        Some(if hi.0 == lo.0 { lo.1 } else { lo.1 + (hi.1 - lo.1) * (n as f64 - lo.0 as f64) / (hi.0 as f64 - lo.0 as f64) })
-    }
-
-    /// Verify seconds of `rows` rows in a batch of `n`: measured or interpolated, else a little above a decode step
-    /// (so that every size is tried once).
-    fn verify_time(&self, n: usize, rows: usize, decode: f64) -> f64 {
-        Self::lookup(&self.verify, rows).unwrap_or(decode * (1.0 + 0.05 * (rows - n) as f64))
-    }
-
-    /// Draft lengths of a batch (requests with drafts of up to `max[i]` tokens, acceptance `acc[i]`); all zero: a
-    /// plain step. Draft tokens go one at a time to the request whose next token adds the most expected tokens; the
-    /// prefix of that order with the most tokens per second wins.
-    fn choose(&self, max: &[usize], acc: &[&Acceptance]) -> Vec<usize> {
-        let n = max.len();
-        let Some(decode) = Self::lookup(&self.decode, n) else { return max.to_vec() };
-        let (mut d, mut p, mut c) = (vec![0usize; n], vec![1.0f64; n], vec![0.5f64; n]);
-        let mut tokens = n as f64;
-        let (mut best, mut rate) = (d.clone(), n as f64 / decode);
-        loop {
-            let next = (0..n)
-                .filter(|&i| d[i] < max[i])
-                .map(|i| (i, p[i] * acc[i].conditional(d[i] + 1, c[i])))
-                .max_by(|a, b| a.1.total_cmp(&b.1));
-            let Some((i, gain)) = next else { break };
-            c[i] = acc[i].conditional(d[i] + 1, c[i]);
-            p[i] = gain;
-            d[i] += 1;
-            tokens += gain;
-            let r = tokens / self.verify_time(n, n + d.iter().sum::<usize>(), decode);
-            if r > rate {
-                (best, rate) = (d.clone(), r);
-            }
-        }
-        best
-    }
-}
-
 /// Sums of the tree rounds since the last log line (BLAZE_SPEC_LOG).
 /// EAGLE-4 trees: how often a verified node of a given draft score is accepted, measured (histogram binning over
 /// score bins (2^-(b+1), 2^-b], decayed per round). The drafter's path probabilities are not calibrated alike at every
@@ -315,31 +224,6 @@ impl SpecLog {
             return true;
         }
         false
-    }
-}
-
-impl SpecCost {
-    /// Draft-tree nodes per request of a batch: `gains[i]` the expected accepted tokens each further node of request i
-    /// adds, best first. Nodes go one at a time to the request whose next node adds the most; the prefix of that order
-    /// with the most tokens per second wins (all zero: a plain step).
-    fn choose_gains(&self, gains: &[Vec<f64>]) -> Vec<usize> {
-        let n = gains.len();
-        // no plain step timed yet (tree rounds never run one): a plain step now, so that the model has its base
-        let Some(decode) = Self::lookup(&self.decode, n) else { return vec![0; n] };
-        let mut d = vec![0usize; n];
-        let mut tokens = n as f64;
-        let (mut best, mut rate) = (d.clone(), n as f64 / decode);
-        loop {
-            let next = (0..n).filter(|&i| d[i] < gains[i].len()).map(|i| (i, gains[i][d[i]])).max_by(|a, b| a.1.total_cmp(&b.1));
-            let Some((i, g)) = next else { break };
-            d[i] += 1;
-            tokens += g;
-            let r = tokens / self.verify_time(n, n + d.iter().sum::<usize>(), decode);
-            if r > rate {
-                (best, rate) = (d.clone(), r);
-            }
-        }
-        best
     }
 }
 
@@ -1574,7 +1458,7 @@ impl Loop {
             self.eagle_extend(items)?;
         }
         let total: usize = rows.iter().map(Vec::len).sum();
-        SpecCost::note(&mut self.spec_cost.verify, total, t0.elapsed().as_secs_f64());
+        self.spec_cost.note_verify(total, t0.elapsed().as_secs_f64());
         finished.sort_by(|a, b| b.0.cmp(&a.0));
         for (i, reason) in finished {
             let a = self.active.swap_remove(i);
@@ -1761,7 +1645,7 @@ impl Loop {
         if self.spec_log.note(n, total, kept, t_verify, t_commit, t_draft, t_round, cur) {
             eprintln!("blaze: tree node acceptance by score bin (score > bound): {}", self.tree_calib.describe());
         }
-        SpecCost::note(&mut self.spec_cost.verify, total, t0.elapsed().as_secs_f64());
+        self.spec_cost.note_verify(total, t0.elapsed().as_secs_f64());
         finished.sort_by(|a, b| b.0.cmp(&a.0));
         for (i, reason) in finished {
             let a = self.active.swap_remove(i);
@@ -2214,7 +2098,7 @@ impl Loop {
         if chunk_len == 0 {
             // Verify timings include this synchronous extension too. Comparing the same complete
             // round avoids rejecting useful drafts because the plain baseline omitted their cost.
-            SpecCost::note(&mut self.spec_cost.decode, order.len(), t0.elapsed().as_secs_f64());
+            self.spec_cost.note_decode(order.len(), t0.elapsed().as_secs_f64());
         }
         finished.sort_by(|a, b| b.0.cmp(&a.0));
         for (i, reason) in finished {
