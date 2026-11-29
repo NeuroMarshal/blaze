@@ -564,10 +564,7 @@ impl Mtp {
             self.put(fwd.req, &req);
             self.put(fwd.kvl, &kvl);
         }
-        check(
-            unsafe { sys::cudaMemcpyAsync(self.meta.ptr(), self.staging.host_ptr(), off, sys::MEMCPY_H2D, model.stream.0) },
-            "MTP meta copy",
-        )?;
+        unsafe { self.staging.upload_regions(&self.meta, [(0, off)], &model.stream) }?;
         Ok((fwds, n_ext, ext_start))
     }
 
@@ -584,7 +581,10 @@ impl Mtp {
         let (fwds, n_ext, ext_start) = self.prepare(model, plan)?;
         let s = &model.stream;
         // the extend eagerly (its shape changes every call), the chain through one CUDA graph per (length, items)
-        self.extend(model, plan, &fwds[..n_ext], &ext_start)?;
+        if let Err(error) = self.extend(model, plan, &fwds[..n_ext], &ext_start) {
+            let _ = s.sync();
+            return Err(error);
+        }
         if plan.k == 0 {
             s.sync()?;
             return Ok(vec![Vec::new(); n_items]);
@@ -595,10 +595,14 @@ impl Mtp {
             return self.run_dump(model, plan, &fwds[n_ext..], Path::new(&dir));
         }
         let key = (plan.k, n_items, self.use_cands);
-        if model.opts.draft_graphs {
-            self.graphed(model, key, |d| d.chain(model, n_items, &fwds[n_ext..]))?;
+        let enqueue = if model.opts.draft_graphs {
+            self.graphed(model, key, |d| d.chain(model, n_items, &fwds[n_ext..]))
         } else {
-            self.chain(model, n_items, &fwds[n_ext..])?;
+            self.chain(model, n_items, &fwds[n_ext..])
+        };
+        if let Err(error) = enqueue {
+            let _ = s.sync();
+            return Err(error);
         }
         s.sync()?;
         let rec: Vec<i64> = self.record.download(plan.k * n_items)?;

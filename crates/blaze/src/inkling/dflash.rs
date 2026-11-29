@@ -136,15 +136,7 @@ impl Draft {
             embedding_norm: Some(embed_norm),
             head: &|_, _, _| unreachable!(),
         };
-        engine.append_target(
-            &target,
-            &DraftItem {
-                row,
-                aux_row: 0,
-                tokens: vec![0; consumed],
-                pos0: start,
-            },
-        )
+        engine.append_target(&target, row, start, consumed)
     }
 
     pub fn propose(

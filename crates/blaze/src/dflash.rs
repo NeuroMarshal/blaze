@@ -7,7 +7,7 @@ use crate::layer_walk::{attention_shards, tensor_channels, tensor_slice};
 use crate::linear::{Cut, LinCtx, Linear};
 use crate::model::Model;
 use crate::quant::QuantConfig;
-use crate::speculation::{DraftItem, DraftPlan};
+use crate::speculation::{DraftItem, DraftPlan, DraftReadback};
 use crate::weights::{Checkpoint, Dtype};
 use anyhow::{Result, anyhow, bail};
 use blaze_sys as sys;
@@ -223,7 +223,7 @@ pub struct DFlash {
     sel_unary: DevBuf,
     sel_hproj: DevBuf,
     drafts: DevBuf,
-    draft_readback: HostMapped,
+    draft_readback: DraftReadback,
     /// per-call metadata: written into the pinned staging at a bump offset, copied to `meta` asynchronously (the
     /// staging is reused only after the call's final synchronization)
     staging: HostMapped,
@@ -379,7 +379,7 @@ impl DFlash {
             sel_unary: b(ns * k * 4)?,
             sel_hproj: b(ns * cfg.rank * 2)?,
             drafts: b(ns * 8)?,
-            draft_readback: HostMapped::new(ns * size_of::<i64>())?,
+            draft_readback: DraftReadback::new(ns)?,
             staging: HostMapped::new(meta_bytes)?,
             meta: b(meta_bytes)?,
             block_meta_start,
@@ -410,18 +410,7 @@ impl DFlash {
     }
 
     fn copy_meta(&self, s: &Stream, at: usize, bytes: usize) -> Result<()> {
-        let host: *const u8 = self.staging.host_ptr().cast();
-        check(
-            unsafe { sys::cudaMemcpyAsync(self.meta.at::<u8>(at).cast(), host.add(at).cast(), bytes, sys::MEMCPY_H2D, s.0) },
-            "DFlash meta copy",
-        )
-    }
-
-    fn stage<T: Copy>(&mut self, s: &Stream, data: &[T]) -> Result<*const T> {
-        let at = self.staged;
-        let ptr = self.stage_host(data, self.block_meta_start)?;
-        self.copy_meta(s, at, std::mem::size_of_val(data))?;
-        Ok(ptr)
+        unsafe { self.staging.upload_regions(&self.meta, [(at, bytes)], s) }
     }
 
     /// Extend the context with the last target step, then score the requested prefix of each draft block.
@@ -433,9 +422,9 @@ impl DFlash {
         self.run_target(&model.dflash_target(&head), plan)
     }
 
-    pub(crate) fn append_target(&mut self, target: &Target<'_>, item: &DraftItem) -> Result<()> {
+    pub(crate) fn append_target(&mut self, target: &Target<'_>, row: usize, pos0: usize, rows: usize) -> Result<()> {
         self.staged = 0;
-        let submit = self.context(target, item);
+        let submit = self.context(target, row, 0, pos0, rows);
         let waited = target.stream.sync();
         submit?;
         waited
@@ -450,14 +439,17 @@ impl DFlash {
             bail!("DFlash draft of {n} items (max {})", self.max_items);
         }
         anyhow::ensure!(plan.items.iter().all(|item| item.row < self.slots), "DFlash draft row is outside the sequence pool");
+        let steps = plan.k.min(self.cfg.steps());
+        if steps > 0 {
+            anyhow::ensure!(plan.items.iter().all(|item| !item.tokens.is_empty()), "DFlash draft requires an anchor per sequence");
+        }
         // the previous call ended with a synchronization: its staging is free
         self.staged = 0;
-        let steps = plan.k.min(self.cfg.steps());
         let count = n * steps;
         let enqueue = (|| -> Result<()> {
             if target.features.is_some() {
                 for it in &plan.items {
-                    self.context(target, it)?;
+                    self.context(target, it.row, it.aux_row, it.pos0, it.tokens.len())?;
                 }
             }
             if steps > 0 {
@@ -471,63 +463,58 @@ impl DFlash {
                 } else {
                     forward()?;
                 }
-                check(unsafe {
-                    sys::cudaMemcpyAsync(
-                        self.draft_readback.host_ptr().cast_mut(),
-                        self.drafts.ptr(),
-                        count * size_of::<i64>(),
-                        sys::MEMCPY_D2H,
-                        target.stream.0,
-                    )
-                }, "DFlash draft readback")?;
             }
             Ok(())
         })();
-        let waited = target.stream.sync();
-        enqueue?;
-        waited?;
+        if let Err(error) = enqueue {
+            let _ = target.stream.sync();
+            return Err(error);
+        }
         if steps == 0 {
+            target.stream.sync()?;
             return Ok(vec![Vec::new(); n]);
         }
-        let drafts = unsafe {
-            std::slice::from_raw_parts(self.draft_readback.host_ptr().cast::<i64>(), count)
-        };
+        let drafts = self.draft_readback.read(&self.drafts, count, target.stream)?;
         Ok(drafts.chunks_exact(steps).map(<[i64]>::to_vec).collect())
     }
 
     /// K/V of one item's context rows (its last `window` ones: no query reads further back) into every layer's ring.
-    fn context(&mut self, target: &Target<'_>, it: &DraftItem) -> Result<()> {
-        anyhow::ensure!(it.row < self.slots, "DFlash context row is outside the sequence pool");
-        let cfg = self.cfg.clone();
-        let (c, s, lin) = (&cfg, target.stream, target.linear);
-        let (h, hd) = (c.hidden, c.head_dim);
+    fn context(&mut self, target: &Target<'_>, row: usize, aux_row: usize, pos0: usize, rows: usize) -> Result<()> {
+        anyhow::ensure!(row < self.slots, "DFlash context row is outside the sequence pool");
+        let (s, lin) = (target.stream, target.linear);
+        let (h, hd, w, eps) = (self.cfg.hidden, self.cfg.head_dim, self.cfg.window, self.cfg.eps);
         let kr = self.kv_heads * hd;
-        let feats = c.target_layers.len() * h;
+        let feats = self.cfg.target_layers.len() * h;
         let aux = target.features.ok_or_else(|| anyhow!("DFlash without captured hidden states"))?;
-        let rows = it.tokens.len();
-        let first = rows.saturating_sub(c.window);
-        let w = c.window;
+        let first = rows.saturating_sub(w);
+        let mut positions = [0i64; ROWS];
+        let mut slots = [0i64; ROWS];
         for r0 in (first..rows).step_by(ROWS) {
             let m = (rows - r0).min(ROWS);
-            let pos: Vec<i64> = (0..m).map(|j| (it.pos0 + r0 + j) as i64).collect();
-            let loc: Vec<i64> = pos.iter().map(|&p| (it.row * w + p as usize % w) as i64).collect();
-            let posp = self.stage(s, &pos)?;
-            let locp = self.stage(s, &loc)?;
+            for (j, (position, slot)) in positions[..m].iter_mut().zip(&mut slots[..m]).enumerate() {
+                let p = pos0 + r0 + j;
+                *position = p as i64;
+                *slot = (row * w + p % w) as i64;
+            }
+            let at = self.staged;
+            let posp = self.stage_host(&positions[..m], self.block_meta_start)?;
+            let locp = self.stage_host(&slots[..m], self.block_meta_start)?;
+            self.copy_meta(s, at, self.staged - at)?;
             // fc in pieces the NVFP4 GEMV takes directly (its BF16 widening would need more scratch than the
             // target's layers provide)
             for j in (0..m).step_by(sys::BLZ_NVFP4_MMA_MAX_ROWS) {
                 let mj = (m - j).min(sys::BLZ_NVFP4_MMA_MAX_ROWS);
-                self.fc.run(lin, aux.at::<u16>((it.aux_row + r0 + j) * feats), feats, mj, self.ctx_h.at::<u16>(j * h), h, s)?;
+                self.fc.run(lin, aux.at::<u16>((aux_row + r0 + j) * feats), feats, mj, self.ctx_h.at::<u16>(j * h), h, s)?;
             }
             check(
-                unsafe { sys::blz_rmsnorm(self.ctx_h.ptr(), std::ptr::null_mut(), self.hidden_norm.ptr(), c.eps, m as c_int, h as c_int, 0, self.ctx_n.ptr(), s.0) },
+                unsafe { sys::blz_rmsnorm(self.ctx_h.ptr(), std::ptr::null_mut(), self.hidden_norm.ptr(), eps, m as c_int, h as c_int, 0, self.ctx_n.ptr(), s.0) },
                 "DFlash hidden norm",
             )?;
             for l in &self.layers {
                 l.kv.run(lin, self.ctx_n.ptr(), h, m, self.ctx_kv.ptr(), 2 * kr, s)?;
                 let k: *mut u16 = self.ctx_kv.ptr();
                 let v: *const u16 = self.ctx_kv.at(kr);
-                check(unsafe { sys::blz_head_rmsnorm(k, (2 * kr) as i64, m as c_int, self.kv_heads as c_int, hd as c_int, l.k_norm.ptr(), c.eps, s.0) }, "DFlash k norm")?;
+                check(unsafe { sys::blz_head_rmsnorm(k, (2 * kr) as i64, m as c_int, self.kv_heads as c_int, hd as c_int, l.k_norm.ptr(), eps, s.0) }, "DFlash k norm")?;
                 check(unsafe { sys::blz_rope_neox(k, (2 * kr) as i64, m as c_int, self.kv_heads as c_int, hd as c_int, posp, self.inv_freq.ptr(), s.0) }, "DFlash rope k")?;
                 check(
                     unsafe {

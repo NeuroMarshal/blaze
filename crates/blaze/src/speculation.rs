@@ -1,4 +1,30 @@
 use clap::ValueEnum;
+use crate::gpu::{DevBuf, HostMapped, Stream, check};
+use anyhow::{Context, Result, ensure};
+use blaze_sys as sys;
+
+pub(crate) struct DraftReadback(HostMapped);
+
+impl DraftReadback {
+    pub(crate) fn new(tokens: usize) -> Result<Self> {
+        let bytes = tokens.checked_mul(size_of::<i64>()).context("draft readback size overflows")?;
+        Ok(Self(HostMapped::new(bytes)?))
+    }
+
+    pub(crate) fn read(&mut self, source: &DevBuf, tokens: usize, stream: &Stream) -> Result<&[i64]> {
+        let result = (|| {
+            let bytes = tokens.checked_mul(size_of::<i64>()).context("draft readback size overflows")?;
+            ensure!(bytes <= self.0.bytes().min(source.bytes()), "draft token readback exceeds capacity");
+            check(unsafe {
+                sys::cudaMemcpyAsync(self.0.host_ptr().cast_mut(), source.ptr(), bytes, sys::MEMCPY_D2H, stream.0)
+            }, "draft token readback")
+        })();
+        let waited = stream.sync();
+        result?;
+        waited?;
+        Ok(unsafe { std::slice::from_raw_parts(self.0.host_ptr().cast(), tokens) })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Method {
@@ -295,6 +321,20 @@ impl SpecCost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn draft_readback_orders_copy_and_fences_on_rejected_size() -> Result<()> {
+        crate::gpu::set_device(0)?;
+        let stream = Stream::new()?;
+        let source = DevBuf::new(3 * size_of::<i64>())?;
+        let mut readback = DraftReadback::new(2)?;
+        let tokens = [19i64, 41, 67];
+        source.upload_async(&tokens, &stream)?;
+        assert!(readback.read(&source, 3, &stream).is_err());
+        assert_eq!(readback.read(&source, 2, &stream)?, [19, 41]);
+        Ok(())
+    }
 
     #[test]
     fn speculation_cost_interpolates_between_observed_shapes() {
