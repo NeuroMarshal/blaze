@@ -265,7 +265,8 @@ impl Runner {
         self.put(m.logit_rows, &meta.logit_rows);
         self.put(m.tok_row, &meta.tok_row);
         self.put(m.tok_kv_len, &meta.tok_kv_len);
-        let mut tail = Vec::new();
+        let mut regions = [(0, 0); 9];
+        regions[0] = (0, m.base_bytes);
         if meta.sample {
             if meta.pen_ids.len() > m.max_pen {
                 bail!("{} penalty entries (max {})", meta.pen_ids.len(), m.max_pen);
@@ -279,18 +280,26 @@ impl Runner {
             self.put(m.sampling_rows, &meta.sampling_rows);
             self.put(m.sampling_coef, &meta.sampling_coef);
             self.put(m.mask, &meta.mask);
-            tail = vec![(m.sampling_coef, meta.sampling_coef.len() * 4), (m.pen_ids, meta.pen_ids.len() * 4), (m.mask, meta.mask.len() * 4)];
+            regions[1..4].copy_from_slice(&[
+                (m.sampling_coef, meta.sampling_coef.len() * 4),
+                (m.pen_ids, meta.pen_ids.len() * 4),
+                (m.mask, meta.mask.len() * 4),
+            ]);
         }
         if meta.tree {
             self.put(m.tree_mask, &meta.tree_mask);
             self.put(m.tree_parent, &meta.tree_parent);
             self.put(m.tree_prog, &meta.tree_prog);
-            tail.extend([(m.tree_mask, meta.tree_mask.len() * 8), (m.tree_parent, meta.tree_parent.len() * 4), (m.tree_prog, meta.tree_prog.len() * 4)]);
+            regions[4..7].copy_from_slice(&[
+                (m.tree_mask, meta.tree_mask.len() * 8),
+                (m.tree_parent, meta.tree_parent.len() * 4),
+                (m.tree_prog, meta.tree_prog.len() * 4),
+            ]);
         }
         if meta.mrope {
             self.put(m.pos_h, &meta.pos_h);
             self.put(m.pos_w, &meta.pos_w);
-            tail.extend([(m.pos_h, meta.pos_h.len() * 8), (m.pos_w, meta.pos_w.len() * 8)]);
+            regions[7..].copy_from_slice(&[(m.pos_h, meta.pos_h.len() * 8), (m.pos_w, meta.pos_w.len() * 8)]);
         }
         self.model.set_image_rows(meta.mrope, &meta.segs);
         let copied = match self.meta_copied[slot].take() {
@@ -300,7 +309,7 @@ impl Runner {
         let stream = &self.model.stream;
         // The copy event below prevents this slot from being overwritten while CUDA reads it.
         unsafe { self.staging[slot].upload_regions(
-            self.model.meta_buffer(), std::iter::once((0, m.base_bytes)).chain(tail), stream,
+            self.model.meta_buffer(), regions, stream,
         ) }?;
         let n = meta.logit_rows.len();
         let key = graph_key(meta, verify);
