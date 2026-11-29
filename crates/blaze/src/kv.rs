@@ -137,6 +137,11 @@ pub(crate) struct RingKv {
     row: KvRow,
 }
 
+pub(crate) enum KvPosition {
+    Host(usize),
+    Device(*const i32),
+}
+
 impl RingKv {
     pub(crate) fn new(capacity: usize, window: usize, heads: usize, dim: usize, host: bool, dtype: KvDtype) -> Result<Self> {
         ensure!(window > 0 && window <= capacity, "invalid KV window {window} for capacity {capacity}");
@@ -164,6 +169,17 @@ impl RingKv {
 
     pub(crate) fn is_host(&self) -> bool {
         self.storage.is_host()
+    }
+
+    /// The output and optional device position must live on the stream until the kernel completes.
+    pub(crate) unsafe fn enqueue_slots(&self, slots: *mut i32, position: KvPosition, rows: usize, stream: &Stream) -> Result<()> {
+        let (start, device) = match position {
+            KvPosition::Host(start) => (c_int::try_from(start)?, std::ptr::null()),
+            KvPosition::Device(position) => (0, position),
+        };
+        let capacity = c_int::try_from(self.capacity)?;
+        let rows = c_int::try_from(rows)?;
+        check(unsafe { sys::blz_kv_ring_slots(slots, start, capacity, rows, device, stream.0) }, "ring KV slot indices")
     }
 
     pub(crate) fn pointers(&self, slot: usize) -> [*mut u8; 4] {
@@ -265,6 +281,30 @@ pub(crate) unsafe fn store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn ring_slot_indices_wrap_for_host_and_replayed_device_positions() -> Result<()> {
+        let stream = Stream::new()?;
+        let kv = RingKv::new(7, 5, 1, 128, false, KvDtype::Bf16)?;
+        let indices = DevBuf::new(4 * size_of::<i32>())?;
+        let position = DevBuf::from_slice(&[0i32])?;
+        let graphs = crate::graph::GraphCache::new(1);
+        for first in [5, 7, 20, i32::MAX - 1] {
+            let expected = std::array::from_fn::<_, 4, _>(|i| ((i64::from(first) + i as i64) % 7) as i32);
+            unsafe { kv.enqueue_slots(indices.ptr(), KvPosition::Host(first as usize), 4, &stream) }?;
+            stream.sync()?;
+            assert_eq!(indices.download::<i32>(4)?, expected);
+
+            position.upload(&[first])?;
+            graphs.launch_required((), &stream, || unsafe {
+                kv.enqueue_slots(indices.ptr(), KvPosition::Device(position.ptr()), 4, &stream)
+            })?;
+            stream.sync()?;
+            assert_eq!(indices.download::<i32>(4)?, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires CUDA"]

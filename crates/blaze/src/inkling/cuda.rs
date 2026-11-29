@@ -1152,8 +1152,7 @@ impl AttentionScratch {
             save_history(&gpu.stream, &histories[i], candidate.map(|buffers| &buffers[i]),
                 full, history_values, rows * width, (conv.taps - 1) * width)?;
         }
-        check(unsafe { sys::blz_inkling_kv_slots(slots, start as i32, kv.capacity() as i32, rows as i32, std::ptr::null(), gpu.stream.0) },
-            "Inkling device KV slots")?;
+        unsafe { kv.enqueue_slots(slots, crate::kv::KvPosition::Host(start), rows, &gpu.stream) }?;
         let batch_output = self.prefill_kernel.for_step(!verify && rows >= 32) == PrefillKernel::Flash;
         self.attend_tiles(gpu, kv, &projections, slots, bias, start, rows, conv, clip, None, verify, batch_output, std::ptr::null(),
             |attended, first, count| {
@@ -1277,8 +1276,7 @@ impl AttentionScratch {
                 kv.store(start, keys, values, &self.zero, &self.kv_scale, &gpu.stream)?;
             } else {
                 let slots = self.input.at::<i32>((2 * q_values + rel_values + self.heads).div_ceil(2));
-                check(unsafe { sys::blz_inkling_kv_slots(slots, 0, kv.capacity() as i32, 1, position, gpu.stream.0) },
-                    "relative decode KV slot")?;
+                unsafe { kv.enqueue_slots(slots, crate::kv::KvPosition::Device(position), 1, &gpu.stream) }?;
                 kv.store_rows(0, keys, values, slots, 1, &self.kv_scale, &gpu.stream)?;
             }
             self.attend_one(gpu, kv, [q, gate, sink, relative], bias, start, position)?;

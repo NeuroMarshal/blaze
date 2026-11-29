@@ -225,12 +225,6 @@ __global__ void mix_normalized(const float* bank, const float* current, const fl
     }
 }
 
-__global__ void kv_slots(int* slots, int start, int capacity, int rows, const int* position) {
-    if (position) start = *position;
-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row < rows) slots[row] = (start + row) % capacity;
-}
-
 } // namespace
 
 extern "C" cudaError_t blz_inkling_norm_rows(const float* input, const float* weight, float* full,
@@ -279,11 +273,6 @@ extern "C" cudaError_t blz_mix_normalized_batch(const float* bank, const float* 
         width, query_stride);
     return cudaGetLastError();
 }
-extern "C" cudaError_t blz_inkling_kv_slots(int* slots, int start, int capacity, int rows, const int* position, cudaStream_t stream) {
-    kv_slots<<<(rows + 127) / 128, 128, 0, stream>>>(slots, start, capacity, rows, position);
-    return cudaGetLastError();
-}
-
 extern "C" cudaError_t blz_inkling_controller_norm(const float* gates, const float* x, const float* msg,
         const float* norm, uint16_t* out, int width, float eps, int tokens, cudaStream_t stream) {
     if (width <= 0 || width > 4096 || width % 32) return cudaErrorInvalidValue;

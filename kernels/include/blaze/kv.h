@@ -15,6 +15,9 @@ typedef enum { BLZ_I32 = 0, BLZ_I64 = 1 } blz_index_t;
 /// TQ3 (blaze/tq3.h): 3-bit codes of the rotated rows [slots, heads, 96 bytes] + an FP16 scale per row [slots, heads].
 typedef enum { BLZ_KV_NVFP4 = 0, BLZ_KV_FP8 = 1, BLZ_KV_BF16 = 2, BLZ_KV_TQ3 = 3 } blz_kv_format_t;
 
+/// Produce the physical slots for consecutive positions. A device position overrides the host start when supplied.
+cudaError_t blz_kv_ring_slots(int* slots, int start, int capacity, int rows, const int* position, cudaStream_t stream);
+
 /// \brief Quantize K and V rows to NVFP4 and scatter them into a paged pool.
 /// \param k,v          [tokens, heads, dim] 16-bit rows; the inner [heads, dim] block is contiguous
 /// \param k_stride     elements between consecutive tokens of k (multiple of 8)

@@ -21,6 +21,14 @@ namespace {
 
 constexpr int kPerThread = 8;
 
+__global__ void ring_slots(int* slots, int start, int capacity, int rows, const int* position) {
+    const auto row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < static_cast<unsigned>(rows)) {
+        const auto first = static_cast<unsigned>(position ? *position : start);
+        slots[row] = (first + row) % static_cast<unsigned>(capacity);
+    }
+}
+
 __device__ __forceinline__ uint8_t e4m3_bits(float v) {
   const __nv_fp8_e4m3 q(fminf(v, kE4m3Max));  // cvt.rn.satfinite.e4m3x2.f32
   return reinterpret_cast<const uint8_t&>(q);
@@ -162,6 +170,14 @@ cudaError_t store_for_index(blz_index_t loc_type, const void* k, const void* v, 
 
 }  // namespace
 }  // namespace blaze
+
+extern "C" cudaError_t blz_kv_ring_slots(int* slots, int start, int capacity, int rows, const int* position,
+                                        cudaStream_t stream) {
+    if (!slots || start < 0 || capacity < 1 || rows < 1)
+        return cudaErrorInvalidValue;
+    blaze::ring_slots<<<1 + (rows - 1) / 128, 128, 0, stream>>>(slots, start, capacity, rows, position);
+    return cudaGetLastError();
+}
 
 extern "C" cudaError_t blz_nvfp4_kv_store(const void* k, const void* v, int64_t k_stride, int64_t v_stride,
                                           blz_half_t dtype, const void* loc, blz_index_t loc_type, int64_t tokens,
