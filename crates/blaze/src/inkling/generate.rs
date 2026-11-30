@@ -27,6 +27,15 @@ pub enum Input {
     Image { values: Arc<Vec<u16>>, offset: usize, hash: u64 },
 }
 
+impl Input {
+    fn cache_key(&self, position: usize) -> i64 {
+        match self {
+            Self::Token(id) => i64::from(*id),
+            Self::Image { hash, offset, .. } => image_row_key(*hash, *offset, position),
+        }
+    }
+}
+
 pub fn tokenize_prompt(model: &Model, text: &Text, prompt: &str, images: &[Vec<u8>]) -> Result<Vec<Input>> {
     inputs_with_images(model, text, text.encode(prompt)?, images.len(), |i| {
         let image = super::vision::decode_image(&images[i])?;
@@ -132,10 +141,7 @@ impl GenerationState {
         let layout = PrefillLayout::new(prompt.len(), model.prefill_step, model.prefill_wide_min(),
             super::cuda::PREFILL_ATTENTION_ROWS);
         let (prompt_boundary, limit) = model.prefix_limits(&layout, prompt.len());
-        let keys: Vec<_> = prompt[..limit].iter().enumerate().map(|(position, row)| match row {
-            Input::Token(id) => i64::from(*id),
-            Input::Image { hash, offset, .. } => image_row_key(*hash, *offset, position),
-        }).collect();
+        let keys: Vec<_> = prompt[..limit].iter().enumerate().map(|(i, row)| row.cache_key(i)).collect();
         let Some(seq) = model.sequence(capacity, &keys, row, may_wait)? else { return Ok(None) };
         let cached_tokens = seq.len();
         let lookup_prompt = if model.lookup_draft().is_some() || model.suffix_assist > 0 {
@@ -286,6 +292,15 @@ impl GenerationState {
         }
         self.stopped = is_stop(token);
         !self.stopped && publish(token)
+    }
+
+    fn cache_completion(&mut self, model: &mut Model, prompt: &[Input]) -> Result<()> {
+        if !model.cache_enabled() { return Ok(()); }
+        let committed = self.seq.len().checked_sub(prompt.len()).context("completion precedes the end of the prompt")?;
+        let output = self.ids.get(..committed).context("committed state extends past the generated output")?;
+        self.keys.extend(prompt.iter().enumerate().skip(self.keys.len()).map(|(i, row)| row.cache_key(i)));
+        self.keys.extend(output.iter().copied().map(i64::from));
+        model.remember_prefix(&self.seq, &self.keys, SnapKind::Finish, false)
     }
 
     fn result(self, model: &Model) -> Option<Generation> {
@@ -564,6 +579,13 @@ fn advance_job(
     if pending {
         return Ok(None);
     }
+    if cancelled() {
+        return Ok(Some(Finish::Cancelled));
+    }
+    if let Err(err) = state.cache_completion(model, &work.input) {
+        crate::eprintln!("prefix cache: {err:#}");
+    }
+    stats.cache_entries.store(model.cached_prefixes(), Ordering::Relaxed);
     let Some(result) = work.generation.take().unwrap().result(model) else {
         return Ok(Some(Finish::Cancelled));
     };

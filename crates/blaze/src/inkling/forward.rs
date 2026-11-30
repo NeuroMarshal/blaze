@@ -1026,6 +1026,10 @@ impl Model {
         (layout.cache_boundary(remaining), prompt.saturating_sub(remaining))
     }
 
+    pub(super) fn cache_enabled(&self) -> bool {
+        self.prefixes.enabled()
+    }
+
     pub(super) fn cached_prefixes(&self) -> usize {
         self.prefixes.len()
     }
