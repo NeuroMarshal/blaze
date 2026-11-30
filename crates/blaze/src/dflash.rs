@@ -129,8 +129,8 @@ impl DFlashConfig {
 
     /// Target layers whose input (the residual stream) the target captures: one after each DFlash id (vLLM's
     /// get_eagle3_aux_layers_from_config).
-    pub fn capture_layers(&self) -> Vec<usize> {
-        self.target_layers.iter().map(|&l| l + 1).collect()
+    pub fn capture_layers(&self) -> Result<Vec<usize>> {
+        self.target_layers.iter().map(|&l| l.checked_add(1).ok_or_else(|| anyhow!("DFlash activation index overflows"))).collect()
     }
 
     /// Tokens one call drafts.

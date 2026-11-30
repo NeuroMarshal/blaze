@@ -73,10 +73,10 @@ impl DraftConfig {
     }
 
     /// Target layers whose input (the residual stream) the target captures: the layer after each aux layer.
-    pub fn capture_layers(&self) -> Vec<usize> {
+    pub fn capture_layers(&self) -> Result<Vec<usize>> {
         // BLAZE_EAGLE_AUX_SHIFT (experiment): capture the input of layer aux + shift instead of aux + 1
         let shift = std::env::var("BLAZE_EAGLE_AUX_SHIFT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-        self.aux_layers.iter().map(|&l| l + shift).collect()
+        self.aux_layers.iter().map(|&l| l.checked_add(shift).ok_or_else(|| anyhow!("EAGLE-4 activation index overflows"))).collect()
     }
 }
 

@@ -782,6 +782,7 @@ pub struct Model {
     layers: Vec<Layer>,
     visits: Vec<crate::layer_walk::BoundVisit>,
     stage_visits: Range<usize>,
+    final_capture: Option<usize>,
     /// the global index of `layers[0]` (pipeline stages hold a range of the layers), and the stage's hand-off
     /// counters (device: steps sent, steps received)
     layer0: usize,
@@ -978,15 +979,7 @@ impl LayeredStep<'_> {
             }
         }
         if let Some(ci) = visit.capture {
-            let aux = model.aux.as_ref().unwrap();
-            let ncap = model.opts.capture_layers.len();
-            check(
-                unsafe {
-                    sys::cudaMemcpy2DAsync(aux.at::<u16>(ci * h).cast(), ncap * h * 2, w.residual.ptr::<u16>().cast(), h * 2, h * 2,
-                                           t, sys::MEMCPY_D2D, s.0)
-                },
-                "capture",
-            )?;
+            model.capture_residual(ci, w.residual.ptr(), t)?;
         }
         self.lap(4)?;
         let phase = match &layer.mixer {
@@ -1171,6 +1164,10 @@ impl ForwardOps for LayeredStep<'_> {
             let bytes = model.pp_rows(link, counters, t, true)?;
             check(unsafe { sys::blz_pp_signal(link.dev_ptr::<u64>().cast_mut(), counters.at::<u64>(0), bytes as u64, s.0) }, "pipeline send")?;
             return Ok(());
+        }
+        if let Some(column) = model.final_capture {
+            check(unsafe { sys::blz_add(w.x.ptr(), w.residual.ptr(), (t * h) as i64, w.normed.ptr(), s.0) }, "final residual")?;
+            model.capture_residual(column, w.normed.ptr(), t)?;
         }
         // the MTP drafter reads the final normed hidden state of every row (aux column 0); the head below takes its rows
         // from there (the sum x + residual is formed here once: the residual stream is updated in place)
@@ -1555,11 +1552,10 @@ impl Model {
         );
         mark("PLE", s)?;
         // the MTP head of a hyper-connection model reads the final streams (every one), else hidden-wide slots
-        let aux_width = match &cfg.hc {
-            Some(hc) if opts.mtp_window > 0 => hc.count * cfg.hidden,
-            _ => opts.capture_layers.len() * cfg.hidden,
-        };
-        let aux = if opts.capture_layers.is_empty() { None } else { Some(DevBuf::zeroed(meta.max_tokens * aux_width * 2, s)?) };
+        let aux_columns = if opts.mtp_window > 0 { cfg.hc.as_ref().map_or(1, |hc| hc.count) } else { opts.capture_layers.len() };
+        let aux_width = aux_columns * cfg.hidden;
+        let final_capture = opts.capture_layers.iter().position(|&tap| tap == cfg.walk.visits.len());
+        let aux = if aux_width == 0 { None } else { Some(DevBuf::zeroed(meta.max_tokens * aux_width * 2, s)?) };
         mark("captured hidden states", s)?;
         let (mut tree_scratch, mut tree_row_bufs, mut tree_kv_bufs) = (None, None, None);
         if opts.tree_levels > 0 && opts.max_verify > 0 {
@@ -1572,7 +1568,7 @@ impl Model {
             }
             let mut rows: Vec<sys::blz_row_buf> = Vec::new();
             if let Some(a) = &aux {
-                rows.push(sys::blz_row_buf { ptr: a.ptr(), row_bytes: (opts.capture_layers.len() * cfg.hidden * 2) as i64 });
+                rows.push(sys::blz_row_buf { ptr: a.ptr(), row_bytes: (aux_width * 2) as i64 });
             }
             if let Some(g) = &cfg.gdn {
                 let channels = 2 * dims.k_heads * g.k_dim + dims.v_heads * g.v_dim;
@@ -1670,6 +1666,7 @@ impl Model {
             tp,
             layers,
             stage_visits: 0..visits.len(),
+            final_capture,
             visits,
             layer0,
             pp: match opts.pp.clone() {
@@ -2462,6 +2459,15 @@ impl Model {
 
     /// x holds this rank's partial sums of a row-parallel projection: residual += sum over the group, normed =
     /// RMSNorm(residual) * (1 + w). One fused kernel for decode-sized steps.
+    fn capture_residual(&self, column: usize, input: *const u16, rows: usize) -> Result<()> {
+        let aux = self.aux.as_ref().context("missing draft activation buffer")?;
+        let width = self.cfg.hidden * size_of::<u16>();
+        check(unsafe {
+            sys::cudaMemcpy2DAsync(aux.at::<u16>(column * self.cfg.hidden).cast(), self.opts.capture_layers.len() * width,
+                input.cast(), width, width, rows, sys::MEMCPY_D2D, self.stream.0)
+        }, "capture draft residual")
+    }
+
     fn reduce_norm(&self, norm: &DevBuf, t: usize) -> Result<()> {
         let (w, s, h, eps) = (&self.work, &self.stream, self.cfg.hidden, self.cfg.rms_eps);
         self.tp.collective.sum_rmsnorm(w.x.ptr(), w.residual.ptr(), norm.ptr(), eps, t, h, true, w.normed.ptr(), s)

@@ -84,10 +84,10 @@ pub fn vram_estimate(dir: &Path, world: usize, head_vram: Option<bool>) -> Resul
 
 /// Target layers whose input the drafter reads.
 pub fn capture_layers(dir: &Path) -> Result<Vec<usize>> {
-    Ok(match kind(dir)? {
+    match kind(dir)? {
         Kind::Eagle => DraftConfig::load(dir)?.capture_layers(),
         Kind::DFlash => DFlashConfig::load(dir)?.capture_layers(),
-    })
+    }
 }
 
 impl Drafter {

@@ -793,12 +793,18 @@ impl Engine {
         layout.validate_shape(stages, tp)?;
         if let Some(d) = &opts.draft {
             opts.capture_layers = crate::drafter::capture_layers(d)?;
+            ensure!(!opts.capture_layers.is_empty(), "--draft-model requires target activation taps");
+            ensure!(cfg.hc.is_none(), "--draft-model: this target exposes multiple residual streams, while the external draft head consumes a single residual");
+            for (index, &tap) in opts.capture_layers.iter().enumerate() {
+                ensure!(tap <= cfg.walk.visits.len(), "--draft-model requests activation {tap} beyond the final target visit {}", cfg.walk.visits.len());
+                ensure!(!opts.capture_layers[..index].contains(&tap), "--draft-model repeats activation tap {tap}");
+            }
         } else if opts.mtp_window > 0 {
             let mtp = opts.mtp_model.clone().unwrap_or_else(|| dir.to_path_buf());
             if !crate::mtp::has_head(&mtp)? {
                 bail!("{}: no MTP head (mtp.* tensors) in the checkpoint", mtp.display());
             }
-            opts.capture_layers = vec![usize::MAX];
+            opts.capture_layers.clear();
         }
         let walk = Arc::new(cfg.walk.bind(&layout, &cfg.layers, &opts.capture_layers));
         let input_device = devices[layout.ranks(walk.input_stage()).start];
@@ -836,7 +842,7 @@ impl Engine {
         // rows of the largest step: a prefill chunk or a verify of every sequence)
         // Captured drafter rows use full-step offsets. Splitting a step would overwrite aux from
         // row zero for each part, leaving only the last part available to the drafter.
-        let opts_pp_chunk = if opts.capture_layers.is_empty() { opts.pp_chunk } else { 0 };
+        let opts_pp_chunk = if opts.capture_layers.is_empty() && opts.mtp_window == 0 { opts.pp_chunk } else { 0 };
         let mut ranks: Vec<Option<crate::model::PpRank>> = vec![None; world];
         let mut all_links: Vec<Arc<HostMapped>> = Vec::new();
         if stages > 1 {
