@@ -9,7 +9,7 @@ use crate::expert_rg16;
 use crate::expert_runtime::MoeEngine;
 use crate::gpu;
 use crate::kv::{KvRow, SequenceKv, WindowReservation};
-use crate::layer_walk::{attention_shards, tensor_channels};
+use crate::layer_walk::tensor_channels;
 use crate::linear::Cut;
 use crate::prefix_cache::{PrefixCache, SnapKind};
 use crate::speculation::LookupDraft;
@@ -755,7 +755,7 @@ impl Model {
         let mut rank_shapes = Vec::with_capacity(world);
         for rank in 0..world {
             let (_, local) = layout.rank_location(rank);
-            let (query, kv) = attention_shards(s.heads, s.kv_heads, local, tensor_ranks)?;
+            let crate::config::TensorShards { query, kv, .. } = cfg.tensor_shards(local, tensor_ranks)?;
             let kv_width = kv.len() * s.dim;
             let row = KvRow::new(kv_dtype, kv.len(), s.dim)?;
             let residual_width = if local == 0 { s.hidden } else { 0 };
@@ -1445,7 +1445,7 @@ mod tests {
             std::fs::write(dir.join("model.safetensors"), file)?;
             let ckpt = Checkpoint::open(&dir)?;
             let full = RelativeAttention::load(&ckpt, "layer", &shape, false, 0..4, 0..2)?;
-            let (q, kv) = attention_shards(4, 2, 1, 2)?;
+            let (q, kv) = crate::layer_walk::attention_shards(4, 2, 1, 2)?;
             let shard = RelativeAttention::load(&ckpt, "layer", &shape, false, q, kv)?;
             let full_q = full.query.weight.download::<u16>(32 * 4)?;
             let selected = [4..8, 12..16, 22..28, 30..32].into_iter()

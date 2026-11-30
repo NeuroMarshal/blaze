@@ -3,7 +3,7 @@ mod qwen;
 use crate::config::{AttnConfig, GdnConfig, HcConfig, InklingLoop, LayerKind, MlpConfig, PleConfig, QsaConfig, RopeConfig, usize_of};
 use crate::kv::{KvLayout, SequenceStorage};
 use crate::launch::RuntimeDefaults;
-use crate::layer_walk::LayerWalk;
+use crate::layer_walk::{LayerWalk, TensorPartition};
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
@@ -63,6 +63,7 @@ pub(crate) struct Architecture {
     pub compose: fn(&Value, &Value, usize, LayerKind, &AttnConfig) -> Result<Composition>,
     pub identifiers: &'static [&'static str],
     pub execution: Execution,
+    pub partition: TensorPartition,
     pub sequence_storage: SequenceStorage,
     pub attention: LayerKind,
     pub routed_layers: fn(&crate::weights::Checkpoint, usize) -> Result<Vec<usize>>,
@@ -90,6 +91,7 @@ pub(crate) const QWEN35: Architecture = Architecture {
         "Qwen3_5MoeForCausalLM",
     ],
     execution: Execution::Layered,
+    partition: TensorPartition::Decoder,
     sequence_storage: SequenceStorage::SharedPages,
     attention: LayerKind::Full,
     routed_layers: qwen::routed_layers,
@@ -117,6 +119,7 @@ pub(crate) const INKLING: Architecture = Architecture {
         "Inkling2LoopForCausalLM",
     ],
     execution: Execution::Recurrent,
+    partition: TensorPartition::AttentionOnly,
     sequence_storage: SequenceStorage::VisitRings,
     attention: LayerKind::Relative,
     routed_layers: |_, layers| Ok((0..layers).collect()),

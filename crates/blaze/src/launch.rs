@@ -187,11 +187,7 @@ impl LaunchOptions<'_> {
             "kv_host_requested": self.kv_host,
             "graphs_requested": self.graphs,
         });
-        if looped {
-            crate::layer_walk::attention_shards(model.attn.heads, model.attn.kv_heads, 0, self.tp)?;
-        } else {
-            model.validate_tensor_parallel(self.tp)?;
-        }
+        model.validate_tensor_parallel(self.tp)?;
         let checkpoint = PreparedCheckpoint::new(checkpoint, self.pp, self.tp)?;
         let model = &checkpoint.metadata.model;
         let executor = match looped {

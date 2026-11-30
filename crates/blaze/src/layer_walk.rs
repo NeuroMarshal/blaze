@@ -277,6 +277,21 @@ impl PipelineLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TensorPartition {
+    Decoder,
+    AttentionOnly,
+}
+
+impl TensorPartition {
+    pub(crate) fn decoder_axis(self, axis: &str, width: usize, rank: usize, ranks: usize) -> Result<Range<usize>> {
+        match self {
+            Self::Decoder => tensor_slice(axis, width, rank, ranks),
+            Self::AttentionOnly => Ok(0..if rank == 0 { width } else { 0 }),
+        }
+    }
+}
+
 pub(crate) fn tensor_slice(axis: &str, width: usize, rank: usize, ranks: usize) -> Result<Range<usize>> {
     ensure!(rank < ranks, "tensor rank {rank} is outside a {ranks}-rank group");
     ensure!(width.is_multiple_of(ranks), "{axis} ({width}) does not split {ranks} ways");

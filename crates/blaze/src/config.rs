@@ -2,7 +2,7 @@
 //! `raw`; shapes that the config leaves implicit (e.g. the gated attention output) are taken from the weights.
 
 use anyhow::{Context, Result, anyhow};
-use crate::layer_walk::{LayerWalk, attention_shards, tensor_slice};
+use crate::layer_walk::{LayerWalk, TensorPartition, attention_shards};
 use serde_json::Value;
 use std::ops::Range;
 use std::path::Path;
@@ -177,18 +177,18 @@ impl ModelConfig {
     }
 
     pub(crate) fn tensor_shards(&self, rank: usize, ranks: usize) -> Result<TensorShards> {
-        if ranks > 1 {
-            anyhow::ensure!(self.inkling_loop.is_none(), "tensor parallelism of recurrent residual mixing is not supported yet");
-            anyhow::ensure!(!matches!(self.mlp, MlpConfig::Moe { .. }), "tensor parallelism of routed experts is not supported yet");
-            anyhow::ensure!(self.qsa.is_none(), "tensor parallelism of QSA is not supported yet");
-            anyhow::ensure!(self.hc.is_none(), "tensor parallelism of hyper-connections is not supported yet");
+        let partition = self.checkpoint_layout.partition;
+        if ranks > 1 && partition == TensorPartition::Decoder {
+            anyhow::ensure!(!matches!(self.mlp, MlpConfig::Moe { .. }), "--tp {ranks}: HybridMoE has no tensor-sharded expert binding");
+            anyhow::ensure!(self.qsa.is_none(), "--tp {ranks}: QSA indexer has no tensor-sharded binding");
+            anyhow::ensure!(self.hc.is_none(), "--tp {ranks}: hyper-connection mixing requires complete residual streams");
         }
         let (keys, values) = self.gdn.as_ref().map_or((0, 0), |gdn| (gdn.k_heads, gdn.v_heads));
         let intermediate = match self.mlp {
             MlpConfig::Dense { intermediate } => intermediate,
             MlpConfig::Moe { shared_intermediate, .. } => shared_intermediate,
         };
-        let split = |axis, size| tensor_slice(axis, size, rank, ranks);
+        let split = |axis, size| partition.decoder_axis(axis, size, rank, ranks);
         let (query, kv) = attention_shards(self.attn.heads, self.attn.kv_heads, rank, ranks)?;
         Ok(TensorShards {
             query, kv,
