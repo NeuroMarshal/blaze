@@ -1210,9 +1210,9 @@ impl Engine {
             if let Some(mm) = &seq.mm {
                 m.segs.extend(mm.segments(start, t.len(), offset));
             }
-            for (j, &id) in t.iter().enumerate() {
-                let p = seq.len();
-                let slot = self.pages.append(&mut seq.slots);
+            let reserved = self.pages.extend(&mut seq.slots, t.len());
+            for (j, (&id, &slot)) in t.iter().zip(reserved).enumerate() {
+                let p = start + j;
                 // an image placeholder (a prefix-cache key outside the vocabulary): any valid row, replaced by the embedding
                 m.tokens.push(if crate::mm::is_image_key(id) { 0 } else { id });
                 // a chain row sits at its own position; a tree node at its root's plus its depth (siblings share one)

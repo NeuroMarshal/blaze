@@ -136,20 +136,25 @@ impl PagePool {
         (position + rows).div_ceil(self.page) - position.div_ceil(self.page)
     }
 
-    /// The caller reserves room for every sequence in the step before appending.
-    #[inline]
-    pub(crate) fn append(&mut self, slots: &mut Vec<u32>) -> u32 {
-        let position = slots.len();
-        let slot = if position.is_multiple_of(self.page) {
-            let page = self.free.take();
-            self.refs[page as usize] = 1;
-            page * self.page as u32
-        } else {
-            debug_assert_eq!(self.refs[slots[position - 1] as usize / self.page], 1);
-            slots[position - 1] + 1
-        };
-        slots.push(slot);
-        slot
+    pub(crate) fn extend<'a>(&mut self, slots: &'a mut Vec<u32>, rows: usize) -> &'a [u32] {
+        let start = slots.len();
+        let end = start + rows;
+        slots.reserve(rows);
+        while slots.len() < end {
+            let offset = slots.len() % self.page;
+            let first = if offset == 0 {
+                let page = self.free.take();
+                self.refs[page as usize] = 1;
+                page * self.page as u32
+            } else {
+                let last = slots[slots.len() - 1];
+                debug_assert_eq!(self.refs[last as usize / self.page], 1);
+                last + 1
+            };
+            let count = (self.page - offset).min(end - slots.len()) as u32;
+            slots.extend(first..first + count);
+        }
+        &slots[start..]
     }
 
     pub(crate) fn share(&mut self, slots: &[u32]) -> Vec<u32> {
@@ -357,9 +362,7 @@ impl VisitPages {
     pub(crate) fn reserve(&mut self, reservation: WindowReservation, context: usize) -> Result<SequenceKv> {
         ensure!(reservation.slots > 0 && reservation.slots <= self.pool.free_slots(), "KV visit exceeds page reservation");
         let mut allocated = Vec::with_capacity(reservation.slots);
-        for _ in 0..reservation.slots {
-            self.pool.append(&mut allocated);
-        }
+        self.pool.extend(&mut allocated, reservation.slots);
         let positions = (0..context).map(|p| allocated[p % reservation.slots] as i32).collect();
         SequenceKv { storage: self.storage.clone(), reserved: reservation.slots, slots: None,
             capacity: self.capacity, window: reservation.visible, heads: self.heads, dim: self.dim,
@@ -612,21 +615,21 @@ mod tests {
         let mut pool = PagePool::new(12, 4)?;
         let mut sequence = Vec::new();
         for _ in 0..4 {
-            pool.append(&mut sequence);
+            pool.extend(&mut sequence, 1);
         }
         let prefix = pool.share(&sequence);
         assert_eq!(pool.pages_for(sequence.len(), 5), 2);
         for _ in 0..5 {
-            pool.append(&mut sequence);
+            pool.extend(&mut sequence, 1);
         }
         assert_eq!(pool.free_pages(), 0);
         pool.truncate(&mut sequence, 5);
         assert_eq!(pool.free_pages(), 1);
-        assert_eq!(pool.append(&mut sequence), 5);
+        assert_eq!(pool.extend(&mut sequence, 1), &[5]);
         pool.release(sequence);
         assert_eq!(pool.free_pages(), 2);
         let mut other = Vec::new();
-        assert_eq!(pool.append(&mut other), 4);
+        assert_eq!(pool.extend(&mut other, 1), &[4]);
         pool.release(prefix);
         assert_eq!(pool.free_pages(), 2);
         Ok(())
