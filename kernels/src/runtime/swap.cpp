@@ -58,6 +58,26 @@ void validate_swap_config(const SwapConfig& c) {
   if (c.log_period_s < 0) throw std::invalid_argument("swap log_s must be nonnegative");
 }
 
+template <typename T, typename Parse>
+T numeric_option(const std::string& key, const std::string& value, Parse parse) {
+  size_t used = 0;
+  try {
+    T number = parse(value, &used);
+    if (used == value.size()) return number;
+  } catch (const std::invalid_argument&) {
+  } catch (const std::out_of_range&) {
+  }
+  throw std::invalid_argument("invalid numeric value for " + key + ": " + value);
+}
+
+int integer_option(const std::string& key, const std::string& value) {
+  return numeric_option<int>(key, value, [](const auto& s, size_t* used) { return std::stoi(s, used); });
+}
+
+double real_option(const std::string& key, const std::string& value) {
+  return numeric_option<double>(key, value, [](const auto& s, size_t* used) { return std::stod(s, used); });
+}
+
 void validate_hybrid_config(const HybridConfig& cfg) {
   if (cfg.cpu_fast_cols < 0) throw std::invalid_argument("cpu_fast_cols must be nonnegative");
   if (cfg.wide_tokens < 0) throw std::invalid_argument("wide_tokens must be nonnegative");
@@ -86,20 +106,20 @@ SwapConfig parse_swap_options(const std::string& options, SwapConfig c) {
     if (eq == std::string::npos) throw std::invalid_argument("swap option without '=': " + kv);
     const std::string key = kv.substr(0, eq), val = kv.substr(eq + 1);
     if (key == "enabled") c.enabled = val != "0" && val != "false" && val != "off";
-    else if (key == "period_ms") c.period_ms = std::stoi(val);
-    else if (key == "max_moves") c.max_moves = std::stoi(val);
-    else if (key == "halflife") c.halflife_tokens = std::stod(val);
-    else if (key == "halflife_ssd") c.halflife_ssd_tokens = std::stod(val);
-    else if (key == "hysteresis") c.hysteresis = std::stod(val);
-    else if (key == "spare") c.spare_slots = std::stoi(val);
-    else if (key == "ssd_threads") c.ssd_threads = std::stoi(val);
-    else if (key == "prefill_weight") c.prefill_weight = std::stod(val);
+    else if (key == "period_ms") c.period_ms = integer_option(key, val);
+    else if (key == "max_moves") c.max_moves = integer_option(key, val);
+    else if (key == "halflife") c.halflife_tokens = real_option(key, val);
+    else if (key == "halflife_ssd") c.halflife_ssd_tokens = real_option(key, val);
+    else if (key == "hysteresis") c.hysteresis = real_option(key, val);
+    else if (key == "spare") c.spare_slots = integer_option(key, val);
+    else if (key == "ssd_threads") c.ssd_threads = integer_option(key, val);
+    else if (key == "prefill_weight") c.prefill_weight = real_option(key, val);
     else if (key == "demote") {
       if (val != "pcie" && val != "ssd") throw std::invalid_argument("demote must be pcie or ssd");
       c.demote = val;
     }
-    else if (key == "save_s") c.save_period_s = std::stoi(val);
-    else if (key == "log_s") c.log_period_s = std::stoi(val);
+    else if (key == "save_s") c.save_period_s = integer_option(key, val);
+    else if (key == "log_s") c.log_period_s = integer_option(key, val);
     else throw std::invalid_argument("unknown swap option: " + key);
   }
   validate_swap_config(c);
@@ -114,30 +134,30 @@ void apply_hybrid_options(const std::string& options, HybridConfig& cfg) {
     const size_t eq = kv.find('=');
     if (eq == std::string::npos) throw std::invalid_argument("option without '=': " + kv);
     const std::string key = kv.substr(0, eq), val = kv.substr(eq + 1);
-    if (key == "cpu_fast_cols") cfg.cpu_fast_cols = std::stoi(val);
-    else if (key == "wide_tokens") cfg.wide_tokens = std::stoi(val);
-    else if (key == "wide_min_tokens") cfg.wide_min_tokens = std::stoi(val);
-    else if (key == "wide_slots") cfg.wide_slots = std::stoi(val);
-    else if (key == "defer_last") cfg.defer_last = std::stoi(val);
-    else if (key == "defer") cfg.defer_min_rank = std::stoi(val), cfg.defer_last = -2;
-    else if (key == "defer_min_rank") cfg.defer_min_rank = std::stoi(val);
-    else if (key == "defer_ssd") cfg.defer_ssd_rank = std::stoi(val);
-    else if (key == "imm_heat") cfg.imm_heat = std::stoi(val);
-    else if (key == "cpu_gu_chunk") cfg.cpu_gu_chunk = std::stoi(val);
-    else if (key == "cpu_down_chunk") cfg.cpu_down_chunk = std::stoi(val);
-    else if (key == "wide_a8") cfg.wide_a8 = std::stoi(val) != 0;
-    else if (key == "wide_fp4") cfg.wide_fp4 = std::stoi(val) != 0;
-    else if (key == "resident_fast") cfg.resident_fast = std::stoi(val) != 0;
-    else if (key == "device_routes") cfg.device_routes = std::stoi(val) != 0;
-    else if (key == "host_reserve_gib") cfg.host_reserve_gib = std::stod(val);
-    else if (key == "ssd_io") cfg.ssd_io_threads = std::stoi(val);
-    else if (key == "cpu_tune") cfg.cpu_tune = std::stoi(val) != 0;
-    else if (key == "ssd_direct") cfg.ssd_direct = std::stoi(val) != 0;
+    if (key == "cpu_fast_cols") cfg.cpu_fast_cols = integer_option(key, val);
+    else if (key == "wide_tokens") cfg.wide_tokens = integer_option(key, val);
+    else if (key == "wide_min_tokens") cfg.wide_min_tokens = integer_option(key, val);
+    else if (key == "wide_slots") cfg.wide_slots = integer_option(key, val);
+    else if (key == "defer_last") cfg.defer_last = integer_option(key, val);
+    else if (key == "defer") cfg.defer_min_rank = integer_option(key, val), cfg.defer_last = -2;
+    else if (key == "defer_min_rank") cfg.defer_min_rank = integer_option(key, val);
+    else if (key == "defer_ssd") cfg.defer_ssd_rank = integer_option(key, val);
+    else if (key == "imm_heat") cfg.imm_heat = integer_option(key, val);
+    else if (key == "cpu_gu_chunk") cfg.cpu_gu_chunk = integer_option(key, val);
+    else if (key == "cpu_down_chunk") cfg.cpu_down_chunk = integer_option(key, val);
+    else if (key == "wide_a8") cfg.wide_a8 = integer_option(key, val) != 0;
+    else if (key == "wide_fp4") cfg.wide_fp4 = integer_option(key, val) != 0;
+    else if (key == "resident_fast") cfg.resident_fast = integer_option(key, val) != 0;
+    else if (key == "device_routes") cfg.device_routes = integer_option(key, val) != 0;
+    else if (key == "host_reserve_gib") cfg.host_reserve_gib = real_option(key, val);
+    else if (key == "ssd_io") cfg.ssd_io_threads = integer_option(key, val);
+    else if (key == "cpu_tune") cfg.cpu_tune = integer_option(key, val) != 0;
+    else if (key == "ssd_direct") cfg.ssd_direct = integer_option(key, val) != 0;
     else if (key == "mtp_dir") cfg.mtp_dir = val;
     else if (key == "layers") {
       const size_t dash = val.find('-');
       if (dash == std::string::npos) throw std::invalid_argument("option layers=A-B: " + val);
-      cfg.layer_begin = std::stoi(val.substr(0, dash)), cfg.layer_end = std::stoi(val.substr(dash + 1));
+      cfg.layer_begin = integer_option(key, val.substr(0, dash)), cfg.layer_end = integer_option(key, val.substr(dash + 1));
     }
     else throw std::invalid_argument("unknown blaze option: " + key);
   }
