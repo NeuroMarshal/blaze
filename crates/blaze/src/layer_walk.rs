@@ -121,7 +121,7 @@ pub(crate) struct ResidualVisit {
 /// Plan the residual bank independently of where the tensors live.
 pub(crate) fn residual_visits(
     visits: &[LayerVisit],
-    core_start: usize,
+    core_start: Option<usize>,
     layers_per_block: usize,
 ) -> Result<Vec<ResidualVisit>> {
     ensure!(layers_per_block > 0, "residual blocks must contain layers");
@@ -131,7 +131,7 @@ pub(crate) fn residual_visits(
     visits
         .iter()
         .map(|visit| {
-            let loop_entry = if visit.layer != core_start {
+            let loop_entry = if Some(visit.layer) != core_start {
                 None
             } else if visit.pass == 0 {
                 entry_depth = Some(depth);
@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn loop_rewinds_to_entry_and_addresses_only_previous_pass_messages() -> Result<()> {
         let visits = repeated_layers(8, 2..6, 3)?;
-        let plan = residual_visits(&visits, 2, 2)?;
+        let plan = residual_visits(&visits, Some(2), 2)?;
         assert_eq!(plan[2].loop_entry, Some(LoopEntry::Save));
         for i in [6, 10] {
             assert_eq!(

@@ -104,11 +104,10 @@ impl Shape {
         }
         let block = get("n_layers_per_attn_res_block")?;
         ensure!(
-            loops.core.start > 0
+            !loops.variable && (loops.passes == 1 || loops.core.start > 0
                 && loops.core.start % block == 0
                 && loops.core.end % block == 0
-                && loops.core.len() >= block
-                && !loops.variable,
+                && loops.core.len() >= block),
             "Inkling: unsupported loop/block layout"
         );
         let unpadded_vocab = get("unpadded_vocab_size")?;
@@ -417,7 +416,7 @@ impl Layer {
             let shape = if local { vec![s.hidden] } else { vec![3, s.hidden] };
             read_float(ckpt, &format!("{attn_res}.attn_queries.{}", id - 1), &shape)?
         };
-        let loop_inputs = if loops.core.contains(&id) {
+        let loop_inputs = if loops.passes > 1 && loops.core.contains(&id) {
             let at = (id - loops.core.start) * 2 * s.hidden;
             let row = |data: &[f32], row: usize| data[at + row * s.hidden..at + (row + 1) * s.hidden].to_vec();
             let controller = |name| Controller::load(ckpt, &t(name), s.hidden, loops.gate_rank);
@@ -783,15 +782,17 @@ impl Model {
             embed.dtype == Dtype::Bf16 && embed.shape == [s.vocab, s.hidden],
             "Inkling: invalid embedding table"
         );
-        let msg_shape = [loops.core.len() * 2, s.hidden];
-        let q_msg = read_float(&ckpt, "model.llm.middle_cycle_cross_pass_queries", &msg_shape)?;
-        let kv_msg = read_float(&ckpt, "model.llm.middle_cycle_cross_pass_kv_queries", &msg_shape)?;
+        let messages = if loops.passes > 1 {
+            let shape = [loops.core.len() * 2, s.hidden];
+            (read_float(&ckpt, "model.llm.middle_cycle_cross_pass_queries", &shape)?,
+             read_float(&ckpt, "model.llm.middle_cycle_cross_pass_kv_queries", &shape)?)
+        } else { (Vec::new(), Vec::new()) };
         let load_rank = |rank: usize| -> Result<Vec<(usize, Layer)>> {
             gpu::set_device(devices_by_rank[rank])?;
             let shape = &rank_shapes[layout.ranks(rank).start];
             placement.iter().enumerate().filter(|(_, assigned)| **assigned == rank)
                 .map(|(id, _)| {
-                    let layer = Layer::load(&ckpt, cfg, loops, &s, id, (&q_msg, &kv_msg), shape.query.clone(), shape.kv.clone())?;
+                    let layer = Layer::load(&ckpt, cfg, loops, &s, id, (&messages.0, &messages.1), shape.query.clone(), shape.kv.clone())?;
                     Ok((id, layer))
                 })
                 .collect()
@@ -844,7 +845,7 @@ impl Model {
         let norm_embed = read_float(&ckpt, "model.llm.embed_norm.weight", &[s.hidden])?;
         let norm_final = read_float(&ckpt, "model.llm.norm.weight", &[s.hidden])?;
         let query_final = read_float(&ckpt, "model.llm.attn_res.output_query", &[s.hidden])?;
-        let residual_walk = crate::layer_walk::residual_visits(visits, loops.core.start, s.block)?;
+        let residual_walk = crate::layer_walk::residual_visits(visits, (loops.passes > 1).then_some(loops.core.start), s.block)?;
         let executor = resident::Executor::new(&devices_by_rank, layout, &layers, &s, prefill_chunk,
             capture, &walk, &norm_embed, &norm_final, &query_final)?;
         let mut prefill_wide_min = 1;

@@ -20,14 +20,14 @@ impl InklingLoop {
             .context("Inkling: missing loop_config")?;
         let core = need(c, "core_start")?..need(c, "core_end")?;
         let passes = need(c, "num_passes")?;
-        let gate_rank = need(c, "gate_rank")?;
+        let gate_rank = if passes == 1 { 0 } else { need(c, "gate_rank")? };
         let window = need(t, "sliding_window_size")?;
         anyhow::ensure!(
             core.start < core.end && core.end <= layers,
             "Inkling: invalid core layer range {core:?}"
         );
         anyhow::ensure!(
-            passes > 0 && gate_rank > 0 && window > 0,
+            passes > 0 && (passes == 1 || gate_rank > 0) && window > 0,
             "Inkling: loop passes, gate rank and sliding window must be positive"
         );
         let ids = t
@@ -76,7 +76,7 @@ pub(crate) fn compose(
         "recurrent residual mixing requires relative attention at each visit"
     );
     let walk =
-        crate::layer_walk::LayerWalk::new(n, Some((repeated.core.clone(), repeated.passes)))?;
+        crate::layer_walk::LayerWalk::new(n, (repeated.passes > 1).then(|| (repeated.core.clone(), repeated.passes)))?;
     let experts = need(t, "n_routed_experts")?;
     let top_k = need(t, "num_experts_per_tok")?;
     anyhow::ensure!(
