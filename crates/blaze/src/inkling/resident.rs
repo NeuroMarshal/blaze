@@ -119,17 +119,17 @@ struct Workspace {
 }
 
 impl Workspace {
-    fn new(s: &Shape, chunk: usize, depth: usize) -> Result<Self> {
+    fn new(s: &Shape, chunk: usize, depth: usize, messages: usize) -> Result<Self> {
         let values = s.hidden * chunk;
         Ok(Self {
             position: DevBuf::new(size_of::<i32>())?,
             hidden: DevBuf::new(values * 4)?,
             bank: DevBuf::new(values * depth * 4)?,
-            entry: DevBuf::new(values * 4)?,
-            messages: DevBuf::new(values * depth * 4)?,
+            entry: DevBuf::new(usize::from(messages > 0) * values * 4)?,
+            messages: DevBuf::new(values * messages * 4)?,
             current: DevBuf::new(values * 4)?,
             mixed: DevBuf::new(values * 4)?,
-            message: DevBuf::new(values * 4)?,
+            message: DevBuf::new(usize::from(messages > 0) * values * 4)?,
             residual: DevBuf::new(values * 4)?,
             rounded: DevBuf::new(values * 2)?,
             input: DevBuf::new(values * 3 * 2)?,
@@ -228,11 +228,20 @@ impl Executor {
         chunk: usize,
         capture: CapturePlacement,
         walk: &crate::layer_walk::BoundWalk,
+        residual: &[crate::layer_walk::ResidualVisit],
         norm_embed: &[f32],
         norm_final: &[f32],
         query_final: &[f32],
     ) -> Result<Self> {
-        let depth = layers.len().div_ceil(s.block);
+        let mut depths = vec![0; devices.len()];
+        let mut messages = vec![0; devices.len()];
+        for (visit, state) in walk.visits.iter().zip(residual) {
+            let depth = state.depth + usize::from(state.bank_slot.is_some());
+            depths[visit.stage] = depths[visit.stage].max(depth);
+            if visit.pass > 0 {
+                messages[visit.stage] = messages[visit.stage].max(state.messages);
+            }
+        }
         let placement = &layout.stage_by_layer;
         let mut weights = Vec::with_capacity(layers.len());
         for (layer, &rank) in layers.iter().zip(placement) {
@@ -240,12 +249,12 @@ impl Executor {
             weights.push(LayerWeights::new(layer)?);
         }
         let mut workspace = Vec::with_capacity(devices.len());
-        for &device in devices {
+        for (stage, &device) in devices.iter().enumerate() {
             gpu::set_device(device)?;
-            workspace.push(Workspace::new(s, chunk, depth)?);
+            workspace.push(Workspace::new(s, chunk, depths[stage], messages[stage])?);
         }
         let handoff = walk.handoffs.iter().map(|&(source, destination)| {
-            DeviceTransfer::new(devices[source], devices[destination], 4 * (depth + 1) * chunk * s.hidden)
+            DeviceTransfer::new(devices[source], devices[destination], 4 * (depths[source].min(depths[destination]) + 1) * chunk * s.hidden)
         }).collect::<Result<_>>()?;
         gpu::set_device(devices[walk.input_stage()])?;
         let norm_embed = DevBuf::from_slice(norm_embed)?;
@@ -730,12 +739,10 @@ impl RecurrentStep<'_, '_, '_> {
                     first_message,
                     previous_blocks,
                 }) => {
-                    copy_device(
-                        stream,
-                        workspace.messages.ptr(),
-                        workspace.bank.at::<f32>(first_message * values),
-                        previous_blocks * values,
-                    )?;
+                    if previous_blocks > 0 {
+                        copy_device(stream, workspace.messages.ptr(), workspace.bank.at::<f32>(first_message * values),
+                            previous_blocks * values)?;
+                    }
                     chunk.normalize(
                         stream,
                         workspace.hidden.ptr(),

@@ -847,7 +847,7 @@ impl Model {
         let query_final = read_float(&ckpt, "model.llm.attn_res.output_query", &[s.hidden])?;
         let residual_walk = crate::layer_walk::residual_visits(visits, (loops.passes > 1).then_some(loops.core.start), s.block)?;
         let executor = resident::Executor::new(&devices_by_rank, layout, &layers, &s, prefill_chunk,
-            capture, &walk, &norm_embed, &norm_final, &query_final)?;
+            capture, &walk, &residual_walk, &norm_embed, &norm_final, &query_final)?;
         let mut prefill_wide_min = 1;
         let make_scratch = |shape: &RankShape| -> Result<AttentionScratch> {
             let mut scratch = AttentionScratch::new(shape.query.len(), shape.kv.len(), s.extent, s.relative, prefill_chunk, s.conv)?;
