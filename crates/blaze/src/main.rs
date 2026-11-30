@@ -283,6 +283,7 @@ impl EngineArgs {
             mtp_model: self.mtp_model.as_deref(),
             mtp_head_vocab: self.mtp_head_vocab,
             speculation,
+            suffix_assist: self.assist(),
             lookup_tokens,
             max_verify: self.max_verify,
             reserve_gib: self.vram_reserve,

@@ -158,6 +158,22 @@ fn ngram_draft<T: Copy + Into<i64>>(prompt: &[i64], output: &[T], limit: usize) 
     propose(&tail, 4, 1, limit)
 }
 
+/// Suffix assist: the suffix draft replaces the drafter's from this many expected accepted tokens; BLAZE_SUFFIX_ASSIST_SCORE
+/// overrides it. 27B MTP (`spec_bench.py`, chars/s of code / essay / essay again, tok/s of 2 sessions): none 759 / 611 /
+/// 586, 256; from 2: 1109 / 542 / 928, 240 (a two-token match drafts on prose); 3 and 4: 1221 / 635 / 611, 241; 6: 1250 /
+/// 610 / 861, 265.
+const SUFFIX_ASSIST_SCORE: f32 = 6.0;
+
+fn suffix_assist_score() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BLAZE_SUFFIX_ASSIST_SCORE").ok().and_then(|v| v.parse().ok()).unwrap_or(SUFFIX_ASSIST_SCORE))
+}
+
+pub(crate) fn suffix_assist((mut proposal, score): (Vec<i64>, f32), neural_len: usize) -> Option<Vec<i64>> {
+    truncate_at_non_token(&mut proposal);
+    (score >= suffix_assist_score() && proposal.len() > neural_len).then_some(proposal)
+}
+
 pub(crate) fn truncate_at_non_token(draft: &mut Vec<i64>) {
     if let Some(end) = draft.iter().position(|&id| id < 0 || crate::mm::is_image_key(id)) {
         draft.truncate(end);

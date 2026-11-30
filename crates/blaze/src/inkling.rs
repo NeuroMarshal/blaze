@@ -78,6 +78,7 @@ impl Options {
             prefill_attention: runtime.attention,
             draft: draft.map(std::path::Path::to_owned),
             lookup_draft: launch.speculation.lookup(limit),
+            suffix_assist: if draft.is_some() || dspark_tokens > 0 { launch.suffix_assist.min(draft_budget) } else { 0 },
             dspark_tokens,
             dspark_head_vocab: launch.mtp_head_vocab,
             prefill_chunk: launch.chunk,

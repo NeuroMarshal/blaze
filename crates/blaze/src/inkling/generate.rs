@@ -133,7 +133,7 @@ impl GenerationState {
         }).collect();
         let Some(seq) = model.sequence(capacity, &keys, row, may_wait)? else { return Ok(None) };
         let cached_tokens = seq.len();
-        let lookup_prompt = if model.lookup_draft().is_some() {
+        let lookup_prompt = if model.lookup_draft().is_some() || model.suffix_assist > 0 {
             prompt.iter().map(|input| match input {
                 Input::Token(id) => i64::from(*id),
                 Input::Image { .. } => i64::MAX,
@@ -210,7 +210,13 @@ impl GenerationState {
             lookup.draft(&self.lookup_prompt, &self.ids, limit, suffix, &mut self.suffix)
                 .into_iter().map(|id| id as u32).collect()
         } else {
-            model.draft_tokens(&self.seq, anchor, limit)?
+            let neural = model.draft_tokens(&self.seq, anchor, limit)?;
+            if model.suffix_assist > neural.len() {
+                let proposal = suffix.propose(&mut self.suffix, &self.lookup_prompt, self.ids.iter().map(|&id| id as i32),
+                    model.suffix_assist.min(limit));
+                crate::speculation::suffix_assist(proposal, neural.len())
+                    .map_or(neural, |ids| ids.into_iter().map(|id| id as u32).collect())
+            } else { neural }
         };
         self.draft_time += start.elapsed();
         Ok(draft)
@@ -508,7 +514,7 @@ fn advance_job(
     if result.stop && let Some(&token) = result.ids.last() {
         publish(token);
     }
-    if matches!(model.lookup_draft(), Some(LookupDraft::Suffix(_))) {
+    if model.suffix_assist > 0 || matches!(model.lookup_draft(), Some(LookupDraft::Suffix(_))) {
         suffix.keep(result.ids.iter().map(|&id| id as i32));
     }
     let prefilled = prompt_tokens - result.cached_tokens;

@@ -543,6 +543,7 @@ pub struct Options {
     pub draft: Option<std::path::PathBuf>,
     pub lookup_draft: Option<LookupDraft>,
     pub dspark_tokens: usize,
+    pub suffix_assist: usize,
     pub dspark_head_vocab: usize,
     pub device: i32,
     pub gpus: usize,
@@ -630,6 +631,8 @@ pub struct Model {
     dflash: Option<super::dflash::Draft>,
     lookup_draft: Option<LookupDraft>,
     verify_limit: usize,
+    neural_limit: usize,
+    pub(super) suffix_assist: usize,
     prefill_wide_min: usize,
     ckpt: Checkpoint,
     cfg: Shape,
@@ -673,6 +676,7 @@ impl Model {
             graphs,
             draft: draft_path,
             lookup_draft,
+            suffix_assist,
             dspark_tokens,
             dspark_head_vocab,
             device,
@@ -717,7 +721,8 @@ impl Model {
             "Inkling DFlash needs a chunk of at least eight tokens and its own draft checkpoint");
         ensure!(lookup_draft.is_none_or(|draft| draft.limit() < prefill_chunk && draft_path.is_none() && dspark_tokens == 0),
             "lookup drafting needs a chunk larger than its draft count and exclusive use of verification");
-        let verify_limit = if draft_path.is_some() { dflash_tokens } else { lookup_draft.map_or(dspark_tokens, LookupDraft::limit) };
+        let neural_limit = if draft_path.is_some() { dflash_tokens } else { lookup_draft.map_or(dspark_tokens, LookupDraft::limit) };
+        let verify_limit = neural_limit.max(suffix_assist);
         let dflash_config = draft_path.as_deref().map(crate::dflash::DFlashConfig::load).transpose()?;
         let capture = if let Some(dflash) = &dflash_config {
             ensure!(dflash.block == 8, "this target requires DFlash blocks of eight tokens");
@@ -965,6 +970,8 @@ impl Model {
             dflash,
             lookup_draft,
             verify_limit,
+            neural_limit,
+            suffix_assist,
             prefill_wide_min,
             ckpt,
             cfg: s,
@@ -1281,6 +1288,7 @@ impl Model {
     }
 
     pub(super) fn draft_tokens(&mut self, seq: &Sequence, anchor: u32, limit: usize) -> Result<Vec<u32>> {
+        let limit = limit.min(self.neural_limit);
         if let Some(draft) = &mut self.dflash {
             let device = &self.devices[self.walk.output_stage()];
             gpu::set_device(device.id)?;

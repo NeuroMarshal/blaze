@@ -261,19 +261,6 @@ pub enum SpecMethod {
 /// Node counts a tree round verifies per sequence (rows: one more).
 const TREE_NODES: [usize; 12] = [0, 1, 3, 5, 7, 11, 15, 23, 31, 39, 47, 63];
 
-/// Suffix assist: the suffix draft replaces the drafter's from this many expected accepted tokens; BLAZE_SUFFIX_ASSIST_SCORE
-/// overrides it. 27B MTP (`spec_bench.py`, chars/s of code / essay / essay again, tok/s of 2 sessions): none 759 / 611 /
-/// 586, 256; from 2: 1109 / 542 / 928, 240 (a two-token match drafts on prose); 3 and 4: 1221 / 635 / 611, 241; 6: 1250 /
-/// 610 / 861, 265.
-const SUFFIX_ASSIST_SCORE: f32 = 6.0;
-
-fn suffix_assist_score() -> f32 {
-    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BLAZE_SUFFIX_ASSIST_SCORE").ok().and_then(|v| v.parse().ok()).unwrap_or(SUFFIX_ASSIST_SCORE))
-}
-
-/// Tokens of earlier outputs kept for suffix decoding.
-
 /// Counters the scheduler thread publishes for the server's metrics.
 #[derive(Default)]
 pub struct SchedStats {
@@ -1292,9 +1279,9 @@ impl Loop {
             SpecMethod::Eagle if self.cfg.suffix_assist > 0 => {
                 let drafted: Vec<i64> = a.eagle.iter().copied().take(k).collect();
                 let ks = self.cfg.suffix_assist.min(room.saturating_sub(1));
-                let (d, score) = self.suffix_draft_scored(i, ks);
+                let proposal = self.suffix_draft_scored(i, ks);
                 // the suffix index's expected accepted tokens against what a chain of the drafter keeps on average
-                if score >= suffix_assist_score() && d.len() > drafted.len() { d } else { drafted }
+                crate::speculation::suffix_assist(proposal, drafted.len()).unwrap_or(drafted)
             }
             SpecMethod::Eagle => a.eagle.iter().copied().take(k).collect(),
         };
