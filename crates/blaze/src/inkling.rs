@@ -53,7 +53,7 @@ impl Options {
         ensure!(runtime.attn_f16_acc.fp16() != Some(true),
             "--attn-f16-acc {:?}: relative Attention accumulates in FP32", runtime.attn_f16_acc);
         let draft_budget = launch.max_verify.unwrap_or(usize::MAX).saturating_sub(1).min(launch.chunk - 1);
-        let limit = launch.lookup_tokens.min(draft_budget);
+        let limit = launch.draft_tokens.min(draft_budget);
         let dspark_tokens = if launch.speculation == Method::Mtp {
             ensure!(launch.draft.is_none() && launch.mtp_model.is_none(),
                 "this MTP operation uses the draft tensors in the target checkpoint");
@@ -77,14 +77,14 @@ impl Options {
             reserve_bytes: (runtime.reserve_gib * (1u64 << 30) as f64) as usize,
             elastic_headroom: (runtime.elastic_reserve_gib * (1u64 << 30) as f64) as usize,
             gemm: runtime.gemm,
-            dflash_tokens: 4.min(draft_budget),
+            dflash_tokens: limit,
             host_kv: launch.kv_host,
             kv_dtype: runtime.kv_dtype,
             kv_layout: runtime.kv_layout,
             prefill_attention: runtime.attention,
             draft: draft.map(std::path::Path::to_owned),
             lookup_draft: launch.speculation.lookup(limit),
-            suffix_assist: if draft.is_some() || dspark_tokens > 0 { launch.suffix_assist.min(draft_budget) } else { 0 },
+            suffix_assist: if limit > 0 && (draft.is_some() || dspark_tokens > 0) { launch.suffix_assist.min(draft_budget) } else { 0 },
             dspark_tokens,
             dspark_head_vocab: launch.mtp_head_vocab,
             prefill_chunk: launch.chunk,

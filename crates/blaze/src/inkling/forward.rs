@@ -726,9 +726,12 @@ impl Model {
             "Inkling DFlash needs a chunk of at least eight tokens and its own draft checkpoint");
         ensure!(lookup_draft.is_none_or(|draft| draft.limit() < prefill_chunk && draft_path.is_none() && dspark_tokens == 0),
             "lookup drafting needs a chunk larger than its draft count and exclusive use of verification");
-        let neural_limit = if draft_path.is_some() { dflash_tokens } else { lookup_draft.map_or(dspark_tokens, LookupDraft::limit) };
-        let verify_limit = neural_limit.max(suffix_assist);
         let dflash_config = draft_path.as_deref().map(crate::dflash::DFlashConfig::load).transpose()?;
+        let neural_limit = match &dflash_config {
+            Some(config) => dflash_tokens.min(config.block.saturating_sub(1)),
+            None => lookup_draft.map_or(dspark_tokens, LookupDraft::limit),
+        };
+        let verify_limit = neural_limit.max(suffix_assist);
         let capture = if let Some(dflash) = &dflash_config {
             ensure!(dflash.block == 8, "this target requires DFlash blocks of eight tokens");
             let visits = crate::layer_walk::capture_visits(&dflash.target_layers, visits.len())?;

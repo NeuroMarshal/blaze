@@ -264,7 +264,7 @@ impl EngineArgs {
         }
     }
 
-    fn launch_plan(&self, speculation: Method, lookup_tokens: usize, vision: blaze::vision::VisionMode) -> Result<blaze::launch::LaunchPlan> {
+    fn launch_plan(&self, speculation: Method, draft_tokens: usize, vision: blaze::vision::VisionMode) -> Result<blaze::launch::LaunchPlan> {
         self.validate()?;
         blaze::launch::LaunchOptions {
             graphs: !self.no_graphs,
@@ -288,7 +288,7 @@ impl EngineArgs {
             draft_tree_width: self.draft_tree_width,
             draft_head: self.draft_head_vram,
             suffix_assist: self.assist(),
-            lookup_tokens,
+            draft_tokens,
             max_verify: self.max_verify,
             vision,
         }.resolve(&self.model)
@@ -1057,7 +1057,7 @@ fn main() -> Result<()> {
             };
             let text = blaze::text::Text::load(&engine.model)?;
             let speculation = if engine.mtp_window > 0 { Method::Mtp } else if engine.draft_model.is_some() { Method::Draft } else { Method::None };
-            let plan = engine.launch_plan(speculation, 3, blaze::vision::VisionMode::Off)?;
+            let plan = engine.launch_plan(speculation, if speculation == Method::Draft { 4 } else { 3 }, blaze::vision::VisionMode::Off)?;
             engine.validate()?;
             plan.generate(&engine.model, &text, &prompt, max_tokens, logits, |checkpoint, runtime| {
                 engine.load_with(None, logits, 0, false, Some((checkpoint, runtime)))

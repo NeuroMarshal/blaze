@@ -100,7 +100,7 @@ pub struct LaunchOptions<'a> {
     pub speculation: Method,
     pub draft_tree_width: Option<usize>,
     pub draft_head: crate::drafter::HeadPlacement,
-    pub lookup_tokens: usize,
+    pub draft_tokens: usize,
     pub suffix_assist: usize,
     pub max_verify: Option<usize>,
     pub vision: VisionMode,
@@ -414,7 +414,7 @@ mod tests {
             suffix_assist: 0, kv_tokens: None, max_verify: None,
             experts: crate::expert_runtime::ExpertOptions { threads: 8, ..Default::default() }, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0, mtp_head_cands: 0,
             draft_tree_width: None, draft_head: Default::default(),
-            speculation: Method::Auto, lookup_tokens: 4, vision: VisionMode::Off,
+            speculation: Method::Auto, draft_tokens: 4, vision: VisionMode::Off,
         }
     }
 
@@ -485,7 +485,7 @@ mod tests {
         assert!(LaunchOptions { draft: None, speculation: Method::Mtp, ..options() }.bind(looped()?).is_err());
         let mut checkpoint = looped()?;
         checkpoint.model.mtp_layers = 3;
-        let plan = LaunchOptions { draft: None, speculation: Method::Mtp, lookup_tokens: 9, ..options() }.bind(checkpoint)?;
+        let plan = LaunchOptions { draft: None, speculation: Method::Mtp, draft_tokens: 9, ..options() }.bind(checkpoint)?;
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.dspark_tokens, 7);
         assert!(LaunchOptions { runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Fp8), ..Default::default() }, ..options() }.bind(looped()?).is_err());
