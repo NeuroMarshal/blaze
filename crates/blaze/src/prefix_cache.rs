@@ -76,6 +76,14 @@ pub(crate) enum SnapKind {
     Finish,
 }
 
+pub(crate) fn cache_points(requested: &[usize], granularity: usize, restored: usize, maximum: usize) -> std::collections::VecDeque<usize> {
+    let mut points: Vec<_> = requested.iter().map(|p| p / granularity * granularity)
+        .filter(|&p| p > restored && p <= maximum).collect();
+    points.sort_unstable();
+    points.dedup();
+    points.into()
+}
+
 impl SnapKind {
     fn name(self) -> &'static str {
         match self {

@@ -1024,13 +1024,12 @@ impl Model {
         self.prefill_wide_min
     }
 
-    pub(super) fn prefix_boundary(&self, layout: &crate::execution::PrefillLayout) -> usize {
+    pub(super) fn prefix_limits(&self, layout: &crate::execution::PrefillLayout, prompt: usize) -> (usize, usize) {
         if !self.prefixes.enabled() {
-            return 0;
+            return (0, 0);
         }
-        // Leave a row for readout, or enough rows to refill the draft window.
         let remaining = self.dflash.as_ref().map_or(1, |draft| draft.window().max(1));
-        layout.cache_boundary(remaining)
+        (layout.cache_boundary(remaining), prompt.saturating_sub(remaining))
     }
 
     pub(super) fn cached_prefixes(&self) -> usize {
@@ -1160,14 +1159,14 @@ impl Model {
         Ok(())
     }
 
-    pub(super) fn remember_prefix(&mut self, seq: &Sequence, tokens: &[i64]) -> Result<()> {
+    pub(super) fn remember_prefix(&mut self, seq: &Sequence, tokens: &[i64], kind: SnapKind, uncached: bool) -> Result<()> {
         ensure!(seq.position == tokens.len(), "prefix does not match committed sequence position");
         let budget = self.kv_budget.as_ref();
         let fits = |victim: Option<&Prefix>| {
             let released = victim.map_or(0, |prefix| prefix.position);
             budget.is_none_or(|budget| budget.fits(seq.position.saturating_sub(released)))
         };
-        let Some((insertion, evicted)) = self.prefixes.prepare_insert_if(tokens, SnapKind::Prompt, false, fits) else {
+        let Some((insertion, evicted)) = self.prefixes.prepare_insert_if(tokens, kind, uncached, fits) else {
             return Ok(());
         };
         drop(evicted);
@@ -1178,7 +1177,7 @@ impl Model {
             self.copy_state(&seq.visits, &mut visits, seq.position)?;
             let mut draft = self.allocate_draft_cache(seq.position)?;
             self.copy_draft_prefix(&seq.draft, &mut draft, seq.position)?;
-            self.prefixes.insert(insertion, tokens.to_vec(), Prefix { position: seq.position, visits, draft, _kv_lease: self.kv_budget.as_ref().map(|b| b.reserve(seq.position)).transpose()? }, SnapKind::Prompt);
+            self.prefixes.insert(insertion, tokens.to_vec(), Prefix { position: seq.position, visits, draft, _kv_lease: self.kv_budget.as_ref().map(|b| b.reserve(seq.position)).transpose()? }, kind);
         }
         Ok(())
     }

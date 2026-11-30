@@ -1144,7 +1144,7 @@ impl Loop {
         }
         let rng = req.params.seed.map(Rng::new).unwrap_or_else(Rng::from_time);
         let page = self.engine.info.page;
-        let points = req.cache_points.iter().map(|&p| p / page * page).filter(|&p| p > fed && p < req.tokens.len()).collect();
+        let points = crate::prefix_cache::cache_points(&req.cache_points, page, fed, req.tokens.len().saturating_sub(1));
         let in_think = req.think.as_ref().is_some_and(|t| t.starts_inside);
         let prompt_set = if req.params.repetition_penalty != 1.0 {
             let mut v: Vec<i32> = req.tokens.iter().filter(|&&t| !crate::mm::is_image_key(t)).map(|&t| t as i32).collect();

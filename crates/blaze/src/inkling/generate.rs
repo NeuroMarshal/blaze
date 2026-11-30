@@ -1,6 +1,7 @@
 use super::{Model, Options};
 use super::forward::{Prediction, Readout, SampleRow, Step, VerifyCancellation};
 use crate::execution::{BatchShape, PrefillLayout, Readout as OutputRows};
+use crate::prefix_cache::{SnapKind, cache_points};
 use crate::mm::{EmbedCache, image_hash, image_row_key};
 use crate::sampler::{Rng, SamplingParams};
 use crate::speculation::LookupDraft;
@@ -90,7 +91,7 @@ pub fn generate(
     mut publish: impl FnMut(u32) -> bool,
 ) -> Result<Generation> {
     ensure!(!cancelled(), "request cancelled");
-    let mut state = GenerationState::open(model, prompt, max_tokens, sampling, 0, false)?
+    let mut state = GenerationState::open(model, prompt, max_tokens, sampling, 0, false, &[])?
         .context("sequence did not fit")?;
     let suffix = SuffixCorpus::default();
     while state.advance(model, prompt, sampling, &suffix, |id| text.eos.contains(&id), &cancelled, &mut publish)? {}
@@ -101,6 +102,8 @@ struct GenerationState {
     seq: super::Sequence,
     layout: PrefillLayout,
     keys: Vec<i64>,
+    points: std::collections::VecDeque<usize>,
+    prompt_boundary: usize,
     cached_tokens: usize,
     max_tokens: usize,
     pending: Option<u32>,
@@ -121,14 +124,14 @@ struct GenerationState {
 
 impl GenerationState {
     fn open(
-        model: &mut Model, prompt: &[Input], max_tokens: usize, sampling: &SamplingParams, row: usize, may_wait: bool,
+        model: &mut Model, prompt: &[Input], max_tokens: usize, sampling: &SamplingParams, row: usize, may_wait: bool, requested_points: &[usize],
     ) -> Result<Option<Self>> {
         ensure!(max_tokens > 0 && !prompt.is_empty(), "prompt and generation budget must be non-empty");
         let capacity = prompt.len().checked_add(max_tokens).context("context budget overflows")?;
         let start = Instant::now();
         let layout = PrefillLayout::new(prompt.len(), model.prefill_step, model.prefill_wide_min(),
             super::cuda::PREFILL_ATTENTION_ROWS);
-        let limit = model.prefix_boundary(&layout);
+        let (prompt_boundary, limit) = model.prefix_limits(&layout, prompt.len());
         let keys: Vec<_> = prompt[..limit].iter().enumerate().map(|(position, row)| match row {
             Input::Token(id) => i64::from(*id),
             Input::Image { hash, offset, .. } => image_row_key(*hash, *offset, position),
@@ -142,12 +145,21 @@ impl GenerationState {
             }).collect()
         } else { Vec::new() };
         Ok(Some(Self {
-            seq, layout, keys, cached_tokens, max_tokens,
+            seq, layout, keys, cached_tokens, max_tokens, prompt_boundary,
+            points: cache_points(requested_points, 1, cached_tokens, limit),
             pending: None, rng: sampling.seed.map_or_else(Rng::from_time, Rng::new), ids: Vec::new(),
             lookup_prompt, suffix: None,
             stopped: false, start, prompt_elapsed: None, draft_time: Duration::ZERO, verify_time: Duration::ZERO,
             drafted: 0, accepted: 0, acceptance: Default::default(), shadow: None,
         }))
+    }
+
+    fn prefill_end(&self, start: usize) -> usize {
+        let mut end = self.layout.end(start);
+        if self.prompt_boundary > start {
+            end = end.min(self.prompt_boundary);
+        }
+        self.points.front().map_or(end, |&point| end.min(point))
     }
 
     fn advance(
@@ -159,7 +171,7 @@ impl GenerationState {
         }
         if self.prompt_elapsed.is_none() {
             let start = self.seq.len();
-            let end = self.layout.end(start);
+            let end = self.prefill_end(start);
             let last = end == prompt.len();
             let readout = if last { Readout::next(sampling, &mut self.rng) } else { Readout::None };
             let out = model.prefill(&mut self.seq, &prompt[start..end], prompt.len(), readout)?;
@@ -202,7 +214,11 @@ impl GenerationState {
     }
 
     fn finish_prefill(&mut self, model: &mut Model, end: usize, last: bool, out: Option<Prediction>) -> Result<()> {
-        if end == self.keys.len() && let Err(err) = model.remember_prefix(&self.seq, &self.keys) {
+        let kind = if self.points.front() == Some(&end) {
+            self.points.pop_front();
+            Some(SnapKind::Point)
+        } else { (end == self.prompt_boundary).then_some(SnapKind::Prompt) };
+        if let Some(kind) = kind && let Err(err) = model.remember_prefix(&self.seq, &self.keys[..end], kind, self.cached_tokens == 0) {
             crate::eprintln!("prefix cache: {err:#}");
         }
         if last {
@@ -332,7 +348,7 @@ fn start_job(model: &Model, text: &Text, job: &mut GenRequest, cache: &mut Embed
 
 fn open_job(model: &mut Model, job: &GenRequest, work: &mut ActiveRequest, row: usize, may_wait: bool) -> Result<bool> {
     let budget = job.max_tokens.min(model.context().saturating_sub(work.input.len()));
-    work.generation = GenerationState::open(model, &work.input, budget, &job.params, row, may_wait)?;
+    work.generation = GenerationState::open(model, &work.input, budget, &job.params, row, may_wait, &job.cache_points)?;
     Ok(work.generation.is_some())
 }
 
@@ -352,7 +368,7 @@ fn advance_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveStep
         }
         let (rows, readout) = if prefill {
             let start = state.seq.len();
-            let end = state.layout.end(start);
+            let end = state.prefill_end(start);
             (end - start, if end == work.input.len() { OutputRows::Last } else { OutputRows::None })
         } else {
             if state.ids.len() + 1 >= state.max_tokens || state.stopped
@@ -393,7 +409,7 @@ fn prefill_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>, count
         let state = work.generation.as_mut().unwrap();
         let prompt = &work.input;
         let start = state.seq.len();
-        let end = state.layout.end(start);
+        let end = state.prefill_end(start);
         let readout = if end == prompt.len() { Readout::next(&job.params, &mut state.rng) } else { Readout::None };
         let skip = model.prefill_skip_features(prompt.len(), start, end - start);
         steps.push(Step::new(&mut shape, &limits, &mut state.seq, &prompt[start..end], readout, skip)?);
