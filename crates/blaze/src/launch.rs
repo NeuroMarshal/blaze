@@ -98,6 +98,8 @@ pub struct LaunchOptions<'a> {
     pub mtp_head_vocab: usize,
     pub mtp_head_cands: usize,
     pub speculation: Method,
+    pub draft_tree_width: Option<usize>,
+    pub draft_head: crate::drafter::HeadPlacement,
     pub lookup_tokens: usize,
     pub suffix_assist: usize,
     pub max_verify: Option<usize>,
@@ -130,7 +132,21 @@ pub struct LaunchPlan {
 
 impl LaunchOptions<'_> {
     pub fn resolve(self, path: &Path) -> Result<LaunchPlan> {
-        self.bind(CheckpointMetadata::load(path)?)
+        use crate::drafter::{HeadPlacement, Kind};
+        let checkpoint = CheckpointMetadata::load(path)?;
+        let external = self.speculation.uses_external_draft();
+        let kind = self.draft.filter(|_| external).map(crate::drafter::kind).transpose()?;
+        if let Some(kind) = kind {
+            ensure!(!matches!((self.speculation, kind), (Method::Eagle, Kind::DFlash) | (Method::Dflash, Kind::Eagle)),
+                "--spec-method {} conflicts with the {:?} operation registered by --draft-model", self.speculation, kind);
+            ensure!(kind != Kind::Eagle || !checkpoint.model.uses_looped_executor(),
+                "--draft-model selects EAGLE-4, which requires target activation taps unavailable in the recurrent executor");
+        }
+        ensure!(self.draft_tree_width.unwrap_or(0) <= 1 || kind == Some(Kind::Eagle),
+            "--draft-tree-width requires EAGLE-4 to expand the frontier at each draft step");
+        ensure!(self.draft_head == HeadPlacement::Auto || kind == Some(Kind::Eagle),
+            "--draft-head-vram controls placement of the EAGLE-4 vocabulary head and requires an active EAGLE-4 drafter");
+        self.bind(checkpoint)
     }
 
     fn bind(self, checkpoint: CheckpointMetadata) -> Result<LaunchPlan> {
@@ -163,7 +179,7 @@ impl LaunchOptions<'_> {
                 let mut configured = model.clone();
                 configured.configure_context(self.yarn_factor, self.context)?;
                 effective["context"] = json!(configured.max_positions);
-                effective["drafter"] = json!(self.draft.filter(|_| self.speculation != Method::None));
+                effective["drafter"] = json!(self.draft.filter(|_| self.speculation.uses_external_draft()));
                 Executor::Layered
             }
             true => {
@@ -397,6 +413,7 @@ mod tests {
             runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Nvfp4FourOverSix), ..Default::default() }, kv_host: false,
             suffix_assist: 0, kv_tokens: None, max_verify: None,
             experts: crate::expert_runtime::ExpertOptions { threads: 8, ..Default::default() }, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0, mtp_head_cands: 0,
+            draft_tree_width: None, draft_head: Default::default(),
             speculation: Method::Auto, lookup_tokens: 4, vision: VisionMode::Off,
         }
     }

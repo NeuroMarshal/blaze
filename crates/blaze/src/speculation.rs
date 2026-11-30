@@ -46,6 +46,10 @@ impl std::fmt::Display for Method {
 }
 
 impl Method {
+    pub fn uses_external_draft(self) -> bool {
+        matches!(self, Self::Auto | Self::Draft | Self::Eagle | Self::Dflash)
+    }
+
     pub(crate) fn needs_checkpoint(self) -> bool {
         matches!(self, Self::Draft | Self::Eagle | Self::Dflash)
     }

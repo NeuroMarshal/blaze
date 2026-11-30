@@ -174,8 +174,8 @@ struct EngineArgs {
     draft_tree_depth: usize,
     /// EAGLE-4: this rank's shard of the drafter's LM head in VRAM (on), in pinned RAM read over PCIe (off), or in VRAM
     /// when it fits with 1.5 GiB to spare (auto)
-    #[arg(long, default_value = "auto")]
-    draft_head_vram: String,
+    #[arg(long, value_enum, default_value = "auto")]
+    draft_head_vram: blaze::drafter::HeadPlacement,
 }
 
 impl EngineArgs {
@@ -190,7 +190,6 @@ impl EngineArgs {
         anyhow::ensure!(self.vram_reserve.is_none_or(|gib| gib.is_finite() && gib >= 0.0 && gib < usize::MAX as f64 / (1u64 << 30) as f64), "--vram-reserve must be finite and nonnegative");
         anyhow::ensure!(self.max_model_len.is_none_or(|n| n > 1), "--max-model-len must be at least 2");
         anyhow::ensure!(self.yarn_factor.is_none_or(|x| x.is_finite() && (1.0..=64.0).contains(&x)), "--yarn-factor must be finite and in [1,64]");
-        anyhow::ensure!(matches!(self.draft_head_vram.as_str(),"auto"|"on"|"off"), "--draft-head-vram must be auto, on or off");
         for (name,value) in [("expert-gpu1-gib",self.expert_gpu1_gib.unwrap_or_default()),("ple-cache-gib",self.ple_cache_gib)] {
             anyhow::ensure!(value.is_finite() && value>=0., "--{name} must be finite and nonnegative");
         }
@@ -218,7 +217,7 @@ impl EngineArgs {
         };
         let drafter = self.draft_model.is_some() || self.mtp_window > 0;
         let assist = if drafter { self.assist() } else { 0 };
-        let verify = self.max_verify.unwrap_or(if assist > 0 { verify.max(assist + 1) } else { verify });
+        let verify = self.max_verify.unwrap_or(if assist > 0 { verify.max(assist.saturating_add(1)) } else { verify });
         let width = self.draft_tree_width.unwrap_or(width);
         // draft trees are EAGLE-4's: DFlash drafts a block, MTP and n-gram sources chains
         if width > 1 && !matches!(kind, Some(blaze::drafter::Kind::Eagle)) {
@@ -286,6 +285,8 @@ impl EngineArgs {
             mtp_head_vocab: self.mtp_head_vocab,
             mtp_head_cands: self.mtp_head_cands.unwrap_or(0),
             speculation,
+            draft_tree_width: self.draft_tree_width,
+            draft_head: self.draft_head_vram,
             suffix_assist: self.assist(),
             lookup_tokens,
             max_verify: self.max_verify,
@@ -318,12 +319,7 @@ impl EngineArgs {
     fn options(&self, chunk: Option<usize>, full_logits: bool, vision_vram: usize, vision_gpu: bool, runtime: blaze::launch::RuntimeDefaults) -> Result<(blaze::model::Options, usize)> {
         self.validate()?;
         anyhow::ensure!(chunk.is_none_or(|n|n>0), "chunk size must be positive");
-        let head_vram = match self.draft_head_vram.as_str() {
-            "on" => Some(true),
-            "off" => Some(false),
-            "auto" => None,
-            x => anyhow::bail!("--draft-head-vram {x}: expected auto, on or off"),
-        };
+        let head_vram = self.draft_head_vram.in_vram();
         // GPUs: the tensor-parallel group, or one per pipeline stage
         if self.pp > 1 && (self.draft_model.is_some() || self.mtp_window > 0) {
             anyhow::bail!("--pp {}: pipeline stages run without a drafter for now", self.pp);
@@ -339,7 +335,7 @@ impl EngineArgs {
                                               self.mtp_head_vocab)?;
             later_vram.iter_mut().for_each(|x| *x += b);
         }
-        let (_, tree_width, _) = self.spec_defaults()?;
+        let (max_verify, tree_width, _) = self.spec_defaults()?;
         let capacity = self.kv_capacity()?;
         let max_tokens = capacity.unwrap_or_default();
         let kv_auto = capacity.is_none().then(|| blaze::model::KvAuto::new(world));
@@ -362,7 +358,7 @@ impl EngineArgs {
                 cache_rows: self.cache_rows(),
                 ple_threads: self.ple_threads,
                 ple_cache_gib: self.ple_cache_gib,
-                max_verify: self.spec_defaults()?.0,
+                max_verify,
                 kv_dtype: runtime.kv_dtype,
                 kv_layout: runtime.kv_layout,
                 kv_rotate: runtime.kv_rotate,
@@ -949,9 +945,11 @@ fn main() -> Result<()> {
                                 spec_method, thinking_budget, max_tokens, step_tokens, vision);
             }
             blaze::logging::event(blaze::logging::Level::Debug, "startup.config", serde_json::json!({"config":effective}));
-            if spec_method == Method::None {
+            if matches!(spec_method, Method::Ngram | Method::Suffix | Method::None) {
                 engine.draft_model = None;
                 engine.mtp_window = 0;
+            }
+            if spec_method == Method::None {
                 engine.max_verify = Some(0);
                 engine.draft_tree_width = Some(0);
                 engine.suffix_assist = Some(0);
@@ -1019,7 +1017,7 @@ fn main() -> Result<()> {
                     let drafter = e.info.draft_window > 0;
                     let drafts = if spec_method == Method::None { 0 } else { spec_ngram.unwrap_or(engine.spec_defaults()?.2) };
                     {
-                        let source = if !drafter { "suffix decoding" } else if e.info.tree_width > 1 { "EAGLE-4 trees" } else { "the drafter" };
+                        let source = if spec_method == Method::Ngram { "n-gram lookup" } else if !drafter { "suffix decoding" } else if e.info.tree_width > 1 { "EAGLE-4 trees" } else { "the drafter" };
                         let tree = if e.info.tree_width > 1 { format!(" (width {}, depth up to {})", e.info.tree_width, e.info.tree_levels) } else { String::new() };
                         eprintln!(
                             "blaze: speculation: {}; L2 prefetch {} MiB",

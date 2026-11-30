@@ -22,6 +22,24 @@ pub enum Kind {
     DFlash,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum HeadPlacement {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl HeadPlacement {
+    pub fn in_vram(self) -> Option<bool> {
+        match self {
+            Self::Auto => None,
+            Self::On => Some(true),
+            Self::Off => Some(false),
+        }
+    }
+}
+
 /// The drafter kind of a checkpoint.
 pub fn kind(dir: &Path) -> Result<Kind> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;

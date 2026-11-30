@@ -32,7 +32,7 @@ impl Options {
             "YaRN cannot scale this checkpoint's relative attention");
         ensure!(launch.speculation != Method::Eagle,
             "this execution plan does not support --spec-method {}", launch.speculation);
-        let draft = launch.draft.filter(|_| matches!(launch.speculation, Method::Auto | Method::Draft | Method::Dflash));
+        let draft = launch.draft.filter(|_| launch.speculation.uses_external_draft());
         let requested_context = launch.context.unwrap_or(model.max_positions);
         let context = requested_context.min(launch.kv_tokens.unwrap_or(usize::MAX));
         ensure!((2..=model.max_positions).contains(&context) && context < i32::MAX as usize,
