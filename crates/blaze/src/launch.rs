@@ -99,6 +99,29 @@ impl RuntimeOverrides {
             attention: self.attention.unwrap_or(defaults.attention),
         })
     }
+
+    pub(crate) fn sources(self, model: &ModelConfig) -> Value {
+        let base = RuntimeDefaults::default();
+        let arch = model.runtime_defaults();
+        let src = |explicit: bool, arch_override: bool| {
+            if explicit { "override" } else if arch_override { "architecture" } else { "blaze" }
+        };
+        json!({
+            "kv-layout": src(self.kv_layout.is_some(), arch.kv_layout != base.kv_layout),
+            "kv-cache-dtype": src(self.kv_dtype.is_some(), arch.kv_dtype != base.kv_dtype),
+            "prefill-attention": src(self.attention.is_some(), arch.attention != base.attention),
+            "pp-chunk": src(self.pp_chunk.is_some(), arch.pp_chunk != base.pp_chunk),
+            "l2-prefetch-mib": src(self.l2_prefetch_mib.is_some(), arch.l2_prefetch_mib != base.l2_prefetch_mib),
+            "vram-reserve": src(self.reserve_gib.is_some(), arch.reserve_gib != base.reserve_gib),
+            "ple-threads": src(self.ple_threads.is_some(), arch.ple_threads != base.ple_threads),
+            "ple-cache-gib": src(self.ple_cache_gib.is_some(), arch.ple_cache_gib != base.ple_cache_gib),
+            "kv-rotate": src(self.kv_rotate.is_some(), arch.kv_rotate != base.kv_rotate),
+            "gemm": src(self.gemm.is_some(), arch.gemm != base.gemm),
+            "prefill-a16": src(self.prefill_a16.is_some(), arch.prefill_a16 != base.prefill_a16),
+            "verify-attention": src(self.verify_attention.is_some(), arch.verify_attention != base.verify_attention),
+            "attn-f16-acc": src(self.attn_f16_acc.is_some(), arch.attn_f16_acc != base.attn_f16_acc),
+        })
+    }
 }
 
 pub struct LaunchOptions<'a> {
@@ -186,6 +209,7 @@ impl LaunchOptions<'_> {
             "--spec-method {} needs --draft-model", self.speculation);
         let relative = model.uses_relative_attention();
         let runtime = self.runtime.resolve(model)?;
+        let runtime_sources = self.runtime.sources(model);
         let explicit_mtp = self.speculation == Method::Mtp;
         if self.speculation == Method::Auto && self.mtp_window > 0 && self.draft.is_none() {
             self.speculation = Method::Mtp;
@@ -213,6 +237,7 @@ impl LaunchOptions<'_> {
             "kv_layout": runtime.kv_layout.name(),
             "kv_host_requested": self.kv_host,
             "graphs_requested": self.graphs,
+            "runtime_sources": runtime_sources,
         });
         model.validate_tensor_parallel(self.tp)?;
         let mut checkpoint = PreparedCheckpoint::new(checkpoint, self.pp, self.tp)?;
@@ -612,12 +637,14 @@ mod tests {
         assert_eq!(rel_plan.effective["looped"], false);
         assert_eq!(rel_plan.effective["visits"], 4);
         assert_eq!(rel_plan.runtime.kv_layout, KvLayout::Ring);
+        assert_eq!(rel_plan.effective["runtime_sources"]["kv-layout"], "architecture");
         let rel_paged = LaunchOptions {
             tp: 1, pp: 2, speculation: Method::None,
             runtime: RuntimeOverrides { kv_layout: Some(KvLayout::Paged), ..Default::default() },
             ..options()
         }.bind(CheckpointMetadata::from_json(sequential_rel)?, None)?;
         assert_eq!(rel_paged.runtime.kv_layout, KvLayout::Paged);
+        assert_eq!(rel_paged.effective["runtime_sources"]["kv-layout"], "override");
 
         // Composition 2: standard Attention in a fixed loop automatically inherits FlashAttention.
         let standard_loop = json!({
@@ -636,6 +663,7 @@ mod tests {
         assert_eq!(loop_plan.effective["attention_op"], "standard");
         assert_eq!(loop_plan.effective["looped"], true);
         assert_eq!(loop_plan.effective["visits"], 8);
+        assert_eq!(loop_plan.effective["runtime_sources"]["kv-layout"], "blaze");
         let model = &loop_plan.checkpoint.metadata.model;
         let bound = model.walk.bind(&loop_plan.checkpoint.pipeline, &model.layers, &[]);
         // Shared weights for repeated layers (1, 2) with independent per-visit KV slots (0..8).

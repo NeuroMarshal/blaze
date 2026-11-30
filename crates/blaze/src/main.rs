@@ -622,11 +622,12 @@ fn startup_summary(engine: &EngineArgs, runtime: blaze::launch::RuntimeDefaults,
         }),
         ("context".to_string(), format!("{}{}", engine.max_model_len.map_or("the checkpoint's".to_string(), |n| n.to_string()),
                                         engine.yarn_factor.map_or(String::new(), |f| format!(" (YaRN x{})", blaze::logging::num(f))))),
-        ("KV cache".to_string(), format!("{} · {} · {} · {}", match engine.kv_tokens.as_str() {
+        ("KV cache".to_string(), format!("{} · {} · {} · {} · prefill-attention {:?}", match engine.kv_tokens.as_str() {
             "auto" | "" => "auto (what the VRAM holds after the weights)".to_string(),
             n => format!("{n} tokens"),
         }, runtime.kv_layout.name(), runtime.kv_dtype.name(),
-                                         if engine.kv_host { "in pinned host RAM" } else { "in VRAM" })),
+                                         if engine.kv_host { "in pinned host RAM" } else { "in VRAM" },
+                                         runtime.attention)),
         ("batching".to_string(), format!("{} sequence{} · prefill chunk {} · step {} tokens · prefix cache {} snapshots",
                                          engine.max_seqs, if engine.max_seqs == 1 { "" } else { "s" }, engine.chunk, step_tokens,
                                          engine.cache_rows())),
@@ -928,6 +929,17 @@ fn main() -> Result<()> {
             let limits = plan.draft_limits;
             let spec_method = plan.speculation;
             effective["sampling"] = serde_json::to_value(&defaults)?;
+            if let Some(sources) = effective.get_mut("option_sources").and_then(serde_json::Value::as_object_mut)
+                && let Some(runtime_sources) = plan.effective.get("runtime_sources").and_then(serde_json::Value::as_object)
+            {
+                for (key, source) in runtime_sources {
+                    if sources.get(key).and_then(serde_json::Value::as_str).is_none_or(|s| s == "default")
+                        && source.as_str() != Some("override")
+                    {
+                        sources.insert(key.clone(), source.clone());
+                    }
+                }
+            }
             effective["execution"] = plan.effective.take();
             let instruct_defaults = service.instruct_sampling(&engine.model, &cli_sampling)?;
             if service.log_format == blaze::logging::Format::Json {
