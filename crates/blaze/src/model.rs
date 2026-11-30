@@ -209,11 +209,16 @@ pub use crate::expert_runtime::MoeEngine;
 pub struct KvAuto {
     pub barrier: RankBarrier,
     pub tokens: std::sync::atomic::AtomicUsize,
+    host_bytes_per_token: std::sync::atomic::AtomicUsize,
+    host_budget: std::sync::atomic::AtomicUsize,
 }
 
 impl KvAuto {
     pub fn new(world: usize) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { barrier: RankBarrier::new(world), tokens: std::sync::atomic::AtomicUsize::new(usize::MAX) })
+        std::sync::Arc::new(Self {
+            barrier: RankBarrier::new(world), tokens: usize::MAX.into(),
+            host_bytes_per_token: 0.into(), host_budget: usize::MAX.into(),
+        })
     }
 }
 
@@ -1915,7 +1920,10 @@ impl Model {
             // pools in pinned RAM: every live sequence at full length, within an eighth of the available RAM (the
             // experts' pinned copies take the most of it)
             let avail = crate::gpu::host_available_bytes().unwrap_or(16usize << 30);
-            tokens = tokens.min(self.opts.max_seqs.max(1) * positions).min(avail / 8 / pool_bytes.max(1));
+            tokens = tokens.min(self.opts.max_seqs.max(1) * positions);
+            auto.host_budget.fetch_min(avail / 8, std::sync::atomic::Ordering::SeqCst);
+            auto.host_bytes_per_token.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst,
+                |bytes| bytes.checked_add(pool_bytes)).map_err(|_| anyhow!("host KV size per token overflows"))?;
         } else if moe {
             // every GiB of expert slots speeds up every token, KV beyond the contexts in use none: MOE_AUTO_CONTEXT
             // tokens shared by the sequences (pages are taken as they grow), within half of what is left
@@ -1925,7 +1933,9 @@ impl Model {
         auto.tokens.fetch_min(tokens, std::sync::atomic::Ordering::SeqCst);
         auto.barrier.wait().context("--kv-tokens auto")?;
         let page = self.page_size().max(256);
-        let tokens = auto.tokens.load(std::sync::atomic::Ordering::SeqCst) / page * page;
+        let host_bytes = auto.host_bytes_per_token.load(std::sync::atomic::Ordering::SeqCst);
+        let host_limit = auto.host_budget.load(std::sync::atomic::Ordering::SeqCst).checked_div(host_bytes).unwrap_or(usize::MAX);
+        let tokens = auto.tokens.load(std::sync::atomic::Ordering::SeqCst).min(host_limit) / page * page;
         if tokens < self.opts.max_chunk.max(page) {
             bail!(
                 "--kv-tokens auto: {:.2} GiB free on GPU{} after the model, {:.2} GiB left for the drafter / vision tower and {:.2} GiB \
