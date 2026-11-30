@@ -96,6 +96,7 @@ pub struct LaunchOptions<'a> {
     pub draft: Option<&'a Path>,
     pub mtp_model: Option<&'a Path>,
     pub mtp_head_vocab: usize,
+    pub mtp_head_cands: usize,
     pub speculation: Method,
     pub lookup_tokens: usize,
     pub suffix_assist: usize,
@@ -395,7 +396,7 @@ mod tests {
             context: Some(8192), yarn_factor: None, chunk: 1024,
             runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Nvfp4FourOverSix), ..Default::default() }, kv_host: false,
             suffix_assist: 0, kv_tokens: None, max_verify: None,
-            experts: crate::expert_runtime::ExpertOptions { threads: 8, ..Default::default() }, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0,
+            experts: crate::expert_runtime::ExpertOptions { threads: 8, ..Default::default() }, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0, mtp_head_cands: 0,
             speculation: Method::Auto, lookup_tokens: 4, vision: VisionMode::Off,
         }
     }

@@ -208,11 +208,10 @@ impl EngineArgs {
     /// the 27B (`concurrent_test.py`): EAGLE-4 trees 16 rows of width 4; DFlash2 9 rows, 7 drafts; suffix decoding 9
     /// rows, 8 drafts. Explicit flags win.
     fn spec_defaults(&self) -> Result<(usize, usize, usize)> {
-        let (verify, width, drafts) = match &self.draft_model {
-            Some(d) => match blaze::drafter::kind(d)? {
-                blaze::drafter::Kind::Eagle => (16, 4, 15),
-                blaze::drafter::Kind::DFlash => (9, 0, 7),
-            },
+        let kind = self.draft_model.as_deref().map(blaze::drafter::kind).transpose()?;
+        let (verify, width, drafts) = match kind {
+            Some(blaze::drafter::Kind::Eagle) => (16, 4, 15),
+            Some(blaze::drafter::Kind::DFlash) => (9, 0, 7),
             // the checkpoint's own MTP head: chains of 3 (each draft step reads the whole LM head: longer chains lose)
             None if self.mtp_window > 0 => (4, 0, 3),
             None => (9, 0, 8),
@@ -222,11 +221,7 @@ impl EngineArgs {
         let verify = self.max_verify.unwrap_or(if assist > 0 { verify.max(assist + 1) } else { verify });
         let width = self.draft_tree_width.unwrap_or(width);
         // draft trees are EAGLE-4's: DFlash drafts a block, MTP and n-gram sources chains
-        let eagle = match &self.draft_model {
-            Some(d) => blaze::drafter::kind(d)? == blaze::drafter::Kind::Eagle,
-            None => false,
-        };
-        if width > 1 && !eagle {
+        if width > 1 && !matches!(kind, Some(blaze::drafter::Kind::Eagle)) {
             anyhow::bail!("--draft-tree-width {width}: draft trees need an EAGLE-4 --draft-model (DFlash, MTP and n-gram drafts are chains)");
         }
         Ok((verify, width, drafts.min(verify.saturating_sub(1))))
@@ -289,6 +284,7 @@ impl EngineArgs {
             draft: self.draft_model.as_deref(),
             mtp_model: self.mtp_model.as_deref(),
             mtp_head_vocab: self.mtp_head_vocab,
+            mtp_head_cands: self.mtp_head_cands.unwrap_or(0),
             speculation,
             suffix_assist: self.assist(),
             lookup_tokens,
@@ -343,6 +339,7 @@ impl EngineArgs {
                                               self.mtp_head_vocab)?;
             later_vram.iter_mut().for_each(|x| *x += b);
         }
+        let (_, tree_width, _) = self.spec_defaults()?;
         let capacity = self.kv_capacity()?;
         let max_tokens = capacity.unwrap_or_default();
         let kv_auto = capacity.is_none().then(|| blaze::model::KvAuto::new(world));
@@ -393,14 +390,9 @@ impl EngineArgs {
                 mtp_model: self.mtp_model.clone(),
                 draft_graphs: !self.no_graphs,
                 yarn_factor: self.yarn_factor,
-                tree_levels: if self.spec_defaults()?.1 > 1 { self.draft_tree_depth } else { 0 },
-                tree_width: if self.spec_defaults()?.1 > 1 { self.spec_defaults()?.1 } else { 0 },
-                draft_head_vram: match self.draft_head_vram.as_str() {
-                    "on" => Some(true),
-                    "off" => Some(false),
-                    "auto" => None,
-                    v => anyhow::bail!("--draft-head-vram {v} (on, off, auto)"),
-                },
+                tree_levels: if tree_width > 1 { self.draft_tree_depth } else { 0 },
+                tree_width: if tree_width > 1 { tree_width } else { 0 },
+                draft_head_vram: head_vram,
             },
             world,
         ))

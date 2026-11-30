@@ -40,6 +40,10 @@ impl Options {
         ensure!((1..=2048).contains(&launch.chunk), "this checkpoint requires --chunk in 1..=2048");
         ensure!(draft.is_none() || launch.chunk >= 8, "DFlash2 needs a chunk of at least eight tokens");
         validate_kv_dtype(runtime.kv_dtype)?;
+        ensure!(launch.mtp_head_cands == 0,
+            "--mtp-head-cands {}: the recurrent draft head scores contiguous vocabulary rows and cannot gather candidate IDs", launch.mtp_head_cands);
+        ensure!(matches!(runtime.prefill_a16, crate::model::PrefillA16::None),
+            "--prefill-a16 {:?}: relative Attention binds BF16 projections and has no NVFP4 input precision override", runtime.prefill_a16);
         ensure!(matches!(runtime.kv_rotate, crate::model::KvRotate::Auto | crate::model::KvRotate::Off),
             "--kv-rotate {:?}: relative Attention reads unrotated K/V rows", runtime.kv_rotate);
         ensure!(runtime.verify_attention == crate::model::VerifyAttention::Auto,
