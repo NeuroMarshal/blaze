@@ -2,7 +2,7 @@
 //! Cached prefixes share KV pages; only the remaining prompt tokens are computed.
 
 use crate::engine::{Cands, Engine, Penalty, Seq};
-use crate::execution::{BatchShape, Readout};
+use crate::execution::BatchShape;
 use crate::prefix_cache::SnapKind;
 use crate::sampler::{Rng, SamplingParams, sample};
 use crate::speculation::{Acceptance, SpecCost};
@@ -1847,20 +1847,11 @@ impl Loop {
         let t0 = Instant::now();
         let capacity = self.engine.info.step_capacity();
         let limits = BatchShape { rows: capacity, outputs: capacity, sequences: self.engine.info.max_seqs };
-        let mut prefill = None;
-        let mut order = Vec::new();
-        let candidates = self.active.iter().enumerate().filter_map(|(index, active)| {
-            if active.pending.is_some() {
-                Some((index, 1, Readout::Last))
-            } else {
-                prefill.get_or_insert(index);
-                None
-            }
-        });
-        let batch = BatchShape::select(candidates, &limits, |index| order.push(index));
-        let budget = batch.prefill_budget(self.cfg.step_tokens, &limits);
+        let (mut order, prefill) = BatchShape::decode_then_prefill(
+            self.active.iter().map(|active| active.pending.is_some()), self.cfg.step_tokens, &limits,
+        );
         let mut chunk_len = 0;
-        if let Some(i) = prefill.filter(|_| budget > 0) {
+        if let Some((i, budget)) = prefill {
             let a = &self.active[i];
             chunk_len = (a.req.tokens.len() - a.fed).min(budget).min(self.engine.info.max_chunk);
             if self.engine.info.cache_rows > 0
@@ -1900,7 +1891,7 @@ impl Loop {
             return Ok(());
         }
         // PLE read-ahead of the next prefill chunk of this request while this step computes
-        if let Some(i) = prefill.filter(|_| chunk_len > 0) {
+        if let Some((i, _)) = prefill.filter(|_| chunk_len > 0) {
             let a = &self.active[i];
             let next0 = a.fed + chunk_len;
             let next1 = (next0 + self.engine.info.max_chunk).min(a.req.tokens.len());
@@ -1931,7 +1922,7 @@ impl Loop {
                 self.pen_split_logged = true;
                 eprintln!("blaze: logit edits of {} requests exceed the step's {cap}: they take turns (logged once)", n);
             }
-            if prefill.is_some_and(|p| keep.iter().zip(&order).any(|(&k, &i)| !k && i == p)) {
+            if prefill.is_some_and(|(p, _)| keep.iter().zip(&order).any(|(&k, &i)| !k && i == p)) {
                 chunk_len = 0;
             }
             let mut it = keep.iter();
@@ -2070,7 +2061,7 @@ impl Loop {
         }
         if eagle {
             // earlier prompt chunks that reach into the drafter's window (their next tokens are prompt tokens)
-            if let Some(i) = prefill.filter(|_| chunk_len > 0) {
+            if let Some((i, _)) = prefill.filter(|_| chunk_len > 0) {
                 let a = &self.active[i];
                 if a.fed < a.req.tokens.len() {
                     let (n, fed0) = (a.req.tokens.len(), a.fed - chunk_len);

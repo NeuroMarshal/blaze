@@ -96,6 +96,24 @@ impl BatchShape {
             limits, |_| {})
     }
 
+    pub(crate) fn decode_then_prefill(
+        pending: impl IntoIterator<Item = bool>, target: usize, limits: &Self,
+    ) -> (Vec<usize>, Option<(usize, usize)>) {
+        let mut order = Vec::new();
+        let mut prefill = None;
+        let decode = pending.into_iter().enumerate().filter_map(|(index, ready)| {
+            if ready {
+                Some((index, 1, Readout::Last))
+            } else {
+                prefill.get_or_insert(index);
+                None
+            }
+        });
+        let batch = Self::select(decode, limits, |index| order.push(index));
+        let budget = batch.prefill_budget(target, limits);
+        (order, prefill.filter(|_| budget > 0).map(|index| (index, budget)))
+    }
+
     pub(crate) fn prefill_budget(&self, target: usize, limits: &Self) -> usize {
         if self.sequences >= limits.sequences {
             return 0;
