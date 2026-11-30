@@ -546,6 +546,7 @@ pub struct Options {
     pub dspark_tokens: usize,
     pub suffix_assist: usize,
     pub dspark_head_vocab: usize,
+    pub dspark_window: Option<usize>,
     pub device: i32,
     pub gpus: usize,
     pub tensor_ranks: usize,
@@ -683,6 +684,7 @@ impl Model {
             suffix_assist,
             dspark_tokens,
             dspark_head_vocab,
+            dspark_window,
             device,
             gpus,
             tensor_ranks,
@@ -832,7 +834,7 @@ impl Model {
         let head = Dense::load(&ckpt, "model.llm.unembed.weight", s.vocab, s.hidden)?;
         let draft = (dspark_tokens > 0).then(|| {
             ensure!(s.hidden == 2304 && visits.len() == 48 && context < i32::MAX as usize - 8, "unsupported DSpark target");
-            Draft::load(&ckpt, &root["mtp_config"], s.vocab, dspark_head_vocab)
+            Draft::load(&ckpt, &root["mtp_config"], s.vocab, dspark_head_vocab, dspark_window)
         }).transpose()?;
         let vision = if max_image_tokens == 0 {
             None
@@ -907,7 +909,7 @@ impl Model {
                 0
             };
             let (free, _) = gpu::mem_info()?;
-            let draft_reserve = if draft.is_some() && stage == last_device { DraftCache::bytes(context, kv_dtype)? } else { 0 };
+            let draft_reserve = if stage == last_device && let Some(draft) = &draft { DraftCache::bytes(context, kv_dtype, draft.window)? } else { 0 };
             let dflash_reserve = if stage == last_device && let Some((path, config)) = draft_path.as_ref().zip(dflash_config.as_ref()) {
                 let extra_rows = crate::dflash::sequence_bytes(config, context, config.kv_heads)?
                     .checked_mul(max_seqs - 1).context("draft sequence pool size overflows")?;
@@ -1102,8 +1104,8 @@ impl Model {
         if host_bytes > 0 && gpu::host_available_bytes().is_some_and(|available| available < host_bytes.saturating_add(reserve)) {
             return Ok(false);
         }
-        if self.draft.is_some() {
-            bytes[self.devices[self.walk.output_stage()].rank].1 += DraftCache::bytes(capacity, self.kv_dtype)?;
+        if let Some(draft) = &self.draft {
+            bytes[self.devices[self.walk.output_stage()].rank].1 += DraftCache::bytes(capacity, self.kv_dtype, draft.window)?;
         }
         for (device, bytes) in bytes {
             gpu::set_device(device)?;
@@ -1139,9 +1141,9 @@ impl Model {
     }
 
     fn allocate_draft_cache(&self, capacity: usize) -> Result<Option<DraftCache>> {
-        self.draft.as_ref().map(|_| {
+        self.draft.as_ref().map(|draft| {
             gpu::set_device(self.devices[self.walk.output_stage()].id)?;
-            DraftCache::new(capacity, self.kv_dtype)
+            DraftCache::new(capacity, self.kv_dtype, draft.window)
         }).transpose()
     }
 

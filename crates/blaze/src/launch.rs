@@ -231,7 +231,7 @@ impl LaunchOptions<'_> {
             let window = if self.mtp_window == 0 { 8192 } else { self.mtp_window };
             let cands = self.mtp_head_cands.unwrap_or(if explicit_mtp && self.mtp_head_vocab == 0 { 32768 } else { 0 });
             (window, cands)
-        } else { (0, 0) };
+        } else if self.speculation == Method::Mtp { (self.mtp_window, 0) } else { (0, 0) };
         effective["mtp_window"] = json!(mtp_window);
         effective["mtp_head_cands"] = json!(mtp_head_cands);
         Ok(LaunchPlan { checkpoint, executor, effective, runtime, draft_limits, speculation: self.speculation, mtp_window, mtp_head_cands })

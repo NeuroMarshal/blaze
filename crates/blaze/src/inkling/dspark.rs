@@ -58,6 +58,7 @@ pub(super) struct Draft {
     open_gate: DevBuf,
     scale: DevBuf,
     pub head_vocab: usize,
+    pub(super) window: Option<usize>,
 }
 
 pub(super) struct Cache {
@@ -67,16 +68,13 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    fn slots(capacity: usize, layer: usize) -> usize {
-        (if layer == 1 {
-            capacity
-        } else {
-            capacity.min(WINDOW)
-        }) + BLOCK
+    fn history(capacity: usize, layer: usize, window: Option<usize>) -> usize {
+        let limit = capacity.min(window.unwrap_or(capacity));
+        if layer == 1 { limit } else { limit.min(WINDOW) }
     }
 
-    pub fn bytes(capacity: usize, format: KvDtype) -> Result<usize> {
-        let slots = (0..3).map(|i| Self::slots(capacity, i)).sum();
+    pub fn bytes(capacity: usize, format: KvDtype, window: Option<usize>) -> Result<usize> {
+        let slots = (0..3).map(|i| Self::history(capacity, i, window) + BLOCK).sum();
         KvRow::new(format, KV_HEADS, D)?.pools(slots)?.paired_bytes()
     }
 
@@ -89,12 +87,13 @@ impl Cache {
         Ok(())
     }
 
-    pub fn new(capacity: usize, format: KvDtype) -> Result<Self> {
+    pub fn new(capacity: usize, format: KvDtype, window: Option<usize>) -> Result<Self> {
         let kv = (0..3)
             .map(|i| {
+                let history = Self::history(capacity, i, window);
                 SequenceKv::new(
-                    Self::slots(capacity, i),
-                    Self::slots(capacity, i),
+                    history + BLOCK,
+                    history,
                     KV_HEADS,
                     D,
                     false,
@@ -116,6 +115,7 @@ impl Draft {
         cfg: &Value,
         vocab: usize,
         head_vocab: usize,
+        window: Option<usize>,
     ) -> Result<Self> {
         for (key, expected) in [
             ("hidden_size", H),
@@ -198,6 +198,7 @@ impl Draft {
             layers,
             fuse,
             head_vocab,
+            window,
             mask: read_float(c, "mask_embed", &[H])?,
             final_norm: read_float(c, "norm.weight", &[H])?,
             head_norm: read_float(c, "markov_head.dflare_norm.weight", &[H])?,
@@ -315,7 +316,7 @@ impl Draft {
                     KV_HEADS,
                     &l.ctx_k_norm,
                     pos,
-                    Some(Cache::slots(cache.capacity, i)),
+                    Some(cache.kv[i].capacity()),
                 )?;
                 self.store(gpu, cache, i, rows.len(), 0, 2 * K)?;
                 gpu.stream.sync()?;
@@ -348,7 +349,7 @@ impl Draft {
                 .map(to_bf16)
                 .collect();
             let [k, v, ks, vs] = cache.kv[i].pointers(0);
-            let slots = Cache::slots(cache.capacity, i);
+            let slots = cache.kv[i].capacity();
             let stride = Q + 2 * K;
             self.input.upload(&input)?;
             l.qkv.run(gpu, self.input.ptr(), self.output.ptr(), BLOCK)?;

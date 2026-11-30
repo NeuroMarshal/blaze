@@ -90,6 +90,7 @@ impl Options {
             suffix_assist: if limit > 0 && (draft.is_some() || dspark_tokens > 0) { limits.suffix_assist } else { 0 },
             dspark_tokens,
             dspark_head_vocab: launch.mtp_head_vocab,
+            dspark_window: (launch.mtp_window > 0).then_some(launch.mtp_window),
             prefill_chunk: launch.chunk,
             prefill_step: launch.chunk,
             max_image_tokens: if launch.vision == VisionMode::Off { 0 } else { 1024 },
