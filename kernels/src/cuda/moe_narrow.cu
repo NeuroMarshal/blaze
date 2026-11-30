@@ -346,49 +346,65 @@ __global__ void plan_resident_decode(blz_moe_layer layer, const uint16_t* x,
 }
 
 template <bool Capped>
-__global__ void finalize_kernel(blz_moe_layer layer, blz_moe_workspace ws) {
+__global__ void __launch_bounds__(128) finalize_kernel(blz_moe_layer layer, blz_moe_workspace ws) {
   const blz_moe_plan* plan = ws.plan;
   const int item_idx = blockIdx.x;
+  const int c = blockIdx.y;
   if (item_idx >= plan->n_gpu) return;
   const blz_moe_item& it = plan->gpu[item_idx];
+  if (c >= it.ncols) return;
   const float* m = layer.mult + size_t(it.expert) * 3;
   const float mg = m[0], mu = m[1];
   const int I = layer.inter;
-  __shared__ int s_emax;
-  for (int c = 0; c < it.ncols; ++c) {
-    const int xe = ws.x_emax[it.cols[c]];
-    const int64_t* sums = ws.gu_sums + (size_t(item_idx) * kMaxCols + c) * 2 * I;
-    uint16_t* h = ws.h + (size_t(item_idx) * kMaxCols + c) * I;
-    int e = 1;
-    bool nonfinite = false;
-    for (int p = threadIdx.x; p < I; p += blockDim.x) {
-      uint16_t v = canon::kCanonicalNaN;
-      if (xe >= 0) {
-        const uint16_t gv = canon::a16_row_output(sums[2 * p], xe, mg);
-        const uint16_t uv = canon::a16_row_output(sums[2 * p + 1], xe, mu);
-        if constexpr (Capped) v = canon::capped_swiglu_bf16(gv, uv, layer.gate_cap, layer.up_cap);
-        else v = canon::swiglu_bf16(gv, uv);
-      }
-      h[p] = v;
-      nonfinite |= canon::bf16_nonfinite(v);
-      e = max(e, canon::a16_exp(v));
+  const int tid = threadIdx.x;
+  const int xe = ws.x_emax[it.cols[c]];
+  const longlong2* sums2 = reinterpret_cast<const longlong2*>(ws.gu_sums + (size_t(item_idx) * kMaxCols + c) * 2 * I);
+  constexpr int kMaxSharedInter = 4096;
+  __shared__ uint16_t s_h[kMaxSharedInter];
+  __shared__ int s_warp_emax[4];
+  uint16_t* h_buf = I <= kMaxSharedInter ? s_h : ws.h + (size_t(item_idx) * kMaxCols + c) * I;
+  int e = 1;
+  bool nonfinite = false;
+  for (int p = tid; p < I; p += blockDim.x) {
+    uint16_t v = canon::kCanonicalNaN;
+    if (xe >= 0) {
+      const longlong2 s = sums2[p];
+      const uint16_t gv = canon::a16_row_output(s.x, xe, mg);
+      const uint16_t uv = canon::a16_row_output(s.y, xe, mu);
+      if constexpr (Capped) v = canon::capped_swiglu_bf16(gv, uv, layer.gate_cap, layer.up_cap);
+      else v = canon::swiglu_bf16(gv, uv);
     }
-    e = __reduce_max_sync(0xffffffffu, e);
-    nonfinite = __any_sync(0xffffffffu, nonfinite);
-    if (threadIdx.x == 0) s_emax = 0;
-    __syncthreads();
-    if ((threadIdx.x & 31) == 0) atomicMax(&s_emax, nonfinite ? 0x7fffffff : e);
-    __syncthreads();
-    const int emax = s_emax == 0x7fffffff ? -1 : s_emax;
-    if (threadIdx.x == 0) ws.h_emax[size_t(item_idx) * kMaxCols + c] = emax;
-    uint8_t* planes = ws.h_planes + (size_t(item_idx) * kMaxCols + c) * 3 * I;
-    for (int p = threadIdx.x; p < I; p += blockDim.x) {
-      const int32_t v = emax < 0 ? 0 : canon::a16_encode(h[p], emax);
-      planes[p] = uint8_t(v & 0xFF);
-      planes[I + p] = uint8_t((v >> 8) & 0xFF);
-      planes[2 * I + p] = uint8_t((v >> 16) & 0xFF);
+    h_buf[p] = v;
+    nonfinite |= canon::bf16_nonfinite(v);
+    e = max(e, canon::a16_exp(v));
+  }
+  e = __reduce_max_sync(0xffffffffu, e);
+  nonfinite = __any_sync(0xffffffffu, nonfinite);
+  if ((tid & 31) == 0) s_warp_emax[tid >> 5] = nonfinite ? 0x7fffffff : e;
+  __syncthreads();
+  const int raw_emax = max(max(s_warp_emax[0], s_warp_emax[1]), max(s_warp_emax[2], s_warp_emax[3]));
+  const int emax = raw_emax == 0x7fffffff ? -1 : raw_emax;
+  if (tid == 0) ws.h_emax[size_t(item_idx) * kMaxCols + c] = emax;
+  uint8_t* planes = ws.h_planes + (size_t(item_idx) * kMaxCols + c) * 3 * I;
+  const int chunks = I >> 3;
+  const uint4* h4 = reinterpret_cast<const uint4*>(h_buf);
+  for (int ch = tid; ch < chunks; ch += blockDim.x) {
+    const uint4 hv = h4[ch];
+    const uint32_t w[4] = {hv.x, hv.y, hv.z, hv.w};
+    uint32_t lo[2] = {0, 0}, mid[2] = {0, 0}, hi[2] = {0, 0};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint16_t b = uint16_t(w[i / 2] >> (16 * (i % 2)));
+      const int32_t q = emax < 0 ? 0 : canon::a16_encode(b, emax);
+      const int sh = 8 * (i % 4);
+      lo[i / 4] |= uint32_t(q & 0xFF) << sh;
+      mid[i / 4] |= uint32_t((q >> 8) & 0xFF) << sh;
+      hi[i / 4] |= uint32_t((q >> 16) & 0xFF) << sh;
     }
-    __syncthreads();
+    const size_t o = size_t(ch) * 8;
+    *reinterpret_cast<uint2*>(planes + o) = make_uint2(lo[0], lo[1]);
+    *reinterpret_cast<uint2*>(planes + I + o) = make_uint2(mid[0], mid[1]);
+    *reinterpret_cast<uint2*>(planes + 2 * I + o) = make_uint2(hi[0], hi[1]);
   }
 }
 
@@ -770,8 +786,8 @@ static cudaError_t route_impl(const blz_moe_layer* layer, int layer_id, const ui
   const int max_items = tokens * layer->topk;
   launch_rows<false>(geo.gu_groups(), max_items, tokens, *layer, *ws, stream);
   mark(2);
-  if (layer->gate_cap > 0) finalize_kernel<true><<<max_items, 256, 0, stream>>>(*layer, *ws);
-  else finalize_kernel<false><<<max_items, 256, 0, stream>>>(*layer, *ws);
+  if (layer->gate_cap > 0) finalize_kernel<true><<<dim3(max_items, tokens), 128, 0, stream>>>(*layer, *ws);
+  else finalize_kernel<false><<<dim3(max_items, tokens), 128, 0, stream>>>(*layer, *ws);
   mark(3);
   launch_rows<true>(geo.d_groups(), max_items, tokens, *layer, *ws, stream);
   mark(4);
@@ -808,8 +824,8 @@ extern "C" cudaError_t blz_moe_gpu1_route(const blz_moe_layer* layer, const blz_
   const int max_items = tokens * layer->topk;
   gpu1_import_kernel<<<1, 256, 0, stream>>>(layer->hidden, layer->num_experts, *ws, mail);
   launch_rows<false>(geo.gu_groups(), max_items, tokens, *layer, *ws, stream);
-  if (layer->gate_cap > 0) finalize_kernel<true><<<max_items, 256, 0, stream>>>(*layer, *ws);
-  else finalize_kernel<false><<<max_items, 256, 0, stream>>>(*layer, *ws);
+  if (layer->gate_cap > 0) finalize_kernel<true><<<dim3(max_items, tokens), 128, 0, stream>>>(*layer, *ws);
+  else finalize_kernel<false><<<dim3(max_items, tokens), 128, 0, stream>>>(*layer, *ws);
   launch_rows<true>(geo.d_groups(), max_items, tokens, *layer, *ws, stream);
   gpu1_export_kernel<<<16, 256, 0, stream>>>(layer->hidden, *ws, mail);
   return cudaGetLastError();

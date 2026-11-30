@@ -35,12 +35,11 @@ __device__ __forceinline__ __nv_bfloat16 from_float(float v, __nv_bfloat16) { re
 __device__ __forceinline__ __half from_float(float v, __half) { return __float2half_rn(v); }
 
 // grid: (ceil(n / CPB)), block: kThreads. The CPB columns of a block share every load of x; rows beyond
-// BLZ_SKINNY_MAX_ROWS take further passes over the block's weight rows (from L1 / L2 after the first).
-template <typename T, int CPB, bool tiled_rows = false>
+// R take further passes over the block's weight rows (from L1 / L2 after the first).
+template <typename T, int CPB, bool tiled_rows = false, int R = BLZ_SKINNY_MAX_ROWS>
 __global__ void __launch_bounds__(kThreads) skinny_gemm_kernel(const T* __restrict__ x, int64_t x_stride,
                                                                const T* __restrict__ w, T* __restrict__ y,
                                                                int64_t y_stride, int rows, int n, int k) {
-  constexpr int R = BLZ_SKINNY_MAX_ROWS;
   if constexpr (tiled_rows) {
     const int first = blockIdx.y * R;
     x += int64_t(first) * x_stride;
@@ -120,6 +119,22 @@ static int cached_sms() {
   return sms;
 }
 
+template <typename T, int CPB>
+void launch_skinny_cpb(const T* x, int64_t x_stride, const T* w, T* y, int64_t y_stride, int rows, int n, int k,
+                       cudaStream_t stream) {
+  const int grid = (n + CPB - 1) / CPB;
+  if (rows == 1) {
+    skinny_gemm_kernel<T, CPB, false, 1><<<grid, kThreads, 0, stream>>>(x, x_stride, w, y, y_stride, rows, n, k);
+  } else if (rows <= 4) {
+    skinny_gemm_kernel<T, CPB, false, 4><<<grid, kThreads, 0, stream>>>(x, x_stride, w, y, y_stride, rows, n, k);
+  } else if (rows <= 8) {
+    skinny_gemm_kernel<T, CPB, false, 8><<<grid, kThreads, 0, stream>>>(x, x_stride, w, y, y_stride, rows, n, k);
+  } else {
+    skinny_gemm_kernel<T, CPB, false, BLZ_SKINNY_MAX_ROWS>
+        <<<grid, kThreads, 0, stream>>>(x, x_stride, w, y, y_stride, rows, n, k);
+  }
+}
+
 template <typename T>
 void launch_skinny(const T* x, int64_t x_stride, const T* w, T* y, int64_t y_stride, int rows, int n, int k, int cpb,
                    cudaStream_t stream) {
@@ -129,11 +144,11 @@ void launch_skinny(const T* x, int64_t x_stride, const T* w, T* y, int64_t y_str
     cpb = rows > 1 && n >= 4 * sms ? 4 : rows > 1 && n >= 2 * sms ? 2 : 1;
   }
   if (cpb == 4) {
-    skinny_gemm_kernel<T, 4><<<(n + 3) / 4, kThreads, 0, stream>>>(x, x_stride, w, y, y_stride, rows, n, k);
+    launch_skinny_cpb<T, 4>(x, x_stride, w, y, y_stride, rows, n, k, stream);
   } else if (cpb == 2) {
-    skinny_gemm_kernel<T, 2><<<(n + 1) / 2, kThreads, 0, stream>>>(x, x_stride, w, y, y_stride, rows, n, k);
+    launch_skinny_cpb<T, 2>(x, x_stride, w, y, y_stride, rows, n, k, stream);
   } else {
-    skinny_gemm_kernel<T, 1><<<n, kThreads, 0, stream>>>(x, x_stride, w, y, y_stride, rows, n, k);
+    launch_skinny_cpb<T, 1>(x, x_stride, w, y, y_stride, rows, n, k, stream);
   }
 }
 

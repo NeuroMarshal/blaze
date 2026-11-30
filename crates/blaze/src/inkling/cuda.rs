@@ -41,13 +41,12 @@ impl Dense {
             input: x, output: out, rows: m, columns: rows, inner: self.cols,
             input_stride: self.cols, output_stride: rows,
         };
-        let kernel = if decode && (x as usize).is_multiple_of(16)
-            && rows > 4096 && crate::tune::wide_fits(m, self.cols, self.cols)
-        {
+        let aligned = (x as usize).is_multiple_of(16);
+        let kernel = if decode && aligned && rows > 4096 && crate::tune::wide_fits(m, self.cols, self.cols) {
             Bf16Kernel::Wide
-        } else if decode && (x as usize).is_multiple_of(16)
-            && rows <= 4096 && crate::tune::skinny_fits(m, self.cols, self.cols)
-        {
+        } else if decode && aligned && rows <= 4096 && m > 2 && rows >= 256 && crate::tune::mma_fits(m, self.cols, self.cols) {
+            Bf16Kernel::Mma(0)
+        } else if decode && aligned && rows <= 4096 && crate::tune::skinny_fits(m, self.cols, self.cols) {
             Bf16Kernel::Skinny(0)
         } else {
             Bf16Kernel::Cublas

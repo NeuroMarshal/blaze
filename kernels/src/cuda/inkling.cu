@@ -126,21 +126,29 @@ __global__ void controller_message_mix(const float* bank, const float* mix_weigh
 
 __global__ void norm_rows(const float* input, const float* weight, float* full, __nv_bfloat16* rounded,
                           int width, float eps) {
+    extern __shared__ float buf[];
     input += size_t(blockIdx.x) * width;
+    const bool cached = width <= 4096;
+    if (cached) {
+        for (int i = threadIdx.x; i < width; i += blockDim.x) buf[i] = input[i];
+        __syncthreads();
+    }
+    const float* src = cached ? buf : input;
     __shared__ float rms;
     if (threadIdx.x < 32) {
         float dot = 0.0f;
-        for (int i = threadIdx.x; i < width; i += 32) dot = fmaf(input[i], input[i], dot);
+        for (int i = threadIdx.x; i < width; i += 32) dot = fmaf(src[i], src[i], dot);
         dot = ordered_sum(dot);
         if (threadIdx.x == 0) rms = __fdiv_rn(1.0f, __fsqrt_rn(__fdiv_rn(dot, float(width)) + eps));
     }
     __syncthreads();
+    const float scale = rms;
+    const size_t base = size_t(blockIdx.x) * width;
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
-        float value = input[i] * rms;
+        float value = src[i] * scale;
         if (weight) value *= weight[i];
-        const size_t at = size_t(blockIdx.x) * width + i;
-        if (full) full[at] = value;
-        else rounded[at] = __float2bfloat16(value);
+        if (full) full[base + i] = value;
+        else rounded[base + i] = __float2bfloat16(value);
     }
 }
 
@@ -215,13 +223,20 @@ __global__ void mix_normalized(const float* bank, const float* current, const fl
         for (int i = 0; i < count; ++i) probabilities[i] *= inv;
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < width; i += blockDim.x) {
-        float value = 0.0f;
+    const int width4 = width >> 2;
+    float4* out4 = reinterpret_cast<float4*>(output);
+    for (int i = threadIdx.x; i < width4; i += blockDim.x) {
+        float4 value = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int source = 0; source < count; ++source) {
-            const float* src = (source < depth ? bank + size_t(source) * plane : current) + row;
-            value = __fadd_rn(value, __fmul_rn(src[i], probabilities[source]));
+            const float4 s = reinterpret_cast<const float4*>(
+                (source < depth ? bank + size_t(source) * plane : current) + row)[i];
+            const float p = probabilities[source];
+            value.x = __fadd_rn(value.x, __fmul_rn(s.x, p));
+            value.y = __fadd_rn(value.y, __fmul_rn(s.y, p));
+            value.z = __fadd_rn(value.z, __fmul_rn(s.z, p));
+            value.w = __fadd_rn(value.w, __fmul_rn(s.w, p));
         }
-        output[i] = value;
+        out4[i] = value;
     }
 }
 
@@ -229,7 +244,8 @@ __global__ void mix_normalized(const float* bank, const float* current, const fl
 
 extern "C" cudaError_t blz_inkling_norm_rows(const float* input, const float* weight, float* full,
         uint16_t* rounded, int rows, int width, float eps, cudaStream_t stream) {
-    norm_rows<<<rows, 128, 0, stream>>>(input, weight, full, reinterpret_cast<__nv_bfloat16*>(rounded), width, eps);
+    const size_t smem = width <= 4096 ? size_t(width) * sizeof(float) : 0;
+    norm_rows<<<rows, 256, smem, stream>>>(input, weight, full, reinterpret_cast<__nv_bfloat16*>(rounded), width, eps);
     return cudaGetLastError();
 }
 
@@ -260,7 +276,7 @@ extern "C" cudaError_t blz_mix_normalized_rows(const float* bank, const float* c
         float* output, int depth, int rows, int width, cudaStream_t stream) {
     if (depth < 0 || depth + (current != nullptr) < 1 || depth + (current != nullptr) > 32 || rows < 1 ||
         width < 32 || width % 32) return cudaErrorInvalidValue;
-    mix_normalized<<<rows, 128, 0, stream>>>(bank, current, query, output, depth, rows, width, 0);
+    mix_normalized<<<rows, 256, 0, stream>>>(bank, current, query, output, depth, rows, width, 0);
     return cudaGetLastError();
 }
 
@@ -269,7 +285,7 @@ extern "C" cudaError_t blz_mix_normalized_batch(const float* bank, const float* 
     if (depth < 0 || depth + (current != nullptr) < 1 || depth + (current != nullptr) > 32 || rows < 1 ||
         bank_rows < rows || width < 32 || width % 32 || groups < 1 || groups > 4 || query_stride < 0)
         return cudaErrorInvalidValue;
-    mix_normalized<<<dim3(rows, groups), 128, 0, stream>>>(bank, current, queries, output, depth, bank_rows,
+    mix_normalized<<<dim3(rows, groups), 256, 0, stream>>>(bank, current, queries, output, depth, bank_rows,
         width, query_stride);
     return cudaGetLastError();
 }
@@ -668,43 +684,59 @@ __device__ void append_history(__nv_bfloat16* history, int rows, int taps, int w
     history[(rows - first) * width + col] = value;
 }
 
-template<bool Key, bool Decode = false>
-__global__ void inkling_prefill_conv(const __nv_bfloat16* raw, const __nv_bfloat16* dynamic,
-        const float* weights, __nv_bfloat16* out, int heads, int taps, int history,
-        float scale, float clip, float eps, __nv_bfloat16* past = nullptr) {
-    const int lane = threadIdx.x;
+template<bool Decode = false>
+__global__ void inkling_kv_conv(const __nv_bfloat16* key_raw, const __nv_bfloat16* val_raw,
+        const __nv_bfloat16* key_dynamic, const __nv_bfloat16* val_dynamic,
+        const float* weights, __nv_bfloat16* keys_out, __nv_bfloat16* vals_out,
+        int heads, int taps, int history, float scale, float clip, float eps,
+        __nv_bfloat16* past_keys = nullptr, __nv_bfloat16* past_vals = nullptr) {
+    const bool is_key = blockIdx.z == 0;
+    const int tid = threadIdx.x;
+    const int sub = tid >> 3;
+    const int lane = tid & 7;
     const int head = blockIdx.x;
     const int row = blockIdx.y;
     const int width = heads * HEAD_DIM;
     const int offset = head * HEAD_DIM;
+    const auto* raw = is_key ? key_raw : val_raw;
+    const auto* dynamic = is_key ? key_dynamic : val_dynamic;
+    const float* w_base = weights + (is_key ? 0 : size_t(width) * taps);
+    auto* out = is_key ? keys_out : vals_out;
+    auto* past = is_key ? past_keys : past_vals;
     const auto* current = raw + (Decode ? 0 : (history + row) * width) + offset;
-    float values[HEAD_DIM / 8];
-    float partial[4] = {};
-    for (int i = 0; i < HEAD_DIM / 8; ++i) {
-        const int col = i * 8 + lane;
+    float values[4];
+    float p = 0.0f;
+    const int last = min(taps, history + row + 1);
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int col = (sub + 4 * m) * 8 + lane;
         float v = __bfloat162float(current[col]);
-        const int last = min(taps, history + row + 1);
         for (int lag = 0; lag < last; ++lag) {
-            float w = weights[lag * width + offset + col];
+            float w = w_base[lag * width + offset + col];
             if (dynamic) w += __bfloat162float(dynamic[(row * heads + head) * taps + lag]);
             const auto x = Decode && lag > 0 ? past[(history - lag) * width + offset + col] : current[col - lag * width];
             v = __fadd_rn(v, __fmul_rn(__bfloat162float(x), w));
         }
         v = __bfloat162float(__float2bfloat16(v * scale));
-        values[i] = v;
-        partial[i % 4] = fmaf(v, v, partial[i % 4]);
+        values[m] = v;
+        p = fmaf(v, v, p);
     }
-    // Match the eight-lane FP32 CPU reduction before rounding the KV inputs.
-    const unsigned mask = __activemask();
-    const float accum = (partial[0] + partial[1]) + (partial[2] + partial[3]);
+    // Match the exact four-accumulator eight-lane FP32 CPU reduction before rounding the KV inputs.
+    const float p0 = __shfl_sync(0xffffffffu, p, lane);
+    const float p1 = __shfl_sync(0xffffffffu, p, lane + 8);
+    const float p2 = __shfl_sync(0xffffffffu, p, lane + 16);
+    const float p3 = __shfl_sync(0xffffffffu, p, lane + 24);
+    const float accum = (p0 + p1) + (p2 + p3);
     float sum = 0.0f;
-    for (int i = 0; i < 8; ++i) sum += __shfl_sync(mask, accum, i, 8);
-    const float norm = Key ? fminf(1.0f, __fdiv_rn(clip, __fsqrt_rn(sum) + 1e-6f))
-                           : __fdiv_rn(1.0f, __fsqrt_rn(sum / HEAD_DIM + eps));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sum += __shfl_sync(0xffffffffu, accum, i, 8);
+    const float norm = is_key ? fminf(1.0f, __fdiv_rn(clip, __fsqrt_rn(sum) + 1e-6f))
+                              : __fdiv_rn(1.0f, __fsqrt_rn(sum / HEAD_DIM + eps));
     auto* dest = out + row * width + offset;
-    for (int i = 0; i < HEAD_DIM / 8; ++i) {
-        const int col = i * 8 + lane;
-        dest[col] = __float2bfloat16(values[i] * norm);
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int col = (sub + 4 * m) * 8 + lane;
+        dest[col] = __float2bfloat16(values[m] * norm);
         if constexpr (Decode) append_history(past, history, taps, width, offset + col, current[col]);
     }
 }
@@ -788,14 +820,10 @@ extern "C" cudaError_t blz_inkling_prefill_conv(const uint16_t* key, const uint1
         const uint16_t* value_dynamic, const float* weights, uint16_t* keys, uint16_t* values, int heads, int taps,
         int history, int rows, float scale, float clip, float eps, cudaStream_t stream) {
     if (heads < 1 || taps < 1 || rows < 1 || history < 0 || history >= taps) return cudaErrorInvalidValue;
-    const dim3 grid(heads, rows);
-    inkling_prefill_conv<true><<<grid, 8, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(key),
-        reinterpret_cast<const __nv_bfloat16*>(key_dynamic), weights, reinterpret_cast<__nv_bfloat16*>(keys),
-        heads, taps, history, scale, clip, eps);
-    const auto err = cudaGetLastError();
-    if (err != cudaSuccess) return err;
-    inkling_prefill_conv<false><<<grid, 8, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(value),
-        reinterpret_cast<const __nv_bfloat16*>(value_dynamic), weights + size_t(heads) * HEAD_DIM * taps,
+    const dim3 grid(heads, rows, 2);
+    inkling_kv_conv<false><<<grid, 32, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(key),
+        reinterpret_cast<const __nv_bfloat16*>(value), reinterpret_cast<const __nv_bfloat16*>(key_dynamic),
+        reinterpret_cast<const __nv_bfloat16*>(value_dynamic), weights, reinterpret_cast<__nv_bfloat16*>(keys),
         reinterpret_cast<__nv_bfloat16*>(values), heads, taps, history, scale, clip, eps);
     return cudaGetLastError();
 }
@@ -804,15 +832,12 @@ extern "C" cudaError_t blz_inkling_decode_conv(const uint16_t* key, const uint16
         const uint16_t* value_dynamic, const float* weights, uint16_t* keys, uint16_t* values, int heads, int taps,
         int history, uint16_t* past_keys, uint16_t* past_values, float scale, float clip, float eps, cudaStream_t stream) {
     if (heads < 1 || taps < 1 || history < 0 || history >= taps) return cudaErrorInvalidValue;
-    inkling_prefill_conv<true, true><<<heads, 8, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(key),
-        reinterpret_cast<const __nv_bfloat16*>(key_dynamic), weights, reinterpret_cast<__nv_bfloat16*>(keys),
-        heads, taps, history, scale, clip, eps, reinterpret_cast<__nv_bfloat16*>(past_keys));
-    const auto err = cudaGetLastError();
-    if (err != cudaSuccess) return err;
-    inkling_prefill_conv<false, true><<<heads, 8, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(value),
-        reinterpret_cast<const __nv_bfloat16*>(value_dynamic), weights + size_t(heads) * HEAD_DIM * taps,
+    const dim3 grid(heads, 1, 2);
+    inkling_kv_conv<true><<<grid, 32, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(key),
+        reinterpret_cast<const __nv_bfloat16*>(value), reinterpret_cast<const __nv_bfloat16*>(key_dynamic),
+        reinterpret_cast<const __nv_bfloat16*>(value_dynamic), weights, reinterpret_cast<__nv_bfloat16*>(keys),
         reinterpret_cast<__nv_bfloat16*>(values), heads, taps, history, scale, clip, eps,
-        reinterpret_cast<__nv_bfloat16*>(past_values));
+        reinterpret_cast<__nv_bfloat16*>(past_keys), reinterpret_cast<__nv_bfloat16*>(past_values));
     return cudaGetLastError();
 }
 
