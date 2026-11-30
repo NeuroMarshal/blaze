@@ -386,6 +386,8 @@ struct StageOptions {
     architecture: String,
     kv_dtype: crate::kv::KvDtype,
     kv_layout: crate::kv::KvLayout,
+    kv_host: bool,
+    pp_chunk: usize,
     kv_rotate: crate::model::KvRotate,
     prefill_attention: crate::attention::PrefillAttention,
     verify_attention: crate::model::VerifyAttention,
@@ -407,7 +409,7 @@ impl StageOptions {
     fn new(opts: &Options, architecture: &str, graphs: bool) -> Self {
         Self {
             architecture: architecture.to_owned(),
-            kv_dtype: opts.kv_dtype, kv_layout: opts.kv_layout, kv_rotate: opts.kv_rotate,
+            kv_dtype: opts.kv_dtype, kv_layout: opts.kv_layout, kv_host: opts.kv_host, pp_chunk: opts.pp_chunk, kv_rotate: opts.kv_rotate,
             prefill_attention: opts.prefill_attention, verify_attention: opts.verify_attention,
             attn_f16_acc: opts.attn_f16_acc, prefill_a16: opts.prefill_a16, gemm: opts.gemm,
             max_context: opts.max_context, yarn_factor: opts.yarn_factor, max_tokens: opts.max_tokens,
@@ -426,6 +428,8 @@ impl StageOptions {
         opts.kv_auto = None;
         opts.kv_dtype = self.kv_dtype;
         opts.kv_layout = self.kv_layout;
+        opts.kv_host = self.kv_host;
+        opts.pp_chunk = self.pp_chunk;
         opts.kv_rotate = self.kv_rotate;
         opts.prefill_attention = self.prefill_attention;
         opts.verify_attention = self.verify_attention;
@@ -583,6 +587,8 @@ pub fn serve(listen: &str, dir: &Path, mut opts: Options, use_graphs: bool) -> R
     let mut link = HostMapped::new(crate::model::pp_link_bytes(rows, width).max(peer_link))?;
     link.host_slice_mut()[..crate::model::PP_LINK_HEADER].fill(0);
     let link = Arc::new(link);
+    opts.pp_stages = stages;
+    opts.pp_tp = 1;
     opts.pp = Some(crate::model::PpRank { stage, stages, layers: l0..l1, prev: Some(link.clone()), next: None, tp_rank: 0, tp: 1 });
     // rows from the coordinator into the link, then its flag for the GPU
     {
