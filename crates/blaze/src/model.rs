@@ -115,8 +115,14 @@ pub struct Gdn {
     norm: DevBuf,
 }
 
+pub struct SharedExpert {
+    gu: Linear,
+    down: Linear,
+    gated: bool,
+}
+
 pub enum Mlp {
-    Moe { expert_slot: usize, gate: Linear, shared_gu: Linear, shared_down: Linear, has_shared_gate: bool },
+    Moe { expert_slot: usize, gate: Linear, shared: Option<SharedExpert> },
     Dense { gu: Linear, down: Linear },
 }
 
@@ -192,7 +198,7 @@ impl Layer {
     fn projections(&self) -> impl Iterator<Item = &Linear> {
         let mlp = match &self.mlp {
             Mlp::Dense { gu, down } => [Some(gu), Some(down), None],
-            Mlp::Moe { gate, shared_gu, shared_down, .. } => [Some(gate), Some(shared_gu), Some(shared_down)],
+            Mlp::Moe { gate, shared, .. } => [Some(gate), shared.as_ref().map(|s| &s.gu), shared.as_ref().map(|s| &s.down)],
         };
         self.mixer.projections().into_iter()
             .chain(self.ple.iter().flat_map(|ple| [&ple.key, &ple.value]))
@@ -1382,18 +1388,25 @@ impl Model {
                     if has_shared_gate {
                         gate_mods.push(all(format!("{m}shared_expert_gate")));
                     }
-                    Mlp::Moe {
-                        expert_slot,
-                        gate: Linear::load(&ckpt, &quant, &gate_mods, s)?,
-                        shared_gu: Linear::load(
-                            &ckpt,
-                            &quant,
-                            &[all(format!("{m}shared_expert.gate_proj")), all(format!("{m}shared_expert.up_proj"))],
-                            s,
-                        )?,
-                        shared_down: Linear::load(&ckpt, &quant, &[all(format!("{m}shared_expert.down_proj"))], s)?,
-                        has_shared_gate,
-                    }
+                    let MlpConfig::Moe { experts, top_k, shared_intermediate, .. } = cfg.mlp else {
+                        bail!("routed layer {i} has no HybridMoE geometry");
+                    };
+                    ensure!(top_k > 0 && top_k <= experts, "layer {i}: invalid top-k {top_k} for {experts} experts");
+                    let gate = Linear::load(&ckpt, &quant, &gate_mods, s)?;
+                    ensure!(gate.n == experts + usize::from(has_shared_gate) && gate.k == cfg.hidden,
+                        "{m} router dimensions differ from the registered expert geometry");
+                    let shared = if shared_intermediate > 0 {
+                        let gu = Linear::load(&ckpt, &quant,
+                            &[all(format!("{m}shared_expert.gate_proj")), all(format!("{m}shared_expert.up_proj"))], s)?;
+                        let down = Linear::load(&ckpt, &quant, &[all(format!("{m}shared_expert.down_proj"))], s)?;
+                        ensure!(gu.k == cfg.hidden && gu.n == 2 * shared_intermediate && down.n == cfg.hidden && down.k == shared_intermediate,
+                            "{m} shared expert projections do not match the configured width {shared_intermediate}");
+                        Some(SharedExpert { gu, down, gated: has_shared_gate })
+                    } else {
+                        ensure!(!has_shared_gate, "{m} shared expert gate requires a nonzero shared expert width");
+                        None
+                    };
+                    Mlp::Moe { expert_slot, gate, shared }
                 }
                 Err(_) => {
                     let ir = shards.intermediate.clone();
@@ -2039,7 +2052,7 @@ impl Model {
         for l in layers {
             proj_cols = proj_cols.max(l.mixer.projections()[0].n);
             match &l.mlp {
-                Mlp::Moe { gate, shared_gu, .. } => proj_cols = proj_cols.max(gate.n).max(shared_gu.n),
+                Mlp::Moe { gate, .. } => proj_cols = proj_cols.max(gate.n),
                 Mlp::Dense { gu, .. } => {
                     proj_cols = proj_cols.max(gu.n);
                     inter = inter.max(gu.n / 2);
@@ -3355,8 +3368,8 @@ impl Model {
         let (cfg, w, s) = (&self.cfg, &self.work, &self.stream);
         let h = cfg.hidden;
         match &layer.mlp {
-            Mlp::Moe { expert_slot, gate, shared_gu, shared_down, has_shared_gate } => {
-                let MlpConfig::Moe { experts, top_k, norm_topk, shared_intermediate, .. } = cfg.mlp else { unreachable!() };
+            Mlp::Moe { expert_slot, gate, shared } => {
+                let MlpConfig::Moe { experts, top_k, norm_topk, .. } = cfg.mlp else { unreachable!() };
                 gate.run(&self.lin, w.normed.ptr(), h, t, w.proj.ptr(), gate.n, s)?;
                 check(
                     unsafe {
@@ -3365,10 +3378,13 @@ impl Model {
                     },
                     "router",
                 )?;
+                let Some(shared) = shared else {
+                    return self.moe_forward(*expert_slot, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.x.ptr());
+                };
                 self.moe_forward(*expert_slot, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.moe_out.ptr())?;
-                // shared expert
-                let gu_ld = shared_gu.n;
-                shared_gu.run(&self.lin, w.normed.ptr(), h, t, w.gu.ptr(), gu_ld, s)?;
+                let shared_intermediate = shared.down.k;
+                let gu_ld = shared.gu.n;
+                shared.gu.run(&self.lin, w.normed.ptr(), h, t, w.gu.ptr(), gu_ld, s)?;
                 let up: *const u16 = w.gu.at(shared_intermediate);
                 check(
                     unsafe {
@@ -3377,8 +3393,8 @@ impl Model {
                     },
                     "silu_mul",
                 )?;
-                shared_down.run(&self.lin, w.shared_act.ptr(), shared_intermediate, t, w.shared.ptr(), h, s)?;
-                if *has_shared_gate {
+                shared.down.run(&self.lin, w.shared_act.ptr(), shared_intermediate, t, w.shared.ptr(), h, s)?;
+                if shared.gated {
                     let logit: *const u16 = w.proj.at(experts);
                     check(
                         unsafe {
