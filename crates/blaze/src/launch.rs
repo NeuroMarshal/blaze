@@ -61,7 +61,7 @@ impl RuntimeOverrides {
     pub fn resolve(self, model: &ModelConfig) -> Result<RuntimeDefaults> {
         let defaults = model.runtime_defaults();
         let kv_layout = self.kv_layout.unwrap_or(defaults.kv_layout);
-        model.validate_kv_layout(kv_layout)?;
+        model.sequence_storage().validate(kv_layout)?;
         Ok(RuntimeDefaults {
             reserve_gib: self.reserve_gib.unwrap_or(defaults.reserve_gib),
             elastic_reserve_gib: self.reserve_gib.unwrap_or(defaults.elastic_reserve_gib),

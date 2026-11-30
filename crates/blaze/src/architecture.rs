@@ -1,5 +1,5 @@
 use crate::config::{InklingLoop, LayerKind, MlpConfig, need, usize_of};
-use crate::kv::KvLayout;
+use crate::kv::{KvLayout, SequenceStorage};
 use crate::launch::RuntimeDefaults;
 use crate::layer_walk::LayerWalk;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -102,6 +102,7 @@ pub(crate) struct Architecture {
     pub compose: fn(&Value, usize, LayerKind) -> Result<Composition>,
     pub identifiers: &'static [&'static str],
     pub execution: Execution,
+    pub sequence_storage: SequenceStorage,
     pub attention: LayerKind,
     pub experts: ExpertWeights,
     pub defaults: fn() -> RuntimeDefaults,
@@ -127,6 +128,7 @@ pub(crate) const QWEN35: Architecture = Architecture {
         "Qwen3_5MoeForCausalLM",
     ],
     execution: Execution::Layered,
+    sequence_storage: SequenceStorage::SharedPages,
     attention: LayerKind::Full,
     experts: ExpertWeights::PerLayer,
     defaults: RuntimeDefaults::default,
@@ -150,6 +152,7 @@ pub(crate) const INKLING: Architecture = Architecture {
         "Inkling2LoopForCausalLM",
     ],
     execution: Execution::Recurrent,
+    sequence_storage: SequenceStorage::VisitRings,
     attention: LayerKind::Relative,
     experts: ExpertWeights::AllLayers,
     defaults: || RuntimeDefaults { kv_layout: KvLayout::Ring, reserve_gib: 0.5, elastic_reserve_gib: 0.375, image_limit: 4, ..Default::default() },

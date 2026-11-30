@@ -164,13 +164,8 @@ impl ModelConfig {
         self.checkpoint_layout.execution == Execution::Recurrent
     }
 
-    pub(crate) fn validate_kv_layout(&self, layout: crate::kv::KvLayout) -> Result<()> {
-        use crate::kv::KvLayout;
-        match (self.uses_looped_executor(), layout) {
-            (true, KvLayout::Paged) => anyhow::bail!("--kv-layout paged is not implemented for this relative attention backend"),
-            (false, KvLayout::Ring) => anyhow::bail!("--kv-layout ring is not implemented for the layered KV executor"),
-            _ => Ok(()),
-        }
+    pub(crate) fn sequence_storage(&self) -> crate::kv::SequenceStorage {
+        self.checkpoint_layout.sequence_storage
     }
 
     pub(crate) fn validate_tensor_parallel(&self, ranks: usize) -> Result<()> {

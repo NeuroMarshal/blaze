@@ -19,6 +19,26 @@ impl KvLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SequenceStorage {
+    SharedPages,
+    VisitRings,
+}
+
+impl SequenceStorage {
+    pub(crate) fn validate(self, layout: KvLayout) -> Result<()> {
+        match (self, layout) {
+            (Self::VisitRings, KvLayout::Paged) => bail!(
+                "--kv-layout paged: relative Attention snapshots and restores per-visit rings; the sequence has no paged snapshot binding"
+            ),
+            (Self::SharedPages, KvLayout::Ring) => bail!(
+                "--kv-layout ring: layered Attention commits page references; ring verification and prefix rollback lack an end-to-end validated binding"
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
 enum FreePages {
     Stack(Vec<u32>),
     Ring { bits: Vec<u64>, cursor: usize, count: usize },
