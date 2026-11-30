@@ -1025,6 +1025,7 @@ impl RecurrentStep<'_, '_, '_> {
         }
         model.read_outputs(steps, chunk, w, device, output_rows)?;
         if let Some(features) = features {
+            let async_append = steps.len() == 1 && steps[0].readout.kind() != OutputRows::None;
             for item in steps.iter_mut() {
                 let span = item.committed();
                 let consumed = span.len;
@@ -1037,8 +1038,9 @@ impl RecurrentStep<'_, '_, '_> {
                     CapturedFeatures::Drafter(buffers) => {
                         let pointers = std::array::from_fn(|tap| buffers[tap].device_ptr().wrapping_add(first * s.hidden));
                         model.dflash.as_mut().unwrap().append(
-                            &device.compute, pointers, span.row, span.start() + skip, consumed - skip,
+                            &device.compute, pointers, span.row, span.start() + skip, consumed - skip, !async_append,
                         )?;
+                        model.dflash_pending = async_append;
                     }
                     CapturedFeatures::Host(buffer) => {
                         let data = (first..first + consumed - skip).map(|index| {
@@ -1191,6 +1193,12 @@ impl Model {
 
     fn enqueue_forward(&mut self, steps: &mut [Step<'_>], shape: BatchShape) -> Result<()> {
         ensure!(shape.sequences > 0, "an execution step needs at least one span");
+        if self.dflash_pending {
+            let output = &self.devices[self.walk.output_stage()];
+            gpu::set_device(output.id)?;
+            output.compute.stream.sync()?;
+            self.dflash_pending = false;
+        }
         let rows = shape.rows;
         let batch = shape.sequences > 1;
         let decode = steps.iter().all(|item| item.span.len == 1);

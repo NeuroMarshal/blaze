@@ -1,6 +1,7 @@
 // Skinny 16-bit linear layers (see blaze/skinny_gemm.h): one block per CPB output columns, 128 threads striding K by
 // 16-byte packs, FP32 sums per row reduced over the block, the rows in passes of BLZ_SKINNY_MAX_ROWS.
 
+#include <atomic>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -103,14 +104,28 @@ __global__ void __launch_bounds__(kThreads) skinny_gemm_kernel(const T* __restri
   }
 }
 
+static int cached_sms() {
+  static std::atomic<int> per_dev[64]{};
+  int dev = 0;
+  cudaGetDevice(&dev);
+  if (dev >= 0 && dev < 64) {
+    int sms = per_dev[dev].load(std::memory_order_relaxed);
+    if (sms > 0) return sms;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    per_dev[dev].store(sms, std::memory_order_relaxed);
+    return sms;
+  }
+  int sms = 0;
+  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+  return sms;
+}
+
 template <typename T>
 void launch_skinny(const T* x, int64_t x_stride, const T* w, T* y, int64_t y_stride, int rows, int n, int k, int cpb,
                    cudaStream_t stream) {
   if (cpb == 0) {
     // untuned: as many columns per block as keep about one block per SM or more (x is read once per block)
-    int sms = 0, dev = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const int sms = cached_sms();
     cpb = rows > 1 && n >= 4 * sms ? 4 : rows > 1 && n >= 2 * sms ? 2 : 1;
   }
   if (cpb == 4) {
@@ -188,19 +203,27 @@ extern "C" cudaError_t blz_gemv_wide(const void* x, int64_t x_stride, const void
   auto xx = static_cast<const __nv_bfloat16*>(x);
   auto ww = static_cast<const __nv_bfloat16*>(w);
   auto yy = static_cast<__nv_bfloat16*>(y);
-  auto launch = [&](auto kernel) {
-    if (smem > 48 * 1024) cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+  auto launch = [&](auto kernel, int slot) {
+    if (smem > 48 * 1024) {
+      static std::atomic<int> configured[BLZ_GEMV_WIDE_MAX_ROWS][64]{};
+      int dev = 0;
+      cudaGetDevice(&dev);
+      if (dev < 0 || dev >= 64 || configured[slot][dev].load(std::memory_order_relaxed) == 0) {
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BLZ_GEMV_WIDE_MAX_SMEM);
+        if (dev >= 0 && dev < 64) configured[slot][dev].store(1, std::memory_order_relaxed);
+      }
+    }
     kernel<<<grid, 256, smem, stream>>>(xx, x_stride, ww, yy, y_stride, n, k);
   };
   switch (rows) {
-    case 1: launch(blaze::gemv_wide_kernel<1, 8>); break;
-    case 2: launch(blaze::gemv_wide_kernel<2, 8>); break;
-    case 3: launch(blaze::gemv_wide_kernel<3, 4>); break;
-    case 4: launch(blaze::gemv_wide_kernel<4, 4>); break;
-    case 5: launch(blaze::gemv_wide_kernel<5, 4>); break;
-    case 6: launch(blaze::gemv_wide_kernel<6, 4>); break;
-    case 7: launch(blaze::gemv_wide_kernel<7, 4>); break;
-    case 8: launch(blaze::gemv_wide_kernel<8, 4>); break;
+    case 1: launch(blaze::gemv_wide_kernel<1, 8>, 0); break;
+    case 2: launch(blaze::gemv_wide_kernel<2, 8>, 1); break;
+    case 3: launch(blaze::gemv_wide_kernel<3, 4>, 2); break;
+    case 4: launch(blaze::gemv_wide_kernel<4, 4>, 3); break;
+    case 5: launch(blaze::gemv_wide_kernel<5, 4>, 4); break;
+    case 6: launch(blaze::gemv_wide_kernel<6, 4>, 5); break;
+    case 7: launch(blaze::gemv_wide_kernel<7, 4>, 6); break;
+    case 8: launch(blaze::gemv_wide_kernel<8, 4>, 7); break;
   }
   return cudaGetLastError();
 }

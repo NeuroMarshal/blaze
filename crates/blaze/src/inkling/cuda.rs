@@ -21,7 +21,7 @@ impl Dense {
         self.run_prefix(gpu, x, out, m, self.rows, m == 1)
     }
 
-    fn run_decode_rows(&self, gpu: &Compute, x: *const u16, out: *mut u16, count: usize) -> Result<()> {
+    pub(super) fn run_decode_rows(&self, gpu: &Compute, x: *const u16, out: *mut u16, count: usize) -> Result<()> {
         let max_rows = if self.rows > 4096 && crate::tune::wide_fits(1, self.cols, self.cols) {
             sys::BLZ_GEMV_WIDE_MAX_ROWS.min(sys::BLZ_GEMV_WIDE_MAX_SMEM / (self.cols * 2))
         } else if self.rows <= 4096 && crate::tune::skinny_fits(1, self.cols, self.cols) {

@@ -93,6 +93,7 @@ impl Draft {
         row: usize,
         start: usize,
         consumed: usize,
+        sync: bool,
     ) -> Result<()> {
         let Self {
             engine,
@@ -137,7 +138,11 @@ impl Draft {
             embedding_norm: Some(embed_norm),
             head: &|_, _, _| unreachable!(),
         };
-        engine.append_target(&target, row, start, consumed)
+        if sync {
+            engine.append_target(&target, row, start, consumed)
+        } else {
+            engine.append_target_async(&target, row, start, consumed)
+        }
     }
 
     pub fn propose(
@@ -161,7 +166,7 @@ impl Draft {
             sms,
             ..
         } = self;
-        let head = |input, rows, output| head.run(compute, input, output, rows);
+        let head = |input, rows, output| head.run_decode_rows(compute, input, output, rows);
         let target = Target {
             hidden: *hidden,
             vocab: *vocab,

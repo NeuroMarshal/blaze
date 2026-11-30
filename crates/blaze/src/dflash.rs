@@ -422,12 +422,18 @@ impl DFlash {
         self.run_target(&model.dflash_target(&head), plan)
     }
 
-    pub(crate) fn append_target(&mut self, target: &Target<'_>, row: usize, pos0: usize, rows: usize) -> Result<()> {
+    pub(crate) fn append_target_async(&mut self, target: &Target<'_>, row: usize, pos0: usize, rows: usize) -> Result<()> {
         self.staged = 0;
         let submit = self.context(target, row, 0, pos0, pos0, rows);
-        let waited = target.stream.sync();
-        submit?;
-        waited
+        if submit.is_err() {
+            let _ = target.stream.sync();
+        }
+        submit
+    }
+
+    pub(crate) fn append_target(&mut self, target: &Target<'_>, row: usize, pos0: usize, rows: usize) -> Result<()> {
+        self.append_target_async(target, row, pos0, rows)?;
+        target.stream.sync()
     }
 
     pub(crate) fn run_target(&mut self, target: &Target<'_>, plan: &DraftPlan) -> Result<Vec<Vec<i64>>> {

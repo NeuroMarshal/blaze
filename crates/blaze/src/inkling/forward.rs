@@ -632,6 +632,7 @@ pub struct Model {
     executor: resident::Executor,
     draft: Option<Draft>,
     dflash: Option<super::dflash::Draft>,
+    dflash_pending: bool,
     lookup_draft: Option<LookupDraft>,
     verify_limit: usize,
     neural_limit: usize,
@@ -969,6 +970,7 @@ impl Model {
             executor,
             draft,
             dflash,
+            dflash_pending: false,
             lookup_draft,
             verify_limit,
             neural_limit,
@@ -1294,7 +1296,9 @@ impl Model {
         if let Some(draft) = &mut self.dflash {
             let device = &self.devices[self.walk.output_stage()];
             gpu::set_device(device.id)?;
-            return draft.propose(&device.compute, &self.head, seq.row, seq.position, anchor, limit);
+            let result = draft.propose(&device.compute, &self.head, seq.row, seq.position, anchor, limit);
+            self.dflash_pending = false;
+            return result;
         }
         let x = self.embedding(anchor)?;
         let device = &mut self.devices[self.walk.output_stage()];
