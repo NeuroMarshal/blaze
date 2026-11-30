@@ -322,7 +322,7 @@ pub struct Options {
     pub reserve_gib: f64,
     /// Decode: stream the next linear layer's weights into L2 on a side stream while the main stream waits on the
     /// all-reduce or runs the small attention / GDN kernels (MiB per window, 0: off).
-    pub l2_prefetch_mib: usize,
+    pub l2_prefetch_mib: Option<usize>,
     /// Keep the full logits of every step (tensor parallelism otherwise exchanges only each shard's best token).
     pub full_logits: bool,
     /// Extra recurrent-state rows (GDN, PLE) for prefix-cache snapshots, after the max_seqs rows of live sequences.
@@ -845,6 +845,7 @@ pub struct Model {
     pub meta: MetaLayout,
     score_logits: Option<DevBuf>,
     pub stream: Stream,
+    pf_bytes: usize,
     pf_stream: Stream,
     pf_fork: Event,
     pf_join: Event,
@@ -1700,6 +1701,9 @@ impl Model {
             meta,
             score_logits: None,
             stream,
+            pf_bytes: opts.l2_prefetch_mib.unwrap_or_else(|| crate::gpu::l2_bytes()
+                .map_or(4, |bytes| (bytes / 12 + (1 << 19)) >> 20))
+                .checked_mul(1 << 20).context("--l2-prefetch-mib: Linear prefetch size overflows")?,
             pf_stream: Stream::new()?,
             pf_fork: Event::new()?,
             pf_join: Event::new()?,
@@ -2439,7 +2443,7 @@ impl Model {
     /// Start pulling up to l2_prefetch_mib of `lin`'s weights into L2 on the side stream (decode steps only); the
     /// side stream joins the main one at the end of the forward.
     fn prefetch(&self, lin: &Linear, t: usize) -> Result<()> {
-        let budget = self.opts.l2_prefetch_mib << 20;
+        let budget = self.pf_bytes;
         if budget == 0 || t > 16 {
             return Ok(());
         }

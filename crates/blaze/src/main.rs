@@ -142,8 +142,8 @@ struct EngineArgs {
     pp_remote: Vec<String>,
     /// pipeline stages: a step's rows in forwards of about this many, the parts of a prefill chunk on the stages at
     /// once (0: one forward a step)
-    #[arg(long, default_value_t = 512)]
-    pp_chunk: usize,
+    #[arg(long)]
+    pp_chunk: Option<usize>,
     /// NVFP4 layers on many rows (prefill): auto (W4A4 on FP4 tensor cores where the GPU has them and the checkpoint
     /// calibrated NVFP4 activations, else BF16), nvfp4 (W4A4 wherever the GPU can), bf16 (weights widened, cuBLAS)
     #[arg(long)]
@@ -239,6 +239,8 @@ impl EngineArgs {
 
     fn runtime_overrides(&self) -> blaze::launch::RuntimeOverrides {
         blaze::launch::RuntimeOverrides {
+            pp_chunk: self.pp_chunk,
+            l2_prefetch_mib: self.l2_prefetch_mib,
             reserve_gib: self.vram_reserve,
             kv_rotate: self.kv_rotate,
             gemm: self.gemm,
@@ -352,7 +354,7 @@ impl EngineArgs {
                 max_seqs: self.max_seqs,
                 experts: self.experts(),
                 reserve_gib: runtime.reserve_gib,
-                l2_prefetch_mib: self.l2_prefetch_mib.unwrap_or_else(|| blaze::gpu::l2_bytes().map_or(4, |b| (b / 12 + (1 << 19)) >> 20)),
+                l2_prefetch_mib: runtime.l2_prefetch_mib,
                 full_logits,
                 capture_layers: Vec::new(),
                 cache_rows: self.cache_rows(),
@@ -370,7 +372,7 @@ impl EngineArgs {
                 pp_stages: self.pp,
                 pp_tp: self.tp.max(1),
                 pp: None,
-                pp_chunk: self.pp_chunk,
+                pp_chunk: runtime.pp_chunk,
                 pp_remote: self
                     .pp_remote
                     .iter()
@@ -1020,13 +1022,13 @@ fn main() -> Result<()> {
                         let source = if spec_method == Method::Ngram { "n-gram lookup" } else if !drafter { "suffix decoding" } else if e.info.tree_width > 1 { "EAGLE-4 trees" } else { "the drafter" };
                         let tree = if e.info.tree_width > 1 { format!(" (width {}, depth up to {})", e.info.tree_width, e.info.tree_levels) } else { String::new() };
                         eprintln!(
-                            "blaze: speculation: {}; L2 prefetch {} MiB",
+                            "blaze: speculation: {}; L2 prefetch {}",
                             if drafts == 0 || e.info.max_verify == 0 {
                                 "off".to_string()
                             } else {
                                 format!("{source}{tree}, {drafts} drafts, {} verify rows", e.info.max_verify)
                             },
-                            engine.l2_prefetch_mib.unwrap_or_else(|| blaze::gpu::l2_bytes().map_or(4, |b| (b / 12 + (1 << 19)) >> 20))
+                            engine.l2_prefetch_mib.map_or_else(|| "auto per GPU".to_owned(), |mib| format!("{mib} MiB"))
                         );
                     }
                     let vocab = e.info.vocab;

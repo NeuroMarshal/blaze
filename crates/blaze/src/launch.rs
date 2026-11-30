@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeDefaults {
+    pub pp_chunk: usize,
+    pub l2_prefetch_mib: Option<usize>,
     pub reserve_gib: f64,
     pub elastic_reserve_gib: f64,
     pub image_limit: usize,
@@ -35,6 +37,7 @@ pub struct RuntimeDefaults {
 impl Default for RuntimeDefaults {
     fn default() -> Self {
         Self {
+            pp_chunk: 512, l2_prefetch_mib: None,
             reserve_gib: 0.8, elastic_reserve_gib: 0.8, image_limit: 999,
             kv_rotate: Default::default(), gemm: Default::default(), prefill_a16: Default::default(),
             verify_attention: Default::default(), attn_f16_acc: Default::default(),
@@ -45,6 +48,8 @@ impl Default for RuntimeDefaults {
 
 #[derive(Clone, Copy, Default)]
 pub struct RuntimeOverrides {
+    pub pp_chunk: Option<usize>,
+    pub l2_prefetch_mib: Option<usize>,
     pub reserve_gib: Option<f64>,
     pub kv_rotate: Option<crate::model::KvRotate>,
     pub gemm: Option<crate::linear::GemmRoute>,
@@ -63,6 +68,8 @@ impl RuntimeOverrides {
         let kv_layout = self.kv_layout.unwrap_or(defaults.kv_layout);
         model.sequence_storage().validate(kv_layout)?;
         Ok(RuntimeDefaults {
+            pp_chunk: self.pp_chunk.unwrap_or(defaults.pp_chunk),
+            l2_prefetch_mib: self.l2_prefetch_mib.or(defaults.l2_prefetch_mib),
             reserve_gib: self.reserve_gib.unwrap_or(defaults.reserve_gib),
             elastic_reserve_gib: self.reserve_gib.unwrap_or(defaults.elastic_reserve_gib),
             image_limit: defaults.image_limit,

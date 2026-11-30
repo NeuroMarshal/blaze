@@ -1312,7 +1312,7 @@ impl Engine {
     /// step, image rows).
     fn pp_parts(&self, seqs: &[&mut Seq], tokens: &[&[i64]]) -> Option<Vec<Vec<(usize, Range<usize>)>>> {
         let total: usize = tokens.iter().map(|t| t.len()).sum();
-        if self.pp_chunk == 0 || total < 2 * self.pp_chunk {
+        if self.pp_chunk == 0 || total / 2 < self.pp_chunk {
             return None;
         }
         if seqs.iter().zip(tokens).any(|(s, t)| s.mm.as_ref().is_some_and(|mm| mm.touches_image(s.len(), t.len()))) {

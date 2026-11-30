@@ -40,6 +40,10 @@ impl Options {
         ensure!((1..=2048).contains(&launch.chunk), "this checkpoint requires --chunk in 1..=2048");
         ensure!(draft.is_none() || launch.chunk >= 8, "DFlash2 needs a chunk of at least eight tokens");
         validate_kv_dtype(runtime.kv_dtype)?;
+        ensure!(runtime.pp_chunk == 0,
+            "--pp-chunk {}: recurrent pipeline stages pass a complete batch with its residual history", runtime.pp_chunk);
+        ensure!(runtime.l2_prefetch_mib.unwrap_or(0) == 0,
+            "--l2-prefetch-mib: recurrent Linear has no side-stream weight prefetch binding");
         ensure!(launch.mtp_head_cands == 0,
             "--mtp-head-cands {}: the recurrent draft head scores contiguous vocabulary rows and cannot gather candidate IDs", launch.mtp_head_cands);
         ensure!(matches!(runtime.prefill_a16, crate::model::PrefillA16::None),
