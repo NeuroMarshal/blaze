@@ -1,5 +1,6 @@
 use crate::config::{InklingLoop, LayerKind, MlpConfig, need, usize_of};
 use crate::kv::KvLayout;
+use crate::launch::RuntimeDefaults;
 use crate::layer_walk::LayerWalk;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
@@ -103,7 +104,7 @@ pub(crate) struct Architecture {
     pub execution: Execution,
     pub attention: LayerKind,
     pub experts: ExpertWeights,
-    pub kv_layout: KvLayout,
+    pub defaults: fn() -> RuntimeDefaults,
 }
 
 impl PartialEq for Architecture {
@@ -128,7 +129,7 @@ pub(crate) const QWEN35: Architecture = Architecture {
     execution: Execution::Layered,
     attention: LayerKind::Full,
     experts: ExpertWeights::PerLayer,
-    kv_layout: KvLayout::Paged,
+    defaults: RuntimeDefaults::default,
 };
 
 const QWEN4_EXP: Architecture = Architecture {
@@ -151,7 +152,7 @@ pub(crate) const INKLING: Architecture = Architecture {
     execution: Execution::Recurrent,
     attention: LayerKind::Relative,
     experts: ExpertWeights::AllLayers,
-    kv_layout: KvLayout::Ring,
+    defaults: || RuntimeDefaults { kv_layout: KvLayout::Ring, reserve_gib: 0.5, elastic_reserve_gib: 0.375, image_limit: 4, ..Default::default() },
 };
 
 const REGISTERED: &[&Architecture] = &[&QWEN35, &QWEN4_EXP, &INKLING];

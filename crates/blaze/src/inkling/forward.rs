@@ -554,7 +554,8 @@ pub struct Options {
     pub cache_rows: usize,
     pub kv_tokens: Option<usize>,
     pub expert_cache_mib: usize,
-    pub reserve_bytes: Option<usize>,
+    pub reserve_bytes: usize,
+    pub elastic_headroom: usize,
     pub gemm: crate::linear::GemmRoute,
     pub dflash_tokens: usize,
     pub experts: crate::expert_runtime::ExpertOptions,
@@ -691,6 +692,7 @@ impl Model {
             kv_tokens,
             expert_cache_mib,
             reserve_bytes,
+            elastic_headroom,
             gemm,
             dflash_tokens,
             experts,
@@ -911,7 +913,7 @@ impl Model {
                     .checked_mul(max_seqs - 1).context("draft sequence pool size overflows")?;
                 crate::drafter::vram_estimate(path, 1, None)?.checked_add(extra_rows).context("draft VRAM reserve overflows")?
             } else { 0 };
-            let headroom = reserve_bytes.unwrap_or(512 << 20);
+            let headroom = reserve_bytes;
             let reserve = headroom.saturating_add(vision_reserve).saturating_add(draft_reserve).saturating_add(dflash_reserve);
             let stage_budget = if expert_cache_mib == 0 {
                 all_experts
@@ -993,7 +995,7 @@ impl Model {
             spec_cost: adaptive_verify.then(Default::default),
             kv_budget: kv_tokens.map(crate::kv::TokenBudget::new),
             elastic_experts,
-            elastic_headroom: reserve_bytes.unwrap_or(384 << 20),
+            elastic_headroom,
             vision,
             prefill_chunk,
             prefill_step,

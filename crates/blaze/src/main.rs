@@ -245,6 +245,7 @@ impl EngineArgs {
 
     fn runtime_overrides(&self) -> blaze::launch::RuntimeOverrides {
         blaze::launch::RuntimeOverrides {
+            reserve_gib: self.vram_reserve,
             kv_rotate: self.kv_rotate,
             gemm: self.gemm,
             prefill_a16: self.prefill_a16,
@@ -292,7 +293,6 @@ impl EngineArgs {
             suffix_assist: self.assist(),
             lookup_tokens,
             max_verify: self.max_verify,
-            reserve_gib: self.vram_reserve,
             vision,
         }.resolve(&self.model)
     }
@@ -358,7 +358,7 @@ impl EngineArgs {
                 max_chunk: chunk.unwrap_or(self.chunk),
                 max_seqs: self.max_seqs,
                 experts: self.experts(),
-                reserve_gib: self.vram_reserve.unwrap_or(0.8),
+                reserve_gib: runtime.reserve_gib,
                 l2_prefetch_mib: self.l2_prefetch_mib.unwrap_or_else(|| blaze::gpu::l2_bytes().map_or(4, |b| (b / 12 + (1 << 19)) >> 20)),
                 full_logits,
                 capture_layers: Vec::new(),

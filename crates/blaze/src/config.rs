@@ -157,7 +157,7 @@ pub(crate) fn need(v: &Value, key: &str) -> Result<usize> {
 
 impl ModelConfig {
     pub(crate) fn runtime_defaults(&self) -> crate::launch::RuntimeDefaults {
-        crate::launch::RuntimeDefaults { kv_layout: self.checkpoint_layout.kv_layout, ..Default::default() }
+        (self.checkpoint_layout.defaults)()
     }
 
     pub(crate) fn uses_looped_executor(&self) -> bool {

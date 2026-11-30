@@ -16,8 +16,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct RuntimeDefaults {
+    pub reserve_gib: f64,
+    pub elastic_reserve_gib: f64,
+    pub image_limit: usize,
     pub kv_rotate: crate::model::KvRotate,
     pub gemm: crate::linear::GemmRoute,
     pub prefill_a16: crate::model::PrefillA16,
@@ -29,8 +32,20 @@ pub struct RuntimeDefaults {
     pub attention: PrefillAttention,
 }
 
+impl Default for RuntimeDefaults {
+    fn default() -> Self {
+        Self {
+            reserve_gib: 0.8, elastic_reserve_gib: 0.8, image_limit: 999,
+            kv_rotate: Default::default(), gemm: Default::default(), prefill_a16: Default::default(),
+            verify_attention: Default::default(), attn_f16_acc: Default::default(),
+            kv_layout: Default::default(), kv_dtype: Default::default(), attention: Default::default(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct RuntimeOverrides {
+    pub reserve_gib: Option<f64>,
     pub kv_rotate: Option<crate::model::KvRotate>,
     pub gemm: Option<crate::linear::GemmRoute>,
     pub prefill_a16: Option<crate::model::PrefillA16>,
@@ -48,6 +63,9 @@ impl RuntimeOverrides {
         let kv_layout = self.kv_layout.unwrap_or(defaults.kv_layout);
         model.validate_kv_layout(kv_layout)?;
         Ok(RuntimeDefaults {
+            reserve_gib: self.reserve_gib.unwrap_or(defaults.reserve_gib),
+            elastic_reserve_gib: self.reserve_gib.unwrap_or(defaults.elastic_reserve_gib),
+            image_limit: defaults.image_limit,
             kv_rotate: self.kv_rotate.unwrap_or(defaults.kv_rotate),
             gemm: self.gemm.unwrap_or(defaults.gemm),
             prefill_a16: self.prefill_a16.unwrap_or(defaults.prefill_a16),
@@ -82,7 +100,6 @@ pub struct LaunchOptions<'a> {
     pub lookup_tokens: usize,
     pub suffix_assist: usize,
     pub max_verify: Option<usize>,
-    pub reserve_gib: Option<f64>,
     pub vision: VisionMode,
 }
 
@@ -194,13 +211,13 @@ impl LaunchPlan {
                 .map_err(|e| anyhow::anyhow!("--mm-processor-kwargs: {e}"))?,
             None => Default::default(),
         };
+        let images = if options.image_limit.trim().is_empty() { self.runtime.image_limit } else {
+            server::parse_limit(options.image_limit).map_err(anyhow::Error::msg)?
+        };
         match self.executor {
             Executor::Looped(mut model) => {
                 model.adaptive_verify = options.adaptive_verify;
                 model.prefill_step = model.prefill_step.min(options.step_tokens);
-                let images = if options.image_limit.is_empty() { 4 } else {
-                    server::parse_limit(options.image_limit).map_err(anyhow::Error::msg)?
-                };
                 mm_kwargs.validate_native_patches().map_err(|reason| anyhow::anyhow!("--mm-processor-kwargs: {reason}"))?;
                 ensure!(options.encoder_batch.images <= 1 && options.encoder_batch.patches == 0,
                     "--mm-encoder-batch / --mm-encoder-patches: the native patch encoder runs one complete image per pass");
@@ -240,7 +257,7 @@ impl LaunchPlan {
                 let mm = server::MmConfig::new(
                     tower.map(std::sync::Arc::new),
                     mm_kwargs,
-                    server::parse_limit(options.image_limit).map_err(|e| anyhow::anyhow!(e))?,
+                    images,
                     options.low_detail_pixels,
                     options.fetch_timeout,
                     options.fetch_max_bytes,
@@ -377,7 +394,7 @@ mod tests {
             graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, cache_rows: 4,
             context: Some(8192), yarn_factor: None, chunk: 1024,
             runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Nvfp4FourOverSix), ..Default::default() }, kv_host: false,
-            suffix_assist: 0, kv_tokens: None, max_verify: None, reserve_gib: None,
+            suffix_assist: 0, kv_tokens: None, max_verify: None,
             experts: crate::expert_runtime::ExpertOptions { threads: 8, ..Default::default() }, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0,
             speculation: Method::Auto, lookup_tokens: 4, vision: VisionMode::Off,
         }
