@@ -1242,8 +1242,7 @@ impl Model {
         if opts.kv_auto.is_some() {
             opts.max_tokens = KV_PROBE_TOKENS.max(opts.max_chunk);
         }
-        let mut cfg = metadata.model.clone();
-        cfg.configure_context(opts.yarn_factor, opts.max_context)?;
+        let cfg = metadata.model.clone();
         let ckpt = Checkpoint::open(dir)?;
         let routed = cfg.routed_layers(&ckpt)?;
         let mixed = !routed.is_empty() && routed.len() != cfg.layers.len();

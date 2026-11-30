@@ -760,17 +760,21 @@ impl Engine {
     pub fn with_metadata(
         dir: &Path, metadata: crate::config::CheckpointMetadata, opts: Options, world: usize, use_graphs: bool,
     ) -> Result<Self> {
-        Self::load(dir, metadata, None, opts, world, use_graphs)
+        let stages = opts.pp_stages.max(1);
+        let tp = if stages > 1 { opts.pp_tp.max(1) } else { world };
+        let checkpoint = crate::launch::PreparedCheckpoint::new(metadata, stages, tp)?;
+        Self::with_prepared(dir, checkpoint, opts, world, use_graphs)
     }
 
     pub fn with_prepared(
-        dir: &Path, checkpoint: crate::launch::PreparedCheckpoint, opts: Options, world: usize, use_graphs: bool,
+        dir: &Path, mut checkpoint: crate::launch::PreparedCheckpoint, opts: Options, world: usize, use_graphs: bool,
     ) -> Result<Self> {
-        Self::load(dir, checkpoint.metadata, Some(checkpoint.pipeline), opts, world, use_graphs)
+        checkpoint.bind_context(opts.yarn_factor, opts.max_context)?;
+        Self::load(dir, checkpoint.metadata, checkpoint.pipeline, opts, world, use_graphs)
     }
 
     fn load(
-        dir: &Path, metadata: crate::config::CheckpointMetadata, pipeline: Option<crate::layer_walk::PipelineLayout>,
+        dir: &Path, metadata: crate::config::CheckpointMetadata, layout: crate::layer_walk::PipelineLayout,
         mut opts: Options, world: usize, use_graphs: bool,
     ) -> Result<Self> {
         ensure!(!metadata.model.uses_looped_executor(), "{} requires the recurrent execution plan; use serve or generate", metadata.model.architecture);
@@ -786,13 +790,7 @@ impl Engine {
             "--pp-remote: give --kv-tokens (the stages on two machines must hold the same pool)");
         let devices: Arc<[i32]> = gpu::rank_devices(0, world, &opts.pp_remote)?.into();
         let cfg = &metadata.model;
-        let layout = match pipeline {
-            Some(layout) => {
-                layout.validate_shape(stages, tp)?;
-                layout
-            }
-            None => cfg.walk.pipeline(stages, tp)?,
-        };
+        layout.validate_shape(stages, tp)?;
         if let Some(d) = &opts.draft {
             opts.capture_layers = crate::drafter::capture_layers(d)?;
         } else if opts.mtp_window > 0 {

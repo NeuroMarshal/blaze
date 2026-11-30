@@ -134,12 +134,21 @@ enum Executor {
 pub struct PreparedCheckpoint {
     pub(crate) metadata: CheckpointMetadata,
     pub(crate) pipeline: PipelineLayout,
+    context_bound: bool,
 }
 
 impl PreparedCheckpoint {
     pub fn new(metadata: CheckpointMetadata, stages: usize, tensor_ranks: usize) -> Result<Self> {
         let pipeline = metadata.model.walk.pipeline(stages, tensor_ranks)?;
-        Ok(Self { metadata, pipeline })
+        Ok(Self { metadata, pipeline, context_bound: false })
+    }
+
+    pub(crate) fn bind_context(&mut self, factor: Option<f64>, limit: Option<usize>) -> Result<()> {
+        if !self.context_bound {
+            self.metadata.model.configure_context(factor, limit)?;
+            self.context_bound = true;
+        }
+        Ok(())
     }
 }
 
@@ -188,18 +197,16 @@ impl LaunchOptions<'_> {
             "graphs_requested": self.graphs,
         });
         model.validate_tensor_parallel(self.tp)?;
-        let checkpoint = PreparedCheckpoint::new(checkpoint, self.pp, self.tp)?;
-        let model = &checkpoint.metadata.model;
+        let mut checkpoint = PreparedCheckpoint::new(checkpoint, self.pp, self.tp)?;
         let executor = match looped {
             false => {
-                let mut configured = model.clone();
-                configured.configure_context(self.yarn_factor, self.context)?;
-                effective["context"] = json!(configured.max_positions);
+                checkpoint.bind_context(self.yarn_factor, self.context)?;
+                effective["context"] = json!(checkpoint.metadata.model.max_positions);
                 effective["drafter"] = json!(self.draft.filter(|_| self.speculation.uses_external_draft()));
                 Executor::Layered
             }
             true => {
-                let options = crate::inkling::Options::from_launch(&self, runtime, model)?;
+                let options = crate::inkling::Options::from_launch(&self, runtime, &checkpoint.metadata.model)?;
                 effective["context"] = json!(options.context);
                 effective["drafter"] = json!(options.draft.as_deref());
                 Executor::Looped(options)

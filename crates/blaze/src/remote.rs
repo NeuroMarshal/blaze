@@ -499,7 +499,9 @@ pub fn serve(listen: &str, dir: &Path, mut opts: Options, use_graphs: bool) -> R
     if stage.checked_add(1) != Some(stages) {
         bail!("a remote stage must be the last one for now (stage {stage} of {stages})");
     }
-    let metadata = Arc::new(crate::config::CheckpointMetadata::load(dir)?);
+    let mut metadata = crate::config::CheckpointMetadata::load(dir)?;
+    metadata.model.configure_context(opts.yarn_factor, opts.max_context)?;
+    let metadata = Arc::new(metadata);
     let cfg = &metadata.model;
     let layout = cfg.walk.pipeline(stages, 1)?;
     anyhow::ensure!(layout.layers_by_stage[stage].as_slice() == [l0..l1],
