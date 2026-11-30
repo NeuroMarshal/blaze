@@ -179,6 +179,7 @@ impl Draft {
             head: &head,
         };
         let item = DraftItem {
+            history_start: 0,
             row,
             aux_row: 0,
             tokens: vec![i64::from(anchor)],

@@ -424,7 +424,7 @@ impl DFlash {
 
     pub(crate) fn append_target(&mut self, target: &Target<'_>, row: usize, pos0: usize, rows: usize) -> Result<()> {
         self.staged = 0;
-        let submit = self.context(target, row, 0, pos0, rows);
+        let submit = self.context(target, row, 0, pos0, pos0, rows);
         let waited = target.stream.sync();
         submit?;
         waited
@@ -449,7 +449,7 @@ impl DFlash {
         let enqueue = (|| -> Result<()> {
             if target.features.is_some() {
                 for it in &plan.items {
-                    self.context(target, it.row, it.aux_row, it.pos0, it.tokens.len())?;
+                    self.context(target, it.row, it.aux_row, it.pos0, it.history_offset()?, it.tokens.len())?;
                 }
             }
             if steps > 0 {
@@ -475,7 +475,7 @@ impl DFlash {
     }
 
     /// K/V of one item's context rows (its last `window` ones: no query reads further back) into every layer's ring.
-    fn context(&mut self, target: &Target<'_>, row: usize, aux_row: usize, pos0: usize, rows: usize) -> Result<()> {
+    fn context(&mut self, target: &Target<'_>, row: usize, aux_row: usize, pos0: usize, history_offset: usize, rows: usize) -> Result<()> {
         anyhow::ensure!(row < self.slots, "DFlash context row is outside the sequence pool");
         let (s, lin) = (target.stream, target.linear);
         let (h, hd, w, eps) = (self.cfg.hidden, self.cfg.head_dim, self.cfg.window, self.cfg.eps);
@@ -490,7 +490,7 @@ impl DFlash {
             for (j, (position, slot)) in positions[..m].iter_mut().zip(&mut slots[..m]).enumerate() {
                 let p = pos0 + r0 + j;
                 *position = p as i64;
-                *slot = (row * w + p % w) as i64;
+                *slot = (row * w + (history_offset + r0 + j) % w) as i64;
             }
             let at = self.staged;
             let posp = self.stage_host(&positions[..m], self.block_meta_start)?;
@@ -539,13 +539,14 @@ impl DFlash {
         let mut kvl = Vec::with_capacity(n);
         for it in items {
             let p0 = it.pos0 + it.tokens.len();
+            let history = it.history_offset()? + it.tokens.len();
             for j in 0..bl {
                 tok.push(if j == 0 { *it.tokens.last().unwrap() } else { mask_token });
                 pos.push((p0 + j) as i64);
-                loc.push((it.row * w + (p0 + j) % w) as i64);
+                loc.push((it.row * w + (history + j) % w) as i64);
             }
             req.push(it.row as i32);
-            kvl.push((p0 + bl) as i32);
+            kvl.push((history + bl) as i32);
         }
         let anchors: Vec<i64> = items.iter().map(|it| *it.tokens.last().unwrap()).collect();
         // Graphs retain these device addresses across windows of the same shape.

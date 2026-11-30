@@ -735,7 +735,7 @@ fn main() -> Result<()> {
                 let lo = c0.max(n.saturating_sub(window));
                 if lo < c1 {
                     let tokens: Vec<i64> = (lo..c1).map(|p| if p + 1 < n { ids[p + 1] } else { first }).collect();
-                    let item = blaze::eagle::DraftItem { row: seq.row, aux_row: lo - c0, tokens, pos0: lo };
+                    let item = blaze::eagle::DraftItem { row: seq.row, history_start: n.saturating_sub(window), aux_row: lo - c0, tokens, pos0: lo };
                     let k = if c1 == n { draft } else { 0 };
                     if c1 == n && shape.is_some() {
                         tree = Some(e.draft_tree(blaze::eagle::DraftPlan { items: vec![item], k: 0, tree: shape, ..Default::default() })?.remove(0));
@@ -782,7 +782,7 @@ fn main() -> Result<()> {
                 rounds += 1;
                 drafted += nodes.len();
                 accepted_total += path.len() - 1;
-                let item = blaze::eagle::DraftItem { row: seq.row, aux_row: 0, tokens: emitted, pos0: start };
+                let item = blaze::eagle::DraftItem { row: seq.row, history_start: n.saturating_sub(window), aux_row: 0, tokens: emitted, pos0: start };
                 let td = Instant::now();
                 tree = Some(e.draft_tree(blaze::eagle::DraftPlan { items: vec![item], k: 0, tree: shape, ..Default::default() })?.remove(0));
                 t_draft += td.elapsed().as_secs_f64();
@@ -809,7 +809,7 @@ fn main() -> Result<()> {
                 rounds += 1;
                 drafted += d.len();
                 accepted_total += m;
-                let item = blaze::eagle::DraftItem { row: seq.row, aux_row: 0, tokens: emitted, pos0: start };
+                let item = blaze::eagle::DraftItem { row: seq.row, history_start: n.saturating_sub(window), aux_row: 0, tokens: emitted, pos0: start };
                 let td = Instant::now();
                 drafts = e.draft(blaze::eagle::DraftPlan { items: vec![item], k: draft, tree: None, ..Default::default() })?.remove(0);
                 t_draft += td.elapsed().as_secs_f64();

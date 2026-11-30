@@ -92,6 +92,7 @@ struct Active {
     /// tokens of the request's prompt; `req.tokens` holds more after a preemption (the prompt and the output it had,
     /// read again when it resumes)
     orig_len: usize,
+    draft_history_start: usize,
     /// bit per token id: the ids of the prompt and the output so far, and the most frequent ones (MTP candidate head)
     seen: Vec<u64>,
     /// prompt tokens fed so far
@@ -1117,6 +1118,7 @@ impl Loop {
             prefill_work: 0,
             prefill_secs: 0.0,
             orig_len: req.tokens.len(),
+            draft_history_start: fed.max(req.tokens.len().saturating_sub(self.engine.info.draft_window)),
             seen,
             prompt_set,
             req,
@@ -1467,7 +1469,7 @@ impl Loop {
                 let e = accepted[o];
                 if !finished.iter().any(|f| f.0 == i) {
                     let tokens: Vec<i64> = a.generated[a.generated.len() - e..].iter().map(|&t| t as i64).collect();
-                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, aux_row, tokens, pos0: a.seq.len() - e }));
+                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row, tokens, pos0: a.seq.len() - e }));
                 }
                 aux_row += rows[o].len();
             }
@@ -1613,7 +1615,7 @@ impl Loop {
             let e = paths[o].len();
             if !finished.iter().any(|f| f.0 == i) {
                 let tokens: Vec<i64> = a.generated[a.generated.len() - e..].iter().map(|&t| t as i64).collect();
-                items.push((i, crate::eagle::DraftItem { row: a.seq.row, aux_row, tokens, pos0: a.seq.len() - e }));
+                items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row, tokens, pos0: a.seq.len() - e }));
             }
             aux_row += rows[i].len();
         }
@@ -1811,6 +1813,7 @@ impl Loop {
                 Ok(mut seq) => {
                     seq.mm = a.req.mm.clone();
                     a.fed = seq.len();
+                    a.draft_history_start = a.fed.max(a.req.tokens.len().saturating_sub(self.engine.info.draft_window));
                     a.seq = seq;
                     let (fed, end) = (a.fed, (a.fed + self.engine.info.max_chunk).min(a.req.tokens.len()));
                     let _ = self.engine.ple_warm(&a.req.tokens[fed.saturating_sub(2)..fed], &a.req.tokens[fed..end]);
@@ -2046,13 +2049,13 @@ impl Loop {
             }
             if eagle && f.is_none() {
                 if decoding {
-                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, aux_row: ri, tokens: vec![tok as i64], pos0: a.seq.len() - 1 }));
+                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row: ri, tokens: vec![tok as i64], pos0: a.seq.len() - 1 }));
                 } else {
                     // the prompt's last chunk: its rows within the drafter's window
                     let n = a.req.tokens.len();
                     let lo = fed0.max(n.saturating_sub(window));
                     let tokens: Vec<i64> = (lo..n).map(|p| if p + 1 < n { a.req.tokens[p + 1] } else { tok as i64 }).collect();
-                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, aux_row: ri + lo - fed0, tokens, pos0: lo }));
+                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row: ri + lo - fed0, tokens, pos0: lo }));
                 }
             }
             if let Some(reason) = f {
@@ -2069,7 +2072,7 @@ impl Loop {
                     if lo < a.fed {
                         let tokens: Vec<i64> = (lo..a.fed).map(|p| a.req.tokens[p + 1]).collect();
                         let ri = order.iter().position(|&j| j == i).unwrap();
-                        items.push((i, crate::eagle::DraftItem { row: a.seq.row, aux_row: ri + lo - fed0, tokens, pos0: lo }));
+                        items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row: ri + lo - fed0, tokens, pos0: lo }));
                     }
                 }
             }

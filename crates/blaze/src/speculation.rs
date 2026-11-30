@@ -74,6 +74,14 @@ pub struct DraftItem {
     pub tokens: Vec<i64>,
     /// position of the first extended row
     pub pos0: usize,
+    /// Absolute position of the first target activation written to this sequence's draft KV.
+    pub history_start: usize,
+}
+
+impl DraftItem {
+    pub(crate) fn history_offset(&self) -> Result<usize> {
+        self.pos0.checked_sub(self.history_start).context("draft rows precede their sequence history")
+    }
 }
 
 /// One draft call: extend every item, then draft `k` tokens after each (0: extend only), or with `tree` = (K, D) a

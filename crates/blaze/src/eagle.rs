@@ -484,6 +484,7 @@ impl Draft {
             let (mut pos, mut loc, mut tok, mut req, mut kvl) = (vec![], vec![], vec![], vec![], vec![]);
             for (si, &(i, len)) in fwd.spans.iter().enumerate() {
                 let it = &plan.items[i];
+                let history = it.history_offset()?;
                 let end = it.pos0 + it.tokens.len();
                 if f >= n_ext && tk > 0 {
                     // tree step j: the frontier rows at depth j, each at its own KV slot, the committed window frozen
@@ -491,7 +492,7 @@ impl Draft {
                     pos.push((end + j - 1) as i64);
                     loc.push((slot_base + (i * td + j - 1) * tk + lane) as i64);
                     req.push(it.row as i32);
-                    kvl.push((end + j) as i32);
+                    kvl.push((history + it.tokens.len() + j) as i32);
                     continue;
                 }
                 let first = if f < n_ext {
@@ -504,12 +505,13 @@ impl Draft {
                     // chain step j = f - n_ext + 1: the position after the extend's last, plus j - 1
                     end + (f - n_ext)
                 };
-                for p in first..first + len {
-                    pos.push(p as i64);
-                    loc.push((it.row * w + p % w) as i64);
+                let offset = history + (first - it.pos0);
+                for j in 0..len {
+                    pos.push((first + j) as i64);
+                    loc.push((it.row * w + (offset + j) % w) as i64);
                 }
                 req.push(it.row as i32);
-                kvl.push((first + len) as i32);
+                kvl.push((offset + len) as i32);
             }
             self.put(fwd.pos, &pos);
             self.put(fwd.loc, &loc);

@@ -540,6 +540,7 @@ impl Mtp {
             let (mut pos, mut loc, mut tok, mut req, mut kvl) = (vec![], vec![], vec![], vec![], vec![]);
             for (si, &(i, len)) in fwd.spans.iter().enumerate() {
                 let it = &plan.items[i];
+                let history = it.history_offset()?;
                 let end = it.pos0 + it.tokens.len();
                 let first = if f < n_ext {
                     let r0 = ext_start[f][si];
@@ -549,12 +550,13 @@ impl Mtp {
                     // chain step j = f - n_ext + 1: the row at the position after the extend's last, plus j - 1
                     end + (f - n_ext)
                 };
-                for p in first..first + len {
-                    pos.push(p as i64);
-                    loc.push((it.row * w + p % w) as i64);
+                let offset = history + (first - it.pos0);
+                for j in 0..len {
+                    pos.push((first + j) as i64);
+                    loc.push((it.row * w + (offset + j) % w) as i64);
                 }
                 req.push(it.row as i32);
-                kvl.push((first + len) as i32);
+                kvl.push((offset + len) as i32);
             }
             self.put(fwd.pos, &pos);
             self.put(fwd.loc, &loc);
