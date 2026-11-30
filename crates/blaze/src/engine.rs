@@ -497,6 +497,7 @@ pub struct Cands {
 
 pub struct Engine {
     workers: Vec<Worker>,
+    ple_ranks: Range<usize>,
     input_device: i32,
     last_verify: Vec<VerifiedSpan>,
     /// free KV pages and the references of every page (live sequences and snapshots)
@@ -803,6 +804,7 @@ impl Engine {
         }
         let walk = Arc::new(cfg.walk.bind(&layout, &cfg.layers, &opts.capture_layers));
         let input_device = devices[layout.ranks(walk.input_stage()).start];
+        let ple_ranks = cfg.ple.as_ref().map_or(0..0, |ple| layout.ranks(layout.stage_by_layer[ple.layers[0]]));
         ensure!(walk.handoffs.iter().copied().eq((1..stages).map(|stage| (stage - 1, stage))),
             "pipeline transfer requires one forward edge between each consecutive stage");
         if opts.kv_auto.is_none() && !(opts.kv_host && cfg.qsa.is_some()) {
@@ -966,6 +968,7 @@ impl Engine {
         let lead = if stages > 1 { world - tp } else { 0 };
         let mut engine = Self {
             lead,
+            ple_ranks,
             input_device,
             pp_chunk: if stages > 1 { opts_pp_chunk } else { 0 },
             workers,
@@ -1559,14 +1562,16 @@ impl Engine {
         }
     }
 
-    /// Read ahead the PLE rows of `tokens` (after `prev`) on rank 0 (the table is read by the host of every rank).
     pub fn ple_warm(&self, prev: &[i64], tokens: &[i64]) -> Result<()> {
-        let w = Arc::new((prev.to_vec(), tokens.to_vec()));
-        self.workers[0].tx.send(Cmd::PleWarm(w)).map_err(|_| anyhow!("rank exited"))?;
-        match self.workers[0].rx.recv().map_err(|_| anyhow!("rank exited"))? {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
+        if self.ple_ranks.is_empty() {
+            return Ok(());
         }
+        let rows = Arc::new((prev.to_vec(), tokens.to_vec()));
+        for worker in &self.workers[self.ple_ranks.clone()] {
+            worker.tx.send(Cmd::PleWarm(rows.clone())).map_err(|_| anyhow!("PLE rank exited"))?;
+            worker.rx.recv().map_err(|_| anyhow!("PLE rank exited"))??;
+        }
+        Ok(())
     }
 
     /// Logits of item `row` of the last step.
@@ -1778,7 +1783,7 @@ mod tests {
         let mut engine = Engine {
             workers: Vec::new(), input_device: 0, last_verify: Vec::new(), pages: crate::kv::PagePool::new(16, 4).unwrap(),
             free_rows: Vec::new(), free_cache_rows: Vec::new(), prefixes: PrefixCache::new(0),
-            deferred: Default::default(), lead: 0, watch: Watch::new(0, Vec::new(), 0), pp_chunk: 0,
+            deferred: Default::default(), ple_ranks: 0..0, lead: 0, watch: Watch::new(0, Vec::new(), 0), pp_chunk: 0,
             info: Info { max_tokens: 16, max_seqs: 2, max_chunk: 8, ctx_stride: 8, vocab: 32,
                 cache_rows: 0, page: 4, qsa_budget: usize::MAX, draft_window: 0, tree_levels: 1,
                 max_verify: 2, max_pen: 64, tree_width: 2 },

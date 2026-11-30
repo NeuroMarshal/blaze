@@ -185,8 +185,12 @@ fn put_cmd(w: &mut W, c: &Cmd) -> Result<()> {
             w.bool(*graph);
         }
         Cmd::Quit => w.tag(11),
-        // nothing of these runs on a remote stage (drafters, PLE, all-reduce timing are not supported there)
-        Cmd::PleWarm(_) | Cmd::TimeAllReduce(_) | Cmd::SetDmaMin(_) => w.tag(12),
+        Cmd::PleWarm(rows) => {
+            w.tag(14);
+            w.bytes(&rows.0);
+            w.bytes(&rows.1);
+        }
+        Cmd::TimeAllReduce(_) | Cmd::SetDmaMin(_) => w.tag(12),
         Cmd::Draft(_) => bail!("drafters do not run on a remote pipeline stage"),
     }
     Ok(())
@@ -231,6 +235,7 @@ fn get_cmd(r: &mut R) -> Result<Cmd> {
             let metas = (0..n).map(|_| get_meta(r).map(Arc::new)).collect::<Result<Vec<_>>>()?;
             Cmd::Steps(metas, r.bool()?)
         }
+        14 => Cmd::PleWarm(Arc::new((r.vec()?, r.vec()?))),
         t => bail!("unknown command {t}"),
     })
 }
