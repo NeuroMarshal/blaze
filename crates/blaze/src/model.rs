@@ -2132,6 +2132,13 @@ impl Model {
         })
     }
 
+    pub(crate) fn graph_row_limit(&self) -> usize {
+        if self.host_kv.as_ref().is_some_and(|kv| kv.stage_all) {
+            return 0;
+        }
+        self.moe.as_ref().map_or(usize::MAX, MoeEngine::capture_rows)
+    }
+
     /// KV slots per page: QSA keeps one compressed key per page of `compress_ratio` slots.
     pub fn page_size(&self) -> usize {
         self.cfg.qsa.as_ref().map_or(1, |q| q.compress_ratio)

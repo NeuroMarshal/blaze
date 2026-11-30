@@ -575,7 +575,7 @@ struct Device {
     shape: RankShape,
     compute: Compute,
     scratch: AttentionScratch,
-    resident_moe: bool,
+    capture_moe: bool,
     parallel: Option<ParallelAttention>,
 }
 
@@ -950,10 +950,10 @@ impl Model {
             let engine = MoeEngine::packed(&store, expert_range, id, expert_bytes, secondary, s.top_k,
                 &experts, threads, &cores, prefill_chunk, all_resident, true, (s.gate_cap, s.up_cap))?;
             prefill_wide_min = prefill_wide_min.max(engine.wide_min_tokens());
-            let resident_moe = engine.resident_only();
+            let capture_moe = engine.capture_rows() >= 1;
             compute.attach_expert_engine(engine);
             devices.push(Device {
-                id, rank, shape: shape.clone(), compute, scratch, resident_moe, parallel,
+                id, rank, shape: shape.clone(), compute, scratch, capture_moe, parallel,
             });
         }
         let dflash = draft_path.as_ref().zip(dflash_config).map(|(path, config)| {

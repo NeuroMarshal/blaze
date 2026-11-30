@@ -156,10 +156,10 @@ enum Reply {
 
 /// A captured step: the rows of every sequence (decode: all 1), sampled head, sparse attention, speculative verify,
 /// tree verify.
-type GraphKey = (Vec<usize>, bool, bool, bool, bool, bool, u32);
+type GraphKey = (Vec<usize>, bool, bool, bool, bool, bool, u32, usize);
 
 fn graph_key(meta: &StepMeta, verify: bool) -> GraphKey {
-    (meta.spans.iter().map(|sp| sp.len).collect(), meta.sample, meta.sparse, verify, meta.tree, meta.need_lse, meta.sampling_execution)
+    (meta.spans.iter().map(|sp| sp.len).collect(), meta.sample, meta.sparse, verify, meta.tree, meta.need_lse, meta.sampling_execution, meta.logit_rows.len())
 }
 
 /// Most verify graphs kept (their span shapes vary with the draft lengths); beyond them verify steps run eagerly.
@@ -178,7 +178,7 @@ struct Runner {
     /// BLAZE_GRAPH_LOG=n (rank 0): how verify steps ran, printed every n of them: [graph replay, first sight (eager),
     /// capture, eager past the graph limit]
     graph_log: Option<(usize, [usize; 4])>,
-    use_graphs: bool,
+    graph_rows: usize,
 }
 
 impl Runner {
@@ -267,22 +267,17 @@ impl Runner {
             self.model.meta_buffer(), regions, stream,
         ) }?;
         let n = meta.logit_rows.len();
-        let key = graph_key(meta, verify);
-        let graphable = if verify {
-            // verify shapes repeat (the draft lengths), each captured on its second sight
-            self.graphs.contains(&key) || self.graphs.keys().filter(|k| k.3).count() < MAX_VERIFY_GRAPHS
-        } else {
-            meta.spans.iter().all(|sp| sp.len == 1) && !meta.mrope && meta.segs.is_empty()
-        };
+        let eligible = allow_graph && meta.tokens.len() <= self.graph_rows && !meta.mrope && meta.segs.is_empty()
+            && (verify || meta.spans.iter().all(|sp| sp.len == 1));
+        let key = eligible.then(|| graph_key(meta, verify)).filter(|key| {
+            !verify || self.graphs.contains(key) || self.graphs.keys().filter(|k| k.3).count() < MAX_VERIFY_GRAPHS
+        });
         if verify && let Some((every, c)) = self.graph_log.as_mut() {
-            let i = if !(allow_graph && self.use_graphs) || !graphable {
-                3
-            } else if self.graphs.contains(&key) {
-                0
-            } else if self.graphs.warmed(&key) {
-                2
-            } else {
-                1
+            let i = match &key {
+                None => 3,
+                Some(key) if self.graphs.contains(key) => 0,
+                Some(key) if self.graphs.warmed(key) => 2,
+                Some(_) => 1,
             };
             c[i] += 1;
             if c.iter().sum::<usize>() % *every == 0 {
@@ -296,7 +291,7 @@ impl Runner {
         }
         self.meta_copied[slot] = Some(copied);
         self.staging_slot ^= usize::from(self.staging.len() == 2);
-        if allow_graph && self.use_graphs && graphable {
+        if let Some(key) = key {
             self.graphs.launch(key, &self.model.stream, || {
                 self.model.forward(&meta.spans, n, verify, meta.sample, meta.sparse, meta.tree, meta.need_lse, meta.sampling_execution)
             })?;
@@ -696,7 +691,8 @@ fn worker_main(
             _ => None,
         };
         let graph_log = std::env::var("BLAZE_GRAPH_LOG").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0 && rank == 0).map(|n| (n, [0; 4]));
-        Ok(Runner { model, draft, staging, staging_slot: 0, watch: watch.clone().map(|w| (w, rank)), meta_copied: [None, None], graphs: StageGraphs::default(), use_graphs, graph_log })
+        let graph_rows = if use_graphs { model.graph_row_limit() } else { 0 };
+        Ok(Runner { model, draft, staging, staging_slot: 0, watch: watch.clone().map(|w| (w, rank)), meta_copied: [None, None], graphs: StageGraphs::default(), graph_rows, graph_log })
     };
     let mut runner = match start() {
         Ok(r) => {

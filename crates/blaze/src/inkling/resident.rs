@@ -602,7 +602,7 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         let device = &self.model.devices[first.stage];
         let position = self.steps[0].span.start();
         let local_full = position + 1 >= self.model.loops.window;
-        if self.chunk.rows != 1 || !device.compute.graphs || !device.resident_moe || device.parallel.is_some()
+        if self.chunk.rows != 1 || !device.compute.graphs || !device.capture_moe || device.parallel.is_some()
             || !local_full || position < self.model.cfg.conv - 1
         {
             self.enqueue_visits(visits.clone(), false)?;
@@ -695,7 +695,7 @@ impl RecurrentStep<'_, '_, '_> {
         let depth = step.depth;
         let controller = (visit.pass > 0).then(|| layer.loop_inputs.as_ref().unwrap());
         let block_start = step.bank_slot.is_some();
-        let graph_input = rows == 1 && id != 0 && device.resident_moe;
+        let graph_input = rows == 1 && id != 0 && device.capture_moe;
         let normalize_current = || -> Result<()> {
             if id != 0 {
                 chunk.normalize(stream, workspace.hidden.ptr(), null(), workspace.current.ptr(), null_mut())?;
@@ -843,7 +843,7 @@ impl RecurrentStep<'_, '_, '_> {
             output: workspace.residual.ptr(),
         };
         let mut attention_graph = None;
-        if recording || (rows == 1 && layer.local && device.parallel.is_none() && compute.graphs && device.resident_moe) {
+        if recording || (rows == 1 && layer.local && device.parallel.is_none() && compute.graphs && device.capture_moe) {
             let item = &steps[0];
             let state = &item.seq.visits[device.rank][visit.slot];
             let pos = item.span.start();
@@ -890,7 +890,7 @@ impl RecurrentStep<'_, '_, '_> {
         let prefix = if decode { 0 } else if batch { (s.conv - 1) * s.hidden }
             else { (s.conv - 1).min(steps[0].span.start()) * s.hidden };
         let raw = workspace.raw_moe.at::<u16>(prefix);
-        let graph_moe = rows == 1 && device.resident_moe;
+        let graph_moe = rows == 1 && device.capture_moe;
         let enqueue = || {
             if let Some(slot) = step.bank_slot {
                 chunk.normalize(stream, workspace.hidden.ptr(), null(), workspace.bank.at(slot * chunk.values()), null_mut())?;

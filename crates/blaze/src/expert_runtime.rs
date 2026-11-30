@@ -180,6 +180,10 @@ impl MoeEngine {
         unsafe { sys::blz_moe_engine_wide_min_tokens(self.0) as usize }
     }
 
+    pub(crate) fn capture_rows(&self) -> usize {
+        if self.resident_only() { self.wide_min_tokens().saturating_sub(1) } else { 0 }
+    }
+
     pub(crate) fn layers(&self) -> i32 {
         unsafe { sys::blz_moe_engine_layers(self.0) }
     }
