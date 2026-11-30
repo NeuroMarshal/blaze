@@ -194,6 +194,13 @@ impl<S> PrefixCache<S> {
     pub(crate) fn prepare_insert(
         &mut self, tokens: &[i64], kind: SnapKind, uncached_branch: bool,
     ) -> Option<(Insertion, Option<S>)> {
+        self.prepare_insert_if(tokens, kind, uncached_branch, |_| true)
+    }
+
+    pub(crate) fn prepare_insert_if(
+        &mut self, tokens: &[i64], kind: SnapKind, uncached_branch: bool,
+        fits: impl FnOnce(Option<&S>) -> bool,
+    ) -> Option<(Insertion, Option<S>)> {
         if self.rows == 0 || tokens.is_empty()
             || self.index.find(tokens, true).is_some_and(|hit| hit.tokens == tokens.len())
         {
@@ -221,10 +228,15 @@ impl<S> PrefixCache<S> {
                 }));
                 return None;
             }
+            if !fits(Some(&victim.snap)) {
+                return None;
+            }
             insertion.forced = forced;
             let removed = self.remove(index);
             insertion.evicted = Some((removed.kind, removed.worth));
             released = Some(removed.snap);
+        } else if !fits(None) {
+            return None;
         }
         Some((insertion, released))
     }

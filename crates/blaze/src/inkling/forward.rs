@@ -1160,8 +1160,12 @@ impl Model {
 
     pub(super) fn remember_prefix(&mut self, seq: &Sequence, tokens: &[i64]) -> Result<()> {
         ensure!(seq.position == tokens.len(), "prefix does not match committed sequence position");
-        if self.kv_budget.as_ref().is_some_and(|budget| !budget.fits(seq.position)) { return Ok(()); }
-        let Some((insertion, evicted)) = self.prefixes.prepare_insert(tokens, SnapKind::Prompt, false) else {
+        let budget = self.kv_budget.as_ref();
+        let fits = |victim: Option<&Prefix>| {
+            let released = victim.map_or(0, |prefix| prefix.position);
+            budget.is_none_or(|budget| budget.fits(seq.position.saturating_sub(released)))
+        };
+        let Some((insertion, evicted)) = self.prefixes.prepare_insert_if(tokens, SnapKind::Prompt, false, fits) else {
             return Ok(());
         };
         drop(evicted);
