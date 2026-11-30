@@ -175,9 +175,9 @@ impl GenerationState {
         if remaining == 0 {
             return Ok(false);
         }
-        let limit = model.draft_limit().min(remaining);
+        let limit = model.draft_limit().min(remaining - 1);
         let round = Instant::now();
-        let mut draft = self.propose(model, anchor, limit, suffix)?;
+        let mut draft = self.propose(model, anchor, limit, suffix, &is_stop)?;
         if let Some(cost) = &model.spec_cost {
             let chosen = cost.choose_after_baseline(&[draft.len()], &[&self.acceptance])[0];
             self.trim_draft(&mut draft, chosen);
@@ -213,12 +213,12 @@ impl GenerationState {
         Ok(())
     }
 
-    fn propose(&mut self, model: &mut Model, anchor: u32, limit: usize, suffix: &SuffixCorpus) -> Result<Vec<u32>> {
+    fn propose(&mut self, model: &mut Model, anchor: u32, limit: usize, suffix: &SuffixCorpus, is_stop: impl Fn(u32) -> bool) -> Result<Vec<u32>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let start = Instant::now();
-        let draft = if let Some(lookup) = model.lookup_draft() {
+        let mut draft = if let Some(lookup) = model.lookup_draft() {
             lookup.draft(&self.lookup_prompt, &self.ids, limit, suffix, &mut self.suffix)
                 .into_iter().map(|id| id as u32).collect()
         } else {
@@ -230,6 +230,9 @@ impl GenerationState {
                     .map_or(neural, |ids| ids.into_iter().map(|id| id as u32).collect())
             } else { neural }
         };
+        if let Some(first_stop) = draft.iter().position(|&token| is_stop(token)) {
+            draft.truncate(first_stop);
+        }
         self.draft_time += start.elapsed();
         Ok(draft)
     }
@@ -357,7 +360,7 @@ fn advance_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveStep
                 return None;
             }
             let remaining = state.max_tokens - state.ids.len() - 1;
-            let rows = 1 + model.draft_limit().min(remaining);
+            let rows = 1 + model.draft_limit().min(remaining - 1);
             (rows, OutputRows::Verify)
         };
         Some((rows, readout))
@@ -421,7 +424,8 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
         let anchor = state.pending.take().unwrap();
         state.emit(anchor, &|id| job.stop_ids.contains(&(id as i32)), &mut |id| publish(job, &mut work.timing, stats, id));
         let remaining = state.max_tokens - state.ids.len();
-        let draft = state.propose(model, anchor, model.draft_limit().min(remaining), suffix)?;
+        let draft = state.propose(model, anchor, model.draft_limit().min(remaining - 1), suffix,
+            |id| job.stop_ids.contains(&(id as i32)))?;
         inputs.push((anchor, draft));
     }
     if let Some(cost) = &model.spec_cost {
