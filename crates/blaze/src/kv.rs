@@ -38,20 +38,14 @@ pub(crate) enum SequenceStorage {
 impl SequenceStorage {
     pub(crate) fn validate(self, layout: KvLayout) -> Result<()> {
         match (self, layout) {
-            (Self::VisitRings, KvLayout::Paged) => bail!(
-                "--kv-layout paged: relative Attention snapshots and restores per-visit rings; the sequence has no paged snapshot binding"
-            ),
-            (Self::SharedPages, KvLayout::Ring) => bail!(
-                "--kv-layout ring: layered Attention commits page references; ring verification and prefix rollback lack an end-to-end validated binding"
-            ),
-            _ => Ok(()),
+            (Self::SharedPages | Self::VisitRings, KvLayout::Paged | KvLayout::Ring) => Ok(()),
         }
     }
 }
 
 enum FreePages {
     Stack(Vec<u32>),
-    Ring { bits: Vec<u64>, cursor: usize, count: usize },
+    Ring { bits: Vec<u64>, cursor: usize, count: usize, pages: usize },
 }
 
 impl FreePages {
@@ -63,7 +57,7 @@ impl FreePages {
                 if let Some(last) = bits.last_mut() && pages % 64 != 0 {
                     *last = (1 << (pages % 64)) - 1;
                 }
-                Self::Ring { bits, cursor: 0, count: pages }
+                Self::Ring { bits, cursor: 0, count: pages, pages }
             }
         }
     }
@@ -78,10 +72,11 @@ impl FreePages {
     fn take(&mut self) -> u32 {
         match self {
             Self::Stack(pages) => pages.pop().expect("reserved KV page"),
-            Self::Ring { bits, cursor, count } => {
-                assert!(*count > 0, "reserved KV ring slot");
-                let mut word = *cursor / 64 % bits.len();
-                let mut available = bits[word] & (u64::MAX << (*cursor % 64));
+            Self::Ring { bits, cursor, count, pages } => {
+                assert!(*count > 0 && *pages > 0, "reserved KV ring slot");
+                let start = *cursor % *pages;
+                let mut word = start / 64;
+                let mut available = bits[word] & (u64::MAX << (start % 64));
                 while available == 0 {
                     word = (word + 1) % bits.len();
                     available = bits[word];
@@ -89,7 +84,7 @@ impl FreePages {
                 let bit = available.trailing_zeros() as usize;
                 bits[word] &= !(1 << bit);
                 let page = word * 64 + bit;
-                *cursor = page + 1;
+                *cursor = (page + 1) % *pages;
                 *count -= 1;
                 page as u32
             }
@@ -119,7 +114,7 @@ impl PagePool {
     }
 
     pub(crate) fn with_layout(slots: usize, page: usize, layout: KvLayout) -> Result<Self> {
-        ensure!(page > 0 && slots <= i32::MAX as usize, "invalid KV page capacity");
+        ensure!(page > 0 && slots >= page && slots <= i32::MAX as usize, "invalid KV page capacity");
         let pages = slots / page;
         Ok(Self { page, free: FreePages::new(pages, layout), refs: vec![0; pages] })
     }
@@ -551,6 +546,8 @@ impl SequenceKv {
         scale: &DevBuf,
         stream: &Stream,
     ) -> Result<()> {
+        ensure!(position.checked_add(1).is_some_and(|end| self.slot_view().covers(end)),
+            "KV write at position {position} exceeds its slot table");
         self.store_rows(self.slot(position), key, value, zero.ptr(), 1, scale, stream)
     }
 
@@ -611,27 +608,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn paged_prefix_survives_rollback_and_reuses_released_pages() -> Result<()> {
-        let mut pool = PagePool::new(12, 4)?;
-        let mut sequence = Vec::new();
-        for _ in 0..4 {
-            pool.extend(&mut sequence, 1);
+    fn paged_and_ring_prefixes_survive_rollback_and_reuse_released_pages() -> Result<()> {
+        for layout in [KvLayout::Paged, KvLayout::Ring] {
+            let mut pool = PagePool::with_layout(12, 4, layout)?;
+            let mut sequence = Vec::new();
+            for _ in 0..4 {
+                pool.extend(&mut sequence, 1);
+            }
+            let prefix = pool.share(&sequence);
+            assert_eq!(pool.pages_for(sequence.len(), 5), 2);
+            for _ in 0..5 {
+                pool.extend(&mut sequence, 1);
+            }
+            assert_eq!(pool.free_pages(), 0);
+            pool.truncate(&mut sequence, 5);
+            assert_eq!(pool.free_pages(), 1);
+            let next = pool.extend(&mut sequence, 1)[0];
+            assert_eq!(next, sequence[4] + 1);
+            pool.release(sequence);
+            assert_eq!(pool.free_pages(), 2);
+            let mut other = Vec::new();
+            pool.extend(&mut other, 4);
+            assert_eq!(pool.free_pages(), 1);
+            pool.release(other);
+            pool.release(prefix);
+            assert_eq!(pool.free_pages(), 3);
         }
-        let prefix = pool.share(&sequence);
-        assert_eq!(pool.pages_for(sequence.len(), 5), 2);
-        for _ in 0..5 {
-            pool.extend(&mut sequence, 1);
-        }
+        Ok(())
+    }
+
+    #[test]
+    fn ring_page_pool_wraps_across_partial_word_boundaries() -> Result<()> {
+        let mut pool = PagePool::with_layout(65 * 4, 4, KvLayout::Ring)?;
+        let mut seq = Vec::new();
+        pool.extend(&mut seq, 65 * 4);
         assert_eq!(pool.free_pages(), 0);
-        pool.truncate(&mut sequence, 5);
+        // Roll back the tail and verify ring cursor wraps cleanly back to page 0 after page 64.
+        pool.truncate(&mut seq, 64 * 4);
         assert_eq!(pool.free_pages(), 1);
-        assert_eq!(pool.extend(&mut sequence, 1), &[5]);
-        pool.release(sequence);
-        assert_eq!(pool.free_pages(), 2);
-        let mut other = Vec::new();
-        assert_eq!(pool.extend(&mut other, 1), &[4]);
+        let prefix = pool.share(&seq[..4]);
+        pool.release(seq);
+        assert_eq!(pool.free_pages(), 64);
+        let mut next = Vec::new();
+        let first = pool.extend(&mut next, 4)[0];
+        assert_eq!(first, 64 * 4);
+        let wrapped = pool.extend(&mut next, 4)[0];
+        // Page 0 is still referenced by `prefix`, so wrap lands on page 1.
+        assert_eq!(wrapped, 4);
+        pool.release(next);
         pool.release(prefix);
-        assert_eq!(pool.free_pages(), 2);
+        assert_eq!(pool.free_pages(), 65);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_layout_prefix_copy_handles_paged_and_ring_visits() -> Result<()> {
+        let table = [10, 11, 12, 4, 5, 6, 10, 11, 12, 4];
+        let paged = SlotView { table: Some(&table), capacity: 16 };
+        let ring = SlotView { table: None, capacity: 6 };
+        assert!(paged.covers(10) && !paged.covers(11));
+        assert_eq!(paged.run(0, 6), (10, 3));
+        assert_eq!(paged.run(3, 6), (4, 3));
+        assert_eq!(ring.run(4, 5), (4, 2));
+        assert_eq!(ring.run(6, 5), (0, 5));
+        for storage in [SequenceStorage::SharedPages, SequenceStorage::VisitRings] {
+            for layout in [KvLayout::Paged, KvLayout::Ring] {
+                storage.validate(layout)?;
+            }
+        }
         Ok(())
     }
 
@@ -694,6 +738,50 @@ mod tests {
                         assert!(values[offset..][..width].iter().all(|&x| x == expected));
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn visit_pages_preserves_wrapped_prefix_and_replayed_slots() -> Result<()> {
+        let stream = Stream::new()?;
+        let dim = 256;
+        let dtype = KvDtype::Nvfp4FourOverSix;
+        let row = KvRow::new(dtype, 1, dim)?;
+        let widths = [row.codes, row.codes, row.scales, row.scales];
+        let mut src_pool = VisitPages::new(10, 1, dim, dtype, false)?;
+        let mut dst_pool = VisitPages::new(14, 1, dim, dtype, false)?;
+        let source = src_pool.reserve(WindowReservation::new(20, Some(4), 1), 20)?;
+        let mut restored = dst_pool.reserve(WindowReservation::new(20, Some(4), 3), 20)?;
+        let mut seed_bytes = vec![0u8; src_pool.storage.bytes()];
+        for pos in 13..17 {
+            let slot = source.slot(pos);
+            let offsets = row.offsets(source.capacity, slot);
+            for (plane, (offset, width)) in offsets.into_iter().zip(widths).enumerate() {
+                seed_bytes[offset..][..width].fill((plane * 16 + pos % 5 + 1) as u8);
+            }
+        }
+        let seed = DevBuf::from_slice(&seed_bytes)?;
+        unsafe { source.storage.copy_regions(&seed, [(0, 0, seed.bytes())], &stream) }?;
+        restored.storage.zero(&stream)?;
+        restored.copy_prefix(&source, 17, &stream)?;
+        let indices = DevBuf::new(2 * size_of::<i32>())?;
+        let position = DevBuf::from_slice(&[15i32])?;
+        let graphs = crate::graph::GraphCache::new(1);
+        graphs.launch_required((), &stream, || unsafe {
+            restored.enqueue_slots(indices.ptr(), KvPosition::Device(position.ptr()), 2, &stream)
+        })?;
+        stream.sync()?;
+        assert_eq!(indices.download::<i32>(2)?, [restored.slot(15) as i32, restored.slot(16) as i32]);
+        let values = restored.storage.download::<u8>(restored.storage.bytes())?;
+        for pos in 13..17 {
+            let slot = restored.slot(pos);
+            let offsets = row.offsets(restored.capacity, slot);
+            for (plane, (offset, width)) in offsets.into_iter().zip(widths).enumerate() {
+                let expected = (plane * 16 + pos % 5 + 1) as u8;
+                assert!(values[offset..][..width].iter().all(|&x| x == expected));
             }
         }
         Ok(())

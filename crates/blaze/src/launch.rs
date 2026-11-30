@@ -549,8 +549,14 @@ mod tests {
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.gpus, 2);
         assert_eq!(plan.runtime.kv_layout, KvLayout::Ring);
-        assert!(LaunchOptions { runtime: RuntimeOverrides { kv_layout: Some(KvLayout::Paged), ..Default::default() },
-            ..options() }.bind(looped()?, None).is_err());
+        let paged_looped = LaunchOptions { runtime: RuntimeOverrides { kv_layout: Some(KvLayout::Paged), ..Default::default() },
+            ..options() }.bind(looped()?, None)?;
+        assert_eq!(paged_looped.runtime.kv_layout, KvLayout::Paged);
+        let Executor::Looped(paged_opts) = paged_looped.executor else { panic!("expected looped executor") };
+        assert_eq!(paged_opts.kv_layout, KvLayout::Paged);
+        let ring_layered = LaunchOptions { tp: 2, pp: 1, runtime: RuntimeOverrides { kv_layout: Some(KvLayout::Ring), ..Default::default() },
+            ..options() }.bind(CheckpointMetadata::from_json(json!({"model_type": "qwen3_5", "text_config": fixed}))?, None)?;
+        assert_eq!(ring_layered.runtime.kv_layout, KvLayout::Ring);
         assert_eq!(opts.context, 8192);
         assert_eq!(opts.cache_rows, 4);
         assert_eq!(opts.kv_dtype, crate::inkling::KvDtype::Nvfp4FourOverSix);

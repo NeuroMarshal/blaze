@@ -1781,36 +1781,42 @@ mod tests {
 
     #[test]
     fn malformed_step_and_commit_leave_the_entire_batch_unchanged() {
-        let mut engine = Engine {
-            workers: Vec::new(), input_device: 0, last_verify: Vec::new(), pages: crate::kv::PagePool::new(16, 4).unwrap(),
-            free_rows: Vec::new(), free_cache_rows: Vec::new(), prefixes: PrefixCache::new(0),
-            deferred: Default::default(), ple_ranks: 0..0, lead: 0, watch: Watch::new(0, Vec::new(), 0), pp_chunk: 0,
-            info: Info { max_tokens: 16, max_seqs: 2, max_chunk: 8, ctx_stride: 8, vocab: 32,
-                cache_rows: 0, page: 4, qsa_budget: usize::MAX, draft_window: 0, tree_levels: 1,
-                max_verify: 2, max_pen: 64, tree_width: 2 },
-        };
-        let mut a = Seq { row: 0, slots: Vec::new(), mm: None };
-        let mut b = Seq { row: 1, slots: vec![4; 8], mm: None };
-        assert!(engine.step(&mut [&mut a, &mut b], &[&[1], &[2]]).is_err());
-        assert!(a.slots.is_empty());
-        assert_eq!(engine.free_page_count(), 4);
+        for layout in [crate::kv::KvLayout::Paged, crate::kv::KvLayout::Ring] {
+            let mut engine = Engine {
+                workers: Vec::new(), input_device: 0, last_verify: Vec::new(),
+                pages: crate::kv::PagePool::with_layout(16, 4, layout).unwrap(),
+                free_rows: Vec::new(), free_cache_rows: Vec::new(), prefixes: PrefixCache::new(0),
+                deferred: Default::default(), ple_ranks: 0..0, lead: 0, watch: Watch::new(0, Vec::new(), 0), pp_chunk: 0,
+                info: Info { max_tokens: 16, max_seqs: 2, max_chunk: 8, ctx_stride: 8, vocab: 32,
+                    cache_rows: 0, page: 4, qsa_budget: usize::MAX, draft_window: 0, tree_levels: 1,
+                    max_verify: 2, max_pen: 64, tree_width: 2 },
+            };
+            let mut a = Seq { row: 0, slots: Vec::new(), mm: None };
+            let mut b = Seq { row: 1, slots: vec![4; 8], mm: None };
+            assert!(engine.step(&mut [&mut a, &mut b], &[&[1], &[2]]).is_err());
+            assert!(a.slots.is_empty());
+            assert_eq!(engine.free_page_count(), 4);
 
-        b.slots.clear();
-        assert!(engine.verify_many_tree(&mut [&mut a, &mut b], &[&[1, 2], &[3, 4]], Some(&[&[-1, 0], &[-1, 1]])).is_err());
-        assert!(a.slots.is_empty() && b.slots.is_empty());
-        assert!(engine.last_verify.is_empty() && engine.deferred.borrow().is_empty());
+            b.slots.clear();
+            assert!(engine.verify_many_tree(&mut [&mut a, &mut b], &[&[1, 2], &[3, 4]], Some(&[&[-1, 0], &[-1, 1]])).is_err());
+            assert!(a.slots.is_empty() && b.slots.is_empty());
+            assert!(engine.last_verify.is_empty() && engine.deferred.borrow().is_empty());
 
-        let mut seqs = [&mut a, &mut b];
-        let tokens: &[&[i64]] = &[&[1, 2], &[3, 4]];
-        let spans = engine.validate_step(&seqs, tokens, Readout::Verify, None).unwrap();
-        let meta = engine.plan(&mut seqs, tokens, spans, Readout::Verify, None).unwrap();
-        engine.stage_verify(&meta.spans, tokens, None);
-        assert!(engine.commit_many(&mut seqs, &[0, 3]).is_err());
-        assert_eq!((seqs[0].len(), seqs[1].len()), (2, 2));
-        engine.commit_many(&mut seqs, &[0, 1]).unwrap();
-        assert_eq!((seqs[0].len(), seqs[1].len()), (0, 1));
-        assert_eq!(engine.free_page_count(), 3);
-        assert!(engine.last_verify.is_empty());
+            let mut seqs = [&mut a, &mut b];
+            let tokens: &[&[i64]] = &[&[1, 2], &[3, 4]];
+            let spans = engine.validate_step(&seqs, tokens, Readout::Verify, None).unwrap();
+            let meta = engine.plan(&mut seqs, tokens, spans, Readout::Verify, None).unwrap();
+            engine.stage_verify(&meta.spans, tokens, None);
+            assert!(engine.commit_many(&mut seqs, &[0, 3]).is_err());
+            assert_eq!((seqs[0].len(), seqs[1].len()), (2, 2));
+            engine.commit_many(&mut seqs, &[0, 1]).unwrap();
+            assert_eq!((seqs[0].len(), seqs[1].len()), (0, 1));
+            assert_eq!(engine.free_page_count(), 3);
+            assert!(engine.last_verify.is_empty());
+            engine.close(a);
+            engine.close(b);
+            assert_eq!(engine.free_page_count(), 4);
+        }
     }
 
     #[test]
