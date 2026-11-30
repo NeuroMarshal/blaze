@@ -38,6 +38,8 @@ typedef struct {
 /// \brief Build the engine (loads every expert into its tier). On failure returns nonzero and writes a message.
 int blz_moe_engine_create(const blz_moe_engine_config* cfg, blz_moe_engine** out, char* err, size_t err_len);
 void blz_moe_engine_destroy(blz_moe_engine* e);
+int blz_moe_engine_resident_only(const blz_moe_engine* e);
+int blz_moe_engine_wide_min_tokens(const blz_moe_engine* e);
 int blz_moe_engine_layers(const blz_moe_engine* e);
 int blz_moe_engine_hidden(const blz_moe_engine* e);
 uint64_t blz_moe_engine_cpu_routes(const blz_moe_engine* e);

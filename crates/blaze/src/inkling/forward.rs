@@ -548,7 +548,7 @@ pub struct Options {
     pub max_seqs: usize,
     pub cache_rows: usize,
     pub expert_cache_mib: usize,
-    pub expert_threads: Option<usize>,
+    pub experts: crate::expert_runtime::ExpertOptions,
     pub host_kv: bool,
     pub kv_dtype: KvDtype,
     pub max_image_tokens: usize,
@@ -620,6 +620,7 @@ pub struct Model {
     dflash: Option<super::dflash::Draft>,
     lookup_draft: Option<LookupDraft>,
     verify_limit: usize,
+    prefill_wide_min: usize,
     ckpt: Checkpoint,
     cfg: Shape,
     loops: InklingLoop,
@@ -668,7 +669,7 @@ impl Model {
             max_seqs,
             cache_rows,
             expert_cache_mib,
-            expert_threads,
+            experts,
             host_kv,
             kv_dtype,
             max_image_tokens,
@@ -809,11 +810,8 @@ impl Model {
         } else {
             Some(Vision::load(&ckpt, &root, s.hidden, max_image_tokens)?)
         };
-        let cpu_threads = match expert_threads {
-            None => 1,
-            Some(0) => std::thread::available_parallelism().map_or(1, usize::from),
-            Some(n) => n,
-        };
+        ensure!(experts.gpu1_gib.unwrap_or_default() == 0.0 || tensor_ranks > 1,
+            "--expert-gpu1-gib: HybridMoE requires a second GPU in the attention rank group");
         let mut devices = Vec::with_capacity(gpus);
         let norm_embed = read_float(&ckpt, "model.llm.embed_norm.weight", &[s.hidden])?;
         let norm_final = read_float(&ckpt, "model.llm.norm.weight", &[s.hidden])?;
@@ -821,6 +819,7 @@ impl Model {
         let residual_walk = crate::layer_walk::residual_visits(visits, loops.core.start, s.block)?;
         let executor = resident::Executor::new(&devices_by_rank, layout, &layers, &s, prefill_chunk,
             capture, &walk, &norm_embed, &norm_final, &query_final)?;
+        let mut prefill_wide_min = 1;
         let mut expert_layer_start = 0;
         let make_scratch = |shape: &RankShape| -> Result<AttentionScratch> {
             let mut scratch = AttentionScratch::new(shape.query.len(), shape.kv.len(), s.extent, s.relative, prefill_chunk, s.conv)?;
@@ -899,7 +898,8 @@ impl Model {
             };
             let expert_bytes = free.saturating_sub(kv_budgets[rank]).saturating_sub(reserve).min(stage_budget)
                 / expert_stride * expert_stride;
-            let missing = stage_budget - expert_bytes;
+            let missing = (stage_budget - expert_bytes).min(experts.gpu1_gib
+                .map_or(usize::MAX, |gib| (gib * (1u64 << 30) as f64) as usize));
             let mut secondary = None;
             if missing >= expert_stride && let Some(group) = &parallel {
                 for peer in &group.peers {
@@ -924,15 +924,17 @@ impl Model {
                 compute.disable_graphs();
             }
             let end = expert_layer_start + expert_layer_count;
-            let threads = cpu_threads.div_ceil(gpus);
+            let threads = experts.threads.div_ceil(gpus);
             let all_resident = expert_bytes + secondary.map_or(0, |(_, reserved)| reserved) >= all_experts;
-            let stream_gpu_only = expert_threads.is_none() && !all_resident;
+            let cores = crate::expert_runtime::stage_cores(&experts.cores, stage, gpus);
             let engine = MoeEngine::packed(&store, expert_layer_start..end, id, expert_bytes, secondary, s.top_k,
-                threads, prefill_chunk, stream_gpu_only, all_resident, true, (s.gate_cap, s.up_cap))?;
+                &experts, threads, &cores, prefill_chunk, all_resident, true, (s.gate_cap, s.up_cap))?;
+            prefill_wide_min = prefill_wide_min.max(engine.wide_min_tokens());
+            let resident_moe = engine.resident_only();
             compute.attach_expert_engine(engine);
             expert_layer_start = end;
             devices.push(Device {
-                id, rank, shape: shape.clone(), compute, scratch, resident_moe: all_resident && secondary.is_none(), parallel,
+                id, rank, shape: shape.clone(), compute, scratch, resident_moe, parallel,
             });
         }
         let dflash = draft_path.as_ref().zip(dflash_config).map(|(path, config)| {
@@ -950,6 +952,7 @@ impl Model {
             dflash,
             lookup_draft,
             verify_limit,
+            prefill_wide_min,
             ckpt,
             cfg: s,
             loops: loops.clone(),
@@ -987,7 +990,7 @@ impl Model {
     }
 
     pub(super) fn prefill_wide_min(&self) -> usize {
-        if self.devices[0].compute.wide_controller { self.prefill_chunk.clamp(32, 256) } else { 1 }
+        self.prefill_wide_min
     }
 
     pub(super) fn prefix_boundary(&self, layout: &crate::execution::PrefillLayout) -> usize {

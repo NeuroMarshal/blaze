@@ -540,6 +540,8 @@ unsafe extern "C" {
     pub fn blz_moe_engine_create(cfg: *const blz_moe_engine_config, out: *mut *mut blz_moe_engine, err: *mut c_char,
                                  err_len: usize) -> c_int;
     pub fn blz_moe_engine_destroy(e: *mut blz_moe_engine);
+    pub fn blz_moe_engine_resident_only(e: *const blz_moe_engine) -> c_int;
+    pub fn blz_moe_engine_wide_min_tokens(e: *const blz_moe_engine) -> c_int;
     pub fn blz_moe_engine_layers(e: *const blz_moe_engine) -> c_int;
     pub fn blz_moe_engine_cpu_routes(e: *const blz_moe_engine) -> u64;
     pub fn blz_moe_engine_extra_gpu_bytes(e: *const blz_moe_engine) -> usize;

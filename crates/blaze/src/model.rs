@@ -70,25 +70,7 @@ fn prefill_profile() -> bool {
     *P.get_or_init(|| std::env::var("BLAZE_PREFILL_PROFILE").is_ok_and(|v| v == "1"))
 }
 
-/// Stage `stage` of `stages`'s share of a CPU list ("3-4,6,9-17"): a contiguous part of its cores, as a list.
-fn stage_cores(list: &str, stage: usize, stages: usize) -> String {
-    let cores: Vec<usize> = list
-        .split(',')
-        .filter_map(|p| {
-            let p = p.trim();
-            match p.split_once('-') {
-                Some((a, b)) => Some((a.parse().ok()?..=b.parse().ok()?).collect::<Vec<usize>>()),
-                None => p.parse().ok().map(|c| vec![c]),
-            }
-        })
-        .flatten()
-        .collect();
-    if cores.is_empty() {
-        return String::new();
-    }
-    let per = cores.len().div_ceil(stages.max(1));
-    cores.iter().skip(stage * per).take(per).map(|c| c.to_string()).collect::<Vec<_>>().join(",")
-}
+use crate::expert_runtime::stage_cores;
 
 fn load_vec(ckpt: &Checkpoint, name: &str) -> Result<DevBuf> {
     load_rows(ckpt, name, None)
@@ -334,16 +316,9 @@ pub struct Options {
     pub kv_host: bool,
     pub max_chunk: usize,
     pub max_seqs: usize,
-    pub moe_threads: usize,
-    pub moe_heat: Option<String>,
-    pub moe_options: String,
+    pub experts: crate::expert_runtime::ExpertOptions,
     /// VRAM kept free after the experts' slots (activations of cuBLAS, the allocator, the display).
     pub reserve_gib: f64,
-    /// Expert slots on the second GPU (GiB; 0: none), pinned RAM for experts (GiB; < 0: every expert not in VRAM,
-    /// else the rarest go to the SSD), CPU cores of the expert workers ("3-4,9-17"; empty: any).
-    pub moe_gpu1_gib: f64,
-    pub moe_ram_gib: f64,
-    pub moe_cores: String,
     /// Decode: stream the next linear layer's weights into L2 on a side stream while the main stream waits on the
     /// all-reduce or runs the small attention / GDN kernels (MiB per window, 0: off).
     pub l2_prefetch_mib: usize,
@@ -1980,34 +1955,31 @@ impl Model {
         let later = self.later_vram(true);
         let gib = ((free.saturating_sub(later)) as f64 / (1u64 << 30) as f64 - self.opts.reserve_gib).max(0.0);
         let model_dir = CString::new(store.as_os_str().as_encoded_bytes())?;
-        let heat = self.opts.moe_heat.as_ref().map(|h| CString::new(h.as_bytes())).transpose()?;
+        let heat = self.opts.experts.heat_path(|| crate::expert_runtime::default_heat(dir))?;
         // an MTP head's routed layer: its experts from its checkpoint, after the decoder layers
-        let mut moe_options = self.opts.moe_options.clone();
+        let mut bindings = Vec::new();
         if self.opts.mtp_window > 0 {
             let mtp = self.opts.mtp_model.clone().unwrap_or_else(|| dir.to_path_buf());
             if mtp.to_string_lossy().contains(',') {
                 bail!("--mtp-model {}: a path with a comma", mtp.display());
             }
-            moe_options = [moe_options, format!("mtp_dir={}", mtp.display())].into_iter().filter(|o| !o.is_empty()).collect::<Vec<_>>().join(",");
+            bindings.push(format!("mtp_dir={}", mtp.display()));
         }
         // a pipeline stage: an engine of its own on its GPU over its layers (no helper GPU), with its share of the CPU
         // workers and their cores
-        let (mut threads, mut core_list) = (self.opts.moe_threads, self.opts.moe_cores.clone());
+        let (mut threads, mut core_list) = (self.opts.experts.threads, self.opts.experts.cores.clone());
         let gpu1 = match self.pp.as_ref() {
             Some((p, _)) => {
-                moe_options = [moe_options, format!("layers={}-{}", routed.start, routed.end)]
-                    .into_iter()
-                    .filter(|o| !o.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(",");
+                ensure!(self.opts.experts.gpu1_gib.unwrap_or_default() == 0.0, "--expert-gpu1-gib: HybridMoE pipeline stages own their GPUs exclusively");
+                bindings.push(format!("layers={}-{}", routed.start, routed.end));
                 threads = (threads / p.stages).max(1);
                 core_list = stage_cores(&core_list, p.stage, p.stages);
                 -1
             }
-            None if self.opts.moe_gpu1_gib > 0.0 => if gpu0 == 1 { 0 } else { 1 },
+            None if self.opts.experts.gpu1_gib.unwrap_or(0.0) > 0.0 => if gpu0 == 1 { 0 } else { 1 },
             None => -1,
         };
-        let options = CString::new(moe_options.as_bytes())?;
+        let options = self.opts.experts.engine_options(if self.opts.experts.options.is_none() { "host_reserve_gib=2" } else { "" }, &bindings)?;
         let cores = CString::new(core_list.as_bytes())?;
         let cfg = sys::blz_moe_engine_config {
             model_dir: model_dir.as_ptr(),
@@ -2015,8 +1987,8 @@ impl Model {
             gpu0,
             gpu1,
             gpu0_gib: gib,
-            gpu1_gib: if gpu1 >= 0 { self.opts.moe_gpu1_gib } else { 0.0 },
-            ram_gib: self.opts.moe_ram_gib,
+            gpu1_gib: if gpu1 >= 0 { self.opts.experts.gpu1_gib.unwrap_or(0.0) } else { 0.0 },
+            ram_gib: self.opts.experts.ram_gib,
             cpu_threads: threads as c_int,
             cpu_cores: if core_list.is_empty() { null() } else { cores.as_ptr() },
             heat_path: heat.as_ref().map_or(null(), |h| h.as_ptr()),
@@ -2030,14 +2002,14 @@ impl Model {
         let free_before = free;
         let stage = logging::stage(format!("routed experts → GPU{gpu0}{} slots, pinned RAM{} ({threads} CPU expert workers)",
                                            if gpu1 >= 0 { format!(" + GPU{gpu1}") } else { String::new() },
-                                           if self.opts.moe_ram_gib >= 0.0 { ", SSD" } else { "" }));
+                                           if self.opts.experts.ram_gib >= 0.0 { ", SSD" } else { "" }));
         let engine = unsafe { MoeEngine::create(cfg) }?;
         let free_after = crate::gpu::mem_info()?.0;
         let gib_of = |b: usize| b as f64 / (1u64 << 30) as f64;
         stage.done(format!(
             "slots: GPU{gpu0} {gib:.2} GiB{}, the rest in pinned RAM{}; GPU{gpu0}: the engine took {:.2} GiB with its tables, {:.2} GiB free",
-            if gpu1 >= 0 { format!(", GPU{gpu1} {:.2} GiB", self.opts.moe_gpu1_gib.max(0.0)) } else { String::new() },
-            if self.opts.moe_ram_gib >= 0.0 { " and on the SSD" } else { "" },
+            if gpu1 >= 0 { format!(", GPU{gpu1} {:.2} GiB", self.opts.experts.gpu1_gib.unwrap_or(0.0).max(0.0)) } else { String::new() },
+            if self.opts.experts.ram_gib >= 0.0 { " and on the SSD" } else { "" },
             gib_of(free_before.saturating_sub(free_after)),
             gib_of(free_after)
         ));

@@ -51,6 +51,8 @@ extern "C" int blz_moe_engine_create(const blz_moe_engine_config* c, blz_moe_eng
 
 extern "C" void blz_moe_engine_destroy(blz_moe_engine* e) { delete e; }
 
+extern "C" int blz_moe_engine_resident_only(const blz_moe_engine* e) { return e->moe->capture_ready(); }
+extern "C" int blz_moe_engine_wide_min_tokens(const blz_moe_engine* e) { return e->moe->wide_min_tokens(); }
 extern "C" int blz_moe_engine_layers(const blz_moe_engine* e) { return e->moe->num_layers(); }
 
 extern "C" int blz_moe_engine_hidden(const blz_moe_engine* e) { return e->moe->geometry().hidden; }

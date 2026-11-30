@@ -146,6 +146,7 @@ class HybridMoe {
   /// (not graph-capturable); runs on `stream` (GPU0) and GPU1, returns when `out` is complete.
   cudaError_t forward_wide(int layer, const uint16_t* x, int tokens, const int32_t* ids, const float* w,
                            uint16_t* out, cudaStream_t stream);
+  bool capture_ready() const { return resident_only(); }
   int wide_min_tokens() const { return wide_ ? cfg_.wide_min_tokens : 0x7fffffff; }
 
   /// \brief Current placement (changes while the swap engine runs; read it with the engine stopped or for logs).

@@ -4,6 +4,81 @@ use blaze_sys as sys;
 use std::ptr::null_mut;
 use std::{ffi::CString, ops::Range, path::Path};
 
+/// Stage `stage` of `stages`'s share of a CPU list ("3-4,6,9-17"): a contiguous part of its cores, as a list.
+pub(crate) fn stage_cores(list: &str, stage: usize, stages: usize) -> String {
+    let cores: Vec<usize> = list
+        .split(',')
+        .filter_map(|p| {
+            let p = p.trim();
+            match p.split_once('-') {
+                Some((a, b)) => Some((a.parse().ok()?..=b.parse().ok()?).collect::<Vec<usize>>()),
+                None => p.parse().ok().map(|c| vec![c]),
+            }
+        })
+        .flatten()
+        .collect();
+    if cores.is_empty() {
+        return String::new();
+    }
+    let per = cores.len().div_ceil(stages.max(1));
+    cores.iter().skip(stage * per).take(per).map(|c| c.to_string()).collect::<Vec<_>>().join(",")
+}
+
+#[derive(Clone, Debug)]
+pub struct ExpertOptions {
+    pub threads: usize,
+    pub cores: String,
+    pub ram_gib: f64,
+    pub gpu1_gib: Option<f64>,
+    pub heat: Option<String>,
+    pub defer: i32,
+    pub options: Option<String>,
+}
+
+impl Default for ExpertOptions {
+    fn default() -> Self {
+        Self { threads: 12, cores: String::new(), ram_gib: -1.0, gpu1_gib: None, heat: None,
+            defer: -1, options: None }
+    }
+}
+
+pub(crate) fn default_heat(model: &Path) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    let dir = Path::new(&home).join(".cache/blaze");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("heat-{}.bin", model.file_name()?.to_string_lossy())))
+}
+
+impl ExpertOptions {
+    pub(crate) fn heat_path(&self, default: impl FnOnce() -> Option<std::path::PathBuf>) -> Result<Option<CString>> {
+        let path = match self.heat.as_deref() {
+            Some("none") => None,
+            Some(path) => Some(path.into()),
+            None => default(),
+        };
+        Ok(path.map(|p| CString::new(p.as_os_str().as_encoded_bytes())).transpose()?)
+    }
+
+    pub(crate) fn engine_options(&self, defaults: &str, bindings: &[String]) -> Result<CString> {
+        let mut options = vec![defaults.to_owned()];
+        if let Some(value) = std::env::var_os("BLAZE_MOE_WIDE_A8") {
+            options.push(format!("wide_a8={}", i32::from(value == "1")));
+        }
+        if self.defer >= 0 {
+            options.push(format!("defer={}", self.defer));
+        }
+        for option in self.options.as_deref().unwrap_or("").split(',').filter(|o| !o.is_empty()) {
+            if let Some((key, _)) = option.split_once('=') {
+                ensure!(!bindings.iter().any(|b| b.split_once('=').is_some_and(|(k, _)| k == key) && b != option),
+                    "--expert-options {option}: HybridMoE checkpoint binding requires {}", bindings.join(","));
+            }
+            options.push(option.to_owned());
+        }
+        options.extend_from_slice(bindings);
+        Ok(CString::new(options.join(","))?)
+    }
+}
+
 pub struct MoeEngine(*mut sys::blz_moe_engine);
 
 unsafe impl Send for MoeEngine {}
@@ -20,6 +95,14 @@ impl MoeEngine {
         }
         ensure!(!engine.is_null(), "MoE engine returned a null handle");
         Ok(Self(engine))
+    }
+
+    pub(crate) fn resident_only(&self) -> bool {
+        unsafe { sys::blz_moe_engine_resident_only(self.0) != 0 }
+    }
+
+    pub(crate) fn wide_min_tokens(&self) -> usize {
+        unsafe { sys::blz_moe_engine_wide_min_tokens(self.0) as usize }
     }
 
     pub(crate) fn layers(&self) -> i32 {
@@ -41,21 +124,18 @@ impl MoeEngine {
 
     pub(crate) fn packed(
         directory: &Path, layers: Range<usize>, device: i32, budget: usize, secondary: Option<(i32, usize)>, top_k: usize,
-        threads: usize, chunk: usize, stream_gpu_only: bool, all_resident: bool, device_routes: bool, caps: (f32, f32),
+        settings: &ExpertOptions, threads: usize, cores: &str, chunk: usize, all_resident: bool, device_routes: bool, caps: (f32, f32),
     ) -> Result<Self> {
         let model_dir = CString::new(directory.as_os_str().as_encoded_bytes())?;
-        let heat = directory.join(format!("heat-{}-{}.bin", layers.start, layers.end));
-        let heat = CString::new(heat.as_os_str().as_encoded_bytes())?;
-        let wide_min = if stream_gpu_only { 1 } else { chunk.clamp(32, 256) };
-        let wide_a8 = i32::from(std::env::var_os("BLAZE_MOE_WIDE_A8").map_or_else(
-            || crate::gpu::compute_capability() == (8, 9),
-            |v| v == "1",
-        ));
+        let heat = settings.heat_path(|| Some(directory.join(format!("heat-{}-{}.bin", layers.start, layers.end))))?;
+        let cores = CString::new(cores)?;
+        let wide_min = chunk.clamp(32, 256);
+        let wide_a8 = i32::from(crate::gpu::compute_capability() == (8, 9));
         let wide_fp4 = i32::from(device_routes || std::env::var_os("BLAZE_MOE_WIDE_FP4").is_some_and(|v| v == "1"));
         let resident_fast = i32::from(all_resident);
         let device_routes = i32::from(device_routes);
-        let options = CString::new(format!("layers={}-{},wide_tokens={chunk},wide_min_tokens={wide_min},wide_a8={wide_a8},wide_fp4={wide_fp4},resident_fast={resident_fast},device_routes={device_routes}",
-            layers.start, layers.end))?;
+        let defaults = format!("wide_tokens={chunk},wide_min_tokens={wide_min},wide_a8={wide_a8},wide_fp4={wide_fp4},resident_fast={resident_fast},device_routes={device_routes}");
+        let options = settings.engine_options(&defaults, &[format!("layers={}-{}", layers.start, layers.end)])?;
         let (gpu1, gpu1_bytes) = secondary.unwrap_or((-1, 0));
         unsafe {
             Self::create(sys::blz_moe_engine_config {
@@ -65,10 +145,10 @@ impl MoeEngine {
                 gpu1,
                 gpu0_gib: budget as f64 / (1u64 << 30) as f64,
                 gpu1_gib: gpu1_bytes as f64 / (1u64 << 30) as f64,
-                ram_gib: -1.0,
+                ram_gib: settings.ram_gib,
                 cpu_threads: threads as i32,
-                cpu_cores: std::ptr::null(),
-                heat_path: heat.as_ptr(),
+                cpu_cores: cores.as_ptr(),
+                heat_path: heat.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
                 swap_options: if all_resident { c"enabled=0".as_ptr() } else { std::ptr::null() },
                 options: options.as_ptr(),
                 group_routes: None,

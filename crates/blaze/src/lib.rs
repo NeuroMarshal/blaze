@@ -16,7 +16,7 @@ mod execution;
 mod expert_cache;
 mod expert_routes;
 mod expert_rg16;
-mod expert_runtime;
+pub mod expert_runtime;
 pub mod gpu;
 mod graph;
 pub mod health;

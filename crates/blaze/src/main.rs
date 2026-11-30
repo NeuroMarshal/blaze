@@ -46,8 +46,8 @@ struct EngineArgs {
     #[arg(long, default_value = "")]
     expert_cores: String,
     /// GiB of expert slots on the second GPU (0: none)
-    #[arg(long, default_value_t = 0.0)]
-    expert_gpu1_gib: f64,
+    #[arg(long)]
+    expert_gpu1_gib: Option<f64>,
     /// GiB of pinned RAM for experts; -1: every expert not in VRAM, else the rarest are read from the SSD
     #[arg(long, default_value_t = -1.0, allow_hyphen_values = true)]
     expert_ram_gib: f64,
@@ -60,8 +60,8 @@ struct EngineArgs {
     #[arg(long, default_value_t = -1, allow_hyphen_values = true)]
     expert_defer: i32,
     /// extra options of the expert engine ("key=value,...")
-    #[arg(long, default_value = "host_reserve_gib=2")]
-    expert_options: String,
+    #[arg(long)]
+    expert_options: Option<String>,
     /// decode: MiB of the next linear layer's weights pulled into L2 while waiting on the all-reduce / small
     /// kernels (0: off)
     /// (default: a twelfth of the GPU's L2, 4 MiB on the 48 MiB of an RTX 5070 Ti, where 4 was measured best)
@@ -191,7 +191,7 @@ impl EngineArgs {
         anyhow::ensure!(self.max_model_len.is_none_or(|n| n > 1), "--max-model-len must be at least 2");
         anyhow::ensure!(self.yarn_factor.is_none_or(|x| x.is_finite() && (1.0..=64.0).contains(&x)), "--yarn-factor must be finite and in [1,64]");
         anyhow::ensure!(matches!(self.draft_head_vram.as_str(),"auto"|"on"|"off"), "--draft-head-vram must be auto, on or off");
-        for (name,value) in [("expert-gpu1-gib",self.expert_gpu1_gib),("ple-cache-gib",self.ple_cache_gib)] {
+        for (name,value) in [("expert-gpu1-gib",self.expert_gpu1_gib.unwrap_or_default()),("ple-cache-gib",self.ple_cache_gib)] {
             anyhow::ensure!(value.is_finite() && value>=0., "--{name} must be finite and nonnegative");
         }
         anyhow::ensure!(self.expert_ram_gib.is_finite() && self.expert_ram_gib>=-1., "--expert-ram-gib must be finite and at least -1");
@@ -244,7 +244,20 @@ impl EngineArgs {
         }
     }
 
+    fn experts(&self) -> blaze::expert_runtime::ExpertOptions {
+        blaze::expert_runtime::ExpertOptions {
+            threads: self.expert_threads,
+            cores: self.expert_cores.clone(),
+            ram_gib: self.expert_ram_gib,
+            gpu1_gib: self.expert_gpu1_gib,
+            heat: self.expert_heat.clone(),
+            defer: self.expert_defer,
+            options: self.expert_options.clone(),
+        }
+    }
+
     fn launch_plan(&self, speculation: Method, lookup_tokens: usize, vision: blaze::vision::VisionMode) -> Result<blaze::launch::LaunchPlan> {
+        self.validate()?;
         blaze::launch::LaunchOptions {
             graphs: !self.no_graphs,
             tp: self.tp,
@@ -257,7 +270,7 @@ impl EngineArgs {
             chunk: self.chunk,
             runtime: self.runtime_overrides(),
             kv_host: self.kv_host,
-            expert_threads: self.expert_threads,
+            experts: self.experts(),
             draft: self.draft_model.as_deref(),
             mtp_model: self.mtp_model.as_deref(),
             mtp_head_vocab: self.mtp_head_vocab,
@@ -317,27 +330,6 @@ impl EngineArgs {
             "auto" | "" => (0, Some(blaze::model::KvAuto::new(world))),
             n => (n.parse::<usize>().map_err(|e| anyhow::anyhow!("--kv-tokens {n}: {e} (a number of tokens or auto)"))?, None),
         };
-        let heat = match self.expert_heat.as_deref() {
-            Some("none") => None,
-            Some(p) => Some(p.to_string()),
-            // the default profile in ~/.cache/blaze: none without HOME or when the directory cannot be made (a
-            // read-only home); only a model with routed experts reads it
-            None => std::env::var_os("HOME").filter(|h| !h.is_empty()).and_then(|home| {
-                let name = self.model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let dir = PathBuf::from(home).join(".cache/blaze");
-                match std::fs::create_dir_all(&dir) {
-                    Ok(()) => Some(dir.join(format!("heat-{name}.bin")).to_string_lossy().into_owned()),
-                    Err(e) => {
-                        eprintln!("blaze: no expert heat profile: {}: {e}", dir.display());
-                        None
-                    }
-                }
-            }),
-        };
-        let mut options = self.expert_options.clone();
-        if self.expert_defer >= 0 {
-            options = format!("defer={},{options}", self.expert_defer);
-        }
         Ok((
             blaze::model::Options {
                 max_tokens,
@@ -349,13 +341,8 @@ impl EngineArgs {
                 kv_host: self.kv_host,
                 max_chunk: chunk.unwrap_or(self.chunk),
                 max_seqs: self.max_seqs,
-                moe_threads: self.expert_threads,
-                moe_heat: heat,
-                moe_options: options,
+                experts: self.experts(),
                 reserve_gib: self.vram_reserve,
-                moe_gpu1_gib: self.expert_gpu1_gib,
-                moe_ram_gib: self.expert_ram_gib,
-                moe_cores: self.expert_cores.clone(),
                 l2_prefetch_mib: self.l2_prefetch_mib.unwrap_or_else(|| blaze::gpu::l2_bytes().map_or(4, |b| (b / 12 + (1 << 19)) >> 20)),
                 full_logits,
                 capture_layers: Vec::new(),
@@ -652,8 +639,8 @@ fn startup_summary(engine: &EngineArgs, runtime: blaze::launch::RuntimeDefaults,
                                          engine.cache_rows())),
         ("speculation".to_string(), spec_method.to_string()),
     ];
-    if engine.expert_gpu1_gib > 0.0 || engine.expert_defer >= 0 || !engine.expert_cores.is_empty() {
-        rows.push(("routed experts".to_string(), format!("GPU1 {} GiB · {} CPU workers{}{}", blaze::logging::num(engine.expert_gpu1_gib),
+    if engine.expert_gpu1_gib.unwrap_or_default() > 0.0 || engine.expert_defer >= 0 || !engine.expert_cores.is_empty() {
+        rows.push(("routed experts".to_string(), format!("GPU1 {} GiB · {} CPU workers{}{}", blaze::logging::num(engine.expert_gpu1_gib.unwrap_or_default()),
             engine.expert_threads, if engine.expert_cores.is_empty() { String::new() } else { format!(" on cores {}", engine.expert_cores) },
             if engine.expert_defer >= 0 { format!(" · defer rank >= {}", engine.expert_defer) } else { String::new() })));
     }

@@ -54,7 +54,7 @@ impl Options {
             max_seqs: launch.max_seqs,
             cache_rows: launch.cache_rows,
             expert_cache_mib: 0,
-            expert_threads: Some(launch.expert_threads),
+            experts: launch.experts.clone(),
             host_kv: launch.kv_host,
             kv_dtype: runtime.kv_dtype,
             prefill_attention: runtime.attention,
