@@ -13,6 +13,19 @@ pub(crate) enum Execution {
     Recurrent,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Readouts {
+    pub logits: bool,
+    pub constrained_sampling: bool,
+    pub embeddings: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VisionBinding {
+    Tower,
+    NativePatches,
+}
+
 pub(crate) struct Composition {
     pub layers: Vec<LayerKind>,
     pub walk: LayerWalk,
@@ -63,6 +76,8 @@ pub(crate) struct Architecture {
     pub compose: fn(&Value, &Value, usize, LayerKind, &AttnConfig) -> Result<Composition>,
     pub identifiers: &'static [&'static str],
     pub execution: Execution,
+    pub readouts: Readouts,
+    pub vision: VisionBinding,
     pub partition: TensorPartition,
     pub sequence_storage: SequenceStorage,
     pub attention: LayerKind,
@@ -91,6 +106,8 @@ pub(crate) const QWEN35: Architecture = Architecture {
         "Qwen3_5MoeForCausalLM",
     ],
     execution: Execution::Layered,
+    readouts: Readouts { logits: true, constrained_sampling: true, embeddings: true },
+    vision: VisionBinding::Tower,
     partition: TensorPartition::Decoder,
     sequence_storage: SequenceStorage::SharedPages,
     attention: LayerKind::Full,
@@ -119,6 +136,8 @@ pub(crate) const INKLING: Architecture = Architecture {
         "Inkling2LoopForCausalLM",
     ],
     execution: Execution::Recurrent,
+    readouts: Readouts { logits: false, constrained_sampling: false, embeddings: false },
+    vision: VisionBinding::NativePatches,
     partition: TensorPartition::AttentionOnly,
     sequence_storage: SequenceStorage::VisitRings,
     attention: LayerKind::Relative,

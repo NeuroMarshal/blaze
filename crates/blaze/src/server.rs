@@ -252,14 +252,15 @@ pub struct ServingModel {
     vocab: usize,
     mm: MmConfig,
     adapters: ChatAdapters,
+    embeddings: bool,
 }
 
 impl ServingModel {
     pub(crate) fn new(
         sched: Scheduler, text: Arc<Text>, grammars: Option<Grammars>, max_context: usize, vocab: usize,
-        mm: MmConfig, adapters: ChatAdapters,
+        mm: MmConfig, adapters: ChatAdapters, embeddings: bool,
     ) -> Self {
-        Self { sched, text, grammars, max_context, vocab, mm, adapters }
+        Self { sched, text, grammars, max_context, vocab, mm, adapters, embeddings }
     }
 }
 
@@ -267,7 +268,6 @@ pub(crate) struct ChatAdapters {
     formatter: Option<blaze_chat::ChatFormatter>,
     token_chat: Option<chat::TokenChat>,
     developer_as_system: bool,
-    embeddings: bool,
 }
 
 impl ChatAdapters {
@@ -282,7 +282,7 @@ impl ChatAdapters {
         )
         .map_err(|e| eprintln!("blaze: chat completions disabled: {e}"))
         .ok();
-        Self { formatter, token_chat: None, developer_as_system: Self::developer_as_system(&template, &config), embeddings: true }
+        Self { formatter, token_chat: None, developer_as_system: Self::developer_as_system(&template, &config) }
     }
 
     pub(crate) fn token_chat(
@@ -294,7 +294,6 @@ impl ChatAdapters {
             formatter: None,
             token_chat: Some(token_chat),
             developer_as_system: Self::developer_as_system(&template, &model_dir.join("tokenizer_config.json")),
-            embeddings: false,
         }
     }
 
@@ -308,8 +307,8 @@ impl ChatAdapters {
 }
 
 pub async fn serve(early: Early, cfg: ServeConfig, loaded: ServingModel) -> Result<()> {
-    let ServingModel { sched, text, grammars, max_context, vocab, mm, adapters } = loaded;
-    let ChatAdapters { formatter, token_chat, developer_as_system, embeddings } = adapters;
+    let ServingModel { sched, text, grammars, max_context, vocab, mm, adapters, embeddings } = loaded;
+    let ChatAdapters { formatter, token_chat, developer_as_system } = adapters;
     let body_limit = cfg.body_limit;
     let state = Arc::new(AppState {
         http_slots: Arc::new(tokio::sync::Semaphore::new(cfg.max_concurrent_requests)),

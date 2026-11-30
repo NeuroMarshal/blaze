@@ -254,8 +254,29 @@ pub struct ServingOptions<'a> {
 }
 
 impl LaunchPlan {
-    pub fn uses_layered_engine(&self) -> bool {
-        matches!(&self.executor, Executor::Layered)
+    fn start_worker(
+        self, runtime: &tokio::runtime::Runtime, path: &Path, text: Arc<Text>,
+        queue: usize, step_tokens: Option<usize>, adaptive: bool,
+        load_layered: impl FnOnce(PreparedCheckpoint, RuntimeDefaults) -> Result<Engine>,
+    ) -> Result<(Scheduler, usize)> {
+        match self.executor {
+            Executor::Looped(mut options) => {
+                options.adaptive_verify = adaptive;
+                if let Some(limit) = step_tokens {
+                    options.prefill_step = options.prefill_step.min(limit);
+                }
+                let context = options.context;
+                let sched = runtime.block_on(crate::inkling::start_worker(path.to_owned(), options, self.checkpoint, text, queue))?;
+                Ok((sched, context))
+            }
+            Executor::Layered => {
+                let e = load_layered(self.checkpoint, self.runtime)?;
+                let context = e.info.ctx_stride;
+                let cfg = SchedConfig::for_launch(self.speculation, self.draft_limits, self.mtp_head_cands > 0,
+                    &e.info, &text, step_tokens.unwrap_or(e.info.max_chunk), queue, adaptive)?;
+                Ok((Scheduler::start(e, cfg), context))
+            }
+        }
     }
 
     pub fn prepare_serving(
@@ -275,104 +296,80 @@ impl LaunchPlan {
         let images = if options.image_limit.trim().is_empty() { self.runtime.image_limit } else {
             server::parse_limit(options.image_limit).map_err(anyhow::Error::msg)?
         };
+        use crate::architecture::VisionBinding;
+        let model = &self.checkpoint.metadata.model;
+        let binding = model.vision_binding();
+        let readouts = model.readouts();
         if let Some(threads) = options.vision_threads {
             ensure!((1..=i32::MAX as usize).contains(&threads), "--vision-threads: CPU vision encoder requires a positive 32-bit thread count");
-            ensure!(matches!(options.vision, VisionMode::Cpu | VisionMode::Auto) && self.uses_layered_engine(),
+            ensure!(matches!(options.vision, VisionMode::Cpu | VisionMode::Auto) && binding == VisionBinding::Tower,
                 "--vision-threads: this vision binding has no CPU encoder for the requested mode");
         }
-        let chat = self.checkpoint.metadata.model.chat_adapters(path, &text, options.vision != VisionMode::Off);
-        let (sched, grammars, context, tower) = match self.executor {
-            Executor::Looped(mut model) => {
-                model.adaptive_verify = options.adaptive_verify;
-                model.prefill_step = model.prefill_step.min(options.step_tokens);
+        let chat = model.chat_adapters(path, &text, options.vision != VisionMode::Off);
+        let tower_plan = match binding {
+            VisionBinding::Tower => vision::TowerPlan::prepare(path, options.vision, mm_kwargs.max_pixels)?,
+            VisionBinding::NativePatches => {
                 mm_kwargs.validate_native_patches().map_err(|reason| anyhow::anyhow!("--mm-processor-kwargs: {reason}"))?;
                 ensure!(options.encoder_batch.images <= 1 && options.encoder_batch.patches == 0,
                     "--mm-encoder-batch / --mm-encoder-patches: the native patch encoder runs one complete image per pass");
-                let context = model.context;
-                let sched = runtime.block_on(crate::inkling::start_worker(
-                    path.to_owned(), model, self.checkpoint, text.clone(), options.queue,
-                ))?;
-                (sched, None, context, None)
+                None
             }
-            Executor::Layered => {
-                // the grammar compiler of structured outputs and forced tool calls (llguidance's token trie: about 1.5 s for a
-                // 248k vocabulary) works next to the load
-                let grammar_job = {
-                    let (path, eos) = (path.join("tokenizer.json"), text.eos.clone());
-                    std::thread::Builder::new().name("grammars".into()).spawn(move || {
-                        let t0 = Instant::now();
-                        (crate::structured::Grammars::load(&path, &eos, vocab), t0.elapsed().as_secs_f64())
-                    })?
-                };
-                let tower = vision::TowerPlan::prepare(path, options.vision, mm_kwargs.max_pixels)?;
-                let vision_bytes = tower.as_ref().map_or(0, vision::TowerPlan::vram);
-                let e = load_layered(self.checkpoint, self.runtime, vision_bytes)?;
-                // Auto checks remaining VRAM after the target model loads.
-                let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
-                let st = (options.vision != VisionMode::Off).then(|| crate::logging::stage(format!("vision tower ({})", format!("{:?}", options.vision).to_lowercase())));
-                let tower = tower.map(|plan| plan.load(path, options.vision_threads.unwrap_or((cores / 2).max(4)),
-                    e.input_device(), options.encoder_batch)).transpose()?;
-                if let Some(st) = st {
-                    st.done(if tower.is_some() { "" } else { "none in the checkpoint" });
+        };
+        let grammar_job = if readouts.constrained_sampling {
+            let (path, eos) = (path.join("tokenizer.json"), text.eos.clone());
+            Some(std::thread::Builder::new().name("grammars".into()).spawn(move || {
+                crate::structured::Grammars::load(&path, &eos, vocab)
+            })?)
+        } else { None };
+        let mut tower = None;
+        let (sched, context) = self.start_worker(runtime, path, text.clone(), options.queue, Some(options.step_tokens),
+            options.adaptive_verify, |checkpoint, defaults| {
+                let bytes = tower_plan.as_ref().map_or(0, vision::TowerPlan::vram);
+                let e = load_layered(checkpoint, defaults, bytes)?;
+                if let Some(plan) = tower_plan {
+                    let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
+                    let threads = options.vision_threads.unwrap_or((cores / 2).max(4));
+                    tower = Some(Arc::new(plan.load(path, threads, e.input_device(), options.encoder_batch)?));
                 }
-                let max_context = e.info.ctx_stride;
-                let cfg = SchedConfig::for_launch(self.speculation, self.draft_limits, self.mtp_head_cands > 0, &e.info, &text,
-                    options.step_tokens, options.queue, options.adaptive_verify)?;
-                let sched = Scheduler::start(e, cfg);
-                let grammars = {
-                    let st = (!grammar_job.is_finished()).then(|| crate::logging::stage("grammar compiler (finishing)"));
-                    let (grammars, secs) = grammar_job.join().map_err(|_| anyhow::anyhow!("the grammar compiler panicked"))?;
-                    if let Some(st) = st {
-                        st.done("");
-                    }
-                    match grammars {
-                        Ok(g) => {
-                            eprintln!("blaze: grammar compiler (structured outputs, forced tool calls) ready in {secs:.2} s, next to the load");
-                            Some(g)
-                        }
-                        Err(e) => {
-                            eprintln!("blaze: structured outputs disabled: {e}");
-                            None
-                        }
-                    }
-                };
-                (sched, grammars, max_context, tower.map(Arc::new))
-            }
+                Ok(e)
+            })?;
+        let grammars = match grammar_job {
+            Some(job) => match job.join().map_err(|_| anyhow::anyhow!("the grammar compiler panicked"))? {
+                Ok(grammars) => Some(grammars),
+                Err(err) => {
+                    eprintln!("blaze: structured outputs disabled: {err}");
+                    None
+                }
+            },
+            None => None,
         };
         let media = MmConfig::new(tower, mm_kwargs, images, options.low_detail_pixels, options.fetch_timeout,
             options.fetch_max_bytes, options.media_domains);
-        Ok(ServingModel::new(sched, text, grammars, context, vocab, media, chat))
+        Ok(ServingModel::new(sched, text, grammars, context, vocab, media, chat, readouts.embeddings))
     }
 
     pub fn generate(
-        self, path: &Path, text: Arc<Text>, prompt: &str, max_tokens: usize, logits: bool,
+        mut self, path: &Path, text: Arc<Text>, prompt: &str, max_tokens: usize, logits: bool,
         load_layered: impl FnOnce(PreparedCheckpoint, RuntimeDefaults) -> Result<Engine>,
     ) -> Result<()> {
         ensure!(max_tokens > 0, "--max-tokens must be positive");
         let decode_log = std::env::var("BLAZE_DECODE_LOG").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let profile = std::env::var_os("BLAZE_PROFILE_DECODE").is_some();
         let diagnostics = logits || profile || decode_log > 0;
-        match self.executor {
-            Executor::Looped(mut options) => {
-                ensure!(!logits, "--logits requires a readout with vocabulary scores");
-                options.max_seqs = 1;
-                options.cache_rows = 0;
-                let rt = tokio::runtime::Builder::new_current_thread().build()?;
-                let sched = rt.block_on(crate::inkling::start_worker(path.to_owned(), options, self.checkpoint, text.clone(), 1))?;
-                run_prompt(sched, &text, prompt, max_tokens)
-            }
-            Executor::Layered => {
-                let e = load_layered(self.checkpoint, self.runtime)?;
-                if diagnostics {
-                    ensure!(self.speculation == Method::None,
-                        "per-step decode diagnostics require single-token execution, incompatible with the requested drafter");
-                    return generate_diagnostics(e, &text, prompt, max_tokens, logits, profile, decode_log);
-                }
-                let cfg = SchedConfig::for_launch(self.speculation, self.draft_limits, self.mtp_head_cands > 0,
-                    &e.info, &text, e.info.max_chunk, 1, false)?;
-                run_prompt(Scheduler::start(e, cfg), &text, prompt, max_tokens)
-            }
+        let readouts = self.checkpoint.metadata.model.readouts();
+        ensure!(!logits || readouts.logits, "--logits requires a readout with vocabulary scores");
+        if diagnostics && readouts.logits {
+            ensure!(self.speculation == Method::None,
+                "per-step decode diagnostics require single-token execution, incompatible with the requested drafter");
+            let e = load_layered(self.checkpoint, self.runtime)?;
+            return generate_diagnostics(e, &text, prompt, max_tokens, logits, profile, decode_log);
         }
+        if let Executor::Looped(ref mut options) = self.executor {
+            options.cache_rows = 0;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (sched, _) = self.start_worker(&runtime, path, text.clone(), 1, None, false, load_layered)?;
+        run_prompt(sched, &text, prompt, max_tokens)
     }
 }
 

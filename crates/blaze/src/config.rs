@@ -164,6 +164,14 @@ impl ModelConfig {
         (self.checkpoint_layout.defaults)()
     }
 
+    pub(crate) fn readouts(&self) -> crate::architecture::Readouts {
+        self.checkpoint_layout.readouts
+    }
+
+    pub(crate) fn vision_binding(&self) -> crate::architecture::VisionBinding {
+        self.checkpoint_layout.vision
+    }
+
     pub(crate) fn uses_looped_executor(&self) -> bool {
         self.checkpoint_layout.execution == Execution::Recurrent
     }
