@@ -44,6 +44,7 @@ pub struct GenRequest {
     pub trace: crate::logging::RequestTrace,
     /// Held through waiting, prefill, decode and preemption; all exit paths release admission.
     permit: Option<Admission>,
+    terminal: AtomicBool,
     pub tokens: Vec<i64>,
     pub params: SamplingParams,
     pub max_tokens: usize,
@@ -347,6 +348,7 @@ trait ScheduledWork {
     fn reserve(&mut self, request: &GenRequest, prepared: &mut Self::Prepared) -> Result<Option<Self::Reservation>>;
     fn start(&mut self, request: GenRequest, prepared: Self::Prepared, reservation: Self::Reservation, waiting: usize);
     fn reap_cancelled(&mut self);
+    fn shutdown(&mut self);
     fn resume(&mut self) -> bool { true }
     fn waiting_cancelled(&mut self, _prepared: bool) {}
     fn admission_failed(&mut self) {}
@@ -416,7 +418,7 @@ fn schedule(work: &mut impl ScheduledWork, rx: Receiver<GenRequest>, stop: &Atom
             match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(job) => waiting.push_back((job, None)),
                 Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         while let Ok(job) = rx.try_recv() {
@@ -424,6 +426,13 @@ fn schedule(work: &mut impl ScheduledWork, rx: Receiver<GenRequest>, stop: &Atom
         }
         run_tick(work, &mut waiting, stop);
     }
+    for (job, _) in waiting {
+        job.cancel_waiting(work.stats());
+    }
+    for job in rx.try_iter() {
+        job.cancel_waiting(work.stats());
+    }
+    work.shutdown();
 }
 
 pub(crate) type ActiveSteps<J> = VecDeque<(usize, GenRequest, J)>;
@@ -482,6 +491,13 @@ where
         self.stats.running.store(self.active.len(), Ordering::Relaxed);
     }
 
+    fn shutdown(&mut self) {
+        for (_, job, _) in self.active.drain(..) {
+            job.finish(&self.stats, Finish::Cancelled);
+        }
+        self.stats.running.store(0, Ordering::Relaxed);
+    }
+
     fn reap_cancelled(&mut self) {
         let mut index = 0;
         while index < self.active.len() {
@@ -533,8 +549,11 @@ where
 
 impl SchedulerLifecycle {
     fn shutdown(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.tx.lock().unwrap().take();
+        {
+            let mut tx = self.tx.lock().unwrap();
+            self.stop.store(true, Ordering::Release);
+            tx.take();
+        }
         // Keep the lock while joining so concurrent shutdown callers cannot return before the worker has exited.
         let mut thread_slot = self.thread.lock().unwrap();
         if let Some(thread) = thread_slot.take() {
@@ -603,10 +622,6 @@ impl Scheduler {
                 wait_for_release: false, stats,
             };
             schedule(&mut worker, rx, &stop);
-            for (_, job, _) in worker.active.drain(..) {
-                job.finish(&worker.stats, Finish::Cancelled);
-            }
-            worker.stats.running.store(0, Ordering::Relaxed);
         })?;
         status.await.map_err(|_| anyhow::anyhow!("model worker exited during startup"))??;
         Ok(scheduler)
@@ -866,11 +881,13 @@ impl GenRequest {
     }
 
     fn cancel_waiting(&self, stats: &SchedStats) {
+        if self.terminal.swap(true, Ordering::Relaxed) { return; }
         stats.cancelled.fetch_add(1, Ordering::Relaxed);
         let _ = self.events.send(GenEvent::Done(Finish::Cancelled));
     }
 
     fn finish(&self, stats: &SchedStats, reason: Finish) {
+        if self.terminal.swap(true, Ordering::Relaxed) { return; }
         stats.completed.fetch_add(1, Ordering::Relaxed);
         stats.request_time.observe(self.trace.received.elapsed().as_secs_f64());
         if reason == Finish::Cancelled {
@@ -880,13 +897,14 @@ impl GenRequest {
     }
 
     fn fail(&self, stats: &SchedStats, err: anyhow::Error) {
+        if self.terminal.swap(true, Ordering::Relaxed) { return; }
         stats.errors.fetch_add(1, Ordering::Relaxed);
         let _ = self.events.send(GenEvent::Error(format!("{err:#}")));
         crate::eprintln!("generation failed: {err:#}");
     }
 
     pub fn new(tokens: Vec<i64>, params: SamplingParams, events: UnboundedSender<GenEvent>, cancel: Arc<AtomicBool>) -> Self {
-        Self { trace: crate::logging::request_trace(0), permit: None, tokens, params, max_tokens: 1,
+        Self { trace: crate::logging::request_trace(0), permit: None, terminal: AtomicBool::new(false), tokens, params, max_tokens: 1,
             stop_ids: Vec::new(), cache_points: Vec::new(), think: None, constraint: None, mm: None, images: Vec::new(),
             events, cancel, embed: false }
     }
@@ -1003,6 +1021,16 @@ impl ScheduledWork for Loop {
 
     fn admission_failed(&mut self) { self.health.cur.errors += 1; }
 
+    fn shutdown(&mut self) {
+        while let Some(job) = self.active.pop() {
+            self.retire_as(job, Finish::Cancelled, false);
+        }
+        for job in self.preempted.drain(..) {
+            job.req.finish(&self.stats, Finish::Cancelled);
+        }
+        self.publish_stats();
+    }
+
     fn reap_cancelled(&mut self) {
         let mut index = 0;
         while index < self.active.len() {
@@ -1053,9 +1081,8 @@ impl ScheduledWork for Loop {
         if let Err(e) = r {
             eprintln!("blaze: step failed ({shape}; KV {} pages free): {e:#}", self.engine.free_page_count());
             self.health.cur.errors += self.active.len() as u64;
-            self.stats.errors.fetch_add(self.active.len() as u64, Ordering::Relaxed);
             for a in self.active.drain(..) {
-                let _ = a.req.events.send(GenEvent::Error(format!("{e:#}")));
+                a.req.fail(&self.stats, anyhow::anyhow!("{e:#}"));
                 self.engine.close(a.seq);
             }
         }
@@ -1177,7 +1204,7 @@ impl Loop {
         let a = &mut self.active[i];
         if pick < 0 {
             let message = if pick == -2 { "nonfinite sampling distribution" } else { "empty sampling support" };
-            let _ = a.req.events.send(GenEvent::Error(message.into()));
+            a.req.fail(&self.stats, anyhow::anyhow!("{message}"));
             return (pick, Some(Finish::Cancelled));
         }
         let now = Instant::now();
@@ -1820,7 +1847,7 @@ impl Loop {
                     self.health.cur.kv_full += 1;
                     self.health.cur.requests += 1;
                     self.health.cur.lengths += 1;
-                    let _ = a.req.events.send(GenEvent::Done(Finish::Length));
+                    a.req.finish(&self.stats, Finish::Length);
                     self.keep_output(&a);
                     continue;
                 }
@@ -1843,7 +1870,7 @@ impl Loop {
                 Err(e) => {
                     eprintln!("blaze: a preempted request could not resume: {e:#}");
                     self.health.cur.errors += 1;
-                    let _ = a.req.events.send(GenEvent::Error(format!("{e:#}")));
+                    a.req.fail(&self.stats, anyhow::anyhow!("{e:#}"));
                 }
             }
         }
@@ -1898,10 +1925,10 @@ impl Loop {
                 self.stats.kv_full.fetch_add(1, Ordering::Relaxed);
                 self.health.cur.kv_full += 1;
                 self.health.cur.errors += 1;
-                let _ = a.req.events.send(GenEvent::Error(format!(
+                a.req.fail(&self.stats, anyhow::anyhow!(
                     "the KV pool is full: the prompt of {} tokens does not fit next to the running requests",
                     a.req.tokens.len()
-                )));
+                ));
                 self.engine.close(a.seq);
                 return Ok(());
             } else {
