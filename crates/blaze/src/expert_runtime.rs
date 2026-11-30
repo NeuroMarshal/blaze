@@ -23,9 +23,10 @@ pub(crate) fn stage_cores(list: &str, stage: usize, stages: usize) -> Result<Str
         ranges.push((count, first, length));
         count = count.checked_add(length).ok_or_else(|| anyhow::anyhow!("--expert-cores: CPU list overflows"))?;
     }
-    let width = count.div_ceil(stages);
-    let start = (stage * width).min(count - 1);
-    let end = start.saturating_add(width).min(count);
+    let width = count / stages;
+    let extra = count % stages;
+    let start = (stage * width + stage.min(extra)).min(count - 1);
+    let end = start + (width + usize::from(stage < extra)).max(1);
     let mut cores = Vec::new();
     for (offset, first, length) in ranges {
         let lo = start.max(offset);
@@ -37,7 +38,6 @@ pub(crate) fn stage_cores(list: &str, stage: usize, stages: usize) -> Result<Str
         }
     }
     Ok(cores.join(","))
-
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +66,13 @@ pub(crate) fn default_heat(model: &Path) -> Option<std::path::PathBuf> {
 }
 
 impl ExpertOptions {
+    pub(crate) fn stage_workers(&self, stage: usize, stages: usize) -> Result<(usize, String)> {
+        ensure!(stage < stages && self.threads >= stages,
+            "--expert-threads {}: HybridMoE requires at least one CPU worker for each of {stages} pipeline stages", self.threads);
+        let threads = self.threads / stages + usize::from(stage < self.threads % stages);
+        Ok((threads, stage_cores(&self.cores, stage, stages)?))
+    }
+
     pub(crate) fn heat_path(&self, default: impl FnOnce() -> Option<std::path::PathBuf>) -> Result<Option<CString>> {
         let path = match self.heat.as_deref() {
             Some("none") => None,
@@ -77,8 +84,10 @@ impl ExpertOptions {
 
     pub(crate) fn engine_options(&self, defaults: &str, bindings: &[String]) -> Result<CString> {
         let mut options = vec![defaults.to_owned()];
-        if let Some(value) = std::env::var_os("BLAZE_MOE_WIDE_A8") {
-            options.push(format!("wide_a8={}", i32::from(value == "1")));
+        for (env, key) in [("BLAZE_MOE_WIDE_A8", "wide_a8"), ("BLAZE_MOE_WIDE_FP4", "wide_fp4")] {
+            if let Some(value) = std::env::var_os(env) {
+                options.push(format!("{key}={}", i32::from(value == "1")));
+            }
         }
         if self.defer >= 0 {
             options.push(format!("defer={}", self.defer));
@@ -176,7 +185,7 @@ impl MoeEngine {
     ) -> Result<Self> {
         let wide_min = chunk.clamp(32, 256);
         let wide_a8 = i32::from(crate::gpu::compute_capability() == (8, 9));
-        let wide_fp4 = i32::from(device_routes || std::env::var_os("BLAZE_MOE_WIDE_FP4").is_some_and(|v| v == "1"));
+        let wide_fp4 = i32::from(device_routes);
         let resident_fast = i32::from(all_resident);
         let device_routes = i32::from(device_routes);
         let defaults = format!("wide_tokens={chunk},wide_min_tokens={wide_min},wide_a8={wide_a8},wide_fp4={wide_fp4},resident_fast={resident_fast},device_routes={device_routes}");

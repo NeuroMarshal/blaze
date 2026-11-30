@@ -70,6 +70,7 @@ fn prefill_profile() -> bool {
     *P.get_or_init(|| std::env::var("BLAZE_PREFILL_PROFILE").is_ok_and(|v| v == "1"))
 }
 
+#[cfg(test)]
 use crate::expert_runtime::stage_cores;
 
 fn load_vec(ckpt: &Checkpoint, name: &str) -> Result<DevBuf> {
@@ -1963,13 +1964,12 @@ impl Model {
         }
         // a pipeline stage: an engine of its own on its GPU over its layers (no helper GPU), with its share of the CPU
         // workers and their cores
-        let (mut threads, mut core_list) = (self.opts.experts.threads, self.opts.experts.cores.clone());
+        let (stage, stages) = self.pp.as_ref().map_or((0, 1), |(p, _)| (p.stage, p.stages));
+        let (threads, core_list) = self.opts.experts.stage_workers(stage, stages)?;
         let gpu1 = match self.pp.as_ref() {
-            Some((p, _)) => {
+            Some(_) => {
                 ensure!(self.opts.experts.gpu1_gib.unwrap_or_default() == 0.0, "--expert-gpu1-gib: HybridMoE pipeline stages own their GPUs exclusively");
                 bindings.push(format!("layers={}-{}", routed.start, routed.end));
-                threads = (threads / p.stages).max(1);
-                core_list = stage_cores(&core_list, p.stage, p.stages)?;
                 -1
             }
             None if self.opts.experts.gpu1_gib.unwrap_or(0.0) > 0.0 => if gpu0 == 1 { 0 } else { 1 },
@@ -1985,7 +1985,7 @@ impl Model {
         let stage = logging::stage(format!("routed experts → GPU{gpu0}{} slots, pinned RAM{} ({threads} CPU expert workers)",
                                            if gpu1 >= 0 { format!(" + GPU{gpu1}") } else { String::new() },
                                            if self.opts.experts.ram_gib >= 0.0 { ", SSD" } else { "" }));
-        let defaults = if settings.options.is_none() { "host_reserve_gib=2" } else { "" };
+        let defaults = "host_reserve_gib=2";
         let engine = MoeEngine::bind(store, top_k, (0.0, 0.0), settings, placement, defaults, &bindings,
             || crate::expert_runtime::default_heat(dir))?;
         let free_after = crate::gpu::mem_info()?.0;
