@@ -236,6 +236,13 @@ impl EngineArgs {
         self.load_with(chunk, full_logits, 0, false, None)
     }
 
+    fn kv_capacity(&self) -> Result<Option<usize>> {
+        match self.kv_tokens.as_str() {
+            "auto" => Ok(None),
+            n => Ok(Some(n.parse().map_err(|e| anyhow::anyhow!("--kv-tokens {n}: {e}"))?)),
+        }
+    }
+
     fn runtime_overrides(&self) -> blaze::launch::RuntimeOverrides {
         blaze::launch::RuntimeOverrides {
             kv_layout: self.kv_layout,
@@ -271,6 +278,7 @@ impl EngineArgs {
             runtime: self.runtime_overrides(),
             kv_host: self.kv_host,
             experts: self.experts(),
+            kv_tokens: self.kv_capacity()?,
             draft: self.draft_model.as_deref(),
             mtp_model: self.mtp_model.as_deref(),
             mtp_head_vocab: self.mtp_head_vocab,
@@ -332,10 +340,9 @@ impl EngineArgs {
                                               self.mtp_head_vocab)?;
             later_vram.iter_mut().for_each(|x| *x += b);
         }
-        let (max_tokens, kv_auto) = match self.kv_tokens.as_str() {
-            "auto" | "" => (0, Some(blaze::model::KvAuto::new(world))),
-            n => (n.parse::<usize>().map_err(|e| anyhow::anyhow!("--kv-tokens {n}: {e} (a number of tokens or auto)"))?, None),
-        };
+        let capacity = self.kv_capacity()?;
+        let max_tokens = capacity.unwrap_or_default();
+        let kv_auto = capacity.is_none().then(|| blaze::model::KvAuto::new(world));
         Ok((
             blaze::model::Options {
                 max_tokens,

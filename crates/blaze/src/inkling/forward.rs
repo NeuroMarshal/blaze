@@ -516,6 +516,7 @@ pub(super) enum Prediction {
 }
 
 pub struct Sequence {
+    _kv_lease: Option<crate::kv::TokenLease>,
     draft: Option<DraftCache>,
     row: usize,
     position: usize,
@@ -525,6 +526,7 @@ pub struct Sequence {
 }
 
 struct Prefix {
+    _kv_lease: Option<crate::kv::TokenLease>,
     position: usize,
     visits: Vec<Vec<VisitState>>,
 }
@@ -547,6 +549,7 @@ pub struct Options {
     pub context: usize,
     pub max_seqs: usize,
     pub cache_rows: usize,
+    pub kv_tokens: Option<usize>,
     pub expert_cache_mib: usize,
     pub reserve_bytes: Option<usize>,
     pub gemm: crate::linear::GemmRoute,
@@ -620,6 +623,7 @@ impl Drop for Device {
 }
 
 pub struct Model {
+    kv_budget: Option<crate::kv::TokenBudget>,
     executor: resident::Executor,
     draft: Option<Draft>,
     dflash: Option<super::dflash::Draft>,
@@ -676,6 +680,7 @@ impl Model {
             context,
             max_seqs,
             cache_rows,
+            kv_tokens,
             expert_cache_mib,
             reserve_bytes,
             gemm,
@@ -975,6 +980,7 @@ impl Model {
             global_kv_host: host_kv,
             kv_dtype,
             kv_layout,
+            kv_budget: kv_tokens.map(crate::kv::TokenBudget::new),
             elastic_experts,
             elastic_headroom: reserve_bytes.unwrap_or(384 << 20),
             vision,
@@ -1130,6 +1136,7 @@ impl Model {
 
     pub(super) fn remember_prefix(&mut self, seq: &Sequence, tokens: &[i64]) -> Result<()> {
         ensure!(seq.position == tokens.len(), "prefix does not match committed sequence position");
+        if self.kv_budget.as_ref().is_some_and(|budget| !budget.fits(seq.position)) { return Ok(()); }
         let Some((insertion, evicted)) = self.prefixes.prepare_insert(tokens, SnapKind::Prompt, false) else {
             return Ok(());
         };
@@ -1139,7 +1146,7 @@ impl Model {
         if self.fits_sequence(seq.position, 0, tier, reserve)? {
             let mut visits = self.allocate_visits(seq.position, 0, tier)?;
             self.copy_state(&seq.visits, &mut visits, seq.position)?;
-            self.prefixes.insert(insertion, tokens.to_vec(), Prefix { position: seq.position, visits }, SnapKind::Prompt);
+            self.prefixes.insert(insertion, tokens.to_vec(), Prefix { position: seq.position, visits, _kv_lease: self.kv_budget.as_ref().map(|b| b.reserve(seq.position)).transpose()? }, SnapKind::Prompt);
         }
         Ok(())
     }
@@ -1167,7 +1174,9 @@ impl Model {
         let reserve = if may_wait { 128 << 20 } else { 0 };
         let check_budget = may_wait || host_kv;
         let fits = crate::kv::reclaim(self,
-            |model| if !check_budget && model.prefixes.len() == 0 {
+            |model| if model.kv_budget.as_ref().is_some_and(|b| !b.fits(capacity)) {
+                Ok(false)
+            } else if !check_budget && model.prefixes.len() == 0 {
                 Ok(true)
             } else {
                 model.fits_sequence(capacity, slack, tier, reserve)
@@ -1204,6 +1213,7 @@ impl Model {
             None
         };
         let mut sequence = Sequence {
+            _kv_lease: self.kv_budget.as_ref().map(|b| b.reserve(capacity)).transpose()?,
             draft,
             row,
             position: 0,

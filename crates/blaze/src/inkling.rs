@@ -32,7 +32,8 @@ impl Options {
         ensure!(launch.speculation != Method::Eagle,
             "this execution plan does not support --spec-method {}", launch.speculation);
         let draft = launch.draft.filter(|_| matches!(launch.speculation, Method::Auto | Method::Draft | Method::Dflash));
-        let context = launch.context.unwrap_or(model.max_positions);
+        let requested_context = launch.context.unwrap_or(model.max_positions);
+        let context = requested_context.min(launch.kv_tokens.unwrap_or(usize::MAX));
         ensure!((2..=model.max_positions).contains(&context) && context < i32::MAX as usize,
             "context must be within 2..={}", model.max_positions);
         ensure!((1..=2048).contains(&launch.chunk), "this checkpoint requires --chunk in 1..=2048");
@@ -65,6 +66,7 @@ impl Options {
             max_seqs: launch.max_seqs,
             cache_rows: launch.cache_rows,
             expert_cache_mib: 0,
+            kv_tokens: launch.kv_tokens,
             experts: launch.experts.clone(),
             reserve_bytes: launch.reserve_gib.map(|gib| (gib * (1u64 << 30) as f64) as usize),
             gemm: launch.gemm,

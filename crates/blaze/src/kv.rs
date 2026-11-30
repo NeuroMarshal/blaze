@@ -154,6 +154,37 @@ impl PagePool {
     }
 }
 
+pub(crate) struct TokenBudget {
+    free: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+pub(crate) struct TokenLease {
+    free: std::rc::Rc<std::cell::Cell<usize>>,
+    tokens: usize,
+}
+
+impl TokenBudget {
+    pub(crate) fn new(tokens: usize) -> Self {
+        Self { free: std::rc::Rc::new(std::cell::Cell::new(tokens)) }
+    }
+
+    pub(crate) fn fits(&self, tokens: usize) -> bool {
+        tokens <= self.free.get()
+    }
+
+    pub(crate) fn reserve(&self, tokens: usize) -> Result<TokenLease> {
+        let free = self.free.get().checked_sub(tokens).context("--kv-tokens: KV reservation exceeds available slots")?;
+        self.free.set(free);
+        Ok(TokenLease { free: self.free.clone(), tokens })
+    }
+}
+
+impl Drop for TokenLease {
+    fn drop(&mut self) {
+        self.free.set(self.free.get() + self.tokens);
+    }
+}
+
 pub(crate) fn reclaim<T>(
     cache: &mut T, mut fits: impl FnMut(&T) -> Result<bool>, mut evict: impl FnMut(&mut T) -> bool,
 ) -> Result<bool> {
