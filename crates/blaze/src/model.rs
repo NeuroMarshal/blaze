@@ -1961,7 +1961,7 @@ impl Model {
                 ensure!(self.opts.experts.gpu1_gib.unwrap_or_default() == 0.0, "--expert-gpu1-gib: HybridMoE pipeline stages own their GPUs exclusively");
                 bindings.push(format!("layers={}-{}", routed.start, routed.end));
                 threads = (threads / p.stages).max(1);
-                core_list = stage_cores(&core_list, p.stage, p.stages);
+                core_list = stage_cores(&core_list, p.stage, p.stages)?;
                 -1
             }
             None if self.opts.experts.gpu1_gib.unwrap_or(0.0) > 0.0 => if gpu0 == 1 { 0 } else { 1 },
@@ -3396,8 +3396,8 @@ mod stage_tests {
     }
     #[test]
     fn stage_cores_split_a_cpu_list() {
-        assert_eq!(super::stage_cores("3-4,6,9-12", 0, 2), "3,4,6,9");
-        assert_eq!(super::stage_cores("3-4,6,9-12", 1, 2), "10,11,12");
-        assert_eq!(super::stage_cores("", 1, 2), "");
+        assert_eq!(super::stage_cores("3-4,6,9-12", 0, 2).unwrap(), "3-4,6,9");
+        assert_eq!(super::stage_cores("3-4,6,9-12", 1, 2).unwrap(), "10-12");
+        assert_eq!(super::stage_cores("", 1, 2).unwrap(), "");
     }
 }

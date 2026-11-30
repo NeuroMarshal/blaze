@@ -5,23 +5,39 @@ use std::ptr::null_mut;
 use std::{ffi::CString, ops::Range, path::Path};
 
 /// Stage `stage` of `stages`'s share of a CPU list ("3-4,6,9-17"): a contiguous part of its cores, as a list.
-pub(crate) fn stage_cores(list: &str, stage: usize, stages: usize) -> String {
-    let cores: Vec<usize> = list
-        .split(',')
-        .filter_map(|p| {
-            let p = p.trim();
-            match p.split_once('-') {
-                Some((a, b)) => Some((a.parse().ok()?..=b.parse().ok()?).collect::<Vec<usize>>()),
-                None => p.parse().ok().map(|c| vec![c]),
-            }
-        })
-        .flatten()
-        .collect();
-    if cores.is_empty() {
-        return String::new();
+pub(crate) fn stage_cores(list: &str, stage: usize, stages: usize) -> Result<String> {
+    ensure!(stage < stages, "invalid HybridMoE CPU stage {stage}/{stages}");
+    if list.is_empty() {
+        return Ok(String::new());
     }
-    let per = cores.len().div_ceil(stages.max(1));
-    cores.iter().skip(stage * per).take(per).map(|c| c.to_string()).collect::<Vec<_>>().join(",")
+    let mut ranges = Vec::new();
+    let mut count = 0usize;
+    for item in list.split(',') {
+        let part = item.trim();
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let id = |s: &str| s.trim().parse::<u32>()
+            .map_err(|_| anyhow::anyhow!("--expert-cores {part}: HybridMoE needs nonnegative CPU indices"));
+        let (first, last) = (id(first)?, id(last)?);
+        ensure!(first <= last && last <= i32::MAX as u32, "--expert-cores {part}: invalid HybridMoE CPU range");
+        let length = (last - first) as usize + 1;
+        ranges.push((count, first, length));
+        count = count.checked_add(length).ok_or_else(|| anyhow::anyhow!("--expert-cores: CPU list overflows"))?;
+    }
+    let width = count.div_ceil(stages);
+    let start = (stage * width).min(count - 1);
+    let end = start.saturating_add(width).min(count);
+    let mut cores = Vec::new();
+    for (offset, first, length) in ranges {
+        let lo = start.max(offset);
+        let hi = end.min(offset + length);
+        if lo < hi {
+            let begin = first + (lo - offset) as u32;
+            let last = first + (hi - offset - 1) as u32;
+            cores.push(if begin == last { begin.to_string() } else { format!("{begin}-{last}") });
+        }
+    }
+    Ok(cores.join(","))
+
 }
 
 #[derive(Clone, Debug)]

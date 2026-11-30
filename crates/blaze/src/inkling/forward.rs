@@ -928,7 +928,7 @@ impl Model {
             let end = expert_layer_start + expert_layer_count;
             let threads = experts.threads.div_ceil(gpus);
             let all_resident = expert_bytes + secondary.map_or(0, |(_, reserved)| reserved) >= all_experts;
-            let cores = crate::expert_runtime::stage_cores(&experts.cores, stage, gpus);
+            let cores = crate::expert_runtime::stage_cores(&experts.cores, stage, gpus)?;
             let engine = MoeEngine::packed(&store, expert_layer_start..end, id, expert_bytes, secondary, s.top_k,
                 &experts, threads, &cores, prefill_chunk, all_resident, true, (s.gate_cap, s.up_cap))?;
             prefill_wide_min = prefill_wide_min.max(engine.wide_min_tokens());

@@ -168,8 +168,21 @@ std::vector<int> parse_cpu_list(const std::string& spec) {
     const std::string part = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
     if (!part.empty()) {
       const size_t dash = part.find('-');
-      const int lo = std::stoi(part.substr(0, dash));
-      const int hi = dash == std::string::npos ? lo : std::stoi(part.substr(dash + 1));
+      auto index = [&](const std::string& value) {
+        size_t used = 0;
+        int core;
+        try {
+          core = std::stoi(value, &used);
+        } catch (const std::exception&) {
+          throw std::invalid_argument("--expert-cores: invalid HybridMoE CPU range " + part);
+        }
+        if (value.find_first_not_of(" \t", used) != std::string::npos || core < 0 || core >= CPU_SETSIZE)
+          throw std::invalid_argument("--expert-cores: CPU index outside the HybridMoE affinity mask: " + value);
+        return core;
+      };
+      const int lo = index(part.substr(0, dash));
+      const int hi = dash == std::string::npos ? lo : index(part.substr(dash + 1));
+      if (lo > hi) throw std::invalid_argument("--expert-cores: reversed HybridMoE CPU range " + part);
       for (int c = lo; c <= hi; ++c) cpus.push_back(c);
     }
     if (comma == std::string::npos) break;
