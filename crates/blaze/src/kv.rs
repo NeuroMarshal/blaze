@@ -471,6 +471,13 @@ impl SequenceKv {
         self.reserved
     }
 
+    pub(crate) fn check_span(&self, start: usize, rows: usize) -> Result<()> {
+        let oldest = (start + 1).saturating_sub(self.window);
+        ensure!(start + rows - oldest <= self.reserved, "KV span would overwrite live entries");
+        ensure!(self.slot_view().covers(start + rows), "KV write exceeds its slot table");
+        Ok(())
+    }
+
     pub(crate) fn window(&self) -> usize {
         self.window
     }

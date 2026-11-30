@@ -462,7 +462,7 @@ impl Layer {
 
 struct VisitState {
     decode_graph: crate::graph::GraphCache<()>,
-    stage_graph: crate::graph::GraphCache<(usize, bool)>,
+    stage_graph: crate::graph::GraphCache<(usize, usize, usize, usize, bool)>,
     kv: SequenceKv,
     history: [gpu::DevBuf; 4],
     verification: Option<[gpu::DevBuf; 4]>,
@@ -1070,7 +1070,7 @@ impl Model {
                 let reservation = self.visit_capacity(capacity, slack, local);
                 Ok(VisitState {
                     decode_graph: crate::graph::GraphCache::new(1),
-                    stage_graph: crate::graph::GraphCache::new(4),
+                    stage_graph: crate::graph::GraphCache::new(16),
                     kv: match &mut pages[usize::from(tier.in_host(local))] {
                         Some(pool) => pool.reserve(reservation, capacity)?,
                         None => SequenceKv::new(reservation.slots, reservation.visible, rank.shape.kv.len(), self.cfg.dim, tier.in_host(local), self.kv_dtype)?,

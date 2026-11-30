@@ -1,5 +1,5 @@
 use super::super::cpu;
-use super::super::cuda::{AttentionClip, AttentionConv, AttentionGraph, AttentionOutput, AttentionResidual, AttentionScratch, Compute, copy_device, save_history};
+use super::super::cuda::{AttentionClip, AttentionConv, AttentionGraph, AttentionOutput, AttentionResidual, AttentionScratch, Compute, DeviceGraph, copy_device, save_history};
 use super::{Controller, Input, Layer, Model, Prediction, Readout, RelativeAttention, Sequence, Shape, from_bf16};
 use crate::execution::{self, BatchShape, ForwardOps, Readout as OutputRows, Span};
 use std::cell::Cell;
@@ -202,7 +202,6 @@ pub(super) struct Executor {
     handoff: Vec<DeviceTransfer>,
     staging: HostMapped,
     position: HostMapped,
-    local_end: Vec<usize>,
     features: Option<CapturedFeatures>,
     norm_embed: DevBuf,
     norm_final: DevBuf,
@@ -276,24 +275,12 @@ impl Executor {
                 Some(CapturedFeatures::Drafter([tap(first)?, tap(middle)?, tap(last)?, final_output]))
             }
         };
-        let mut local_end = vec![0; walk.visits.len()];
-        for stage in &walk.stages {
-            let mut end = stage.end;
-            for index in stage.clone().rev() {
-                if layers[walk.visits[index].layer].local {
-                    local_end[index] = end;
-                } else {
-                    end = index;
-                }
-            }
-        }
         Ok(Self {
             layers: weights,
             workspace,
             handoff,
             staging: HostMapped::new(chunk * (2 * s.hidden + 1))?,
             position: HostMapped::new(size_of::<i32>())?,
-            local_end,
             features,
             norm_embed,
             norm_final: DevBuf::from_slice(norm_final)?,
@@ -531,7 +518,7 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         gpu::set_device(model.devices[active].id)?;
         let width_bytes = 2 * s.hidden;
         let embedding = model.ckpt.bytes("model.llm.embed.weight")?;
-        if rows == 1 {
+        if steps.len() == 1 {
             model.executor.position.host_slice_mut().copy_from_slice(&(steps[0].span.start() as i32).to_ne_bytes());
         }
         let (staging, image_flags) = model.executor.staging.host_slice_mut().split_at_mut(values * 2);
@@ -609,35 +596,39 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
     fn run_stage(&mut self, visits: Range<usize>) -> Result<()> {
         let first = self.model.walk.visits[visits.start];
         let device = &self.model.devices[first.stage];
+        let rows = self.chunk.rows;
         let position = self.steps[0].span.start();
-        let local_full = position + 1 >= self.model.loops.window;
-        if self.chunk.rows != 1 || !device.compute.graphs || !device.capture_moe || device.parallel.is_some()
-            || !local_full || position < self.model.cfg.conv - 1
-        {
-            self.enqueue_visits(visits.clone(), false)?;
+        let verify_single = self.steps.len() == 1
+            && self.steps[0].readout.kind() == OutputRows::Verify
+            && rows <= sys::BLZ_MOE_MAX_TOKENS as usize
+            && rows <= device.scratch.batch();
+        let can_graph = (rows == 1 || verify_single)
+            && self.skip_features == 0
+            && device.compute.graphs
+            && device.capture_moe
+            && device.parallel.is_none()
+            && position >= self.model.cfg.conv - 1
+            && visits.len() > 1;
+        if !can_graph {
+            self.enqueue_visits(visits.clone(), None)?;
             self.depth = self.depth_after(visits.end - 1);
             return Ok(());
         }
 
-        let fixed_global_grid = position >= (crate::attention::relative::MAX_TILES - 1) * 64;
-        let mut start = visits.start;
-        while start < visits.end {
-            let end = if fixed_global_grid { visits.end } else { self.model.executor.local_end[start] };
-            if end > start + 1 {
-                self.upload_position(first.stage)?;
-                let visit = self.model.walk.visits[start];
-                let state = &self.steps[0].seq.visits[device.rank][visit.slot];
-                state.stage_graph.launch_or(
-                    (end, self.capture), &device.compute.stream,
-                    || self.enqueue_visits(start..end, true),
-                    || self.enqueue_visits(start..end, false),
-                )?;
-                start = end;
-            } else {
-                self.enqueue_visits(start..start + 1, false)?;
-                start += 1;
-            }
+        for index in visits.clone() {
+            let visit = self.model.walk.visits[index];
+            self.steps[0].seq.visits[device.rank][visit.slot].kv.check_span(position, rows)?;
         }
+        let max_tiles = crate::attention::relative::MAX_TILES;
+        let local_tiles = self.model.loops.window.div_ceil(64).clamp(1, max_tiles);
+        let global_tiles = (position + rows).div_ceil(64).next_power_of_two().clamp(16, max_tiles);
+        self.upload_position(first.stage)?;
+        let state = &self.steps[0].seq.visits[device.rank][first.slot];
+        state.stage_graph.launch_or(
+            (visits.end, rows, local_tiles, global_tiles, self.capture), &device.compute.stream,
+            || self.enqueue_visits(visits.clone(), Some((local_tiles, global_tiles))),
+            || self.enqueue_visits(visits.clone(), None),
+        )?;
         self.depth = self.depth_after(visits.end - 1);
         Ok(())
     }
@@ -648,10 +639,10 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
 }
 
 impl RecurrentStep<'_, '_, '_> {
-    fn enqueue_visits(&self, visits: Range<usize>, recording: bool) -> Result<()> {
+    fn enqueue_visits(&self, visits: Range<usize>, recording: Option<(usize, usize)>) -> Result<()> {
         execution::run_visits(&self.model.walk.visits, visits, |_, visit| {
             let depth = self.mix_visit(visit, recording)?;
-            self.feed_visit(visit, depth, recording)
+            self.feed_visit(visit, depth, recording.is_some())
         })
     }
 
@@ -671,7 +662,7 @@ impl RecurrentStep<'_, '_, '_> {
         Ok(())
     }
 
-    fn mix_visit(&self, visit: BoundVisit, recording: bool) -> Result<usize> {
+    fn mix_visit(&self, visit: BoundVisit, recording: Option<(usize, usize)>) -> Result<usize> {
         let model = &*self.model;
         let s = &model.cfg;
         let steps = &*self.steps;
@@ -705,6 +696,7 @@ impl RecurrentStep<'_, '_, '_> {
         let controller = (visit.pass > 0).then(|| layer.loop_inputs.as_ref().unwrap());
         let block_start = step.bank_slot.is_some();
         let graph_input = rows == 1 && id != 0 && device.capture_moe;
+        let is_recording = recording.is_some();
         let normalize_current = || -> Result<()> {
             if id != 0 {
                 chunk.normalize(stream, workspace.hidden.ptr(), null(), workspace.current.ptr(), null_mut())?;
@@ -790,7 +782,7 @@ impl RecurrentStep<'_, '_, '_> {
                         .map(move |first| (first, (window.end - first).min(controller_batch)))) {
                         let offset = first * s.hidden;
                         mix_inputs(offset, count)?;
-                        if rows == 1 {
+                        if rows == 1 && !is_recording {
                             compute.attention_input_graphs.launch(index, stream, || controller_ops(offset, count))?;
                         } else {
                             controller_ops(offset, count)?;
@@ -838,7 +830,7 @@ impl RecurrentStep<'_, '_, '_> {
             }
             Ok(())
         };
-        if graph_input && !recording {
+        if graph_input && !is_recording {
             compute.attention_input_graphs.launch(index, stream, prepare_input)?;
         } else {
             prepare_input()?;
@@ -850,14 +842,25 @@ impl RecurrentStep<'_, '_, '_> {
             output: workspace.residual.ptr(),
         };
         let mut attention_graph = None;
-        if recording || (rows == 1 && layer.local && device.parallel.is_none() && compute.graphs && device.capture_moe) {
+        if let Some((local_tiles, global_tiles)) = recording {
+            self.upload_position(rank)?;
+            let tile_limit = if layer.local { local_tiles } else { global_tiles };
+            attention_graph = Some(DeviceGraph {
+                cache: None,
+                position: workspace.position.ptr::<i32>().cast_const(),
+                tile_limit,
+            });
+        } else if rows == 1 && layer.local && device.parallel.is_none() && compute.graphs && device.capture_moe {
             let item = &steps[0];
             let state = &item.seq.visits[device.rank][visit.slot];
             let pos = item.span.start();
-            if recording || (pos + 1 >= state.kv.window() && pos >= s.conv - 1) {
+            if pos + 1 >= state.kv.window() && pos >= s.conv - 1 {
                 self.upload_position(rank)?;
-                let cache = (!recording).then_some(&state.decode_graph);
-                attention_graph = Some((cache, workspace.position.ptr::<i32>().cast_const()));
+                attention_graph = Some(DeviceGraph {
+                    cache: Some(&state.decode_graph),
+                    position: workspace.position.ptr::<i32>().cast_const(),
+                    tile_limit: state.kv.window().div_ceil(64).min(crate::attention::relative::MAX_TILES),
+                });
             }
         }
         model.attention_step(&visit, steps, &workspace.input, offsets, rows, decode, residual, attention_graph)?;

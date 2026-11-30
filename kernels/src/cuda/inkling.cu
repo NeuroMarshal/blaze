@@ -556,15 +556,16 @@ template<bool Packed, bool Indexed>
 static cudaError_t launch_decode_window(const uint16_t* q, const uint8_t* k, const uint8_t* v,
         const uint8_t* ks, const uint8_t* vs, const uint16_t* bias, const uint16_t* sink,
         const uint16_t* gate, uint16_t* out, float* partial, int heads, int kv_heads,
-        int capacity, int window, const int* position, int extent, int tiles, float scale, const int* slots, cudaStream_t stream) {
-    attention_tiles<Packed, true, true, Indexed><<<dim3(heads, 1, tiles), HEAD_DIM, 0, stream>>>(
+        int capacity, int window, const int* position, int extent, int rows, int tiles, float scale,
+        const int* slots, cudaStream_t stream) {
+    attention_tiles<Packed, true, true, Indexed><<<dim3(heads, rows, tiles), HEAD_DIM, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(q), k, v, ks, vs,
         reinterpret_cast<const __nv_bfloat16*>(bias), reinterpret_cast<const __nv_bfloat16*>(sink),
         reinterpret_cast<const __nv_bfloat16*>(gate), reinterpret_cast<__nv_bfloat16*>(out), partial,
         kv_heads, capacity, window, 0, extent, 0, scale, heads * HEAD_DIM, position, slots);
     const auto status = cudaGetLastError();
     if (status != cudaSuccess || tiles == 1) return status;
-    attention_merge<true, true, true><<<heads, HEAD_DIM, 0, stream>>>(partial,
+    attention_merge<true, true, true><<<dim3(heads, 1, rows), HEAD_DIM, 0, stream>>>(partial,
         reinterpret_cast<const __nv_bfloat16*>(sink), reinterpret_cast<const __nv_bfloat16*>(gate),
         reinterpret_cast<__nv_bfloat16*>(out), tiles, 0, window, position);
     return cudaGetLastError();
@@ -580,7 +581,22 @@ extern "C" cudaError_t blz_relative_decode_window(const uint16_t* q, const uint8
         ? (ks ? launch_decode_window<true, true> : launch_decode_window<false, true>)
         : (ks ? launch_decode_window<true, false> : launch_decode_window<false, false>);
     return launch(q, k, v, ks, vs, bias, sink, gate, out, partial, heads, kv_heads,
-        capacity, window, position, extent, tiles, scale, slots, stream);
+        capacity, window, position, extent, 1, tiles, scale, slots, stream);
+}
+
+extern "C" cudaError_t blz_relative_verify_window(const uint16_t* q, const uint8_t* k, const uint8_t* v,
+        const uint8_t* ks, const uint8_t* vs, const uint16_t* bias, const uint16_t* sink,
+        const uint16_t* gate, uint16_t* out, float* partial, int heads, int kv_heads, int capacity,
+        int window, const int* position, int extent, int rows, int tiles, float scale, const int* slots,
+        cudaStream_t stream) {
+    if (!position || kv_heads < 1 || heads < 1 || heads % kv_heads || window < 1 || window > capacity
+        || rows < 1 || tiles < 1 || tiles > 256)
+        return cudaErrorInvalidValue;
+    const auto launch = slots
+        ? (ks ? launch_decode_window<true, true> : launch_decode_window<false, true>)
+        : (ks ? launch_decode_window<true, false> : launch_decode_window<false, false>);
+    return launch(q, k, v, ks, vs, bias, sink, gate, out, partial, heads, kv_heads,
+        capacity, window, position, extent, rows, tiles, scale, slots, stream);
 }
 
 extern "C" cudaError_t blz_dspark_attention(const uint16_t* q, int stride, int rows, const uint8_t* keys,

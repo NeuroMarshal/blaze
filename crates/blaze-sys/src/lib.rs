@@ -421,6 +421,7 @@ pub const BLZ_TOPK_LIMIT: usize = 128;
 pub const BLZ_GEMV_WIDE_MAX_ROWS: usize = 8;
 pub const BLZ_GEMV_WIDE_MAX_K: usize = 16384;
 pub const BLZ_GEMV_WIDE_MAX_SMEM: usize = 96 * 1024;
+pub const BLZ_MOE_MAX_TOKENS: usize = 8;
 
 unsafe extern "C" {
     pub fn blz_nvfp4_gemv(x: *const bf16, ldx: i64, w: *const u8, scale: *const u8, alpha: *const f32, y: *mut bf16,
@@ -676,6 +677,11 @@ unsafe extern "C" {
         vs: *const u8, bias: *const u16, sinks: *const u16, gate: *const u16, out: *mut u16,
         scratch: *mut f32, heads: c_int, kv_heads: c_int, capacity: c_int, window: c_int,
         position: *const i32, extent: c_int, tiles: c_int, scale: f32, slots: *const i32, stream: cudaStream_t) -> cudaError_t;
+    pub fn blz_relative_verify_window(q: *const u16, keys: *const u8, values: *const u8, ks: *const u8,
+        vs: *const u8, bias: *const u16, sinks: *const u16, gate: *const u16, out: *mut u16,
+        scratch: *mut f32, heads: c_int, kv_heads: c_int, capacity: c_int, window: c_int,
+        position: *const i32, extent: c_int, rows: c_int, tiles: c_int, scale: f32, slots: *const i32,
+        stream: cudaStream_t) -> cudaError_t;
     pub fn blz_inkling_prefill_attention(q: *const u16, keys: *const u8, values: *const u8, ks: *const u8,
                                          vs: *const u8, relative: *const u16, sinks: *const u16, gate: *const u16,
                                          out: *mut u16, scratch: *mut f32, heads: c_int, kv_heads: c_int,

@@ -131,7 +131,14 @@ enum ProjectionKey {
 #[cfg(test)]
 const MAX_PROJECTION_GRAPHS: usize = 256;
 
-pub(super) type AttentionGraph<'a> = Option<(Option<&'a GraphCache<()>>, *const i32)>;
+#[derive(Clone, Copy)]
+pub(super) struct DeviceGraph<'a> {
+    pub(super) cache: Option<&'a GraphCache<()>>,
+    pub(super) position: *const i32,
+    pub(super) tile_limit: usize,
+}
+
+pub(super) type AttentionGraph<'a> = Option<DeviceGraph<'a>>;
 
 pub(super) struct Compute {
     pub(super) graphs: bool,
@@ -1083,6 +1090,10 @@ impl AttentionScratch {
         self.prefill_kernel = mode.bind(true);
     }
 
+    pub fn batch(&self) -> usize {
+        self.batch
+    }
+
     pub fn project_attention_segments<'a, const N: usize>(
         &self, gpu: &Compute, matrices: [&Dense; N], qkv: &DevBuf, offsets: [usize; 5],
         bias: &Dense, output: &Dense, conv: &AttentionConv<'_>, clip: &AttentionClip<'_>,
@@ -1139,9 +1150,19 @@ impl AttentionScratch {
             save_history(&gpu.stream, &histories[i], candidate.map(|buffers| &buffers[i]),
                 full, history_values, rows * width, (conv.taps - 1) * width)?;
         }
-        unsafe { kv.enqueue_slots(slots, crate::kv::KvPosition::Host(start), rows, &gpu.stream) }?;
+        let (device_pos, device_tiles) = match graph {
+            Some(graph) => (graph.position, Some(graph.tile_limit)),
+            None => (std::ptr::null(), None),
+        };
+        let kv_pos = if device_pos.is_null() {
+            crate::kv::KvPosition::Host(start)
+        } else {
+            crate::kv::KvPosition::Device(device_pos)
+        };
+        unsafe { kv.enqueue_slots(slots, kv_pos, rows, &gpu.stream) }?;
         let batch_output = self.prefill_kernel.for_step(!verify && rows >= 32) == PrefillKernel::Flash;
-        self.attend_tiles(gpu, kv, &projections, slots, bias, start, rows, conv, clip, None, verify, batch_output, std::ptr::null(),
+        self.attend_tiles(gpu, kv, &projections, slots, bias, start, rows, conv, clip, None, verify, batch_output,
+            device_pos, device_tiles,
             |attended, first, count| {
                 if let AttentionOutput::Partial(partial) = destination {
                     return Self::project_partial(gpu, output, attended, partial.wrapping_add(first * output.rows), count);
@@ -1171,10 +1192,13 @@ impl AttentionScratch {
         &self, gpu: &Compute, kv: &SequenceKv, projections: &[*mut u16], bias: &Dense, output: &Dense, start: usize,
         conv: &AttentionConv<'_>, clip: &AttentionClip<'_>, histories: &[DevBuf; 4], destination: AttentionOutput<'_>, graph: AttentionGraph<'_>,
     ) -> Result<()> {
-        let position = graph.map_or(std::ptr::null(), |(_, position)| position);
+        let (position, device_tiles) = match graph {
+            Some(graph) => (graph.position, Some(graph.tile_limit)),
+            None => (std::ptr::null(), None),
+        };
         let enqueue = || {
             let raw = gpu.input.ptr::<u16>();
-            self.attend_tiles(gpu, kv, projections, std::ptr::null(), bias, start, 1, conv, clip, Some(histories), false, false, position,
+            self.attend_tiles(gpu, kv, projections, std::ptr::null(), bias, start, 1, conv, clip, Some(histories), false, false, position, device_tiles,
                 |attended, _, _| match destination {
                     AttentionOutput::Residual(_) => output.run(gpu, attended, raw, 1),
                     AttentionOutput::Partial(partial) => Self::project_partial(gpu, output, attended, partial, 1),
@@ -1184,7 +1208,7 @@ impl AttentionScratch {
             }
             Ok(())
         };
-        if let Some((Some(cache), _)) = graph {
+        if let Some(DeviceGraph { cache: Some(cache), .. }) = graph {
             cache.launch((), &gpu.stream, enqueue)
         } else {
             enqueue()
@@ -1228,7 +1252,7 @@ impl AttentionScratch {
         &self, gpu: &Compute, kv: &SequenceKv, projections: &[*mut u16], slots: *const i32,
         bias: &Dense, start: usize, rows: usize,
         conv: &AttentionConv<'_>, clip: &AttentionClip<'_>, device_history: Option<&[DevBuf; 4]>,
-        verify: bool, collect_rows: bool, position: *const i32,
+        verify: bool, collect_rows: bool, position: *const i32, device_tiles: Option<usize>,
         mut emit: impl FnMut(*const u16, usize, usize) -> Result<()>,
     ) -> Result<()> {
         let width = self.kv_heads * HEAD_DIM;
@@ -1266,8 +1290,23 @@ impl AttentionScratch {
                 unsafe { kv.enqueue_slots(slots, crate::kv::KvPosition::Device(position), 1, &gpu.stream) }?;
                 kv.store_rows(0, keys, values, slots, 1, &self.kv_scale, &gpu.stream)?;
             }
-            self.attend_one(gpu, kv, [q, gate, sink, relative], bias, start, position)?;
+            self.attend_one(gpu, kv, [q, gate, sink, relative], bias, start, position, device_tiles)?;
             return emit(self.attended.ptr(), 0, 1);
+        }
+
+        if let Some(tile_limit) = device_tiles {
+            ensure!(!position.is_null() && rows <= self.batch && tile_limit <= MAX_TILES,
+                "Inkling verify graph exceeds attention scratch");
+            self.convolve_kv(gpu, conv, projections, history, 0, history, rows)?;
+            let keys = self.filtered.ptr();
+            let values = self.filtered.at(self.filtered_rows * width);
+            kv.store_rows(0, keys, values, slots, rows, &self.kv_scale, &gpu.stream)?;
+            let attended = self.attended.ptr();
+            bias.run(gpu, relative, self.relative.ptr(), rows * self.heads)?;
+            let rel_rows = RelativeRows { query: q, gate, sink, bias: self.relative.ptr(), output: attended };
+            let attention = self.relative_attention(gpu, kv, bias.rows);
+            unsafe { attention.enqueue((rel_rows, RelativeStep::VerifyWindow { position, count: rows, tile_limit })) }?;
+            return emit(attended, 0, rows);
         }
 
         let grouped = self.filtered_rows > self.batch;
@@ -1344,14 +1383,15 @@ impl AttentionScratch {
     }
 
     fn attend_one(&self, gpu: &Compute, kv: &SequenceKv, [query, gate, sink, relative]: [*const u16; 4],
-        bias: &Dense, position: usize, device_position: *const i32) -> Result<()> {
+        bias: &Dense, position: usize, device_position: *const i32, device_tiles: Option<usize>) -> Result<()> {
         bias.run(gpu, relative, self.relative.ptr(), self.heads)?;
         let rows = RelativeRows { query, gate, sink, bias: self.relative.ptr(), output: self.attended.ptr() };
         let attention = self.relative_attention(gpu, kv, bias.rows);
         let step = if device_position.is_null() {
             RelativeStep::Decode { position }
         } else {
-            RelativeStep::DecodeWindow { position: device_position, tile_limit: kv.window().div_ceil(64).min(MAX_TILES) }
+            let tile_limit = device_tiles.unwrap_or_else(|| kv.window().div_ceil(64).min(MAX_TILES));
+            RelativeStep::DecodeWindow { position: device_position, tile_limit }
         };
         unsafe { attention.enqueue((rows, step)) }
     }
@@ -1487,7 +1527,7 @@ impl AttentionScratch {
                 "Inkling attention inputs",
             )?;
             kv.store(position, key, value, &self.zero, &self.kv_scale, &gpu.stream)?;
-            self.attend_one(gpu, kv, [q, gate, sink, relative], bias, position, std::ptr::null())?;
+            self.attend_one(gpu, kv, [q, gate, sink, relative], bias, position, std::ptr::null(), None)?;
             output.run(gpu, self.attended.ptr(), gpu.result.ptr(), 1)?;
 
             gpu.queue_result::<u16>(gpu.result.ptr(), output.rows)
@@ -1580,6 +1620,23 @@ mod tests {
             for (index, (&expected, &actual)) in scalar.iter().zip(&tensor).enumerate() {
                 assert!((from_bf16(expected) - from_bf16(actual)).abs() < 0.002, "{dtype:?} score at {index}");
             }
+            let verify_rows = 8usize;
+            let verify_count = verify_rows * heads * HEAD_DIM;
+            position.upload(&[start as i32])?;
+            let verify_window = RelativeStep::VerifyWindow {
+                position: position.ptr(),
+                count: verify_rows,
+                tile_limit: 16,
+            };
+            assert_eq!(&scalar[..verify_count], run(ring.read_view(), verify_window, verify_count)?.as_slice(),
+                "{dtype:?} verify window ring");
+            let verify_window = RelativeStep::VerifyWindow {
+                position: position.ptr(),
+                count: verify_rows,
+                tile_limit: 16,
+            };
+            assert_eq!(&scalar[..verify_count], run(indexed_view, verify_window, verify_count)?.as_slice(),
+                "{dtype:?} verify window indexed");
             for step in [start, start + rows - 1] {
                 position.upload(&[step as i32])?;
                 let decode = || RelativeStep::Decode { position: step };

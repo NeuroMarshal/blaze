@@ -27,6 +27,7 @@ pub(crate) struct RelativeRows {
 pub(crate) enum RelativeStep {
     Decode { position: usize },
     DecodeWindow { position: *const i32, tile_limit: usize },
+    VerifyWindow { position: *const i32, count: usize, tile_limit: usize },
     Prefill { start: usize, count: usize, kernel: PrefillKernel },
 }
 
@@ -36,6 +37,7 @@ impl AttentionOperation<(RelativeRows, RelativeStep)> for RelativeAttention<'_> 
             match step {
                 RelativeStep::Decode { position } => self.decode(rows, position),
                 RelativeStep::DecodeWindow { position, tile_limit } => self.decode_window(rows, position, tile_limit),
+                RelativeStep::VerifyWindow { position, count, tile_limit } => self.verify_window(rows, position, count, tile_limit),
                 RelativeStep::Prefill { start, count, kernel } => self.prefill(rows, start, count, kernel),
             }
         }
@@ -62,6 +64,16 @@ impl RelativeAttention<'_> {
                 rows.output, self.partial, self.heads as i32, self.kv_heads as i32, self.kv.capacity as i32,
                 self.kv.window as i32, position, self.extent as i32, tile_limit as i32, self.scale, self.kv.slots, self.stream.0)
         }, "relative window decode")
+    }
+
+    /// Position is a device scalar. The tile limit must cover the live window of every row on replay.
+    pub(crate) unsafe fn verify_window(&self, rows: RelativeRows, position: *const i32, count: usize, tile_limit: usize) -> Result<()> {
+        let [keys, values, ks, vs] = self.kv.planes;
+        check(unsafe {
+            sys::blz_relative_verify_window(rows.query, keys, values, ks, vs, rows.bias, rows.sink, rows.gate,
+                rows.output, self.partial, self.heads as i32, self.kv_heads as i32, self.kv.capacity as i32,
+                self.kv.window as i32, position, self.extent as i32, count as i32, tile_limit as i32, self.scale, self.kv.slots, self.stream.0)
+        }, "relative window verify")
     }
 
     /// The projected rows, logits bias, and workspace must be valid on the attention stream.
