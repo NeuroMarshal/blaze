@@ -554,6 +554,7 @@ pub struct Options {
     pub experts: crate::expert_runtime::ExpertOptions,
     pub host_kv: bool,
     pub kv_dtype: KvDtype,
+    pub kv_layout: crate::kv::KvLayout,
     pub max_image_tokens: usize,
     pub prefill_chunk: usize,
     pub prefill_step: usize,
@@ -638,6 +639,7 @@ pub struct Model {
     context: usize,
     global_kv_host: bool,
     kv_dtype: KvDtype,
+    kv_layout: crate::kv::KvLayout,
     elastic_experts: bool,
     elastic_headroom: usize,
     vision: Option<Vision>,
@@ -681,6 +683,7 @@ impl Model {
             experts,
             host_kv,
             kv_dtype,
+            kv_layout,
             max_image_tokens,
             prefill_chunk,
             prefill_step,
@@ -747,6 +750,9 @@ impl Model {
             let slots = WindowReservation::new(device_context, local.then_some(loops.window), kv_slack).slots;
             for rank in layout.ranks(visit.stage) {
                 let budget = &mut kv_budgets[rank];
+                if kv_layout == crate::kv::KvLayout::Paged {
+                    *budget = budget.checked_add(context * size_of::<i32>()).context("KV slot table budget overflows")?;
+                }
                 *budget = budget.checked_add(rank_shapes[rank].row.pools(slots)?.paired_bytes()?)
                     .context("KV budget overflows")?;
             }
@@ -968,6 +974,7 @@ impl Model {
             context,
             global_kv_host: host_kv,
             kv_dtype,
+            kv_layout,
             elastic_experts,
             elastic_headroom: reserve_bytes.unwrap_or(384 << 20),
             vision,
@@ -1028,13 +1035,28 @@ impl Model {
     fn allocate_visits(&self, capacity: usize, slack: usize, tier: KvPlacement) -> Result<Vec<Vec<VisitState>>> {
         self.attention_ranks().map(|rank| {
             gpu::set_device(rank.device)?;
+            let mut pages = [None, None];
+            if self.kv_layout == crate::kv::KvLayout::Paged {
+                let mut sizes = [0usize; 2];
+                for visit in self.walk.on_stage(rank.stage) {
+                    let local = self.loops.is_local(visit.layer);
+                    let size = &mut sizes[usize::from(tier.in_host(local))];
+                    *size = size.checked_add(self.visit_capacity(capacity, slack, local).slots).context("KV page capacity overflows")?;
+                }
+                for (index, size) in sizes.into_iter().enumerate().filter(|(_, size)| *size > 0) {
+                    pages[index] = Some(crate::kv::VisitPages::new(size, rank.shape.kv.len(), self.cfg.dim, self.kv_dtype, index == 1)?);
+                }
+            }
             self.walk.on_stage(rank.stage).map(|visit| {
                 let local = self.loops.is_local(visit.layer);
                 let reservation = self.visit_capacity(capacity, slack, local);
                 Ok(VisitState {
                     decode_graph: crate::graph::GraphCache::new(1),
                     stage_graph: crate::graph::GraphCache::new(4),
-                    kv: SequenceKv::new(reservation.slots, reservation.visible, rank.shape.kv.len(), self.cfg.dim, tier.in_host(local), self.kv_dtype)?,
+                    kv: match &mut pages[usize::from(tier.in_host(local))] {
+                        Some(pool) => pool.reserve(reservation, capacity)?,
+                        None => SequenceKv::new(reservation.slots, reservation.visible, rank.shape.kv.len(), self.cfg.dim, tier.in_host(local), self.kv_dtype)?,
+                    },
                     history: resident::histories(rank.shape.widths, self.cfg.conv - 1)?,
                     verification: (slack > 0).then(|| resident::histories(rank.shape.widths, self.cfg.conv + slack)).transpose()?,
                 })
@@ -1054,6 +1076,10 @@ impl Model {
                 let local = self.loops.is_local(visit.layer);
                 let slots = self.visit_capacity(capacity, slack, local).slots;
                 budget += history_bytes;
+                if self.kv_layout == crate::kv::KvLayout::Paged {
+                    budget += capacity * size_of::<i32>();
+                    host_bytes += capacity * size_of::<i32>();
+                }
                 let kv_bytes = rank.shape.row.pools(slots)?.paired_bytes()?;
                 if tier.in_host(local) {
                     host_bytes = host_bytes.saturating_add(kv_bytes);
@@ -1126,12 +1152,14 @@ impl Model {
         );
         let slack = self.draft_limit();
         if self.elastic_experts {
-            let rows = |length: usize| self.walk.visits.iter().map(|visit| {
-                self.visit_capacity(length, slack, self.loops.is_local(visit.layer)).slots
+            let row_bytes = self.devices[0].shape.row.paired_bytes()?;
+            let budget = |length: usize| self.walk.visits.iter().map(|visit| {
+                let reservation = self.visit_capacity(length, slack, self.loops.is_local(visit.layer));
+                let table_bytes = if self.kv_layout == crate::kv::KvLayout::Paged { length * size_of::<i32>() } else { 0 };
+                reservation.slots * row_bytes + table_bytes
             }).sum::<usize>();
-            let bytes = self.devices[0].shape.row.paired_bytes()?;
             gpu::set_device(self.devices[0].id)?;
-            self.devices[0].compute.use_idle_kv_budget(rows(capacity) * bytes, rows(self.context) * bytes, self.elastic_headroom)?;
+            self.devices[0].compute.use_idle_kv_budget(budget(capacity), budget(self.context), self.elastic_headroom)?;
         }
         let hit = self.prefixes.lookup_boundary(tokens);
         let host_kv = self.global_kv_host && capacity > SHORT_KV_TOKENS;

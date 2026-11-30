@@ -444,8 +444,9 @@ impl DevBuf {
         check(unsafe { sys::cudaMemsetAsync(self.ptr, 0, self.bytes, s.0) }, "cudaMemsetAsync")
     }
 
-    pub(crate) fn copy_regions(
-        &mut self, src: &Self, regions: impl IntoIterator<Item = (usize, usize, usize)>, stream: &Stream,
+    /// Source and destination regions must be disjoint and ordered with all other accesses until stream completion.
+    pub(crate) unsafe fn copy_regions(
+        &self, src: &Self, regions: impl IntoIterator<Item = (usize, usize, usize)>, stream: &Stream,
     ) -> Result<()> {
         let (from, to, kind) = match (src.is_host(), self.is_host()) {
             (true, true) => {

@@ -212,14 +212,73 @@ impl WindowReservation {
     }
 }
 
+pub(crate) struct VisitPages {
+    storage: std::sync::Arc<DevBuf>,
+    pool: PagePool,
+    capacity: usize,
+    heads: usize,
+    dim: usize,
+    dtype: KvDtype,
+    row: KvRow,
+}
+
+impl VisitPages {
+    pub(crate) fn new(capacity: usize, heads: usize, dim: usize, dtype: KvDtype, host: bool) -> Result<Self> {
+        let row = KvRow::new(dtype, heads, dim)?;
+        let bytes = row.pools(capacity)?.paired_bytes()?;
+        let storage = if host { DevBuf::host_mapped(bytes)? } else { DevBuf::new(bytes)? };
+        Ok(Self { storage: std::sync::Arc::new(storage), pool: PagePool::new(capacity, 1)?,
+            capacity, heads, dim, dtype, row })
+    }
+
+    pub(crate) fn reserve(&mut self, reservation: WindowReservation, context: usize) -> Result<SequenceKv> {
+        ensure!(reservation.slots > 0 && reservation.slots <= self.pool.free_slots(), "KV visit exceeds page reservation");
+        let mut allocated = Vec::with_capacity(reservation.slots);
+        for _ in 0..reservation.slots {
+            self.pool.append(&mut allocated);
+        }
+        let positions = (0..context).map(|p| allocated[p % reservation.slots] as i32).collect();
+        SequenceKv { storage: self.storage.clone(), reserved: reservation.slots, slots: None,
+            capacity: self.capacity, window: reservation.visible, heads: self.heads, dim: self.dim,
+            dtype: self.dtype, row: self.row }.bind_slots(positions)
+    }
+}
+
 struct IndexedSlots {
     host: Vec<i32>,
     device: DevBuf,
 }
 
+#[derive(Clone, Copy)]
+struct SlotView<'a> {
+    table: Option<&'a [i32]>,
+    capacity: usize,
+}
+
+impl SlotView<'_> {
+    fn physical(self, position: usize) -> usize {
+        self.table.map_or_else(|| position % self.capacity, |slots| slots[position] as usize)
+    }
+
+    fn run(self, position: usize, maximum: usize) -> (usize, usize) {
+        let first = self.physical(position);
+        let limit = maximum.min(self.capacity - first);
+        let length = self.table.map_or(limit, |slots| {
+            slots[position..position + limit].iter().enumerate()
+                .position(|(i, &slot)| slot as usize != first + i).unwrap_or(limit)
+        });
+        (first, length)
+    }
+
+    fn covers(self, end: usize) -> bool {
+        self.table.is_none_or(|slots| end <= slots.len())
+    }
+}
+
 pub(crate) struct SequenceKv {
     slots: Option<IndexedSlots>,
-    storage: DevBuf,
+    storage: std::sync::Arc<DevBuf>,
+    reserved: usize,
     capacity: usize,
     window: usize,
     heads: usize,
@@ -260,7 +319,8 @@ impl SequenceKv {
         let alloc = if host { DevBuf::host_mapped } else { DevBuf::new };
         Ok(Self {
             slots: None,
-            storage: alloc(bytes)?,
+            storage: std::sync::Arc::new(alloc(bytes)?),
+            reserved: capacity,
             capacity,
             window,
             heads,
@@ -278,12 +338,16 @@ impl SequenceKv {
         Ok(self)
     }
 
+    fn slot_view(&self) -> SlotView<'_> {
+        SlotView { table: self.slots.as_ref().map(|s| s.host.as_slice()), capacity: self.capacity }
+    }
+
     pub(crate) fn slot(&self, position: usize) -> usize {
-        self.slots.as_ref().map_or_else(|| position % self.capacity, |table| table.host[position] as usize)
+        self.slot_view().physical(position)
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.capacity
+        self.reserved
     }
 
     pub(crate) fn window(&self) -> usize {
@@ -303,6 +367,11 @@ impl SequenceKv {
 
     /// The output and optional device position must live on the stream until the kernel completes.
     pub(crate) unsafe fn enqueue_slots(&self, slots: *mut i32, position: KvPosition, rows: usize, stream: &Stream) -> Result<()> {
+        if let (Some(table), KvPosition::Host(start)) = (&self.slots, &position) {
+            ensure!(start.checked_add(rows).is_some_and(|end| end <= table.host.len()), "KV write exceeds its slot table");
+            return check(unsafe { sys::cudaMemcpyAsync(slots.cast(), table.device.at::<i32>(*start).cast(),
+                rows * size_of::<i32>(), sys::MEMCPY_D2D, stream.0) }, "indexed KV write slots");
+        }
         let (start, device) = match position {
             KvPosition::Host(start) => (c_int::try_from(start)?, std::ptr::null()),
             KvPosition::Device(position) => (0, position),
@@ -329,23 +398,22 @@ impl SequenceKv {
         let mut first = position - rows;
         let destination_capacity = self.capacity;
         let row = self.row;
-        let destination_slots = &self.slots;
+        let src_map = source.slot_view();
+        let dst_map = SlotView { table: self.slots.as_ref().map(|s| s.host.as_slice()), capacity: destination_capacity };
+        ensure!(src_map.covers(position) && dst_map.covers(position), "prefix exceeds indexed KV reservation");
         let widths = [row.codes, row.codes, row.scales, row.scales];
         let ranges = std::iter::from_fn(|| {
             if first == position {
                 return None;
             }
-            let (src, dst) = (source.slot(first), destination_slots.as_ref().map_or_else(|| first % destination_capacity, |t| t.host[first] as usize));
-            let limit = (position - first).min(source.capacity - src).min(destination_capacity - dst);
-            let count = if destination_slots.is_none() && source.slots.is_none() { limit } else {
-                (1..limit).find(|&i| source.slot(first + i) != src + i || destination_slots.as_ref().is_some_and(|t| t.host[first + i] as usize != dst + i)).unwrap_or(limit)
-            };
+            let (src, count) = src_map.run(first, position - first);
+            let (dst, count) = dst_map.run(first, count);
             first += count;
             let destination = row.offsets(destination_capacity, dst);
             Some(row.offsets(source.capacity, src).into_iter().zip(destination).zip(widths)
                 .map(move |((src, dst), width)| (src, dst, count * width)))
         }).flatten();
-        self.storage.copy_regions(&source.storage, ranges, stream)
+        unsafe { self.storage.copy_regions(&source.storage, ranges, stream) }
     }
 
     pub(crate) fn store(
@@ -472,8 +540,7 @@ mod tests {
         for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
             let dim = 256;
             let row = KvRow::new(dtype, 1, dim)?;
-            let destination_slots = &self.slots;
-        let widths = [row.codes, row.codes, row.scales, row.scales];
+            let widths = [row.codes, row.codes, row.scales, row.scales];
             let mut data = Vec::new();
             for (plane, width) in widths.into_iter().enumerate() {
                 for slot in 0..5 {
@@ -482,15 +549,15 @@ mod tests {
             }
             let seed = DevBuf::from_slice(&data)?;
             for (from_host, to_host) in [(false, false), (false, true), (true, false), (true, true)] {
-                let mut source = SequenceKv::new(5, 4, 1, dim, from_host, dtype)?;
+                let source = SequenceKv::new(5, 4, 1, dim, from_host, dtype)?;
                 let mut restored = SequenceKv::new(7, 4, 1, dim, to_host, dtype)?;
-                let mut result = DevBuf::new(restored.storage.bytes())?;
-                source.storage.copy_regions(&seed, [(0, 0, seed.bytes())], &stream)?;
+                let result = DevBuf::new(restored.storage.bytes())?;
+                unsafe { source.storage.copy_regions(&seed, [(0, 0, seed.bytes())], &stream) }?;
                 if !to_host {
                     restored.storage.zero(&stream)?;
                 }
                 restored.copy_prefix(&source, 17, &stream)?;
-                result.copy_regions(&restored.storage, [(0, 0, restored.storage.bytes())], &stream)?;
+                unsafe { result.copy_regions(&restored.storage, [(0, 0, restored.storage.bytes())], &stream) }?;
                 stream.sync()?;
                 let values = result.download::<u8>(result.bytes())?;
                 for slot in 0..restored.capacity {

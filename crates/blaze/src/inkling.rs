@@ -71,6 +71,7 @@ impl Options {
             dflash_tokens: 4.min(draft_budget),
             host_kv: launch.kv_host,
             kv_dtype: runtime.kv_dtype,
+            kv_layout: runtime.kv_layout,
             prefill_attention: runtime.attention,
             draft: draft.map(std::path::Path::to_owned),
             lookup_draft: launch.speculation.lookup(limit),
