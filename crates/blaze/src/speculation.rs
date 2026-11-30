@@ -67,6 +67,7 @@ impl Method {
 pub struct DraftLimits {
     pub verify: usize,
     pub tree_width: usize,
+    pub tree_depth: usize,
     pub tokens: usize,
     pub suffix_assist: usize,
 }
@@ -75,6 +76,7 @@ pub struct DraftLimits {
 pub struct DraftOverrides {
     pub verify: Option<usize>,
     pub tree_width: Option<usize>,
+    pub tree_depth: Option<usize>,
     pub tokens: Option<usize>,
     pub suffix_assist: Option<usize>,
 }
@@ -93,7 +95,14 @@ impl DraftOverrides {
         let tree_width = self.tree_width.unwrap_or(width);
         ensure!(tree_width <= 1 || kind == Some(Kind::Eagle),
             "--draft-tree-width {tree_width}: only EAGLE-4 can expand a draft frontier");
-        let assist = if tree_width <= 1 && (method == Method::Mtp || kind.is_some()) {
+        ensure!(self.tree_depth.unwrap_or(0) == 0 || tree_width > 1,
+            "--draft-tree-depth: the selected speculation operation emits a chain without tree levels");
+        let tree_depth = if tree_width > 1 { self.tree_depth.unwrap_or(8) } else { 0 };
+        ensure!(tree_width <= 1 || tree_depth > 0, "--draft-tree-depth: EAGLE-4 tree expansion needs at least one level");
+        let assist_supported = tree_width <= 1 && (method == Method::Mtp || kind.is_some());
+        ensure!(self.suffix_assist.unwrap_or(0) == 0 || assist_supported,
+            "--suffix-assist: suffix replacement requires a neural drafter that proposes a chain");
+        let assist = if assist_supported {
             self.suffix_assist.unwrap_or(if method == Method::Mtp { 8 } else { 0 })
         } else { 0 };
         let tokens = self.tokens.or(default_tokens).unwrap_or(tokens);
@@ -101,7 +110,7 @@ impl DraftOverrides {
             self.verify.unwrap_or(verify.max(tokens.max(assist).saturating_add(1))).min(row_capacity)
         };
         let budget = verify.saturating_sub(1);
-        Ok(DraftLimits { verify, tree_width, tokens: tokens.min(budget), suffix_assist: assist.min(budget) })
+        Ok(DraftLimits { verify, tree_width, tree_depth, tokens: tokens.min(budget), suffix_assist: assist.min(budget) })
     }
 }
 

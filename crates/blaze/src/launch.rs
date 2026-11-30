@@ -199,6 +199,7 @@ impl LaunchOptions<'_> {
             "max_verify": draft_limits.verify,
             "draft_tokens": draft_limits.tokens,
             "draft_tree_width": draft_limits.tree_width,
+            "draft_tree_depth": draft_limits.tree_depth,
             "suffix_assist": draft_limits.suffix_assist,
             "kind": if looped { "looped" } else { "layered" },
             "architecture": model.architecture,

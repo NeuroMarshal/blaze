@@ -170,8 +170,8 @@ struct EngineArgs {
     #[arg(long)]
     draft_tree_width: Option<usize>,
     /// EAGLE-4 draft trees: the deepest level (the scheduler picks the depth of each round up to it by measurement)
-    #[arg(long, default_value_t = 8)]
-    draft_tree_depth: usize,
+    #[arg(long)]
+    draft_tree_depth: Option<usize>,
     /// EAGLE-4: this rank's shard of the drafter's LM head in VRAM (on), in pinned RAM read over PCIe (off), or in VRAM
     /// when it fits with 1.5 GiB to spare (auto)
     #[arg(long, value_enum, default_value = "auto")]
@@ -200,6 +200,7 @@ impl EngineArgs {
         blaze::launch::DraftOverrides {
             verify: self.max_verify,
             tree_width: self.draft_tree_width,
+            tree_depth: self.draft_tree_depth,
             tokens,
             suffix_assist: self.suffix_assist,
         }
@@ -379,7 +380,7 @@ impl EngineArgs {
                 mtp_model: self.mtp_model.clone(),
                 draft_graphs: !self.no_graphs,
                 yarn_factor: self.yarn_factor,
-                tree_levels: if tree_width > 1 { self.draft_tree_depth } else { 0 },
+                tree_levels: limits.tree_depth,
                 tree_width: if tree_width > 1 { tree_width } else { 0 },
                 draft_head_vram: head_vram,
             },
