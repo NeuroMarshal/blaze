@@ -1,3 +1,5 @@
+mod config;
+pub use config::InklingLoop;
 mod cpu;
 mod dspark;
 mod dflash;

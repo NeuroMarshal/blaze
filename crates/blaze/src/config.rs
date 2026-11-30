@@ -94,106 +94,13 @@ pub struct QsaConfig {
 
 pub use crate::layer_walk::LayerVisit;
 
-#[derive(Debug, Clone)]
-pub struct InklingLoop {
-    pub core: Range<usize>,
-    pub passes: usize,
-    pub gate_rank: usize,
-    pub variable: bool,
-    pub window: usize,
-    local: Vec<bool>,
-}
-
-impl InklingLoop {
-    fn parse(t: &Value, layers: usize) -> Result<Self> {
-        let c = t.get("loop_config").context("Inkling: missing loop_config")?;
-        let core = need(c, "core_start")?..need(c, "core_end")?;
-        let passes = need(c, "num_passes")?;
-        let gate_rank = need(c, "gate_rank")?;
-        let window = need(t, "sliding_window_size")?;
-        anyhow::ensure!(core.start < core.end && core.end <= layers, "Inkling: invalid core layer range {core:?}");
-        anyhow::ensure!(passes > 0 && gate_rank > 0 && window > 0, "Inkling: loop passes, gate rank and sliding window must be positive");
-        let ids = t.get("local_layer_ids").and_then(Value::as_array).context("Inkling: missing local_layer_ids")?;
-        let mut local = vec![false; layers];
-        for id in ids {
-            let id = id.as_u64().and_then(|id| usize::try_from(id).ok()).context("Inkling: invalid local attention layer ID")?;
-            let slot = local.get_mut(id).with_context(|| format!("Inkling: local attention layer {id} is out of range"))?;
-            anyhow::ensure!(!*slot, "Inkling: duplicate local attention layer {id}");
-            *slot = true;
-        }
-        Ok(Self { core, passes, gate_rank, variable: c["is_varloop"].as_bool().unwrap_or(false), window, local })
-    }
-
-    pub fn is_local(&self, layer: usize) -> bool {
-        self.local[layer]
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CheckpointLayout {
-    Qwen35,
-    Qwen4Exp,
-    Inkling2Loop,
-}
-
-impl CheckpointLayout {
-    fn runtime_defaults(self) -> crate::launch::RuntimeDefaults {
-        match self {
-            Self::Qwen35 | Self::Qwen4Exp => crate::launch::RuntimeDefaults::default(),
-            Self::Inkling2Loop => crate::launch::RuntimeDefaults {
-                kv_layout: crate::kv::KvLayout::Ring,
-                ..Default::default()
-            },
-        }
-    }
-
-    fn resolve(root: &Value) -> Result<(Self, &str)> {
-        use CheckpointLayout::*;
-        let fields = [("text_config.model_type", &root["text_config"]["model_type"]), ("model_type", &root["model_type"])];
-        let types = fields.into_iter().filter_map(|(path, value)| value.as_str().map(|name| (path, name)));
-        let lists = [("text_config.architectures", &root["text_config"]["architectures"]), ("architectures", &root["architectures"])];
-        let architectures = lists.into_iter().flat_map(|(path, value)| {
-            value.as_array().into_iter().flatten().filter_map(move |entry| entry.as_str().map(|name| (path, name)))
-        });
-        let mut found = None;
-        let mut class = None;
-        let mut identities = Vec::new();
-        for (path, name) in types.chain(architectures) {
-            identities.push((path, name));
-            let layout = match name {
-                "inkling2_loop" | "inkling2_loop_text"
-                | "Inkling2LoopForConditionalGeneration" | "Inkling2LoopForCausalLM" => Inkling2Loop,
-                "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text"
-                | "Qwen3_5ForConditionalGeneration" | "Qwen3_5ForCausalLM"
-                | "Qwen3_5MoeForConditionalGeneration" | "Qwen3_5MoeForCausalLM" => Qwen35,
-                "qwen4_exp" | "qwen4_exp_text" | "Qwen4ExpForConditionalGeneration" => Qwen4Exp,
-                _ => continue,
-            };
-            if path.ends_with("architectures") {
-                class.get_or_insert(name);
-            }
-            if let Some((other_path, other_name, other_layout)) = found {
-                anyhow::ensure!(layout == other_layout,
-                    "conflicting checkpoint architectures: {other_path}={other_name:?}, {path}={name:?}");
-            } else {
-                found = Some((path, name, layout));
-            }
-        }
-        match found {
-            Some((_, name, layout)) => Ok((layout, class.unwrap_or(name))),
-            None if identities.is_empty() => bail!("config.json is missing model_type and architectures"),
-            None => {
-                let fields = identities.iter().map(|(key, value)| format!("{key}={value:?}")).collect::<Vec<_>>();
-                bail!("unsupported checkpoint architecture ({})", fields.join(", "));
-            }
-        }
-    }
-}
+pub use crate::inkling::InklingLoop;
+use crate::architecture::{Architecture, Execution};
 
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub architecture: String,
-    checkpoint_layout: CheckpointLayout,
+    checkpoint_layout: &'static Architecture,
     pub hidden: usize,
     pub layers: Vec<LayerKind>,
     pub(crate) walk: LayerWalk,
@@ -244,20 +151,17 @@ fn usize_of(v: &Value, key: &str) -> Option<usize> {
     v.get(key).and_then(Value::as_u64).map(|x| x as usize)
 }
 
-fn need(v: &Value, key: &str) -> Result<usize> {
+pub(crate) fn need(v: &Value, key: &str) -> Result<usize> {
     usize_of(v, key).ok_or_else(|| anyhow!("config: missing integer `{key}`"))
 }
 
 impl ModelConfig {
     pub(crate) fn runtime_defaults(&self) -> crate::launch::RuntimeDefaults {
-        self.checkpoint_layout.runtime_defaults()
+        crate::launch::RuntimeDefaults { kv_layout: self.checkpoint_layout.kv_layout, ..Default::default() }
     }
 
     pub(crate) fn uses_looped_executor(&self) -> bool {
-        match self.checkpoint_layout {
-            CheckpointLayout::Qwen35 | CheckpointLayout::Qwen4Exp => false,
-            CheckpointLayout::Inkling2Loop => true,
-        }
+        self.checkpoint_layout.execution == Execution::Recurrent
     }
 
     pub(crate) fn validate_kv_layout(&self, layout: crate::kv::KvLayout) -> Result<()> {
@@ -323,12 +227,12 @@ impl ModelConfig {
     }
 
     pub fn from_json(root: &Value) -> Result<Self> {
-        let (layout, architecture) = CheckpointLayout::resolve(root)?;
+        let (layout, architecture) = Architecture::resolve(root)?;
         let t = root.get("text_config").unwrap_or(root).clone();
         let hidden = need(&t, "hidden_size")?;
         let n = need(&t, "num_hidden_layers")?;
-        let inkling_loop = (layout == CheckpointLayout::Inkling2Loop).then(|| InklingLoop::parse(&t, n)).transpose()?;
-        let softmax = if inkling_loop.is_some() { LayerKind::Relative } else { LayerKind::Full };
+        let inkling_loop = (layout.execution == Execution::Recurrent).then(|| InklingLoop::parse(&t, n)).transpose()?;
+        let softmax = layout.attention;
         let layers = match t.get("layer_types").and_then(Value::as_array) {
             Some(kinds) => kinds
                 .iter()
@@ -547,24 +451,24 @@ mod tests {
     #[test]
     fn resolves_nested_types_and_architecture_aliases() {
         use serde_json::json;
-        assert_eq!(CheckpointLayout::resolve(&json!({
+        assert_eq!(Architecture::resolve(&json!({
             "model_type": "vision_wrapper",
             "text_config": {"model_type": "qwen3_5_moe_text"},
             "architectures": ["UnknownOuterClass", "Qwen3_5MoeForConditionalGeneration"],
-        })).unwrap(), (CheckpointLayout::Qwen35, "Qwen3_5MoeForConditionalGeneration"));
-        assert_eq!(CheckpointLayout::resolve(&json!({
+        })).unwrap(), (&crate::architecture::QWEN35, "Qwen3_5MoeForConditionalGeneration"));
+        assert_eq!(Architecture::resolve(&json!({
             "architectures": ["UnknownOuterClass", "Inkling2LoopForCausalLM"],
-        })).unwrap(), (CheckpointLayout::Inkling2Loop, "Inkling2LoopForCausalLM"));
-        assert!(CheckpointLayout::resolve(&json!({"model_type": "unknown"})).is_err());
-        assert!(CheckpointLayout::resolve(&json!({
+        })).unwrap(), (&crate::architecture::INKLING, "Inkling2LoopForCausalLM"));
+        assert!(Architecture::resolve(&json!({"model_type": "unknown"})).is_err());
+        assert!(Architecture::resolve(&json!({
             "model_type": "inkling2_loop",
             "text_config": {"model_type": "qwen3_5_text"},
         })).unwrap_err().to_string().contains("conflicting checkpoint architectures"));
-        assert!(CheckpointLayout::resolve(&json!({
+        assert!(Architecture::resolve(&json!({
             "model_type": "qwen4_exp",
             "text_config": {"model_type": "qwen3_5_text"},
         })).unwrap_err().to_string().contains("text_config.model_type"));
-        assert!(CheckpointLayout::resolve(&json!({
+        assert!(Architecture::resolve(&json!({
             "model_type": "qwen3",
             "architectures": ["DFlash2DraftModel"],
         })).is_err());

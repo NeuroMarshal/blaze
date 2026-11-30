@@ -4,6 +4,7 @@
 #[macro_use]
 pub mod logging;
 pub mod telemetry;
+mod architecture;
 pub mod attention;
 pub mod service;
 pub mod cli;
