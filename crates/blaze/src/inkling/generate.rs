@@ -4,11 +4,11 @@ use crate::execution::{BatchShape, PrefillLayout, Readout as OutputRows};
 use crate::prefix_cache::{SnapKind, cache_points};
 use crate::mm::{EmbedCache, image_hash, image_row_key};
 use crate::sampler::{Rng, SamplingParams};
-use crate::speculation::LookupDraft;
+use crate::speculation::{ChainTracker, LookupDraft};
 use crate::suffix::{SuffixCorpus, SuffixIndex};
 use crate::text::Text;
 use anyhow::{Context, Result, ensure};
-use crate::sched::{ActiveSteps, Finish, GenEvent, GenRequest, SchedStats, Scheduler, TokenTiming};
+use crate::sched::{ActiveSteps, Finish, GenEvent, GenRequest, SchedStats, Scheduler, StepBackend, TokenTiming};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,10 +125,7 @@ struct GenerationState {
     prompt_elapsed: Option<Duration>,
     draft_time: Duration,
     verify_time: Duration,
-    drafted: usize,
-    accepted: usize,
-    acceptance: crate::speculation::Acceptance,
-    shadow: Option<u32>,
+    chain: ChainTracker<u32>,
 }
 
 impl GenerationState {
@@ -156,7 +153,7 @@ impl GenerationState {
             pending: None, rng: sampling.seed.map_or_else(Rng::from_time, Rng::new), ids: Vec::new(),
             lookup_prompt, suffix: None,
             stopped: false, start, prompt_elapsed: None, draft_time: Duration::ZERO, verify_time: Duration::ZERO,
-            drafted: 0, accepted: 0, acceptance: Default::default(), shadow: None,
+            chain: ChainTracker::default(),
         }))
     }
 
@@ -197,8 +194,8 @@ impl GenerationState {
         let round = Instant::now();
         let mut draft = self.propose(model, anchor, limit, suffix, &is_stop)?;
         if let Some(cost) = &model.spec_cost {
-            let chosen = cost.choose_after_baseline(&[draft.len()], &[&self.acceptance])[0];
-            self.trim_draft(&mut draft, chosen);
+            let chosen = cost.choose_after_baseline(&[draft.len()], &[&self.chain.acceptance])[0];
+            self.chain.trim(&mut draft, chosen);
         }
         if draft.is_empty() {
             let next = predicted_token(model.forward(&mut self.seq, anchor, Readout::next(sampling, &mut self.rng))?)?;
@@ -252,20 +249,13 @@ impl GenerationState {
                     .map_or(neural, |ids| ids.into_iter().map(|id| id as u32).collect())
             } else { neural }
         };
-        if let Some(first_stop) = draft.iter().position(|&token| is_stop(token)) {
-            draft.truncate(first_stop);
-        }
+        ChainTracker::truncate_at_stop(&mut draft, is_stop);
         self.draft_time += start.elapsed();
         Ok(draft)
     }
 
-    fn trim_draft(&mut self, draft: &mut Vec<u32>, limit: usize) {
-        self.shadow = draft.first().copied().filter(|_| limit == 0);
-        draft.truncate(limit);
-    }
-
     fn note_decode(&mut self, next: u32) {
-        if let Some(draft) = self.shadow.take() { self.acceptance.note(usize::from(draft == next), 1); }
+        self.chain.note_decode(next);
         self.pending = Some(next);
     }
 
@@ -273,9 +263,7 @@ impl GenerationState {
         &mut self, draft: &[u32], kept: usize, next: u32,
         is_stop: impl Fn(u32) -> bool, cancelled: impl Fn() -> bool, mut publish: impl FnMut(u32) -> bool,
     ) -> bool {
-        self.acceptance.note(kept, draft.len().min(kept + 1));
-        self.accepted += kept;
-        self.drafted += draft.len();
+        self.chain.note_verified(draft.len(), kept, false);
         for &token in &draft[..kept] {
             if cancelled() || !self.emit(token, &is_stop, &mut publish) {
                 return false;
@@ -305,9 +293,9 @@ impl GenerationState {
 
     fn result(self, model: &Model) -> Option<Generation> {
         let prompt_elapsed = self.prompt_elapsed?;
-        if self.drafted > 0 {
+        if self.chain.drafted > 0 {
             crate::eprintln!("{} proposed in {:.3}s, verified in {:.3}s; accepted {} / {} draft tokens", model.draft_name(),
-                self.draft_time.as_secs_f64(), self.verify_time.as_secs_f64(), self.accepted, self.drafted);
+                self.draft_time.as_secs_f64(), self.verify_time.as_secs_f64(), self.chain.accepted, self.chain.drafted);
         }
         Some(Generation {
             ids: self.ids, stop: self.stopped, prompt_elapsed, decode_elapsed: self.start.elapsed(),
@@ -324,23 +312,50 @@ fn predicted_token(out: Option<Prediction>) -> Result<u32> {
     }
 }
 
+struct RecurrentBackend {
+    model: Model,
+    text: Arc<Text>,
+    suffix: SuffixCorpus,
+    cache: EmbedCache,
+}
+
+impl StepBackend for RecurrentBackend {
+    type Request = ActiveRequest;
+
+    fn prepare(&mut self, job: &mut GenRequest) -> Result<ActiveRequest> {
+        start_job(&self.model, &self.text, job, &mut self.cache)
+    }
+
+    fn open(&mut self, job: &GenRequest, work: &mut ActiveRequest, row: usize, may_wait: bool) -> Result<bool> {
+        open_job(&mut self.model, job, work, row, may_wait)
+    }
+
+    fn advance(&mut self, job: &mut GenRequest, work: &mut ActiveRequest, stop: &AtomicBool, stats: &SchedStats) -> Result<Option<Finish>> {
+        advance_job(&mut self.model, &mut self.suffix, job, work, stop, stats)
+    }
+
+    fn advance_batch(&mut self, jobs: &mut ActiveSteps<ActiveRequest>, stop: &AtomicBool, stats: &SchedStats) -> (usize, Result<()>) {
+        advance_batch(&mut self.model, &self.suffix, jobs, stop, stats)
+    }
+
+    fn cached_prefixes(&self) -> usize {
+        self.model.cached_prefixes()
+    }
+}
+
 pub(crate) async fn start_worker(
     path: PathBuf, mut options: Options, checkpoint: crate::launch::PreparedCheckpoint, text: Arc<Text>, queue: usize,
 ) -> Result<Scheduler> {
     options.max_seqs = options.max_seqs.min(queue.max(1));
-    Scheduler::start_steps(
+    Scheduler::start_backend(
         queue,
         options.max_seqs,
         move || {
             let stage = crate::logging::stage("model weights and CUDA buffers");
             let model = Model::with_prepared(&path, options, &checkpoint)?;
             stage.done("ready");
-            Ok((model, SuffixCorpus::default(), EmbedCache::default()))
+            Ok(RecurrentBackend { model, text, suffix: SuffixCorpus::default(), cache: EmbedCache::default() })
         },
-        move |(model, _, cache), job| start_job(model, &text, job, cache),
-        |(model, _, _), job, work, row, may_wait| open_job(model, job, work, row, may_wait),
-        |(model, suffix, _), job, work, stop, stats| advance_job(model, suffix, job, work, stop, stats),
-        |(model, suffix, _), jobs, stop, stats| advance_batch(model, suffix, jobs, stop, stats),
     ).await
 }
 
@@ -439,10 +454,7 @@ fn prefill_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>, count
     }
     let elapsed = t0.elapsed();
     account_batch_routes(jobs, count, model.cpu_expert_routes() - before);
-    stats.prefill_tokens.fetch_add(rows as u64, Ordering::Relaxed);
-    stats.prefill_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-    stats.prefill_step.observe(elapsed.as_secs_f64());
-    stats.cache_entries.store(model.cached_prefixes(), Ordering::Relaxed);
+    stats.record_prefill(rows, elapsed, model.cached_prefixes());
     Ok(())
 }
 
@@ -461,10 +473,10 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
     }
     if let Some(cost) = &model.spec_cost {
         let max: Vec<_> = inputs.iter().map(|(_, draft)| draft.len()).collect();
-        let acc: Vec<_> = jobs.iter().take(count).map(|(_, _, work)| &work.generation.as_ref().unwrap().acceptance).collect();
+        let acc: Vec<_> = jobs.iter().take(count).map(|(_, _, work)| &work.generation.as_ref().unwrap().chain.acceptance).collect();
         let chosen = cost.choose_after_baseline(&max, &acc);
         for (((_, _, work), (_, draft)), length) in jobs.iter_mut().zip(&mut inputs).zip(chosen) {
-            work.generation.as_mut().unwrap().trim_draft(draft, length);
+            work.generation.as_mut().unwrap().chain.trim(draft, length);
         }
     }
     let inputs: Vec<_> = inputs.into_iter().map(|(anchor, draft)| {
@@ -492,6 +504,8 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
     let verify_elapsed = verify_start.elapsed();
     let picks: Vec<_> = steps.into_iter().map(|step| step.result).collect();
     let mut emitted = count;
+    let mut spec_rounds = 0usize;
+    let mut spec_emitted = 0usize;
     for (((_, job, work), (_, draft)), prediction) in jobs.iter_mut().zip(&inputs).zip(picks) {
         let state = work.generation.as_mut().unwrap();
         match prediction {
@@ -501,7 +515,10 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
                 state.verify_time += verify_elapsed;
                 state.accept(draft, kept, next, |id| job.stop_ids.contains(&(id as i32)),
                     || stop.load(Ordering::Relaxed) || job.abandoned(), |id| publish(job, &mut work.timing, stats, id));
-                emitted += state.ids.len() - prior;
+                let delta = state.ids.len() - prior;
+                emitted += delta;
+                spec_rounds += 1;
+                spec_emitted += 1 + delta;
             }
             Some(Prediction::Cancelled) => {}
             None => anyhow::bail!("decode batch returned no prediction"),
@@ -510,9 +527,8 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
     let elapsed = t0.elapsed();
     if let Some(cost) = &mut model.spec_cost { cost.note_round(count, verified_rows, elapsed.as_secs_f64()); }
     account_batch_routes(jobs, count, model.cpu_expert_routes() - before);
-    stats.generation_tokens.fetch_add(emitted as u64, Ordering::Relaxed);
-    stats.decode_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-    stats.decode_step.observe(elapsed.as_secs_f64());
+    stats.record_decode(emitted, elapsed);
+    stats.record_spec(spec_rounds, spec_emitted);
     Ok(())
 }
 
@@ -527,9 +543,7 @@ fn begin_request(job: &GenRequest, work: &mut ActiveRequest, stats: &SchedStats)
     if work.started { return; }
     let prompt_tokens = work.input.len();
     let cached_tokens = work.generation.as_ref().unwrap().cached_tokens;
-    let _ = job.events.send(GenEvent::Started { prompt_tokens, cached_tokens });
-    stats.prompt_tokens.fetch_add(prompt_tokens as u64, Ordering::Relaxed);
-    stats.cached_tokens.fetch_add(cached_tokens as u64, Ordering::Relaxed);
+    stats.record_started(job, prompt_tokens, cached_tokens);
     work.started = true;
 }
 
@@ -554,6 +568,7 @@ fn advance_job(
     let cpu_before = model.cpu_expert_routes();
     let position = state.seq.len();
     let generated = state.ids.len();
+    let drafted_before = state.chain.drafted;
     let prefill = state.prompt_elapsed.is_none();
     let start = Instant::now();
     let pending = state.advance(model, &work.input, &job.params, suffix,
@@ -562,18 +577,12 @@ fn advance_job(
     work.cpu_routes += model.cpu_expert_routes() - cpu_before;
     if prefill {
         let rows = state.seq.len() - position;
-        if rows > 0 {
-            stats.prefill_tokens.fetch_add(rows as u64, Ordering::Relaxed);
-            stats.prefill_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-            stats.prefill_step.observe(elapsed.as_secs_f64());
-            stats.cache_entries.store(model.cached_prefixes(), Ordering::Relaxed);
-        }
+        stats.record_prefill(rows, elapsed, model.cached_prefixes());
     } else {
         let tokens = state.ids.len() - generated;
-        if tokens > 0 {
-            stats.generation_tokens.fetch_add(tokens as u64, Ordering::Relaxed);
-            stats.decode_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
-            stats.decode_step.observe(elapsed.as_secs_f64());
+        stats.record_decode(tokens, elapsed);
+        if state.chain.drafted > drafted_before {
+            stats.record_spec(1, tokens);
         }
     }
     if pending {

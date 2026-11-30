@@ -384,6 +384,54 @@ impl Acceptance {
     }
 }
 
+/// Shared chain-speculation tracker used by every scheduler backend: owns depth acceptance,
+/// shadow-draft scoring when adaptive cost trims a draft to zero, and cumulative counts.
+pub(crate) struct ChainTracker<T> {
+    pub(crate) acceptance: Acceptance,
+    shadow: Option<T>,
+    pub(crate) drafted: usize,
+    pub(crate) accepted: usize,
+}
+
+impl<T> Default for ChainTracker<T> {
+    fn default() -> Self {
+        Self { acceptance: Acceptance::default(), shadow: None, drafted: 0, accepted: 0 }
+    }
+}
+
+impl<T: Copy + Eq> ChainTracker<T> {
+    pub(crate) fn trim(&mut self, draft: &mut Vec<T>, limit: usize) {
+        self.shadow = draft.first().copied().filter(|_| limit == 0);
+        draft.truncate(limit);
+    }
+
+    pub(crate) fn set_shadow(&mut self, token: Option<T>) {
+        self.shadow = token;
+    }
+
+    pub(crate) fn note_decode(&mut self, next: T) {
+        if let Some(draft) = self.shadow.take() {
+            self.acceptance.note(usize::from(draft == next), 1);
+        }
+    }
+
+    pub(crate) fn note_verified(&mut self, drafted: usize, matched: usize, stopped_early: bool) {
+        if drafted == 0 {
+            return;
+        }
+        let tried = if stopped_early { matched } else { (matched + 1).min(drafted) };
+        self.acceptance.note(matched, tried);
+        self.drafted += drafted;
+        self.accepted += matched;
+    }
+
+    pub(crate) fn truncate_at_stop(draft: &mut Vec<T>, is_stop: impl Fn(T) -> bool) {
+        if let Some(first_stop) = draft.iter().position(|&token| is_stop(token)) {
+            draft.truncate(first_stop);
+        }
+    }
+}
+
 /// Online cost model of speculation: seconds of a one-token decode step and of a verify round of n rows (verify +
 /// commit and the next draft), as decayed means. A round with a draft of d tokens emits 1 + sum_{j=1..d} prod_{i<=j} c_i tokens on
 /// average (c_i: the request's acceptance at depth i); the draft is cut to the length with the most tokens per second,
@@ -556,6 +604,22 @@ mod tests {
             Some((2, true))
         });
         assert_eq!((emitted, reads), (1, 1));
+    }
+
+    #[test]
+    fn chain_tracker_scores_shadow_drafts_and_stop_truncation() {
+        let mut tracker = ChainTracker::<i64>::default();
+        let mut draft = vec![10, 20, 30, 99, 40];
+        ChainTracker::truncate_at_stop(&mut draft, |t| t == 99);
+        assert_eq!(draft, [10, 20, 30]);
+        tracker.trim(&mut draft, 0);
+        assert!(draft.is_empty());
+        tracker.note_decode(10);
+        assert!(tracker.acceptance.conditional(1, 0.5) > 0.5);
+        tracker.note_verified(3, 2, false);
+        assert_eq!((tracker.drafted, tracker.accepted), (3, 2));
+        tracker.note_verified(3, 1, true);
+        assert_eq!((tracker.drafted, tracker.accepted), (6, 3));
     }
 
     #[test]
