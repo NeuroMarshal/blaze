@@ -132,8 +132,7 @@ fn resolve(command: clap::Command, mut args: Vec<OsString>) -> Result<(Vec<OsStr
     if path.is_none() && preset.is_none() {
         return Ok((args, Value::Object(Map::new())));
     }
-    let subcommand = args.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
-    if subcommand != "serve" {
+    if args.get(1).and_then(|arg| arg.to_str()) != Some("serve") {
         bail!("--config and --preset are supported for serving");
     }
     let mut value = match &path {
@@ -170,7 +169,7 @@ fn resolve(command: clap::Command, mut args: Vec<OsString>) -> Result<(Vec<OsStr
         }
     }
     let obj = &*obj;
-    let serve = command.find_subcommand(subcommand).context("missing serving subcommand")?;
+    let serve = command.find_subcommand("serve").context("missing serving subcommand")?;
     let mut defaults = Vec::<OsString>::new();
     for (key, value) in obj {
         let key = key.replace('_', "-");

@@ -1935,7 +1935,7 @@ impl Model {
             let avail = crate::gpu::host_available_bytes().unwrap_or(16usize << 30);
             tokens = tokens.min(self.opts.max_seqs.max(1) * positions);
             auto.host_budget.fetch_min(avail / 8, std::sync::atomic::Ordering::SeqCst);
-            auto.host_bytes_per_token.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst,
+            auto.host_bytes_per_token.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst,
                 |bytes| bytes.checked_add(pool_bytes)).map_err(|_| anyhow!("host KV size per token overflows"))?;
         } else if moe {
             // every GiB of expert slots speeds up every token, KV beyond the contexts in use none: MOE_AUTO_CONTEXT
