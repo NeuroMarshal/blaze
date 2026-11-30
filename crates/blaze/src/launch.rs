@@ -6,7 +6,7 @@ use crate::config::{CheckpointMetadata, ModelConfig};
 use crate::attention::PrefillAttention;
 use crate::kv::{KvDtype, KvLayout};
 use crate::layer_walk::PipelineLayout;
-pub use crate::speculation::Method;
+pub use crate::speculation::{DraftLimits, DraftOverrides, Method};
 use crate::vision::{self, EncoderBatch, VisionMode};
 use anyhow::{Result, ensure};
 use clap::ValueEnum;
@@ -25,6 +25,7 @@ pub struct RuntimeDefaults {
     pub reserve_gib: f64,
     pub elastic_reserve_gib: f64,
     pub image_limit: usize,
+    pub draft_tokens: Option<usize>,
     pub kv_rotate: crate::model::KvRotate,
     pub gemm: crate::linear::GemmRoute,
     pub prefill_a16: crate::model::PrefillA16,
@@ -41,7 +42,7 @@ impl Default for RuntimeDefaults {
         Self {
             ple_threads: 64, ple_cache_gib: 4.0,
             pp_chunk: 512, l2_prefetch_mib: None,
-            reserve_gib: 0.8, elastic_reserve_gib: 0.8, image_limit: 999,
+            reserve_gib: 0.8, elastic_reserve_gib: 0.8, image_limit: 999, draft_tokens: None,
             kv_rotate: Default::default(), gemm: Default::default(), prefill_a16: Default::default(),
             verify_attention: Default::default(), attn_f16_acc: Default::default(),
             kv_layout: Default::default(), kv_dtype: Default::default(), attention: Default::default(),
@@ -86,6 +87,7 @@ impl RuntimeOverrides {
             reserve_gib: self.reserve_gib.unwrap_or(defaults.reserve_gib),
             elastic_reserve_gib: self.reserve_gib.unwrap_or(defaults.elastic_reserve_gib),
             image_limit: defaults.image_limit,
+            draft_tokens: defaults.draft_tokens,
             kv_rotate: self.kv_rotate.unwrap_or(defaults.kv_rotate),
             gemm: self.gemm.unwrap_or(defaults.gemm),
             prefill_a16: self.prefill_a16.unwrap_or(defaults.prefill_a16),
@@ -118,11 +120,9 @@ pub struct LaunchOptions<'a> {
     pub mtp_head_vocab: usize,
     pub mtp_head_cands: usize,
     pub speculation: Method,
-    pub draft_tree_width: Option<usize>,
+    pub mtp_window: usize,
+    pub draft_limits: DraftOverrides,
     pub draft_head: crate::drafter::HeadPlacement,
-    pub draft_tokens: usize,
-    pub suffix_assist: usize,
-    pub max_verify: Option<usize>,
     pub vision: VisionMode,
 }
 
@@ -155,6 +155,8 @@ impl PreparedCheckpoint {
 pub struct LaunchPlan {
     checkpoint: PreparedCheckpoint,
     executor: Executor,
+    pub draft_limits: DraftLimits,
+    pub speculation: Method,
     pub effective: Value,
     pub runtime: RuntimeDefaults,
 }
@@ -171,20 +173,30 @@ impl LaunchOptions<'_> {
             ensure!(kind != Kind::Eagle || !checkpoint.model.uses_looped_executor(),
                 "--draft-model selects EAGLE-4, which requires target activation taps unavailable in the recurrent executor");
         }
-        ensure!(self.draft_tree_width.unwrap_or(0) <= 1 || kind == Some(Kind::Eagle),
-            "--draft-tree-width requires EAGLE-4 to expand the frontier at each draft step");
         ensure!(self.draft_head == HeadPlacement::Auto || kind == Some(Kind::Eagle),
             "--draft-head-vram controls placement of the EAGLE-4 vocabulary head and requires an active EAGLE-4 drafter");
-        self.bind(checkpoint)
+        self.bind(checkpoint, kind)
     }
 
-    fn bind(self, checkpoint: CheckpointMetadata) -> Result<LaunchPlan> {
+    fn bind(mut self, checkpoint: CheckpointMetadata, kind: Option<crate::drafter::Kind>) -> Result<LaunchPlan> {
         let model = &checkpoint.model;
         ensure!(!self.speculation.needs_checkpoint() || self.draft.is_some(),
             "--spec-method {} needs --draft-model", self.speculation);
         let looped = model.uses_looped_executor();
         let runtime = self.runtime.resolve(model)?;
+        if self.speculation == Method::Auto && self.mtp_window > 0 && self.draft.is_none() {
+            self.speculation = Method::Mtp;
+        }
+        ensure!(self.speculation != Method::Mtp || self.draft.is_none(),
+            "--spec-method mtp uses the target MTP head and cannot bind --draft-model");
+        let capacity = if looped { self.chunk } else { usize::MAX };
+        let draft_limits = self.draft_limits.resolve(self.speculation, kind, runtime.draft_tokens, capacity)?;
         let mut effective = json!({
+            "speculation": self.speculation.to_string(),
+            "max_verify": draft_limits.verify,
+            "draft_tokens": draft_limits.tokens,
+            "draft_tree_width": draft_limits.tree_width,
+            "suffix_assist": draft_limits.suffix_assist,
             "kind": if looped { "looped" } else { "layered" },
             "architecture": model.architecture,
             "tensor_parallel": self.tp,
@@ -206,13 +218,13 @@ impl LaunchOptions<'_> {
                 Executor::Layered
             }
             true => {
-                let options = crate::inkling::Options::from_launch(&self, runtime, &checkpoint.metadata.model)?;
+                let options = crate::inkling::Options::from_launch(&self, draft_limits, runtime, &checkpoint.metadata.model)?;
                 effective["context"] = json!(options.context);
                 effective["drafter"] = json!(options.draft.as_deref());
                 Executor::Looped(options)
             }
         };
-        Ok(LaunchPlan { checkpoint, executor, effective, runtime })
+        Ok(LaunchPlan { checkpoint, executor, effective, runtime, draft_limits, speculation: self.speculation })
     }
 }
 
@@ -427,10 +439,10 @@ mod tests {
             graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, cache_rows: 4,
             context: Some(8192), yarn_factor: None, chunk: 1024,
             runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Nvfp4FourOverSix), ..Default::default() }, kv_host: false,
-            suffix_assist: 0, kv_tokens: None, max_verify: None,
+            mtp_window: 0, kv_tokens: None,
             experts: crate::expert_runtime::ExpertOptions { threads: 8, ..Default::default() }, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0, mtp_head_cands: 0,
-            draft_tree_width: None, draft_head: Default::default(),
-            speculation: Method::Auto, draft_tokens: 4, vision: VisionMode::Off,
+            draft_limits: DraftOverrides { tokens: Some(4), ..Default::default() }, draft_head: Default::default(),
+            speculation: Method::Auto, vision: VisionMode::Off,
         }
     }
 
@@ -462,7 +474,7 @@ mod tests {
         let mut invalid = text.clone();
         invalid["layer_types"] = json!(["attention", "linear_attention", "attention", "attention"]);
         assert!(CheckpointMetadata::from_json(json!({"model_type": "inkling2_loop", "text_config": invalid})).is_err());
-        let plan = LaunchOptions { tp: 2, pp: 1, ..options() }.bind(layered)?;
+        let plan = LaunchOptions { tp: 2, pp: 1, ..options() }.bind(layered, None)?;
         assert!(matches!(plan.executor, Executor::Layered));
         plan.checkpoint.pipeline.validate_shape(1, 2)?;
         assert!(plan.checkpoint.pipeline.validate_shape(2, 1).is_err());
@@ -472,39 +484,39 @@ mod tests {
         assert_eq!(plan.effective["context"], 8192);
         assert_eq!(plan.runtime.kv_layout, KvLayout::Paged);
 
-        let plan = LaunchOptions { speculation: Method::None, ..options() }.bind(looped()?)?;
+        let plan = LaunchOptions { speculation: Method::None, ..options() }.bind(looped()?, None)?;
         plan.checkpoint.pipeline.validate_shape(2, 1)?;
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.gpus, 2);
         assert_eq!(plan.runtime.kv_layout, KvLayout::Ring);
         assert!(LaunchOptions { runtime: RuntimeOverrides { kv_layout: Some(KvLayout::Paged), ..Default::default() },
-            ..options() }.bind(looped()?).is_err());
+            ..options() }.bind(looped()?, None).is_err());
         assert_eq!(opts.context, 8192);
         assert_eq!(opts.cache_rows, 4);
         assert_eq!(opts.kv_dtype, crate::inkling::KvDtype::Nvfp4FourOverSix);
         assert_eq!(opts.prefill_attention, PrefillAttention::Auto);
         assert!(opts.draft.is_none());
-        let plan = LaunchOptions { speculation: Method::Ngram, chunk: 3, ..options() }.bind(looped()?)?;
+        let plan = LaunchOptions { speculation: Method::Ngram, chunk: 3, ..options() }.bind(looped()?, None)?;
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.lookup_draft, Some(crate::sched::LookupDraft::Ngram(2)));
         assert!(opts.draft.is_none());
-        assert!(LaunchOptions { pp: 3, ..options() }.bind(looped()?).is_ok());
-        assert!(LaunchOptions { pp: 4, ..options() }.bind(looped()?).is_err());
-        let plan = LaunchOptions { tp: 2, ..options() }.bind(looped()?)?;
+        assert!(LaunchOptions { pp: 3, ..options() }.bind(looped()?, None).is_ok());
+        assert!(LaunchOptions { pp: 4, ..options() }.bind(looped()?, None).is_err());
+        let plan = LaunchOptions { tp: 2, ..options() }.bind(looped()?, None)?;
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.tensor_ranks, 2);
-        assert!(LaunchOptions { tp: 3, ..options() }.bind(looped()?).is_err());
-        assert!(LaunchOptions { remote_stage: true, ..options() }.bind(looped()?).is_err());
-        assert!(LaunchOptions { vision: VisionMode::Cpu, ..options() }.bind(looped()?).is_err());
-        assert!(LaunchOptions { yarn_factor: Some(2.0), ..options() }.bind(looped()?).is_err());
-        assert!(LaunchOptions { draft: None, speculation: Method::Dflash, ..options() }.bind(looped()?).is_err());
-        assert!(LaunchOptions { draft: None, speculation: Method::Mtp, ..options() }.bind(looped()?).is_err());
+        assert!(LaunchOptions { tp: 3, ..options() }.bind(looped()?, None).is_err());
+        assert!(LaunchOptions { remote_stage: true, ..options() }.bind(looped()?, None).is_err());
+        assert!(LaunchOptions { vision: VisionMode::Cpu, ..options() }.bind(looped()?, None).is_err());
+        assert!(LaunchOptions { yarn_factor: Some(2.0), ..options() }.bind(looped()?, None).is_err());
+        assert!(LaunchOptions { draft: None, speculation: Method::Dflash, ..options() }.bind(looped()?, None).is_err());
+        assert!(LaunchOptions { draft: None, speculation: Method::Mtp, ..options() }.bind(looped()?, None).is_err());
         let mut checkpoint = looped()?;
         checkpoint.model.mtp_layers = 3;
-        let plan = LaunchOptions { draft: None, speculation: Method::Mtp, draft_tokens: 9, ..options() }.bind(checkpoint)?;
+        let plan = LaunchOptions { draft: None, speculation: Method::Mtp, draft_limits: DraftOverrides { tokens: Some(9), ..Default::default() }, ..options() }.bind(checkpoint, None)?;
         let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
         assert_eq!(opts.dspark_tokens, 7);
-        assert!(LaunchOptions { runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Fp8), ..Default::default() }, ..options() }.bind(looped()?).is_err());
+        assert!(LaunchOptions { runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Fp8), ..Default::default() }, ..options() }.bind(looped()?, None).is_err());
         Ok(())
     }
 }

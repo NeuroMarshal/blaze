@@ -63,6 +63,48 @@ impl Method {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct DraftLimits {
+    pub verify: usize,
+    pub tree_width: usize,
+    pub tokens: usize,
+    pub suffix_assist: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct DraftOverrides {
+    pub verify: Option<usize>,
+    pub tree_width: Option<usize>,
+    pub tokens: Option<usize>,
+    pub suffix_assist: Option<usize>,
+}
+
+impl DraftOverrides {
+    pub fn resolve(self, method: Method, kind: Option<crate::drafter::Kind>, default_tokens: Option<usize>,
+                   row_capacity: usize) -> Result<DraftLimits> {
+        use crate::drafter::Kind;
+        let (verify, width, tokens) = match (method, kind) {
+            (Method::None, _) => (0, 0, 0),
+            (Method::Mtp, _) => (4, 0, 3),
+            (_, Some(Kind::Eagle)) => (16, 4, 15),
+            (_, Some(Kind::DFlash)) => (9, 0, 7),
+            _ => (9, 0, 8),
+        };
+        let tree_width = self.tree_width.unwrap_or(width);
+        ensure!(tree_width <= 1 || kind == Some(Kind::Eagle),
+            "--draft-tree-width {tree_width}: only EAGLE-4 can expand a draft frontier");
+        let assist = if tree_width <= 1 && (method == Method::Mtp || kind.is_some()) {
+            self.suffix_assist.unwrap_or(if method == Method::Mtp { 8 } else { 0 })
+        } else { 0 };
+        let tokens = self.tokens.or(default_tokens).unwrap_or(tokens);
+        let verify = if method == Method::None { 0 } else {
+            self.verify.unwrap_or(verify.max(tokens.max(assist).saturating_add(1))).min(row_capacity)
+        };
+        let budget = verify.saturating_sub(1);
+        Ok(DraftLimits { verify, tree_width, tokens: tokens.min(budget), suffix_assist: assist.min(budget) })
+    }
+}
+
 /// Rows of the last target step to extend the draft over, for one sequence.
 #[derive(Clone, Debug)]
 pub struct DraftItem {

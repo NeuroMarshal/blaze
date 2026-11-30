@@ -19,7 +19,7 @@ pub use crate::attention::PrefillAttention;
 
 impl Options {
     pub(crate) fn from_launch(
-        launch: &crate::launch::LaunchOptions<'_>, runtime: crate::launch::RuntimeDefaults,
+        launch: &crate::launch::LaunchOptions<'_>, limits: crate::launch::DraftLimits, runtime: crate::launch::RuntimeDefaults,
         model: &crate::config::ModelConfig,
     ) -> anyhow::Result<Self> {
         use crate::speculation::Method;
@@ -56,8 +56,7 @@ impl Options {
             "--gemm {:?}: relative decoder Linear projections bind BF16 weights", runtime.gemm);
         ensure!(runtime.attn_f16_acc.fp16() != Some(true),
             "--attn-f16-acc {:?}: relative Attention accumulates in FP32", runtime.attn_f16_acc);
-        let draft_budget = launch.max_verify.unwrap_or(usize::MAX).saturating_sub(1).min(launch.chunk - 1);
-        let limit = launch.draft_tokens.min(draft_budget);
+        let limit = limits.tokens;
         let dspark_tokens = if launch.speculation == Method::Mtp {
             ensure!(launch.draft.is_none() && launch.mtp_model.is_none(),
                 "this MTP operation uses the draft tensors in the target checkpoint");
@@ -88,7 +87,7 @@ impl Options {
             prefill_attention: runtime.attention,
             draft: draft.map(std::path::Path::to_owned),
             lookup_draft: launch.speculation.lookup(limit),
-            suffix_assist: if limit > 0 && (draft.is_some() || dspark_tokens > 0) { launch.suffix_assist.min(draft_budget) } else { 0 },
+            suffix_assist: if limit > 0 && (draft.is_some() || dspark_tokens > 0) { limits.suffix_assist } else { 0 },
             dspark_tokens,
             dspark_head_vocab: launch.mtp_head_vocab,
             prefill_chunk: launch.chunk,

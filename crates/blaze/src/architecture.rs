@@ -123,7 +123,7 @@ pub(crate) const INKLING: Architecture = Architecture {
     sequence_storage: SequenceStorage::VisitRings,
     attention: LayerKind::Relative,
     routed_layers: |_, layers| Ok((0..layers).collect()),
-    defaults: || RuntimeDefaults { pp_chunk: 0, l2_prefetch_mib: Some(0), kv_layout: KvLayout::Ring, reserve_gib: 0.5, elastic_reserve_gib: 0.375, image_limit: 4, ..Default::default() },
+    defaults: || RuntimeDefaults { pp_chunk: 0, l2_prefetch_mib: Some(0), kv_layout: KvLayout::Ring, reserve_gib: 0.5, elastic_reserve_gib: 0.375, image_limit: 4, draft_tokens: Some(4), ..Default::default() },
 };
 
 const REGISTERED: &[&Architecture] = &[&QWEN35, &QWEN4_EXP, &INKLING];

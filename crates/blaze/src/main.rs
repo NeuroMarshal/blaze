@@ -196,32 +196,19 @@ impl EngineArgs {
         anyhow::ensure!(self.kv_tokens=="auto" || self.kv_tokens.parse::<usize>().is_ok_and(|n|n>0), "--kv-tokens must be auto or a positive integer");
         Ok(())
     }
-    /// Suffix assist's draft length: the flag, else 8 with the MTP head (its chains are 3 long), else off.
-    fn assist(&self) -> usize {
-        self.suffix_assist.unwrap_or(if self.mtp_window > 0 && self.draft_model.is_none() { 8 } else { 0 })
+    fn draft_overrides(&self, tokens: Option<usize>) -> blaze::launch::DraftOverrides {
+        blaze::launch::DraftOverrides {
+            verify: self.max_verify,
+            tree_width: self.draft_tree_width,
+            tokens,
+            suffix_assist: self.suffix_assist,
+        }
     }
 
-    /// The speculation defaults of the draft source: (verify rows, tree width, draft tokens per verify) measured best on
-    /// the 27B (`concurrent_test.py`): EAGLE-4 trees 16 rows of width 4; DFlash2 9 rows, 7 drafts; suffix decoding 9
-    /// rows, 8 drafts. Explicit flags win.
-    fn spec_defaults(&self) -> Result<(usize, usize, usize)> {
+    fn draft_limits(&self, runtime: blaze::launch::RuntimeDefaults) -> Result<blaze::launch::DraftLimits> {
         let kind = self.draft_model.as_deref().map(blaze::drafter::kind).transpose()?;
-        let (verify, width, drafts) = match kind {
-            Some(blaze::drafter::Kind::Eagle) => (16, 4, 15),
-            Some(blaze::drafter::Kind::DFlash) => (9, 0, 7),
-            // the checkpoint's own MTP head: chains of 3 (each draft step reads the whole LM head: longer chains lose)
-            None if self.mtp_window > 0 => (4, 0, 3),
-            None => (9, 0, 8),
-        };
-        let drafter = self.draft_model.is_some() || self.mtp_window > 0;
-        let assist = if drafter { self.assist() } else { 0 };
-        let verify = self.max_verify.unwrap_or(if assist > 0 { verify.max(assist.saturating_add(1)) } else { verify });
-        let width = self.draft_tree_width.unwrap_or(width);
-        // draft trees are EAGLE-4's: DFlash drafts a block, MTP and n-gram sources chains
-        if width > 1 && !matches!(kind, Some(blaze::drafter::Kind::Eagle)) {
-            anyhow::bail!("--draft-tree-width {width}: draft trees need an EAGLE-4 --draft-model (DFlash, MTP and n-gram drafts are chains)");
-        }
-        Ok((verify, width, drafts.min(verify.saturating_sub(1))))
+        let method = if kind.is_none() && self.mtp_window > 0 { Method::Mtp } else { Method::Auto };
+        self.draft_overrides(None).resolve(method, kind, runtime.draft_tokens, usize::MAX)
     }
 
     fn load(&self, chunk: Option<usize>, full_logits: bool) -> Result<blaze::engine::Engine> {
@@ -266,7 +253,7 @@ impl EngineArgs {
         }
     }
 
-    fn launch_plan(&self, speculation: Method, draft_tokens: usize, vision: blaze::vision::VisionMode) -> Result<blaze::launch::LaunchPlan> {
+    fn launch_plan(&self, speculation: Method, draft_tokens: Option<usize>, vision: blaze::vision::VisionMode) -> Result<blaze::launch::LaunchPlan> {
         self.validate()?;
         blaze::launch::LaunchOptions {
             graphs: !self.no_graphs,
@@ -287,29 +274,27 @@ impl EngineArgs {
             mtp_head_vocab: self.mtp_head_vocab,
             mtp_head_cands: self.mtp_head_cands.unwrap_or(0),
             speculation,
-            draft_tree_width: self.draft_tree_width,
+            mtp_window: self.mtp_window,
+            draft_limits: self.draft_overrides(draft_tokens),
             draft_head: self.draft_head_vram,
-            suffix_assist: self.assist(),
-            draft_tokens,
-            max_verify: self.max_verify,
             vision,
         }.resolve(&self.model)
     }
 
     fn load_with(
         &self, chunk: Option<usize>, full_logits: bool, vision_vram: usize, vision_gpu: bool,
-        prepared: Option<(blaze::launch::PreparedCheckpoint, blaze::launch::RuntimeDefaults)>,
+        prepared: Option<(blaze::launch::PreparedCheckpoint, blaze::launch::RuntimeDefaults, blaze::launch::DraftLimits)>,
     ) -> Result<blaze::engine::Engine> {
-        let (checkpoint, runtime) = match prepared {
+        let (checkpoint, runtime, limits) = match prepared {
             Some(prepared) => prepared,
             None => {
                 let metadata = blaze::config::CheckpointMetadata::load(&self.model)?;
                 let runtime = self.runtime_overrides().resolve(&metadata.model)?;
                 let checkpoint = blaze::launch::PreparedCheckpoint::new(metadata, self.pp.max(1), self.tp.max(1))?;
-                (checkpoint, runtime)
+                (checkpoint, runtime, self.draft_limits(runtime)?)
             }
         };
-        let (opts, world) = self.options(chunk, full_logits, vision_vram, vision_gpu, runtime)?;
+        let (opts, world) = self.options(chunk, full_logits, vision_vram, vision_gpu, runtime, limits)?;
         let name = self.model.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let stage = blaze::logging::stage(format!("engine: {name} on {world} GPU{}", if world > 1 { "s" } else { "" }));
         let e = blaze::engine::Engine::with_prepared(&self.model, checkpoint, opts, world, !self.no_graphs)?;
@@ -318,7 +303,7 @@ impl EngineArgs {
     }
 
     /// The engine options of these arguments and the GPUs they take.
-    fn options(&self, chunk: Option<usize>, full_logits: bool, vision_vram: usize, vision_gpu: bool, runtime: blaze::launch::RuntimeDefaults) -> Result<(blaze::model::Options, usize)> {
+    fn options(&self, chunk: Option<usize>, full_logits: bool, vision_vram: usize, vision_gpu: bool, runtime: blaze::launch::RuntimeDefaults, limits: blaze::launch::DraftLimits) -> Result<(blaze::model::Options, usize)> {
         self.validate()?;
         anyhow::ensure!(chunk.is_none_or(|n|n>0), "chunk size must be positive");
         let head_vram = self.draft_head_vram.in_vram();
@@ -337,7 +322,7 @@ impl EngineArgs {
                                               self.mtp_head_vocab)?;
             later_vram.iter_mut().for_each(|x| *x += b);
         }
-        let (max_verify, tree_width, _) = self.spec_defaults()?;
+        let blaze::launch::DraftLimits { verify: max_verify, tree_width, .. } = limits;
         let capacity = self.kv_capacity()?;
         let max_tokens = capacity.unwrap_or_default();
         let kv_auto = capacity.is_none().then(|| blaze::model::KvAuto::new(world));
@@ -664,7 +649,7 @@ fn main() -> Result<()> {
         Command::StageWorker { engine, listen } => {
             let metadata = blaze::config::CheckpointMetadata::load(&engine.model)?;
             let runtime = engine.runtime_overrides().resolve(&metadata.model)?;
-            let (opts, _) = engine.options(None, false, 0, false, runtime)?;
+            let (opts, _) = engine.options(None, false, 0, false, runtime, engine.draft_limits(runtime)?)?;
             blaze::engine::remote::serve(&listen, &engine.model, opts, !engine.no_graphs)
         }
         Command::Inspect { model } => blaze::inspect::run(&model),
@@ -933,7 +918,9 @@ fn main() -> Result<()> {
             blaze::logging::init(service.logging());
             let cli_sampling = serde_json::json!({"temperature":temperature,"top_p":top_p,"top_k":top_k,"min_p":min_p,"presence_penalty":presence_penalty});
             let defaults = service.sampling(&engine.model, &cli_sampling)?;
-            let mut plan = engine.launch_plan(spec_method, spec_ngram.unwrap_or(4), vision)?;
+            let mut plan = engine.launch_plan(spec_method, spec_ngram, vision)?;
+            let limits = plan.draft_limits;
+            let spec_method = plan.speculation;
             effective["sampling"] = serde_json::to_value(&defaults)?;
             effective["execution"] = plan.effective.take();
             let instruct_defaults = service.instruct_sampling(&engine.model, &cli_sampling)?;
@@ -950,11 +937,6 @@ fn main() -> Result<()> {
             if matches!(spec_method, Method::Ngram | Method::Suffix | Method::None) {
                 engine.draft_model = None;
                 engine.mtp_window = 0;
-            }
-            if spec_method == Method::None {
-                engine.max_verify = Some(0);
-                engine.draft_tree_width = Some(0);
-                engine.suffix_assist = Some(0);
             }
             let api_keys = service.keys()?;
             let name = served_model_name
@@ -988,12 +970,6 @@ fn main() -> Result<()> {
                 if engine.mtp_head_cands.is_none() && engine.mtp_head_vocab == 0 {
                     engine.mtp_head_cands = Some(32768);
                 }
-                if engine.draft_tree_width.is_some_and(|w| w > 1) {
-                    anyhow::bail!("--spec-method mtp drafts chains: no --draft-tree-width");
-                }
-                if engine.draft_model.is_some() {
-                    anyhow::bail!("--spec-method mtp uses the target's own head: no --draft-model");
-                }
             }
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
             // the API's port first: a port in use fails now, not after minutes of load, and until the model is ready every
@@ -1014,10 +990,10 @@ fn main() -> Result<()> {
                     fetch_max_bytes: image_fetch_max_mib << 20,
                     media_domains,
                 },
-                |checkpoint, runtime, vram| engine.load_with(None, false, vram, vision == blaze::vision::VisionMode::Gpu, Some((checkpoint, runtime))),
+                |checkpoint, runtime, vram| engine.load_with(None, false, vram, vision == blaze::vision::VisionMode::Gpu, Some((checkpoint, runtime, limits))),
                 |e, text| {
                     let drafter = e.info.draft_window > 0;
-                    let drafts = if spec_method == Method::None { 0 } else { spec_ngram.unwrap_or(engine.spec_defaults()?.2) };
+                    let drafts = limits.tokens;
                     {
                         let source = if spec_method == Method::Ngram { "n-gram lookup" } else if !drafter { "suffix decoding" } else if e.info.tree_width > 1 { "EAGLE-4 trees" } else { "the drafter" };
                         let tree = if e.info.tree_width > 1 { format!(" (width {}, depth up to {})", e.info.tree_width, e.info.tree_levels) } else { String::new() };
@@ -1032,13 +1008,12 @@ fn main() -> Result<()> {
                         );
                     }
                     let vocab = e.info.vocab;
-                    let (e_tree_width, e_max_verify) = (e.info.tree_width, e.info.max_verify);
                     Ok(blaze::sched::SchedConfig {
                         step_tokens,
                         max_requests: service.max_queued_requests,
                         spec_tokens: drafts,
                         spec_adaptive: !spec_fixed,
-                        suffix_assist: if drafter && e_tree_width <= 1 { engine.assist().min(e_max_verify.saturating_sub(1)) } else { 0 },
+                        suffix_assist: limits.suffix_assist,
                         draft_cands: engine.mtp_head_cands.unwrap_or(0) > 0 && engine.mtp_window > 0,
                         frequent: if engine.mtp_head_cands.unwrap_or(0) > 0 && engine.mtp_window > 0 { text.frequent_ids(vocab, 12288, 6144, 6144, 3072) } else { Vec::new() },
                         spec_method: match (spec_method, drafter) {
@@ -1059,10 +1034,11 @@ fn main() -> Result<()> {
             };
             let text = blaze::text::Text::load(&engine.model)?;
             let speculation = if engine.mtp_window > 0 { Method::Mtp } else if engine.draft_model.is_some() { Method::Draft } else { Method::None };
-            let plan = engine.launch_plan(speculation, if speculation == Method::Draft { 4 } else { 3 }, blaze::vision::VisionMode::Off)?;
+            let plan = engine.launch_plan(speculation, Some(if speculation == Method::Draft { 4 } else { 3 }), blaze::vision::VisionMode::Off)?;
+            let limits = plan.draft_limits;
             engine.validate()?;
             plan.generate(&engine.model, &text, &prompt, max_tokens, logits, |checkpoint, runtime| {
-                engine.load_with(None, logits, 0, false, Some((checkpoint, runtime)))
+                engine.load_with(None, logits, 0, false, Some((checkpoint, runtime, limits)))
             })
         }
     }
