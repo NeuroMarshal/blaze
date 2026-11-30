@@ -147,7 +147,7 @@ impl CheckpointMetadata {
     }
 }
 
-fn usize_of(v: &Value, key: &str) -> Option<usize> {
+pub(crate) fn usize_of(v: &Value, key: &str) -> Option<usize> {
     v.get(key).and_then(Value::as_u64).map(|x| x as usize)
 }
 
@@ -231,39 +231,7 @@ impl ModelConfig {
         let t = root.get("text_config").unwrap_or(root).clone();
         let hidden = need(&t, "hidden_size")?;
         let n = need(&t, "num_hidden_layers")?;
-        let inkling_loop = (layout.execution == Execution::Recurrent).then(|| InklingLoop::parse(&t, n)).transpose()?;
-        let softmax = layout.attention;
-        let layers = match t.get("layer_types").and_then(Value::as_array) {
-            Some(kinds) => kinds
-                .iter()
-                .map(|k| match k.as_str() {
-                    // Qwen4-Exp names its softmax layers by their sparse indexer (QsaConfig)
-                    Some("full_attention" | "attention" | "qwen_sparse_attention") => Ok(softmax),
-                    Some("linear_attention") => Ok(LayerKind::Linear),
-                    other => Err(anyhow!("config: unknown layer type {other:?}")),
-                })
-                .collect::<Result<Vec<_>>>()?,
-            None => match usize_of(&t, "full_attention_interval").filter(|&n| n > 0) {
-                Some(every) => (0..n).map(|i| if (i + 1) % every == 0 { softmax } else { LayerKind::Linear }).collect(),
-                None => vec![softmax; n],
-            },
-        };
-        if layers.len() != n {
-            bail!("config: {} layer types for {n} layers", layers.len());
-        }
-        anyhow::ensure!(inkling_loop.is_none() || layers.iter().all(|&kind| kind == LayerKind::Relative),
-            "recurrent residual mixing requires relative attention at each visit");
-        let walk = if let Some(repeated) = &inkling_loop {
-            LayerWalk::new(n, Some((repeated.core.clone(), repeated.passes)))?
-        } else {
-            let repeat = t.get("loop_config").filter(|v| !v.is_null()).map(|v| -> Result<_> {
-                let fields = v.as_object().context("loop_config must be an object")?;
-                ensure!(fields.keys().all(|key| matches!(key.as_str(), "core_start" | "core_end" | "num_passes")),
-                    "this checkpoint layout supports a fixed repeated core without custom loop state");
-                Ok((need(v, "core_start")?..need(v, "core_end")?, need(v, "num_passes")?))
-            }).transpose()?;
-            LayerWalk::new(n, repeat)?.ordered_stages()
-        };
+        let crate::architecture::Composition { layers, walk, inkling_loop, mlp } = (layout.compose)(&t, n, layout.attention)?;
         let heads = need(&t, "num_attention_heads")?;
         anyhow::ensure!(heads > 0, "config: num_attention_heads must be positive");
         let attn = AttnConfig {
@@ -282,29 +250,6 @@ impl ModelConfig {
             })
         } else {
             None
-        };
-        let mlp = if inkling_loop.is_some() {
-            let experts = need(&t, "n_routed_experts")?;
-            let top_k = need(&t, "num_experts_per_tok")?;
-            anyhow::ensure!(top_k > 0 && top_k <= experts, "Inkling: invalid top-k {top_k} for {experts} experts");
-            MlpConfig::Moe {
-                experts,
-                top_k,
-                intermediate: need(&t, "intermediate_size")?,
-                shared_intermediate: 0,
-                norm_topk: true,
-            }
-        } else {
-            match usize_of(&t, "num_experts") {
-                Some(experts) if experts > 0 => MlpConfig::Moe {
-                    experts,
-                    top_k: need(&t, "num_experts_per_tok")?,
-                    intermediate: need(&t, "moe_intermediate_size")?,
-                    shared_intermediate: usize_of(&t, "shared_expert_intermediate_size").unwrap_or(0),
-                    norm_topk: t.get("norm_topk_prob").and_then(Value::as_bool).unwrap_or(true),
-                },
-                _ => MlpConfig::Dense { intermediate: need(&t, "intermediate_size")? },
-            }
         };
         let rope = if inkling_loop.is_some() {
             RopeConfig { theta: 0.0, rotary_dim: 0, mrope_section: Vec::new(), mrope_interleaved: false, scaling: RopeScaling::None }

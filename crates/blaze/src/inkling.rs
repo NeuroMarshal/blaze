@@ -1,5 +1,6 @@
 mod config;
 pub use config::InklingLoop;
+pub(crate) use config::compose;
 mod cpu;
 mod dspark;
 mod dflash;
