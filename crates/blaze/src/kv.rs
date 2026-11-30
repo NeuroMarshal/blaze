@@ -60,14 +60,25 @@ impl PagePool {
         slot
     }
 
-    pub(crate) fn retain(&mut self, slots: &[u32]) {
+    pub(crate) fn share(&mut self, slots: &[u32]) -> Vec<u32> {
+        let owned = slots.to_vec();
         debug_assert!(slots.len().is_multiple_of(self.page));
         for &slot in slots.iter().step_by(self.page) {
             self.refs[slot as usize / self.page] += 1;
         }
+        owned
     }
 
-    pub(crate) fn release_tail(&mut self, slots: &[u32], keep: usize) {
+    pub(crate) fn truncate(&mut self, slots: &mut Vec<u32>, keep: usize) {
+        self.release_tail(slots, keep);
+        slots.truncate(keep);
+    }
+
+    pub(crate) fn release(&mut self, slots: Vec<u32>) {
+        self.release_tail(&slots, 0);
+    }
+
+    fn release_tail(&mut self, slots: &[u32], keep: usize) {
         let boundary = keep.div_ceil(self.page) * self.page;
         if let Some(tail) = slots.get(boundary..) {
             for &slot in tail.iter().step_by(self.page).rev() {
@@ -186,6 +197,18 @@ impl KvRow {
         let codes = slot * self.codes;
         let scales = slot * self.scales;
         [codes, code_pool + codes, 2 * code_pool + scales, 2 * code_pool + scale_pool + scales]
+    }
+}
+
+pub(crate) struct WindowReservation {
+    pub slots: usize,
+    pub visible: usize,
+}
+
+impl WindowReservation {
+    pub(crate) fn new(context: usize, window: Option<usize>, pending: usize) -> Self {
+        let visible = context.min(window.unwrap_or(context));
+        Self { slots: context.min(visible.saturating_add(pending)), visible }
     }
 }
 
@@ -377,22 +400,20 @@ mod tests {
         for _ in 0..4 {
             pool.append(&mut sequence);
         }
-        let prefix = sequence.clone();
-        pool.retain(&prefix);
+        let prefix = pool.share(&sequence);
         assert_eq!(pool.pages_for(sequence.len(), 5), 2);
         for _ in 0..5 {
             pool.append(&mut sequence);
         }
         assert_eq!(pool.free_pages(), 0);
-        pool.release_tail(&sequence, 5);
-        sequence.truncate(5);
+        pool.truncate(&mut sequence, 5);
         assert_eq!(pool.free_pages(), 1);
         assert_eq!(pool.append(&mut sequence), 5);
-        pool.release_tail(&sequence, 0);
+        pool.release(sequence);
         assert_eq!(pool.free_pages(), 2);
         let mut other = Vec::new();
         assert_eq!(pool.append(&mut other), 4);
-        pool.release_tail(&prefix, 0);
+        pool.release(prefix);
         assert_eq!(pool.free_pages(), 2);
         Ok(())
     }

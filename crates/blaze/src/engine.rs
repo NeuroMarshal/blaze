@@ -1101,8 +1101,7 @@ impl Engine {
             self.free_rows.push(row);
             return Err(err);
         }
-        let slots = prefix.map_or_else(Vec::new, |snap| snap.slots.clone());
-        self.pages.retain(&slots);
+        let slots = prefix.map_or_else(Vec::new, |snap| self.pages.share(&snap.slots));
         if prefix.is_some() && let Some(hit) = hit {
             self.prefixes.touch(hit, new_request);
         }
@@ -1111,7 +1110,7 @@ impl Engine {
 
     pub fn close(&mut self, seq: Seq) {
         self.last_verify.retain(|item| item.reservation.span().row != seq.row);
-        self.pages.release_tail(&seq.slots, 0);
+        self.pages.release(seq.slots);
         self.free_rows.push(seq.row);
     }
 
@@ -1130,13 +1129,13 @@ impl Engine {
             self.free_cache_rows.push(row);
             return Err(err);
         }
-        self.pages.retain(&seq.slots);
-        self.prefixes.insert(insertion, tokens, Snapshot { row, slots: seq.slots.clone() }, kind);
+        let slots = self.pages.share(&seq.slots);
+        self.prefixes.insert(insertion, tokens, Snapshot { row, slots }, kind);
         Ok(())
     }
 
     fn release_snapshot(&mut self, snap: Snapshot) {
-        self.pages.release_tail(&snap.slots, 0);
+        self.pages.release(snap.slots);
         self.free_cache_rows.push(snap.row);
     }
 
@@ -1522,8 +1521,7 @@ impl Engine {
         }
         for (seq, item) in seqs.iter_mut().zip(&items) {
             let keep = item.verified.accepted().kv_len;
-            self.pages.release_tail(&seq.slots, keep);
-            seq.slots.truncate(keep);
+            self.pages.truncate(&mut seq.slots, keep);
         }
         self.deferred.borrow_mut().push(Deferred::Commit(Arc::new(items)));
         self.last_verify.clear();

@@ -8,7 +8,7 @@ use crate::config::{CheckpointMetadata, InklingLoop, MlpConfig, ModelConfig};
 use crate::expert_rg16;
 use crate::expert_runtime::MoeEngine;
 use crate::gpu;
-use crate::kv::{KvRow, RingKv};
+use crate::kv::{KvRow, RingKv, WindowReservation};
 use crate::layer_walk::{attention_shards, tensor_channels};
 use crate::linear::Cut;
 use crate::prefix_cache::{PrefixCache, SnapKind};
@@ -736,13 +736,9 @@ impl Model {
         let kv_slack = prefill_attention_rows(prefill_chunk).saturating_sub(1).max(verify_limit);
         let mut kv_budgets = vec![0usize; world];
         for visit in &walk.visits {
-            let slots = if loops.is_local(visit.layer) {
-                context.min(loops.window + kv_slack)
-            } else if host_kv {
-                context.min(SHORT_KV_TOKENS)
-            } else {
-                context
-            };
+            let local = loops.is_local(visit.layer);
+            let device_context = if !local && host_kv { context.min(SHORT_KV_TOKENS) } else { context };
+            let slots = WindowReservation::new(device_context, local.then_some(loops.window), kv_slack).slots;
             for rank in layout.ranks(visit.stage) {
                 let budget = &mut kv_budgets[rank];
                 *budget = budget.checked_add(rank_shapes[rank].row.pools(slots)?.paired_bytes()?)
@@ -1013,13 +1009,9 @@ impl Model {
         self.prefixes.len()
     }
 
-    fn visit_capacity(&self, capacity: usize, slack: usize, local: bool) -> (usize, usize) {
-        if local {
-            let padding = (prefill_attention_rows(self.prefill_chunk) - 1).max(slack);
-            (capacity.min(self.loops.window + padding), capacity.min(self.loops.window))
-        } else {
-            (capacity, capacity)
-        }
+    fn visit_capacity(&self, capacity: usize, slack: usize, local: bool) -> WindowReservation {
+        let pending = (prefill_attention_rows(self.prefill_chunk) - 1).max(slack);
+        WindowReservation::new(capacity, local.then_some(self.loops.window), pending)
     }
 
     fn attention_ranks(&self) -> impl Iterator<Item = BoundRank<'_>> {
@@ -1037,11 +1029,11 @@ impl Model {
             gpu::set_device(rank.device)?;
             self.walk.on_stage(rank.stage).map(|visit| {
                 let local = self.loops.is_local(visit.layer);
-                let (slots, window) = self.visit_capacity(capacity, slack, local);
+                let reservation = self.visit_capacity(capacity, slack, local);
                 Ok(VisitState {
                     decode_graph: crate::graph::GraphCache::new(1),
                     stage_graph: crate::graph::GraphCache::new(4),
-                    kv: RingKv::new(slots, window, rank.shape.kv.len(), self.cfg.dim, tier.in_host(local), self.kv_dtype)?,
+                    kv: RingKv::new(reservation.slots, reservation.visible, rank.shape.kv.len(), self.cfg.dim, tier.in_host(local), self.kv_dtype)?,
                     history: resident::histories(rank.shape.widths, self.cfg.conv - 1)?,
                     verification: (slack > 0).then(|| resident::histories(rank.shape.widths, self.cfg.conv + slack)).transpose()?,
                 })
@@ -1059,7 +1051,7 @@ impl Model {
             let mut budget = 0;
             for visit in self.walk.on_stage(rank.stage) {
                 let local = self.loops.is_local(visit.layer);
-                let (slots, _) = self.visit_capacity(capacity, slack, local);
+                let slots = self.visit_capacity(capacity, slack, local).slots;
                 budget += history_bytes;
                 let kv_bytes = rank.shape.row.pools(slots)?.paired_bytes()?;
                 if tier.in_host(local) {
@@ -1134,7 +1126,7 @@ impl Model {
         let slack = self.draft_limit();
         if self.elastic_experts {
             let rows = |length: usize| self.walk.visits.iter().map(|visit| {
-                self.visit_capacity(length, slack, self.loops.is_local(visit.layer)).0
+                self.visit_capacity(length, slack, self.loops.is_local(visit.layer)).slots
             }).sum::<usize>();
             let bytes = self.devices[0].shape.row.paired_bytes()?;
             gpu::set_device(self.devices[0].id)?;
