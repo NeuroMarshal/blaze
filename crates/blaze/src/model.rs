@@ -1954,8 +1954,6 @@ impl Model {
         let (free, _) = crate::gpu::mem_info()?;
         let later = self.later_vram(true);
         let gib = ((free.saturating_sub(later)) as f64 / (1u64 << 30) as f64 - self.opts.reserve_gib).max(0.0);
-        let model_dir = CString::new(store.as_os_str().as_encoded_bytes())?;
-        let heat = self.opts.experts.heat_path(|| crate::expert_runtime::default_heat(dir))?;
         // an MTP head's routed layer: its experts from its checkpoint, after the decoder layers
         let mut bindings = Vec::new();
         if self.opts.mtp_window > 0 {
@@ -1979,31 +1977,19 @@ impl Model {
             None if self.opts.experts.gpu1_gib.unwrap_or(0.0) > 0.0 => if gpu0 == 1 { 0 } else { 1 },
             None => -1,
         };
-        let options = self.opts.experts.engine_options(if self.opts.experts.options.is_none() { "host_reserve_gib=2" } else { "" }, &bindings)?;
-        let cores = CString::new(core_list.as_bytes())?;
-        let cfg = sys::blz_moe_engine_config {
-            model_dir: model_dir.as_ptr(),
-            topk: top_k as c_int,
-            gpu0,
-            gpu1,
-            gpu0_gib: gib,
-            gpu1_gib: if gpu1 >= 0 { self.opts.experts.gpu1_gib.unwrap_or(0.0) } else { 0.0 },
-            ram_gib: self.opts.experts.ram_gib,
-            cpu_threads: threads as c_int,
-            cpu_cores: if core_list.is_empty() { null() } else { cores.as_ptr() },
-            heat_path: heat.as_ref().map_or(null(), |h| h.as_ptr()),
-            swap_options: null(),
-            options: options.as_ptr(),
-            group_routes: None,
-            rank_experts: None,
-            gate_cap: 0.0,
-            up_cap: 0.0,
+        let settings = &self.opts.experts;
+        let placement = crate::expert_runtime::ExpertPlacement {
+            primary: (gpu0, gib),
+            secondary: (gpu1 >= 0).then_some((gpu1, settings.gpu1_gib.unwrap_or_default())),
+            threads, cores: &core_list, all_resident: false,
         };
         let free_before = free;
         let stage = logging::stage(format!("routed experts → GPU{gpu0}{} slots, pinned RAM{} ({threads} CPU expert workers)",
                                            if gpu1 >= 0 { format!(" + GPU{gpu1}") } else { String::new() },
                                            if self.opts.experts.ram_gib >= 0.0 { ", SSD" } else { "" }));
-        let engine = unsafe { MoeEngine::create(cfg) }?;
+        let defaults = if settings.options.is_none() { "host_reserve_gib=2" } else { "" };
+        let engine = MoeEngine::bind(store, top_k, (0.0, 0.0), settings, placement, defaults, &bindings,
+            || crate::expert_runtime::default_heat(dir))?;
         let free_after = crate::gpu::mem_info()?.0;
         let gib_of = |b: usize| b as f64 / (1u64 << 30) as f64;
         stage.done(format!(

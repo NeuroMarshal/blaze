@@ -79,14 +79,47 @@ impl ExpertOptions {
     }
 }
 
+pub(crate) struct ExpertPlacement<'a> {
+    pub primary: (i32, f64),
+    pub secondary: Option<(i32, f64)>,
+    pub threads: usize,
+    pub cores: &'a str,
+    pub all_resident: bool,
+}
+
 pub struct MoeEngine(*mut sys::blz_moe_engine);
 
 unsafe impl Send for MoeEngine {}
 
 impl MoeEngine {
-    pub(crate) unsafe fn create(mut config: sys::blz_moe_engine_config) -> Result<Self> {
-        config.group_routes = Some(crate::expert_routes::group_route_ids);
-        config.rank_experts = Some(crate::expert_cache::rank_expert_ids);
+    pub(crate) fn bind(
+        directory: &Path, top_k: usize, caps: (f32, f32), settings: &ExpertOptions,
+        placement: ExpertPlacement<'_>, defaults: &str, bindings: &[String],
+        default_heat: impl FnOnce() -> Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        let model_dir = CString::new(directory.as_os_str().as_encoded_bytes())?;
+        let heat = settings.heat_path(default_heat)?;
+        let cores = CString::new(placement.cores)?;
+        let options = settings.engine_options(defaults, bindings)?;
+        let (gpu1, gpu1_gib) = placement.secondary.unwrap_or((-1, 0.0));
+        let config = sys::blz_moe_engine_config {
+            model_dir: model_dir.as_ptr(),
+            topk: i32::try_from(top_k)?,
+            gpu0: placement.primary.0,
+            gpu0_gib: placement.primary.1,
+            gpu1,
+            gpu1_gib,
+            ram_gib: settings.ram_gib,
+            cpu_threads: i32::try_from(placement.threads)?,
+            cpu_cores: cores.as_ptr(),
+            heat_path: heat.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+            swap_options: if placement.all_resident { c"enabled=0".as_ptr() } else { std::ptr::null() },
+            options: options.as_ptr(),
+            group_routes: Some(crate::expert_routes::group_route_ids),
+            rank_experts: Some(crate::expert_cache::rank_expert_ids),
+            gate_cap: caps.0,
+            up_cap: caps.1,
+        };
         let mut engine = null_mut();
         let mut error = [0 as std::ffi::c_char; 1024];
         if unsafe { sys::blz_moe_engine_create(&config, &mut engine, error.as_mut_ptr(), error.len()) } != 0 {
@@ -125,37 +158,20 @@ impl MoeEngine {
         directory: &Path, layers: Range<usize>, device: i32, budget: usize, secondary: Option<(i32, usize)>, top_k: usize,
         settings: &ExpertOptions, threads: usize, cores: &str, chunk: usize, all_resident: bool, device_routes: bool, caps: (f32, f32),
     ) -> Result<Self> {
-        let model_dir = CString::new(directory.as_os_str().as_encoded_bytes())?;
-        let heat = settings.heat_path(|| Some(directory.join(format!("heat-{}-{}.bin", layers.start, layers.end))))?;
-        let cores = CString::new(cores)?;
         let wide_min = chunk.clamp(32, 256);
         let wide_a8 = i32::from(crate::gpu::compute_capability() == (8, 9));
         let wide_fp4 = i32::from(device_routes || std::env::var_os("BLAZE_MOE_WIDE_FP4").is_some_and(|v| v == "1"));
         let resident_fast = i32::from(all_resident);
         let device_routes = i32::from(device_routes);
         let defaults = format!("wide_tokens={chunk},wide_min_tokens={wide_min},wide_a8={wide_a8},wide_fp4={wide_fp4},resident_fast={resident_fast},device_routes={device_routes}");
-        let options = settings.engine_options(&defaults, &[format!("layers={}-{}", layers.start, layers.end)])?;
-        let (gpu1, gpu1_bytes) = secondary.unwrap_or((-1, 0));
-        unsafe {
-            Self::create(sys::blz_moe_engine_config {
-                model_dir: model_dir.as_ptr(),
-                topk: top_k as i32,
-                gpu0: device,
-                gpu1,
-                gpu0_gib: budget as f64 / (1u64 << 30) as f64,
-                gpu1_gib: gpu1_bytes as f64 / (1u64 << 30) as f64,
-                ram_gib: settings.ram_gib,
-                cpu_threads: threads as i32,
-                cpu_cores: cores.as_ptr(),
-                heat_path: heat.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
-                swap_options: if all_resident { c"enabled=0".as_ptr() } else { std::ptr::null() },
-                options: options.as_ptr(),
-                group_routes: None,
-                rank_experts: None,
-                gate_cap: caps.0,
-                up_cap: caps.1,
-            })
-        }
+        let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
+        let placement = ExpertPlacement {
+            primary: (device, gib(budget)), secondary: secondary.map(|(id, bytes)| (id, gib(bytes))),
+            threads, cores, all_resident,
+        };
+        Self::bind(directory, top_k, caps, settings, placement, &defaults,
+            &[format!("layers={}-{}", layers.start, layers.end)],
+            || Some(directory.join(format!("heat-{}-{}.bin", layers.start, layers.end))))
     }
 
     pub(crate) unsafe fn forward(&self, layer: usize, x: *const u16, tokens: usize, ids: *const i32,
