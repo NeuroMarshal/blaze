@@ -113,11 +113,10 @@ impl MoeEngine {
         unsafe { sys::blz_moe_engine_cpu_routes(self.0) }
     }
 
-    pub(crate) fn use_idle_kv_budget(&self, requested: usize, maximum: usize, stream: &Stream) -> Result<()> {
-        const HEADROOM: usize = 384 << 20;
+    pub(crate) fn use_idle_kv_budget(&self, requested: usize, maximum: usize, headroom: usize, stream: &Stream) -> Result<()> {
         let (free, _) = crate::gpu::mem_info()?;
         let previous = unsafe { sys::blz_moe_engine_extra_gpu_bytes(self.0) };
-        let budget = free.saturating_add(previous).saturating_sub(requested).saturating_sub(HEADROOM)
+        let budget = free.saturating_add(previous).saturating_sub(requested).saturating_sub(headroom)
             .min(maximum.saturating_sub(requested));
         check(unsafe { sys::blz_moe_engine_reserve_extra_gpu(self.0, budget, stream.0) }, "resize expert cache")
     }

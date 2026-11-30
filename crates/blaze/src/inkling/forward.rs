@@ -548,6 +548,8 @@ pub struct Options {
     pub max_seqs: usize,
     pub cache_rows: usize,
     pub expert_cache_mib: usize,
+    pub reserve_bytes: Option<usize>,
+    pub dflash_tokens: usize,
     pub experts: crate::expert_runtime::ExpertOptions,
     pub host_kv: bool,
     pub kv_dtype: KvDtype,
@@ -635,6 +637,7 @@ pub struct Model {
     global_kv_host: bool,
     kv_dtype: KvDtype,
     elastic_experts: bool,
+    elastic_headroom: usize,
     vision: Option<Vision>,
     prefill_chunk: usize,
     prefixes: PrefixCache<Prefix>,
@@ -669,6 +672,8 @@ impl Model {
             max_seqs,
             cache_rows,
             expert_cache_mib,
+            reserve_bytes,
+            dflash_tokens,
             experts,
             host_kv,
             kv_dtype,
@@ -697,7 +702,7 @@ impl Model {
             "Inkling DFlash needs a chunk of at least eight tokens and its own draft checkpoint");
         ensure!(lookup_draft.is_none_or(|draft| draft.limit() < prefill_chunk && draft_path.is_none() && dspark_tokens == 0),
             "lookup drafting needs a chunk larger than its draft count and exclusive use of verification");
-        let verify_limit = if draft_path.is_some() { 4 } else { lookup_draft.map_or(dspark_tokens, LookupDraft::limit) };
+        let verify_limit = if draft_path.is_some() { dflash_tokens } else { lookup_draft.map_or(dspark_tokens, LookupDraft::limit) };
         let dflash_config = draft_path.as_deref().map(crate::dflash::DFlashConfig::load).transpose()?;
         let capture = if let Some(dflash) = &dflash_config {
             ensure!(dflash.block == 8, "this target requires DFlash blocks of eight tokens");
@@ -887,7 +892,8 @@ impl Model {
                     .checked_mul(max_seqs - 1).context("draft sequence pool size overflows")?;
                 crate::drafter::vram_estimate(path, 1, None)?.checked_add(extra_rows).context("draft VRAM reserve overflows")?
             } else { 0 };
-            let reserve = (512 << 20) + vision_reserve + draft_reserve + dflash_reserve;
+            let headroom = reserve_bytes.unwrap_or(512 << 20);
+            let reserve = headroom.saturating_add(vision_reserve).saturating_add(draft_reserve).saturating_add(dflash_reserve);
             let stage_budget = if expert_cache_mib == 0 {
                 all_experts
             } else {
@@ -905,7 +911,7 @@ impl Model {
                 for peer in &group.peers {
                     gpu::set_device(peer.id)?;
                     let free = gpu::mem_info()?.0;
-                    let bytes = free.saturating_sub(kv_budgets[peer.rank]).saturating_sub(512 << 20).min(missing)
+                    let bytes = free.saturating_sub(kv_budgets[peer.rank]).saturating_sub(headroom).min(missing)
                         / expert_stride * expert_stride;
                     if bytes > secondary.map_or(0, |(_, reserved)| reserved) {
                         secondary = Some((peer.id, bytes));
@@ -967,6 +973,7 @@ impl Model {
             global_kv_host: host_kv,
             kv_dtype,
             elastic_experts,
+            elastic_headroom: reserve_bytes.unwrap_or(384 << 20),
             vision,
             prefill_chunk,
             prefixes: PrefixCache::new(cache_rows),
@@ -1131,7 +1138,7 @@ impl Model {
             }).sum::<usize>();
             let bytes = self.devices[0].shape.row.paired_bytes()?;
             gpu::set_device(self.devices[0].id)?;
-            self.devices[0].compute.use_idle_kv_budget(rows(capacity) * bytes, rows(self.context) * bytes)?;
+            self.devices[0].compute.use_idle_kv_budget(rows(capacity) * bytes, rows(self.context) * bytes, self.elastic_headroom)?;
         }
         let hit = self.prefixes.lookup_boundary(tokens);
         let host_kv = self.global_kv_host && capacity > SHORT_KV_TOKENS;

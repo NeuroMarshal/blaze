@@ -790,9 +790,9 @@ impl Compute {
         self.experts.as_ref().map_or(0, MoeEngine::cpu_routes)
     }
 
-    pub(super) fn use_idle_kv_budget(&self, requested: usize, maximum: usize) -> Result<()> {
+    pub(super) fn use_idle_kv_budget(&self, requested: usize, maximum: usize, headroom: usize) -> Result<()> {
         if let Some(experts) = &self.experts {
-            experts.use_idle_kv_budget(requested, maximum, &self.stream)?;
+            experts.use_idle_kv_budget(requested, maximum, headroom, &self.stream)?;
         }
         Ok(())
     }

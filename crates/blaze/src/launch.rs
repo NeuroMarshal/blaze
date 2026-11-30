@@ -61,6 +61,12 @@ pub struct LaunchOptions<'a> {
     pub mtp_head_vocab: usize,
     pub speculation: Method,
     pub lookup_tokens: usize,
+    pub max_verify: Option<usize>,
+    pub reserve_gib: Option<f64>,
+    pub kv_rotate: crate::model::KvRotate,
+    pub verify_attention: crate::model::VerifyAttention,
+    pub gemm: crate::linear::GemmRoute,
+    pub attn_f16_acc: &'a str,
     pub vision: VisionMode,
 }
 
@@ -348,6 +354,8 @@ mod tests {
             graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, cache_rows: 4,
             context: Some(8192), yarn_factor: None, chunk: 1024,
             runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Nvfp4FourOverSix), ..Default::default() }, kv_host: false,
+            max_verify: None, reserve_gib: None, kv_rotate: Default::default(), verify_attention: Default::default(),
+            gemm: Default::default(), attn_f16_acc: "auto",
             experts: crate::expert_runtime::ExpertOptions { threads: 8, ..Default::default() }, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0,
             speculation: Method::Auto, lookup_tokens: 4, vision: VisionMode::Off,
         }

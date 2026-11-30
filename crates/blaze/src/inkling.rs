@@ -36,7 +36,16 @@ impl Options {
         ensure!((1..=2048).contains(&launch.chunk), "this checkpoint requires --chunk in 1..=2048");
         ensure!(draft.is_none() || launch.chunk >= 8, "DFlash2 needs a chunk of at least eight tokens");
         validate_kv_dtype(runtime.kv_dtype)?;
-        let limit = launch.lookup_tokens.min(launch.chunk - 1);
+        ensure!(matches!(launch.kv_rotate, crate::model::KvRotate::Auto | crate::model::KvRotate::Off),
+            "--kv-rotate {:?}: relative Attention reads unrotated K/V rows", launch.kv_rotate);
+        ensure!(launch.verify_attention == crate::model::VerifyAttention::Auto,
+            "--verify-attention {:?}: relative Attention has no dense causal verify kernel", launch.verify_attention);
+        ensure!(matches!(launch.gemm, crate::linear::GemmRoute::Auto | crate::linear::GemmRoute::Bf16),
+            "--gemm {:?}: relative decoder Linear projections bind BF16 weights", launch.gemm);
+        ensure!(matches!(launch.attn_f16_acc, "auto" | "off"),
+            "--attn-f16-acc {}: relative Attention accumulates in FP32", launch.attn_f16_acc);
+        let draft_budget = launch.max_verify.unwrap_or(usize::MAX).saturating_sub(1).min(launch.chunk - 1);
+        let limit = launch.lookup_tokens.min(draft_budget);
         let dspark_tokens = if launch.speculation == Method::Mtp {
             ensure!(launch.draft.is_none() && launch.mtp_model.is_none(),
                 "this MTP operation uses the draft tensors in the target checkpoint");
@@ -55,6 +64,8 @@ impl Options {
             cache_rows: launch.cache_rows,
             expert_cache_mib: 0,
             experts: launch.experts.clone(),
+            reserve_bytes: launch.reserve_gib.map(|gib| (gib * (1u64 << 30) as f64) as usize),
+            dflash_tokens: 4.min(draft_budget),
             host_kv: launch.kv_host,
             kv_dtype: runtime.kv_dtype,
             prefill_attention: runtime.attention,

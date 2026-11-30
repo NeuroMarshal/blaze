@@ -37,8 +37,8 @@ struct EngineArgs {
     #[arg(long, aliases = ["chunked-prefill-size", "prefill-chunk"], default_value_t = 2048)]
     chunk: usize,
     /// VRAM left free after the KV cache (auto) or the expert slots, GiB
-    #[arg(long, default_value_t = 0.8)]
-    vram_reserve: f64,
+    #[arg(long)]
+    vram_reserve: Option<f64>,
     /// CPU threads serving experts kept in RAM
     #[arg(long, default_value_t = 12)]
     expert_threads: usize,
@@ -187,7 +187,7 @@ impl EngineArgs {
         anyhow::ensure!(self.tp > 0 && self.pp > 0 && self.max_seqs > 0 && self.chunk > 0,
                         "--tp, --pp, --max-seqs and --chunk must be positive");
         anyhow::ensure!(self.tp.checked_mul(self.pp).is_some_and(|n| n <= 256), "invalid parallel world size");
-        anyhow::ensure!(self.vram_reserve.is_finite() && self.vram_reserve >= 0.0, "--vram-reserve must be finite and nonnegative");
+        anyhow::ensure!(self.vram_reserve.is_none_or(|gib| gib.is_finite() && gib >= 0.0 && gib < usize::MAX as f64 / (1u64 << 30) as f64), "--vram-reserve must be finite and nonnegative");
         anyhow::ensure!(self.max_model_len.is_none_or(|n| n > 1), "--max-model-len must be at least 2");
         anyhow::ensure!(self.yarn_factor.is_none_or(|x| x.is_finite() && (1.0..=64.0).contains(&x)), "--yarn-factor must be finite and in [1,64]");
         anyhow::ensure!(matches!(self.draft_head_vram.as_str(),"auto"|"on"|"off"), "--draft-head-vram must be auto, on or off");
@@ -275,7 +275,13 @@ impl EngineArgs {
             mtp_model: self.mtp_model.as_deref(),
             mtp_head_vocab: self.mtp_head_vocab,
             speculation,
-            lookup_tokens: lookup_tokens.min(self.max_verify.unwrap_or(usize::MAX).saturating_sub(1)),
+            lookup_tokens,
+            max_verify: self.max_verify,
+            reserve_gib: self.vram_reserve,
+            kv_rotate: self.kv_rotate,
+            verify_attention: self.verify_attention,
+            gemm: self.gemm,
+            attn_f16_acc: &self.attn_f16_acc,
             vision,
         }.resolve(&self.model)
     }
@@ -342,7 +348,7 @@ impl EngineArgs {
                 max_chunk: chunk.unwrap_or(self.chunk),
                 max_seqs: self.max_seqs,
                 experts: self.experts(),
-                reserve_gib: self.vram_reserve,
+                reserve_gib: self.vram_reserve.unwrap_or(0.8),
                 l2_prefetch_mib: self.l2_prefetch_mib.unwrap_or_else(|| blaze::gpu::l2_bytes().map_or(4, |b| (b / 12 + (1 << 19)) >> 20)),
                 full_logits,
                 capture_layers: Vec::new(),

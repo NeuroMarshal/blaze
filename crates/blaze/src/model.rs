@@ -1634,6 +1634,7 @@ impl Model {
         let mut kv_rotate = opts.kv_rotate.kind().filter(|_| cfg.qsa.is_none() && matches!(cfg.attn.head_dim, 64 | 128 | 256 | 512));
         if opts.kv_dtype == KvDtype::Tq3 {
             ensure!(cfg.qsa.is_none() && cfg.attn.head_dim == 256, "--kv-cache-dtype tq3 needs dense softmax layers with a head of 256");
+            ensure!(opts.kv_rotate != KvRotate::Off, "--kv-rotate off: tq3 KV requires rotated keys and values");
             if kv_rotate.is_none() {
                 if tp.rank == 0 {
                     eprintln!("blaze: --kv-cache-dtype tq3 quantizes rotated rows: --kv-rotate hadamard");
@@ -1641,9 +1642,8 @@ impl Model {
                 kv_rotate = Some(0);
             }
         }
-        if !matches!(opts.kv_rotate, KvRotate::Off | KvRotate::Auto) && kv_rotate.is_none() && tp.rank == 0 {
-            eprintln!("blaze: --kv-rotate needs dense softmax layers with a power-of-two head of 64..512: off");
-        }
+        ensure!(matches!(opts.kv_rotate, KvRotate::Off | KvRotate::Auto) || kv_rotate.is_some(),
+            "--kv-rotate {:?}: KV rotation requires dense softmax Attention with head dimension 64, 128, 256 or 512", opts.kv_rotate);
         let prefill_kernel = PagedAttention::bind_prefill(opts.prefill_attention, opts.kv_dtype, cfg.attn.head_dim, dims.heads, dims.kv_heads);
         let mut model = Self {
             cfg,
