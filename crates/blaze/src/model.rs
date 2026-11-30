@@ -2048,11 +2048,20 @@ impl Model {
         let t = meta.max_tokens;
         let h = cfg.hidden;
         let mut proj_cols = 0;
-        let mut inter = d.inter;
+        let mut inter = 0;
+        let mut shared_width = 0;
+        let mut routed = false;
         for l in layers {
             proj_cols = proj_cols.max(l.mixer.projections()[0].n);
             match &l.mlp {
-                Mlp::Moe { gate, .. } => proj_cols = proj_cols.max(gate.n),
+                Mlp::Moe { gate, shared, .. } => {
+                    routed = true;
+                    proj_cols = proj_cols.max(gate.n);
+                    if let Some(shared) = shared {
+                        shared_width = shared_width.max(shared.down.k);
+                        inter = inter.max(shared.down.k);
+                    }
+                }
                 Mlp::Dense { gu, .. } => {
                     proj_cols = proj_cols.max(gu.n);
                     inter = inter.max(gu.n / 2);
@@ -2065,7 +2074,7 @@ impl Model {
             None => (0, 0, 0),
         };
         let topk = match cfg.mlp {
-            MlpConfig::Moe { top_k, .. } => top_k,
+            MlpConfig::Moe { top_k, .. } if routed => top_k,
             _ => 0,
         };
         let parts_prefill = unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, d.kv_heads as c_int, t as c_int, 1) } as usize;
@@ -2076,7 +2085,7 @@ impl Model {
             let per_split = unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, d.kv_heads as c_int, 1, 1) } as usize;
             partial_rows = partial_rows.max(t.min(SPARSE_ROWS).max(opts.max_seqs).max(opts.verify_rows()) * per_split);
         }
-        let _ = proj_cols;
+        let shared_output = usize::from(shared_width > 0) * t * h * 2;
         // rows the head may take in one step: one per sequence, or every row of a verify
         let head_rows = opts.max_seqs.max(opts.verify_rows());
         let ctx = cfg.max_positions.min(opts.max_tokens);
@@ -2103,12 +2112,12 @@ impl Model {
             q: b(t * heads * hd * 2)?,
             gate: b(t * heads * hd * 2)?,
             attn: b(t * heads * hd * 2)?,
-            ids: b(t * topk.max(1) * 4)?,
-            weights: b(t * topk.max(1) * 4)?,
-            moe_out: b(t * h * 2)?,
-            shared: b(t * h * 2)?,
+            ids: b(t * topk * 4)?,
+            weights: b(t * topk * 4)?,
+            moe_out: b(shared_output)?,
+            shared: b(shared_output)?,
             shared_act: b(t * inter * 2)?,
-            gu: b(t * 2 * d.inter * 2)?,
+            gu: b(t * 2 * shared_width * 2)?,
             partial_o: b(partial_rows * heads * hd * 4)?,
             partial_ml: b(partial_rows * heads * 2 * 4)?,
             gx: b(head_rows * h * 2)?,
