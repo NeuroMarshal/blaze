@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuntimeDefaults {
+    pub kv_rotate: crate::model::KvRotate,
+    pub gemm: crate::linear::GemmRoute,
+    pub prefill_a16: crate::model::PrefillA16,
+    pub verify_attention: crate::model::VerifyAttention,
+    pub attn_f16_acc: crate::attention::Accumulation,
+
     pub kv_layout: KvLayout,
     pub kv_dtype: KvDtype,
     pub attention: PrefillAttention,
@@ -25,6 +31,12 @@ pub struct RuntimeDefaults {
 
 #[derive(Clone, Copy, Default)]
 pub struct RuntimeOverrides {
+    pub kv_rotate: Option<crate::model::KvRotate>,
+    pub gemm: Option<crate::linear::GemmRoute>,
+    pub prefill_a16: Option<crate::model::PrefillA16>,
+    pub verify_attention: Option<crate::model::VerifyAttention>,
+    pub attn_f16_acc: Option<crate::attention::Accumulation>,
+
     pub kv_layout: Option<KvLayout>,
     pub kv_dtype: Option<KvDtype>,
     pub attention: Option<PrefillAttention>,
@@ -36,6 +48,12 @@ impl RuntimeOverrides {
         let kv_layout = self.kv_layout.unwrap_or(defaults.kv_layout);
         model.validate_kv_layout(kv_layout)?;
         Ok(RuntimeDefaults {
+            kv_rotate: self.kv_rotate.unwrap_or(defaults.kv_rotate),
+            gemm: self.gemm.unwrap_or(defaults.gemm),
+            prefill_a16: self.prefill_a16.unwrap_or(defaults.prefill_a16),
+            verify_attention: self.verify_attention.unwrap_or(defaults.verify_attention),
+            attn_f16_acc: self.attn_f16_acc.unwrap_or(defaults.attn_f16_acc),
+
             kv_layout,
             kv_dtype: self.kv_dtype.unwrap_or(defaults.kv_dtype),
             attention: self.attention.unwrap_or(defaults.attention),
@@ -65,10 +83,6 @@ pub struct LaunchOptions<'a> {
     pub suffix_assist: usize,
     pub max_verify: Option<usize>,
     pub reserve_gib: Option<f64>,
-    pub kv_rotate: crate::model::KvRotate,
-    pub verify_attention: crate::model::VerifyAttention,
-    pub gemm: crate::linear::GemmRoute,
-    pub attn_f16_acc: &'a str,
     pub vision: VisionMode,
 }
 
@@ -363,8 +377,7 @@ mod tests {
             graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, cache_rows: 4,
             context: Some(8192), yarn_factor: None, chunk: 1024,
             runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Nvfp4FourOverSix), ..Default::default() }, kv_host: false,
-            suffix_assist: 0, kv_tokens: None, max_verify: None, reserve_gib: None, kv_rotate: Default::default(), verify_attention: Default::default(),
-            gemm: Default::default(), attn_f16_acc: "auto",
+            suffix_assist: 0, kv_tokens: None, max_verify: None, reserve_gib: None,
             experts: crate::expert_runtime::ExpertOptions { threads: 8, ..Default::default() }, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0,
             speculation: Method::Auto, lookup_tokens: 4, vision: VisionMode::Off,
         }

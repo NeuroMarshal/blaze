@@ -128,12 +128,12 @@ struct EngineArgs {
     /// keep K and V rotated in the cache, Q rotated the same way and the output rotated back (outlier channels spread
     /// before quantization; dense attention models): auto (hadamard where the model takes it), off, hadamard (QuaRot /
     /// TurboQuant; the flag alone), planar, iso, rotor (RotorQuant's block rotations)
-    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "hadamard", default_value = "auto")]
-    kv_rotate: blaze::model::KvRotate,
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "hadamard")]
+    kv_rotate: Option<blaze::model::KvRotate>,
     /// under a W4A4 --gemm: projections kept at 16-bit inputs on prefill: none, kv (the softmax layers' q/k/v: the KV
     /// cache), state (also the GDN input projections: their recurrent state)
-    #[arg(long, value_enum, default_value = "none")]
-    prefill_a16: blaze::model::PrefillA16,
+    #[arg(long, value_enum)]
+    prefill_a16: Option<blaze::model::PrefillA16>,
     /// pipeline stages: the model's layers split over this many GPUs (one GPU a stage; instead of --tp)
     #[arg(long, aliases = ["pipeline-parallel-size", "pp-size"], default_value_t = 1)]
     pp: usize,
@@ -146,18 +146,18 @@ struct EngineArgs {
     pp_chunk: usize,
     /// NVFP4 layers on many rows (prefill): auto (W4A4 on FP4 tensor cores where the GPU has them and the checkpoint
     /// calibrated NVFP4 activations, else BF16), nvfp4 (W4A4 wherever the GPU can), bf16 (weights widened, cuBLAS)
-    #[arg(long, default_value = "auto")]
-    gemm: blaze::linear::GemmRoute,
+    #[arg(long)]
+    gemm: Option<blaze::linear::GemmRoute>,
     /// attention accumulation: auto (FP16 prefill on SM 8.6/8.9/12.x, FP16 decode on SM 12.x), on, off;
     /// FP16 changes arithmetic relative to FP32 accumulation
-    #[arg(long, default_value = "auto")]
-    attn_f16_acc: String,
+    #[arg(long)]
+    attn_f16_acc: Option<blaze::attention::Accumulation>,
     /// prefill kernel: auto (FA2 for supported NVFP4 spans), split (split decode path)
     #[arg(long, value_enum, env = "BLAZE_PREFILL_ATTN")]
     prefill_attention: Option<blaze::model::PrefillAttention>,
     /// dense causal NVFP4 verify kernel; pair32/pair16 are experimental and require GPU validation
-    #[arg(long, value_enum, env = "BLAZE_VERIFY_ATTN", default_value = "auto")]
-    verify_attention: blaze::model::VerifyAttention,
+    #[arg(long, value_enum, env = "BLAZE_VERIFY_ATTN")]
+    verify_attention: Option<blaze::model::VerifyAttention>,
     /// eager decode steps instead of CUDA graphs
     #[arg(long, alias = "enforce-eager")]
     no_graphs: bool,
@@ -245,6 +245,12 @@ impl EngineArgs {
 
     fn runtime_overrides(&self) -> blaze::launch::RuntimeOverrides {
         blaze::launch::RuntimeOverrides {
+            kv_rotate: self.kv_rotate,
+            gemm: self.gemm,
+            prefill_a16: self.prefill_a16,
+            verify_attention: self.verify_attention,
+            attn_f16_acc: self.attn_f16_acc,
+
             kv_layout: self.kv_layout,
             kv_dtype: self.kv_cache_dtype,
             attention: self.prefill_attention,
@@ -287,10 +293,6 @@ impl EngineArgs {
             lookup_tokens,
             max_verify: self.max_verify,
             reserve_gib: self.vram_reserve,
-            kv_rotate: self.kv_rotate,
-            verify_attention: self.verify_attention,
-            gemm: self.gemm,
-            attn_f16_acc: &self.attn_f16_acc,
             vision,
         }.resolve(&self.model)
     }
@@ -366,17 +368,12 @@ impl EngineArgs {
                 max_verify: self.spec_defaults()?.0,
                 kv_dtype: runtime.kv_dtype,
                 kv_layout: runtime.kv_layout,
-                kv_rotate: self.kv_rotate,
-                prefill_a16: self.prefill_a16,
-                gemm: self.gemm,
-                attn_f16_acc: match self.attn_f16_acc.as_str() {
-                    "auto" => None,
-                    "on" | "true" | "1" => Some(true),
-                    "off" | "false" | "0" => Some(false),
-                    v => anyhow::bail!("--attn-f16-acc {v}: auto, on or off"),
-                },
+                kv_rotate: runtime.kv_rotate,
+                gemm: runtime.gemm,
+                prefill_a16: runtime.prefill_a16,
+                attn_f16_acc: runtime.attn_f16_acc.fp16(),
                 prefill_attention: runtime.attention,
-                verify_attention: self.verify_attention,
+                verify_attention: runtime.verify_attention,
                 pp_stages: self.pp,
                 pp_tp: self.tp.max(1),
                 pp: None,

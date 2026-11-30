@@ -40,14 +40,14 @@ impl Options {
         ensure!((1..=2048).contains(&launch.chunk), "this checkpoint requires --chunk in 1..=2048");
         ensure!(draft.is_none() || launch.chunk >= 8, "DFlash2 needs a chunk of at least eight tokens");
         validate_kv_dtype(runtime.kv_dtype)?;
-        ensure!(matches!(launch.kv_rotate, crate::model::KvRotate::Auto | crate::model::KvRotate::Off),
-            "--kv-rotate {:?}: relative Attention reads unrotated K/V rows", launch.kv_rotate);
-        ensure!(launch.verify_attention == crate::model::VerifyAttention::Auto,
-            "--verify-attention {:?}: relative Attention has no dense causal verify kernel", launch.verify_attention);
-        ensure!(draft.is_some() || matches!(launch.gemm, crate::linear::GemmRoute::Auto | crate::linear::GemmRoute::Bf16),
-            "--gemm {:?}: relative decoder Linear projections bind BF16 weights", launch.gemm);
-        ensure!(matches!(launch.attn_f16_acc, "auto" | "off"),
-            "--attn-f16-acc {}: relative Attention accumulates in FP32", launch.attn_f16_acc);
+        ensure!(matches!(runtime.kv_rotate, crate::model::KvRotate::Auto | crate::model::KvRotate::Off),
+            "--kv-rotate {:?}: relative Attention reads unrotated K/V rows", runtime.kv_rotate);
+        ensure!(runtime.verify_attention == crate::model::VerifyAttention::Auto,
+            "--verify-attention {:?}: relative Attention has no dense causal verify kernel", runtime.verify_attention);
+        ensure!(draft.is_some() || matches!(runtime.gemm, crate::linear::GemmRoute::Auto | crate::linear::GemmRoute::Bf16),
+            "--gemm {:?}: relative decoder Linear projections bind BF16 weights", runtime.gemm);
+        ensure!(runtime.attn_f16_acc.fp16() != Some(true),
+            "--attn-f16-acc {:?}: relative Attention accumulates in FP32", runtime.attn_f16_acc);
         let draft_budget = launch.max_verify.unwrap_or(usize::MAX).saturating_sub(1).min(launch.chunk - 1);
         let limit = launch.lookup_tokens.min(draft_budget);
         let dspark_tokens = if launch.speculation == Method::Mtp {
@@ -71,7 +71,7 @@ impl Options {
             kv_tokens: launch.kv_tokens,
             experts: launch.experts.clone(),
             reserve_bytes: launch.reserve_gib.map(|gib| (gib * (1u64 << 30) as f64) as usize),
-            gemm: launch.gemm,
+            gemm: runtime.gemm,
             dflash_tokens: 4.min(draft_budget),
             host_kv: launch.kv_host,
             kv_dtype: runtime.kv_dtype,

@@ -9,6 +9,22 @@ pub(crate) trait AttentionOperation<Step> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Accumulation {
+    #[default]
+    Auto,
+    #[value(alias = "true", alias = "1")]
+    On,
+    #[value(alias = "false", alias = "0")]
+    Off,
+}
+
+impl Accumulation {
+    pub fn fp16(self) -> Option<bool> {
+        match self { Self::Auto => None, Self::On => Some(true), Self::Off => Some(false) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum PrefillAttention {
     #[default]
     #[value(alias = "tensor")]
