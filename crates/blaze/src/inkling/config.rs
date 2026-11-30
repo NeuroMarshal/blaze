@@ -15,42 +15,45 @@ pub struct InklingLoop {
 
 impl InklingLoop {
     pub(crate) fn parse(t: &Value, layers: usize) -> Result<Self> {
-        let c = t
-            .get("loop_config")
-            .context("Inkling: missing loop_config")?;
-        let core = need(c, "core_start")?..need(c, "core_end")?;
-        let passes = need(c, "num_passes")?;
-        let gate_rank = if passes == 1 { 0 } else { need(c, "gate_rank")? };
+        let (core, passes, gate_rank, variable) = match t.get("loop_config").filter(|v| !v.is_null()) {
+            Some(c) => {
+                let core = need(c, "core_start")?..need(c, "core_end")?;
+                let passes = need(c, "num_passes")?;
+                let gate_rank = if passes == 1 { 0 } else { need(c, "gate_rank")? };
+                let variable = c["is_varloop"].as_bool().unwrap_or(false);
+                (core, passes, gate_rank, variable)
+            }
+            None => (0..layers, 1, 0, false),
+        };
         let window = need(t, "sliding_window_size")?;
         anyhow::ensure!(
             core.start < core.end && core.end <= layers,
-            "Inkling: invalid core layer range {core:?}"
+            "relative decoder: invalid core layer range {core:?}"
         );
         anyhow::ensure!(
             passes > 0 && (passes == 1 || gate_rank > 0) && window > 0,
-            "Inkling: loop passes, gate rank and sliding window must be positive"
+            "relative decoder: loop passes, gate rank and sliding window must be positive"
         );
-        let ids = t
-            .get("local_layer_ids")
-            .and_then(Value::as_array)
-            .context("Inkling: missing local_layer_ids")?;
         let mut local = vec![false; layers];
-        for id in ids {
-            let id = id
-                .as_u64()
-                .and_then(|id| usize::try_from(id).ok())
-                .context("Inkling: invalid local attention layer ID")?;
-            let slot = local
-                .get_mut(id)
-                .with_context(|| format!("Inkling: local attention layer {id} is out of range"))?;
-            anyhow::ensure!(!*slot, "Inkling: duplicate local attention layer {id}");
-            *slot = true;
+        if let Some(ids) = t.get("local_layer_ids").filter(|v| !v.is_null()) {
+            let ids = ids.as_array().context("relative decoder: local_layer_ids must be an array")?;
+            for id in ids {
+                let id = id
+                    .as_u64()
+                    .and_then(|id| usize::try_from(id).ok())
+                    .context("relative decoder: invalid local attention layer ID")?;
+                let slot = local
+                    .get_mut(id)
+                    .with_context(|| format!("relative decoder: local attention layer {id} is out of range"))?;
+                anyhow::ensure!(!*slot, "relative decoder: duplicate local attention layer {id}");
+                *slot = true;
+            }
         }
         Ok(Self {
             core,
             passes,
             gate_rank,
-            variable: c["is_varloop"].as_bool().unwrap_or(false),
+            variable,
             window,
             local,
         })
@@ -59,6 +62,21 @@ impl InklingLoop {
     pub fn is_local(&self, layer: usize) -> bool {
         self.local[layer]
     }
+}
+
+pub(crate) fn compose_sequential(
+    root: &Value,
+    t: &Value,
+    n: usize,
+    attention: crate::config::LayerKind,
+    attn: &crate::config::AttnConfig,
+) -> Result<crate::architecture::Composition> {
+    let composition = compose(root, t, n, attention, attn)?;
+    anyhow::ensure!(
+        composition.walk.visits.len() == n,
+        "relative_decoder runs a single sequential pass without repeated loop visits"
+    );
+    Ok(composition)
 }
 
 pub(crate) fn compose(

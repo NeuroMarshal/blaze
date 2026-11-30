@@ -126,9 +126,9 @@ pub struct LaunchOptions<'a> {
     pub vision: VisionMode,
 }
 
-enum Executor {
-    Layered,
-    Looped(crate::inkling::Options),
+enum ExecutionBackend {
+    Standard,
+    Relative(crate::inkling::Options),
 }
 
 pub struct PreparedCheckpoint {
@@ -154,7 +154,7 @@ impl PreparedCheckpoint {
 
 pub struct LaunchPlan {
     checkpoint: PreparedCheckpoint,
-    executor: Executor,
+    backend: ExecutionBackend,
     pub draft_limits: DraftLimits,
     pub speculation: Method,
     pub mtp_head_cands: usize,
@@ -172,8 +172,8 @@ impl LaunchOptions<'_> {
         if let Some(kind) = kind {
             ensure!(!matches!((self.speculation, kind), (Method::Eagle, Kind::DFlash) | (Method::Dflash, Kind::Eagle)),
                 "--spec-method {} conflicts with the {:?} operation registered by --draft-model", self.speculation, kind);
-            ensure!(kind != Kind::Eagle || !checkpoint.model.uses_looped_executor(),
-                "--draft-model selects EAGLE-4, which requires target activation taps unavailable in the recurrent executor");
+            ensure!(kind != Kind::Eagle || !checkpoint.model.uses_relative_attention(),
+                "--draft-model selects EAGLE-4, which requires target activation taps unavailable with relative Attention");
         }
         ensure!(self.draft_head == HeadPlacement::Auto || kind == Some(Kind::Eagle),
             "--draft-head-vram controls placement of the EAGLE-4 vocabulary head and requires an active EAGLE-4 drafter");
@@ -184,7 +184,7 @@ impl LaunchOptions<'_> {
         let model = &checkpoint.model;
         ensure!(!self.speculation.needs_checkpoint() || self.draft.is_some(),
             "--spec-method {} needs --draft-model", self.speculation);
-        let looped = model.uses_looped_executor();
+        let relative = model.uses_relative_attention();
         let runtime = self.runtime.resolve(model)?;
         let explicit_mtp = self.speculation == Method::Mtp;
         if self.speculation == Method::Auto && self.mtp_window > 0 && self.draft.is_none() {
@@ -192,7 +192,7 @@ impl LaunchOptions<'_> {
         }
         ensure!(self.speculation != Method::Mtp || self.draft.is_none(),
             "--spec-method mtp uses the target MTP head and cannot bind --draft-model");
-        let capacity = if looped { self.chunk } else { usize::MAX };
+        let capacity = if relative { self.chunk } else { usize::MAX };
         let draft_limits = self.draft_limits.resolve(self.speculation, kind, runtime.draft_tokens, capacity)?;
         let mut effective = json!({
             "speculation": self.speculation.to_string(),
@@ -201,7 +201,9 @@ impl LaunchOptions<'_> {
             "draft_tree_width": draft_limits.tree_width,
             "draft_tree_depth": draft_limits.tree_depth,
             "suffix_assist": draft_limits.suffix_assist,
-            "kind": if looped { "looped" } else { "layered" },
+            "attention_op": if relative { "relative" } else { "standard" },
+            "looped": model.is_looped(),
+            "visits": model.walk.visits.len(),
             "architecture": model.architecture,
             "tensor_parallel": self.tp,
             "pipeline_stages": self.pp,
@@ -214,28 +216,28 @@ impl LaunchOptions<'_> {
         });
         model.validate_tensor_parallel(self.tp)?;
         let mut checkpoint = PreparedCheckpoint::new(checkpoint, self.pp, self.tp)?;
-        let executor = match looped {
+        let backend = match relative {
             false => {
                 checkpoint.bind_context(self.yarn_factor, self.context)?;
                 effective["context"] = json!(checkpoint.metadata.model.max_positions);
                 effective["drafter"] = json!(self.draft.filter(|_| self.speculation.uses_external_draft()));
-                Executor::Layered
+                ExecutionBackend::Standard
             }
             true => {
                 let options = crate::inkling::Options::from_launch(&self, draft_limits, runtime, &checkpoint.metadata.model)?;
                 effective["context"] = json!(options.context);
                 effective["drafter"] = json!(options.draft.as_deref());
-                Executor::Looped(options)
+                ExecutionBackend::Relative(options)
             }
         };
-        let (mtp_window, mtp_head_cands) = if !looped && self.speculation == Method::Mtp {
+        let (mtp_window, mtp_head_cands) = if !relative && self.speculation == Method::Mtp {
             let window = if self.mtp_window == 0 { 8192 } else { self.mtp_window };
             let cands = self.mtp_head_cands.unwrap_or(if explicit_mtp && self.mtp_head_vocab == 0 { 32768 } else { 0 });
             (window, cands)
         } else if self.speculation == Method::Mtp { (self.mtp_window, 0) } else { (0, 0) };
         effective["mtp_window"] = json!(mtp_window);
         effective["mtp_head_cands"] = json!(mtp_head_cands);
-        Ok(LaunchPlan { checkpoint, executor, effective, runtime, draft_limits, speculation: self.speculation, mtp_window, mtp_head_cands })
+        Ok(LaunchPlan { checkpoint, backend, effective, runtime, draft_limits, speculation: self.speculation, mtp_window, mtp_head_cands })
     }
 }
 
@@ -258,10 +260,10 @@ impl LaunchPlan {
     fn start_worker(
         self, runtime: &tokio::runtime::Runtime, path: &Path, text: Arc<Text>,
         queue: usize, step_tokens: Option<usize>, adaptive: bool,
-        load_layered: impl FnOnce(PreparedCheckpoint, RuntimeDefaults) -> Result<Engine>,
+        load_standard: impl FnOnce(PreparedCheckpoint, RuntimeDefaults) -> Result<Engine>,
     ) -> Result<(Scheduler, usize)> {
-        match self.executor {
-            Executor::Looped(mut options) => {
+        match self.backend {
+            ExecutionBackend::Relative(mut options) => {
                 options.adaptive_verify = adaptive;
                 if let Some(limit) = step_tokens {
                     options.prefill_step = options.prefill_step.min(limit);
@@ -270,8 +272,8 @@ impl LaunchPlan {
                 let sched = runtime.block_on(crate::inkling::start_worker(path.to_owned(), options, self.checkpoint, text, queue))?;
                 Ok((sched, context))
             }
-            Executor::Layered => {
-                let e = load_layered(self.checkpoint, self.runtime)?;
+            ExecutionBackend::Standard => {
+                let e = load_standard(self.checkpoint, self.runtime)?;
                 let context = e.info.ctx_stride;
                 let cfg = SchedConfig::for_launch(self.speculation, self.draft_limits, self.mtp_head_cands > 0,
                     &e.info, &text, step_tokens.unwrap_or(e.info.max_chunk), queue, adaptive)?;
@@ -365,7 +367,7 @@ impl LaunchPlan {
             let e = load_layered(self.checkpoint, self.runtime)?;
             return generate_diagnostics(e, &text, prompt, max_tokens, logits, profile, decode_log);
         }
-        if let Executor::Looped(ref mut options) = self.executor {
+        if let ExecutionBackend::Relative(ref mut options) = self.backend {
             options.cache_rows = 0;
         }
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
@@ -519,10 +521,12 @@ mod tests {
         fixed["loop_config"].as_object_mut().unwrap().remove("gate_rank");
         let layered = CheckpointMetadata::from_json(json!({"model_type": "qwen3_5", "text_config": fixed}))?;
         let looped = || CheckpointMetadata::from_json(json!({"model_type": "inkling2_loop", "text_config": text}));
-        assert!(!layered.model.relative_attention());
+        assert!(!layered.model.uses_relative_attention());
+        assert!(layered.model.is_looped());
         assert_eq!(layered.model.walk.visits.len(), 6);
         assert_eq!(layered.model.walk.pipeline(2, 2)?.layers_by_stage, [vec![0..1], vec![1..4]]);
-        assert!(looped()?.model.relative_attention());
+        assert!(looped()?.model.uses_relative_attention());
+        assert!(looped()?.model.is_looped());
         let defaults = RuntimeOverrides::default().resolve(&looped()?.model)?;
         assert_eq!(defaults.kv_layout, KvLayout::Ring);
         assert_eq!(defaults.kv_dtype, KvDtype::Bf16);
@@ -535,7 +539,9 @@ mod tests {
         invalid["layer_types"] = json!(["attention", "linear_attention", "attention", "attention"]);
         assert!(CheckpointMetadata::from_json(json!({"model_type": "inkling2_loop", "text_config": invalid})).is_err());
         let plan = LaunchOptions { tp: 2, pp: 1, ..options() }.bind(layered, None)?;
-        assert!(matches!(plan.executor, Executor::Layered));
+        assert!(matches!(plan.backend, ExecutionBackend::Standard));
+        assert_eq!(plan.effective["attention_op"], "standard");
+        assert_eq!(plan.effective["looped"], true);
         plan.checkpoint.pipeline.validate_shape(1, 2)?;
         assert!(plan.checkpoint.pipeline.validate_shape(2, 1).is_err());
         let model = &plan.checkpoint.metadata.model;
@@ -546,13 +552,13 @@ mod tests {
 
         let plan = LaunchOptions { speculation: Method::None, ..options() }.bind(looped()?, None)?;
         plan.checkpoint.pipeline.validate_shape(2, 1)?;
-        let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
+        let ExecutionBackend::Relative(opts) = plan.backend else { panic!("expected relative backend") };
         assert_eq!(opts.gpus, 2);
         assert_eq!(plan.runtime.kv_layout, KvLayout::Ring);
         let paged_looped = LaunchOptions { runtime: RuntimeOverrides { kv_layout: Some(KvLayout::Paged), ..Default::default() },
             ..options() }.bind(looped()?, None)?;
         assert_eq!(paged_looped.runtime.kv_layout, KvLayout::Paged);
-        let Executor::Looped(paged_opts) = paged_looped.executor else { panic!("expected looped executor") };
+        let ExecutionBackend::Relative(paged_opts) = paged_looped.backend else { panic!("expected relative backend") };
         assert_eq!(paged_opts.kv_layout, KvLayout::Paged);
         let ring_layered = LaunchOptions { tp: 2, pp: 1, runtime: RuntimeOverrides { kv_layout: Some(KvLayout::Ring), ..Default::default() },
             ..options() }.bind(CheckpointMetadata::from_json(json!({"model_type": "qwen3_5", "text_config": fixed}))?, None)?;
@@ -563,13 +569,13 @@ mod tests {
         assert_eq!(opts.prefill_attention, PrefillAttention::Auto);
         assert!(opts.draft.is_none());
         let plan = LaunchOptions { speculation: Method::Ngram, chunk: 3, ..options() }.bind(looped()?, None)?;
-        let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
+        let ExecutionBackend::Relative(opts) = plan.backend else { panic!("expected relative backend") };
         assert_eq!(opts.lookup_draft, Some(crate::sched::LookupDraft::Ngram(2)));
         assert!(opts.draft.is_none());
         assert!(LaunchOptions { pp: 3, ..options() }.bind(looped()?, None).is_ok());
         assert!(LaunchOptions { pp: 4, ..options() }.bind(looped()?, None).is_err());
         let plan = LaunchOptions { tp: 2, ..options() }.bind(looped()?, None)?;
-        let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
+        let ExecutionBackend::Relative(opts) = plan.backend else { panic!("expected relative backend") };
         assert_eq!(opts.tensor_ranks, 2);
         assert!(LaunchOptions { tp: 3, ..options() }.bind(looped()?, None).is_err());
         assert!(LaunchOptions { remote_stage: true, ..options() }.bind(looped()?, None).is_err());
@@ -580,9 +586,82 @@ mod tests {
         let mut checkpoint = looped()?;
         checkpoint.model.mtp_layers = 3;
         let plan = LaunchOptions { draft: None, speculation: Method::Mtp, draft_limits: DraftOverrides { tokens: Some(9), ..Default::default() }, ..options() }.bind(checkpoint, None)?;
-        let Executor::Looped(opts) = plan.executor else { panic!("expected looped executor") };
+        let ExecutionBackend::Relative(opts) = plan.backend else { panic!("expected relative backend") };
         assert_eq!(opts.dspark_tokens, 7);
         assert!(LaunchOptions { runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Fp8), ..Default::default() }, ..options() }.bind(looped()?, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn controlled_compositions_inherit_shared_attention_and_loop_primitives() -> Result<()> {
+        // Composition 1: relative Attention in a plain sequential layer stack (no loop_config).
+        let sequential_rel = json!({
+            "architectures": ["RelativeDecoderForCausalLM"],
+            "hidden_size": 256, "num_hidden_layers": 4, "vocab_size": 1024,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 128,
+            "max_position_embeddings": 16384, "intermediate_size": 128,
+            "n_routed_experts": 8, "num_experts_per_tok": 2,
+            "sliding_window_size": 256
+        });
+        let rel_meta = CheckpointMetadata::from_json(sequential_rel.clone())?;
+        assert!(rel_meta.model.uses_relative_attention());
+        assert!(!rel_meta.model.is_looped());
+        assert_eq!(rel_meta.model.walk.visits.len(), 4);
+        let rel_plan = LaunchOptions { tp: 1, pp: 2, speculation: Method::None, ..options() }.bind(rel_meta, None)?;
+        assert_eq!(rel_plan.effective["attention_op"], "relative");
+        assert_eq!(rel_plan.effective["looped"], false);
+        assert_eq!(rel_plan.effective["visits"], 4);
+        assert_eq!(rel_plan.runtime.kv_layout, KvLayout::Ring);
+        let rel_paged = LaunchOptions {
+            tp: 1, pp: 2, speculation: Method::None,
+            runtime: RuntimeOverrides { kv_layout: Some(KvLayout::Paged), ..Default::default() },
+            ..options()
+        }.bind(CheckpointMetadata::from_json(sequential_rel)?, None)?;
+        assert_eq!(rel_paged.runtime.kv_layout, KvLayout::Paged);
+
+        // Composition 2: standard Attention in a fixed loop automatically inherits FlashAttention.
+        let standard_loop = json!({
+            "architectures": ["StandardLoopForCausalLM"],
+            "hidden_size": 1024, "num_hidden_layers": 4, "vocab_size": 1024,
+            "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 256,
+            "max_position_embeddings": 32768, "intermediate_size": 512,
+            "loop_config": {"core_start": 1, "core_end": 3, "num_passes": 3}
+        });
+        let loop_meta = CheckpointMetadata::from_json(standard_loop.clone())?;
+        assert!(!loop_meta.model.uses_relative_attention());
+        assert!(loop_meta.model.is_looped());
+        assert_eq!(loop_meta.model.walk.visits.len(), 8);
+        let loop_plan = LaunchOptions { tp: 1, pp: 1, speculation: Method::None, ..options() }.bind(loop_meta, None)?;
+        assert!(matches!(loop_plan.backend, ExecutionBackend::Standard));
+        assert_eq!(loop_plan.effective["attention_op"], "standard");
+        assert_eq!(loop_plan.effective["looped"], true);
+        assert_eq!(loop_plan.effective["visits"], 8);
+        let model = &loop_plan.checkpoint.metadata.model;
+        let bound = model.walk.bind(&loop_plan.checkpoint.pipeline, &model.layers, &[]);
+        // Shared weights for repeated layers (1, 2) with independent per-visit KV slots (0..8).
+        assert_eq!(bound.state[0].kv, 8);
+        assert_eq!(bound.visits.iter().map(|v| (v.layer, v.slot)).collect::<Vec<_>>(),
+            [(0, 0), (1, 1), (2, 2), (1, 3), (2, 4), (1, 5), (2, 6), (3, 7)]);
+        // Standard Attention automatically inherits FlashAttention under prefill-attention=auto.
+        assert_eq!(
+            crate::attention::paged::PagedAttention::bind_prefill(
+                loop_plan.runtime.attention, loop_plan.runtime.kv_dtype,
+                model.attn.head_dim, model.attn.heads, model.attn.kv_heads,
+            ),
+            crate::attention::PrefillKernel::Flash
+        );
+        // Explicit --prefill-attention split overrides auto cleanly.
+        assert_eq!(
+            crate::attention::paged::PagedAttention::bind_prefill(
+                PrefillAttention::Split, loop_plan.runtime.kv_dtype,
+                model.attn.head_dim, model.attn.heads, model.attn.kv_heads,
+            ),
+            crate::attention::PrefillKernel::Split
+        );
+        // StandardLoop rejects a config without repeated passes.
+        let mut non_looped = standard_loop;
+        non_looped.as_object_mut().unwrap().remove("loop_config");
+        assert!(CheckpointMetadata::from_json(non_looped).is_err());
         Ok(())
     }
 }

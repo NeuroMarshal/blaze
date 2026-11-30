@@ -7,12 +7,6 @@ use crate::layer_walk::{LayerWalk, TensorPartition};
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Execution {
-    Layered,
-    Recurrent,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Readouts {
     pub logits: bool,
@@ -75,7 +69,6 @@ pub(crate) struct Architecture {
     pub chat: fn(&std::path::Path, &crate::text::Text, bool) -> crate::server::ChatAdapters,
     pub compose: fn(&Value, &Value, usize, LayerKind, &AttnConfig) -> Result<Composition>,
     pub identifiers: &'static [&'static str],
-    pub execution: Execution,
     pub readouts: Readouts,
     pub vision: VisionBinding,
     pub partition: TensorPartition,
@@ -105,7 +98,6 @@ pub(crate) const QWEN35: Architecture = Architecture {
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeForCausalLM",
     ],
-    execution: Execution::Layered,
     readouts: Readouts { logits: true, constrained_sampling: true, embeddings: true },
     vision: VisionBinding::Tower,
     partition: TensorPartition::Decoder,
@@ -124,6 +116,15 @@ const QWEN4_EXP: Architecture = Architecture {
     ..QWEN35
 };
 
+const STANDARD_LOOP: Architecture = Architecture {
+    compose: qwen::looped_decoder,
+    identifiers: &[
+        "standard_loop",
+        "StandardLoopForCausalLM",
+    ],
+    ..QWEN35
+};
+
 pub(crate) const INKLING: Architecture = Architecture {
     chat: |path, text, vision| crate::server::ChatAdapters::token_chat(
         path, crate::inkling::chat_markers(text), vision.then_some(crate::inkling::decode_image),
@@ -135,7 +136,6 @@ pub(crate) const INKLING: Architecture = Architecture {
         "Inkling2LoopForConditionalGeneration",
         "Inkling2LoopForCausalLM",
     ],
-    execution: Execution::Recurrent,
     readouts: Readouts { logits: false, constrained_sampling: false, embeddings: false },
     vision: VisionBinding::NativePatches,
     partition: TensorPartition::AttentionOnly,
@@ -145,7 +145,16 @@ pub(crate) const INKLING: Architecture = Architecture {
     defaults: || RuntimeDefaults { pp_chunk: 0, l2_prefetch_mib: Some(0), kv_layout: KvLayout::Ring, reserve_gib: 0.5, elastic_reserve_gib: 0.375, image_limit: 4, draft_tokens: Some(4), ..Default::default() },
 };
 
-const REGISTERED: &[&Architecture] = &[&QWEN35, &QWEN4_EXP, &INKLING];
+const RELATIVE_DECODER: Architecture = Architecture {
+    compose: crate::inkling::compose_sequential,
+    identifiers: &[
+        "relative_decoder",
+        "RelativeDecoderForCausalLM",
+    ],
+    ..INKLING
+};
+
+const REGISTERED: &[&Architecture] = &[&QWEN35, &QWEN4_EXP, &STANDARD_LOOP, &INKLING, &RELATIVE_DECODER];
 
 impl Architecture {
     pub(crate) fn resolve(root: &Value) -> Result<(&'static Self, &str)> {

@@ -4,6 +4,13 @@ use crate::layer_walk::LayerWalk;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 
+pub(super) fn looped_decoder(root: &Value, t: &Value, n: usize, attention: LayerKind, attn: &AttnConfig) -> Result<Composition> {
+    let composition = decoder(root, t, n, attention, attn)?;
+    ensure!(composition.walk.visits.len() > n,
+        "standard_loop requires a fixed loop_config with num_passes > 1");
+    Ok(composition)
+}
+
 pub(super) fn decoder(_: &Value, t: &Value, n: usize, attention: LayerKind, attn: &AttnConfig) -> Result<Composition> {
     let layers = layer_types(t, n, attention)?;
     let repeat = t

@@ -774,7 +774,8 @@ impl Engine {
         mut opts: Options, world: usize, use_graphs: bool,
     ) -> Result<Self> {
         opts.draft_graphs &= use_graphs;
-        ensure!(!metadata.model.uses_looped_executor(), "{} requires the recurrent execution plan; use serve or generate", metadata.model.architecture);
+        ensure!(!metadata.model.uses_relative_attention(),
+            "{} binds relative Attention; launch through LaunchPlan (serve or generate)", metadata.model.architecture);
         ensure!(world > 0, "execution requires a rank");
         let stages = opts.pp_stages.max(1);
         let tp = if stages > 1 { opts.pp_tp.max(1) } else { world };

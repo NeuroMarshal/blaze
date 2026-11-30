@@ -30,7 +30,9 @@ pub fn run(dir: &Path) -> Result<()> {
 
     let full = cfg.full_layers();
     println!("{} ({}), {} tensors in {} files", dir.display(), cfg.architecture, ckpt.tensors.len(), ckpt.files.len());
-    println!("execution: {}", if cfg.uses_looped_executor() { "looped" } else { "layered" });
+    println!("execution: {}{}",
+        if cfg.uses_relative_attention() { "relative" } else { "standard" },
+        if cfg.is_looped() { " (looped)" } else { "" });
     println!(
         "hidden {}, {} layers ({} softmax attention, {} linear attention), vocab {}, max positions {}",
         cfg.hidden,

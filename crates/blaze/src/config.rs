@@ -95,7 +95,7 @@ pub struct QsaConfig {
 pub use crate::layer_walk::LayerVisit;
 
 pub use crate::inkling::InklingLoop;
-use crate::architecture::{Architecture, Execution};
+use crate::architecture::Architecture;
 
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
@@ -172,8 +172,12 @@ impl ModelConfig {
         self.checkpoint_layout.vision
     }
 
-    pub(crate) fn uses_looped_executor(&self) -> bool {
-        self.checkpoint_layout.execution == Execution::Recurrent
+    pub(crate) fn uses_relative_attention(&self) -> bool {
+        self.layers.contains(&LayerKind::Relative)
+    }
+
+    pub(crate) fn is_looped(&self) -> bool {
+        self.walk.visits.len() > self.layers.len()
     }
 
     pub(crate) fn sequence_storage(&self) -> crate::kv::SequenceStorage {
@@ -248,6 +252,11 @@ impl ModelConfig {
         let crate::architecture::Composition {
             layers, walk, inkling_loop, mlp, gdn, rope, hc, ple, qsa, max_positions, mtp_layers,
         } = (layout.compose)(root, &t, n, layout.attention, &attn)?;
+        let has_relative = layers.contains(&LayerKind::Relative);
+        anyhow::ensure!(
+            !has_relative || layers.iter().all(|&kind| kind == LayerKind::Relative),
+            "checkpoint mixes relative Attention with standard/linear Attention layers"
+        );
         let eos = t.get("eos_token_id").or_else(|| root.get("eos_token_id")).and_then(Value::as_i64);
         Ok(Self {
             architecture: architecture.to_owned(),
@@ -286,11 +295,6 @@ impl ModelConfig {
             return Ok(Vec::new());
         }
         (self.checkpoint_layout.routed_layers)(weights, self.layers.len())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn relative_attention(&self) -> bool {
-        self.layers.contains(&LayerKind::Relative)
     }
 }
 
