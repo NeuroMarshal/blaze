@@ -790,6 +790,7 @@ pub struct Model {
     /// N-th forward, counted from 1 (a test of the abort path)
     pp_seq: Cell<u64>,
     pp_fault: Option<u64>,
+    dump_dir: Option<PathBuf>,
     /// Optional CUDA timing events for prefill phases; allocated only with explicit profiling or debug logging.
     prof_events: Vec<crate::gpu::TimedEvent>,
     prof_pending: RefCell<Option<(Vec<u8>, usize)>>,
@@ -970,10 +971,10 @@ impl LayeredStep<'_> {
                     self.lap(4)?;
                     model.ple_apply(ple, t, n, verify)?;
                     self.lap(0)?;
-                    model.dump(&format!("l{li}_ple"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
+                    model.dump(format_args!("l{li}_ple"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
                 }
                 model.hc_enter(attn, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
-                model.dump(&format!("l{li}_attn_in"), w.normed.ptr(), t, h)?;
+                model.dump(format_args!("l{li}_attn_in"), w.normed.ptr(), t, h)?;
             }
         }
         if let Some(ci) = visit.capture {
@@ -1014,7 +1015,7 @@ impl LayeredStep<'_> {
         match &layer.mix {
             Mixing::Norm { post, .. } => model.reduce_norm(post, t)?,
             Mixing::Hyper { attn, mlp } => {
-                model.dump(&format!("l{li}_attn_out"), w.x.ptr(), t, h)?;
+                model.dump(format_args!("l{li}_attn_out"), w.x.ptr(), t, h)?;
                 model.hc_exit(attn, t)?;
                 let streams = w.streams.as_ref().unwrap();
                 model.hc_enter(mlp, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
@@ -1024,10 +1025,10 @@ impl LayeredStep<'_> {
         model.mlp(vi, layer, t)?;
         self.lap(3)?;
         if let Mixing::Hyper { mlp, .. } = &layer.mix {
-            model.dump(&format!("l{li}_mlp_out"), w.x.ptr(), t, h)?;
+            model.dump(format_args!("l{li}_mlp_out"), w.x.ptr(), t, h)?;
             model.hc_exit(mlp, t)?;
             let streams = w.streams.as_ref().unwrap();
-            model.dump(&format!("l{li}_streams"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
+            model.dump(format_args!("l{li}_streams"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
         }
         Ok(())
     }
@@ -1679,6 +1680,7 @@ impl Model {
             prof_events: (0..if crate::logging::options().profile_prefill { PROF_EVENTS } else { 0 })
                 .map(|_| crate::gpu::TimedEvent::new()).collect::<Result<_>>()?,
             prof_pending: RefCell::new(None),
+            dump_dir: std::env::var_os("BLAZE_DUMP").map(PathBuf::from),
             pp_fault: std::env::var("BLAZE_PP_FAULT").ok().and_then(|v| v.parse().ok()),
             final_mix,
             lm_head,
@@ -2226,8 +2228,8 @@ impl Model {
 
     /// Debug: with BLAZE_DUMP=<dir>, write `rows` x `width` bf16 values at `ptr` to <dir>/<name>.bin (eager forwards
     /// only; a capture skips it).
-    fn dump(&self, name: &str, ptr: *const u16, rows: usize, width: usize) -> Result<()> {
-        let Some(dir) = std::env::var_os("BLAZE_DUMP") else { return Ok(()) };
+    fn dump(&self, name: std::fmt::Arguments<'_>, ptr: *const u16, rows: usize, width: usize) -> Result<()> {
+        let Some(dir) = &self.dump_dir else { return Ok(()) };
         let mut cap: c_int = 0;
         unsafe {
             unsafe extern "C" {
@@ -2242,8 +2244,8 @@ impl Model {
         let mut host = vec![0u16; rows * width];
         check(unsafe { sys::cudaMemcpy(host.as_mut_ptr().cast(), ptr.cast(), rows * width * 2, sys::MEMCPY_D2H) }, "dump")?;
         let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(std::path::Path::new(&dir).join(format!("{name}.bin")), bytes)?;
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(format!("{name}.bin")), bytes)?;
         Ok(())
     }
 
@@ -2817,12 +2819,12 @@ impl Model {
         }
         // BLAZE_DUMP: Q after norm and RoPE, the projection row with K (normed, RoPE) and V as they reach the cache
         // (scripts/kv_quant_study.py)
-        self.dump(&format!("q_{}", slot), w.q.ptr(), t, heads * hd)?;
-        self.dump(&format!("proj_{}", slot), w.proj.ptr(), t, ld)?;
-        if let Some(dir) = std::env::var_os("BLAZE_DUMP") {
+        self.dump(format_args!("q_{}", slot), w.q.ptr(), t, heads * hd)?;
+        self.dump(format_args!("proj_{}", slot), w.proj.ptr(), t, ld)?;
+        if let Some(dir) = &self.dump_dir {
             let meta = format!("{{\"heads\": {heads}, \"kv_heads\": {kvh}, \"head_dim\": {hd}, \"ld\": {ld}, \"k_offset\": {}, \
                                 \"v_offset\": {}, \"layers\": {}}}\n", heads * 2 * hd, heads * 2 * hd + kvh * hd, self.kv.len());
-            let _ = std::fs::write(std::path::Path::new(&dir).join("attn_meta.json"), meta);
+            let _ = std::fs::write(dir.join("attn_meta.json"), meta);
         }
         if let Some(kind) = self.kv_rotate {
             // the cache keeps K and V rotated, Q the same: the scores are those of the plain vectors
@@ -2950,7 +2952,7 @@ impl Model {
         };
         unsafe { attention.enqueue(batch) }?;
         // (in the cache's rotated basis under --kv-rotate)
-        self.dump(&format!("attn_core_{}", slot), w.attn.ptr(), t, heads * hd)?;
+        self.dump(format_args!("attn_core_{}", slot), w.attn.ptr(), t, heads * hd)?;
         self.attn_gate(t)?;
         a.o.run(&self.lin, w.attn.ptr(), heads * hd, t, w.x.ptr(), cfg.hidden, s)?;
         Ok(())
