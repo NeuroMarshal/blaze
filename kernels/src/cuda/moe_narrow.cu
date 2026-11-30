@@ -73,6 +73,18 @@ __device__ __forceinline__ uint32_t ld_nc_u32(const uint8_t* p) {
   return __ldg(reinterpret_cast<const unsigned int*>(p));
 }
 
+__device__ __forceinline__ uint32_t ld_cs_u32(const uint8_t* p) {
+  uint32_t v;
+  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ uint8_t ld_cs_u8(const uint8_t* p) {
+  uint32_t v;
+  asm volatile("ld.global.cs.u8 %0, [%1];" : "=r"(v) : "l"(p));
+  return uint8_t(v);
+}
+
 // plan
 
 // A16 limb planes of token column t: [3][H] bytes (lo, mid, hi) and its exponent (-1: non-finite column).
@@ -614,9 +626,9 @@ __device__ __forceinline__ void mma_s8s8(int32_t (&d)[4], uint32_t a0, uint32_t 
                : "r"(a0), "r"(a1), "r"(b), "r"(0));
 }
 
-template <bool kDown, bool kExtra = false>
-__global__ void __launch_bounds__(32 * kKSplit) rows_mma_kernel(blz_moe_layer layer, blz_moe_workspace ws) {
-  __shared__ int64_t red[kKSplit - 1][32][4];
+template <bool kDown, bool kExtra = false, int kSplit = kKSplit>
+__global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(blz_moe_layer layer, blz_moe_workspace ws) {
+  __shared__ int64_t red[kSplit - 1][32][4];
   const blz_moe_plan* plan = ws.plan;
   const int item_idx = blockIdx.y;
   if (item_idx >= plan->n_gpu) return;
@@ -636,27 +648,26 @@ __global__ void __launch_bounds__(32 * kKSplit) rows_mma_kernel(blz_moe_layer la
   const uint8_t* planes = kDown ? ws.h_planes + (size_t(item_idx) * kMaxCols + col) * 3 * layer.inter
                                 : ws.x_planes + size_t(it.cols[col]) * 3 * layer.hidden;
   const int word = (lane & 3) * 8 + (lane >> 2), r = lane >> 2, koff = (lane & 3) * 4;
-  const int per = blocks / kKSplit, b_begin = warp * per, b_end = warp == kKSplit - 1 ? blocks : b_begin + per;
+  const int per = blocks / kSplit, b_begin = warp * per, b_end = warp == kSplit - 1 ? blocks : b_begin + per;
   int64_t acc[4] = {0, 0, 0, 0};
   constexpr int kU = 4;
-  for (int b0 = b_begin; b0 < b_end; b0 += kU) {
+  int b0 = b_begin;
+  for (; b0 + kU <= b_end; b0 += kU) {
     uint32_t w[kU], lo[kU], mid[kU], hi[kU];
-    int32_t s0[kU], s1[kU];
+    uint8_t s0b[kU], s1b[kU];
 #pragma unroll
     for (int u = 0; u < kU; ++u) {
-      if (b0 + u < b_end) {
-        const uint8_t* un = group + size_t(b0 + u) * expert::kUnitBytes;
-        w[u] = ld_nc_u32(un + 4 * word);
-        s0[u] = canon::s_hat(un[expert::kUnitCodeBytes + r]);
-        s1[u] = canon::s_hat(un[expert::kUnitCodeBytes + r + 8]);
-        const uint8_t* p = planes + 16 * (b0 + u) + koff;
-        lo[u] = ld_nc_u32(p), mid[u] = ld_nc_u32(p + k_dim), hi[u] = ld_nc_u32(p + 2 * k_dim);
-      }
+      const uint8_t* un = group + size_t(b0 + u) * expert::kUnitBytes;
+      w[u] = ld_cs_u32(un + 4 * word);
+      s0b[u] = ld_cs_u8(un + expert::kUnitCodeBytes + r);
+      s1b[u] = ld_cs_u8(un + expert::kUnitCodeBytes + r + 8);
+      const uint8_t* p = planes + 16 * (b0 + u) + koff;
+      lo[u] = ld_nc_u32(p), mid[u] = ld_nc_u32(p + k_dim), hi[u] = ld_nc_u32(p + 2 * k_dim);
     }
 #pragma unroll
     for (int u = 0; u < kU; ++u) {
-      if (b0 + u >= b_end) break;
       const uint32_t a0 = c2x4(w[u] & 0x0F0F0F0Fu), a1 = c2x4((w[u] >> 4) & 0x0F0F0F0Fu);
+      const int32_t s0 = canon::s_hat(s0b[u]), s1 = canon::s_hat(s1b[u]);
       int32_t dl[4], dm[4], dh[4];
       mma_s8u8(dl, a0, a1, lo[u]);
       mma_s8u8(dm, a0, a1, mid[u]);
@@ -664,8 +675,26 @@ __global__ void __launch_bounds__(32 * kKSplit) rows_mma_kernel(blz_moe_layer la
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int32_t pv = int32_t(uint32_t(dl[j]) + (uint32_t(dm[j]) << 8) + (uint32_t(dh[j]) << 16));
-        acc[j] += int64_t(pv) * (j < 2 ? s0[u] : s1[u]);
+        acc[j] += int64_t(pv) * (j < 2 ? s0 : s1);
       }
+    }
+  }
+  for (; b0 < b_end; ++b0) {
+    const uint8_t* un = group + size_t(b0) * expert::kUnitBytes;
+    const uint32_t w = ld_cs_u32(un + 4 * word);
+    const int32_t s0 = canon::s_hat(ld_cs_u8(un + expert::kUnitCodeBytes + r));
+    const int32_t s1 = canon::s_hat(ld_cs_u8(un + expert::kUnitCodeBytes + r + 8));
+    const uint8_t* p = planes + 16 * b0 + koff;
+    const uint32_t lo = ld_nc_u32(p), mid = ld_nc_u32(p + k_dim), hi = ld_nc_u32(p + 2 * k_dim);
+    const uint32_t a0 = c2x4(w & 0x0F0F0F0Fu), a1 = c2x4((w >> 4) & 0x0F0F0F0Fu);
+    int32_t dl[4], dm[4], dh[4];
+    mma_s8u8(dl, a0, a1, lo);
+    mma_s8u8(dm, a0, a1, mid);
+    mma_s8s8(dh, a0, a1, hi);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int32_t pv = int32_t(uint32_t(dl[j]) + (uint32_t(dm[j]) << 8) + (uint32_t(dh[j]) << 16));
+      acc[j] += int64_t(pv) * (j < 2 ? s0 : s1);
     }
   }
   if (warp > 0) {
@@ -675,7 +704,7 @@ __global__ void __launch_bounds__(32 * kKSplit) rows_mma_kernel(blz_moe_layer la
   __syncthreads();
   if (warp != 0) return;
 #pragma unroll
-  for (int v = 0; v < kKSplit - 1; ++v)
+  for (int v = 0; v < kSplit - 1; ++v)
 #pragma unroll
     for (int j = 0; j < 4; ++j) acc[j] += red[v][lane][j];
   const float md = kDown ? layer.mult[size_t(it.expert) * 3 + 2] : 0.0f;
@@ -694,15 +723,22 @@ __global__ void __launch_bounds__(32 * kKSplit) rows_mma_kernel(blz_moe_layer la
   }
 }
 
-// Columns per item never exceed the token count: specialize on its power-of-two bound.
+// Columns per item never exceed the token count: use kSplit=2 for multi-token verify (higher block occupancy,
+// less shared memory & sync overhead) and kSplit=4 for single-token decode (more warps per block).
 template <bool kDown>
 void launch_rows(int groups, int max_items, int tokens, const blz_moe_layer& layer, const blz_moe_workspace& ws,
                  cudaStream_t stream) {
-  (void)tokens;
-  if (layer.extra_pool)
-    rows_mma_kernel<kDown, true><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(layer, ws);
-  else
-    rows_mma_kernel<kDown><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(layer, ws);
+  if (tokens > 1) {
+    if (layer.extra_pool)
+      rows_mma_kernel<kDown, true, 2><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
+    else
+      rows_mma_kernel<kDown, false, 2><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
+  } else {
+    if (layer.extra_pool)
+      rows_mma_kernel<kDown, true, kKSplit><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(layer, ws);
+    else
+      rows_mma_kernel<kDown, false, kKSplit><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(layer, ws);
+  }
 }
 
 }  // namespace

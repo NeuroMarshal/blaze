@@ -127,6 +127,8 @@ void launch_skinny_cpb(const T* x, int64_t x_stride, const T* w, T* y, int64_t y
     skinny_gemm_kernel<T, CPB, false, 1><<<grid, kThreads, 0, stream>>>(x, x_stride, w, y, y_stride, rows, n, k);
   } else if (rows <= 4) {
     skinny_gemm_kernel<T, CPB, false, 4><<<grid, kThreads, 0, stream>>>(x, x_stride, w, y, y_stride, rows, n, k);
+  } else if (rows == 5) {
+    skinny_gemm_kernel<T, CPB, false, 5><<<grid, kThreads, 0, stream>>>(x, x_stride, w, y, y_stride, rows, n, k);
   } else if (rows <= 8) {
     skinny_gemm_kernel<T, CPB, false, 8><<<grid, kThreads, 0, stream>>>(x, x_stride, w, y, y_stride, rows, n, k);
   } else {

@@ -488,6 +488,158 @@ __global__ void attention_tiles(const __nv_bfloat16* q, const uint8_t* keys, con
     }
 }
 
+template <bool Packed, bool Causal = false, bool Dynamic = false, bool Indexed = false, int kGqa = 3>
+__global__ void attention_tiles_gqa(const __nv_bfloat16* q, const uint8_t* keys, const uint8_t* values,
+                                    const uint8_t* key_scales, const uint8_t* value_scales,
+                                    const __nv_bfloat16* relative, const __nv_bfloat16* sinks,
+                                    const __nv_bfloat16* gate, __nv_bfloat16* output,
+                                    float* scratch, int kv_heads, int capacity, int window, int position,
+                                    int extent, int tile, float global_scale, int query_stride,
+                                    const int* step_position = nullptr, const int* slots = nullptr) {
+    if constexpr (Dynamic) position = *step_position;
+    const int heads = kv_heads * kGqa;
+    const int query_row = Causal ? blockIdx.y : blockIdx.z;
+    const int split = Causal ? blockIdx.z : blockIdx.y;
+    const int stride = Causal ? gridDim.z : gridDim.y;
+    q += size_t(query_row) * query_stride;
+    output += size_t(query_row) * heads * HEAD_DIM;
+    scratch += size_t(query_row) * heads * stride * (HEAD_DIM + 2);
+    int blocks = stride;
+    if constexpr (Causal) {
+        position += query_row;
+        relative += size_t(query_row) * heads * extent;
+        sinks += size_t(query_row) * heads;
+        gate += size_t(query_row) * query_stride;
+        const int valid = min(window, position + 1);
+        const int tiles = min(256, (valid + 63) / 64);
+        tile = (valid + tiles - 1) / tiles;
+        blocks = (valid + tile - 1) / tile;
+        if (split >= blocks) return;
+    }
+    const int kv_head = blockIdx.x;
+    const int head0 = kv_head * kGqa;
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    const int first = max(0, position + 1 - window) + split * tile;
+    const int end = min(first + tile, position + 1);
+    float query[kGqa][4], accum[kGqa][4] = {};
+    float max_logit[kGqa], sum[kGqa];
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+        max_logit[g] = -CUDART_INF_F;
+        sum[g] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) query[g][j] = __bfloat162float(q[(head0 + g) * HEAD_DIM + lane * 4 + j]);
+    }
+
+    const float dot_scale = (Packed ? global_scale : 1.0f) * rsqrtf(float(HEAD_DIM));
+    int slot = Indexed ? 0 : (first + warp) % capacity;
+    for (int t = first + warp; t < end; t += WARPS) {
+        if constexpr (Indexed) slot = slots[t];
+        const size_t row = size_t(slot) * kv_heads + kv_head;
+        if constexpr (!Indexed) {
+            slot += WARPS;
+            if (slot >= capacity) slot -= capacity;
+        }
+        float4 k4;
+        float ks = 1.0f;
+        if constexpr (Packed) {
+            constexpr int codes = HEAD_DIM / 2;
+            constexpr int scales = HEAD_DIM / blaze::kNvfp4Block;
+            const int group = lane / (blaze::kNvfp4Block / 4);
+            ks = blaze::e4m3_to_float(key_scales[row * scales + group]);
+            const uint16_t kb = reinterpret_cast<const uint16_t*>(keys + row * codes)[lane];
+            k4 = unpack_fp4<Causal>(kb);
+        } else {
+            const auto* k = reinterpret_cast<const __nv_bfloat162*>(keys) + row * (HEAD_DIM / 2) + lane * 2;
+            const float2 lo = __bfloat1622float2(k[0]), hi = __bfloat1622float2(k[1]);
+            k4 = make_float4(lo.x, lo.y, hi.x, hi.y);
+        }
+        const int distance = position - t;
+        float keep[kGqa], add[kGqa];
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+            float dot = fmaf(query[g][0], k4.x, 0.0f);
+            dot = fmaf(query[g][1], k4.y, dot);
+            dot = fmaf(query[g][2], k4.z, dot);
+            dot = fmaf(query[g][3], k4.w, dot);
+            if constexpr (Packed) dot *= ks;
+            dot = blaze::fa::warp_sum(dot) * dot_scale;
+            if (distance < extent) dot += __bfloat162float(relative[(head0 + g) * extent + distance]);
+            const float next_max = fmaxf(max_logit[g], dot);
+            keep[g] = __expf(max_logit[g] - next_max);
+            add[g] = __expf(dot - next_max);
+            sum[g] = fmaf(sum[g], keep[g], add[g]);
+            max_logit[g] = next_max;
+        }
+        if constexpr (Packed) {
+            constexpr int codes = HEAD_DIM / 2;
+            constexpr int scales = HEAD_DIM / blaze::kNvfp4Block;
+            const int group = lane / (blaze::kNvfp4Block / 4);
+            const float vscale = blaze::e4m3_to_float(value_scales[row * scales + group]);
+            const uint16_t vb = reinterpret_cast<const uint16_t*>(values + row * codes)[lane];
+            const float4 v = unpack_fp4<Causal>(vb);
+#pragma unroll
+            for (int g = 0; g < kGqa; ++g) {
+                const float vs = vscale * (global_scale * add[g]);
+                accum[g][0] = fmaf(vs, v.x, keep[g] * accum[g][0]);
+                accum[g][1] = fmaf(vs, v.y, keep[g] * accum[g][1]);
+                accum[g][2] = fmaf(vs, v.z, keep[g] * accum[g][2]);
+                accum[g][3] = fmaf(vs, v.w, keep[g] * accum[g][3]);
+            }
+        } else {
+            const auto* v = reinterpret_cast<const __nv_bfloat162*>(values) + row * (HEAD_DIM / 2) + lane * 2;
+            const float2 lo = __bfloat1622float2(v[0]), hi = __bfloat1622float2(v[1]);
+#pragma unroll
+            for (int g = 0; g < kGqa; ++g) {
+                accum[g][0] = fmaf(add[g], lo.x, keep[g] * accum[g][0]);
+                accum[g][1] = fmaf(add[g], lo.y, keep[g] * accum[g][1]);
+                accum[g][2] = fmaf(add[g], hi.x, keep[g] * accum[g][2]);
+                accum[g][3] = fmaf(add[g], hi.y, keep[g] * accum[g][3]);
+            }
+        }
+    }
+
+    __shared__ float maxima[WARPS];
+    __shared__ float sums[WARPS];
+    __shared__ float partials[WARPS][HEAD_DIM];
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
+        if (lane == 0) {
+            maxima[warp] = max_logit[g];
+            sums[warp] = sum[g];
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) partials[warp][lane * 4 + j] = accum[g][j];
+        __syncthreads();
+        const float maximum = fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
+        float out = 0.0f, denom = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            const float factor = maximum == -CUDART_INF_F ? 0.0f : expf(maxima[w] - maximum);
+            out = fmaf(factor, partials[w][threadIdx.x], out);
+            denom = fmaf(factor, sums[w], denom);
+        }
+        const int head = head0 + g;
+        if (blocks == 1) {
+            const float sink = __bfloat162float(sinks[head]);
+            const float m = fmaxf(maximum, sink);
+            const float factor = __expf(maximum - m);
+            const int i = head * HEAD_DIM + threadIdx.x;
+            output[i] = __float2bfloat16(out * factor / (fmaf(denom, factor, __expf(sink - m))
+                                          * (1.0f + __expf(-__bfloat162float(gate[i])))));
+        } else {
+            float* partial = scratch + (head * stride + split) * (HEAD_DIM + 2);
+            partial[threadIdx.x] = out;
+            if (threadIdx.x == 0) {
+                partial[HEAD_DIM] = maximum;
+                partial[HEAD_DIM + 1] = denom;
+            }
+        }
+        if (g + 1 < kGqa) __syncthreads();
+    }
+}
+
 template <bool Causal = false, bool PerQuery = Causal, bool Dynamic = false>
 __global__ void attention_merge(const float* scratch, const __nv_bfloat16* sinks,
                                 const __nv_bfloat16* gate, __nv_bfloat16* out, int stride,
@@ -546,7 +698,16 @@ static cudaError_t launch_inkling_attention(const uint16_t* q, const uint8_t* ke
     auto sink = reinterpret_cast<const __nv_bfloat16*>(sinks);
     auto gated = reinterpret_cast<const __nv_bfloat16*>(gate);
     auto result = reinterpret_cast<__nv_bfloat16*>(out);
-    if (key_scales) {
+    if (heads / kv_heads == 3) {
+        const dim3 gqa_grid(kv_heads, blocks, queries);
+        if (key_scales) {
+            attention_tiles_gqa<true, false, false, Indexed, 3><<<gqa_grid, HEAD_DIM, 0, stream>>>(query, keys, values, key_scales, value_scales,
+                biases, sink, gated, result, scratch, kv_heads, capacity, window, position, extent, tile, global_scale, query_stride, nullptr, slots);
+        } else {
+            attention_tiles_gqa<false, false, false, Indexed, 3><<<gqa_grid, HEAD_DIM, 0, stream>>>(query, keys, values, nullptr, nullptr,
+                biases, sink, gated, result, scratch, kv_heads, capacity, window, position, extent, tile, global_scale, query_stride, nullptr, slots);
+        }
+    } else if (key_scales) {
         attention_tiles<true, false, false, Indexed><<<grid, HEAD_DIM, 0, stream>>>(query, keys, values, key_scales, value_scales,
             biases, sink, gated, result, scratch, kv_heads, capacity, window, position, extent, tile, global_scale, query_stride, nullptr, slots);
     } else {
@@ -574,11 +735,19 @@ static cudaError_t launch_decode_window(const uint16_t* q, const uint8_t* k, con
         const uint16_t* gate, uint16_t* out, float* partial, int heads, int kv_heads,
         int capacity, int window, const int* position, int extent, int rows, int tiles, float scale,
         const int* slots, cudaStream_t stream) {
-    attention_tiles<Packed, true, true, Indexed><<<dim3(heads, rows, tiles), HEAD_DIM, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(q), k, v, ks, vs,
-        reinterpret_cast<const __nv_bfloat16*>(bias), reinterpret_cast<const __nv_bfloat16*>(sink),
-        reinterpret_cast<const __nv_bfloat16*>(gate), reinterpret_cast<__nv_bfloat16*>(out), partial,
-        kv_heads, capacity, window, 0, extent, 0, scale, heads * HEAD_DIM, position, slots);
+    if (heads / kv_heads == 3) {
+        attention_tiles_gqa<Packed, true, true, Indexed, 3><<<dim3(kv_heads, rows, tiles), HEAD_DIM, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q), k, v, ks, vs,
+            reinterpret_cast<const __nv_bfloat16*>(bias), reinterpret_cast<const __nv_bfloat16*>(sink),
+            reinterpret_cast<const __nv_bfloat16*>(gate), reinterpret_cast<__nv_bfloat16*>(out), partial,
+            kv_heads, capacity, window, 0, extent, 0, scale, heads * HEAD_DIM, position, slots);
+    } else {
+        attention_tiles<Packed, true, true, Indexed><<<dim3(heads, rows, tiles), HEAD_DIM, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q), k, v, ks, vs,
+            reinterpret_cast<const __nv_bfloat16*>(bias), reinterpret_cast<const __nv_bfloat16*>(sink),
+            reinterpret_cast<const __nv_bfloat16*>(gate), reinterpret_cast<__nv_bfloat16*>(out), partial,
+            kv_heads, capacity, window, 0, extent, 0, scale, heads * HEAD_DIM, position, slots);
+    }
     const auto status = cudaGetLastError();
     if (status != cudaSuccess || tiles == 1) return status;
     attention_merge<true, true, true><<<dim3(heads, 1, rows), HEAD_DIM, 0, stream>>>(partial,
@@ -652,7 +821,16 @@ static cudaError_t launch_relative_prefill(
         attention_merge<false, true><<<dim3(heads, 1, rows), HEAD_DIM, 0, stream>>>(scratch, sink, gated, result, splits);
         return cudaGetLastError();
     }
-    if (ks) {
+    if (heads / kv_heads == 3) {
+        const dim3 gqa_grid(kv_heads, rows, tiles);
+        if (ks) {
+            attention_tiles_gqa<true, true, false, Indexed, 3><<<gqa_grid, HEAD_DIM, 0, stream>>>(query, keys, values, ks, vs, biases, sink,
+                gated, result, scratch, kv_heads, capacity, window, start, extent, 0, scale, heads * HEAD_DIM, nullptr, slots);
+        } else {
+            attention_tiles_gqa<false, true, false, Indexed, 3><<<gqa_grid, HEAD_DIM, 0, stream>>>(query, keys, values, nullptr, nullptr, biases,
+                sink, gated, result, scratch, kv_heads, capacity, window, start, extent, 0, scale, heads * HEAD_DIM, nullptr, slots);
+        }
+    } else if (ks) {
         attention_tiles<true, true, false, Indexed><<<grid, HEAD_DIM, 0, stream>>>(query, keys, values, ks, vs, biases, sink,
             gated, result, scratch, kv_heads, capacity, window, start, extent, 0, scale, heads * HEAD_DIM, nullptr, slots);
     } else {
