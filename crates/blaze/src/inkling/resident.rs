@@ -1044,11 +1044,18 @@ impl RecurrentStep<'_, '_, '_> {
                 }
             }
         }
-        for item in steps {
+        for item in steps.iter() {
             if let Some(commit) = item.verified && commit.accepted().len > 0 {
                 commit.apply(|span| model.commit_verified_history(item.seq, span.len))?;
             }
-            item.seq.position = item.committed().kv_len;
+        }
+        for item in steps {
+            let accepted = item.committed();
+            let draws = item.readout.kind().count(accepted.len);
+            if let Some(sample) = item.sample() {
+                for _ in 0..draws { sample.rng.next_f32(); }
+            }
+            item.seq.position = accepted.kv_len;
         }
         Ok(())
     }
@@ -1215,12 +1222,13 @@ impl Model {
             && (!sample.params.uses_device_sampling() || !device.compute.reserve_sampling(s.unpadded_vocab, rows))
         {
             let scores = device.compute.read_device_scores(&self.head, w.input.ptr(), s.unpadded_vocab, rows)?;
+            let mut rng = sample.rng.clone();
             let mut logits = Vec::with_capacity(s.unpadded_vocab);
             let mut picks = scores.chunks_exact(s.unpadded_vocab).map(|row| {
                 logits.clear();
                 logits.extend(row.iter().copied().map(from_bf16));
                 cpu::softcap(&mut logits, s.logit_cap);
-                crate::sampler::sample_logits(&logits, sample.params, sample.rng)
+                crate::sampler::sample_logits(&logits, sample.params, &mut rng)
             });
             let result = if let Some(draft) = cpu_draft {
                 let (kept, next) = crate::speculation::match_picks(draft, picks);
@@ -1257,10 +1265,6 @@ impl Model {
                 }
             };
             item.set_result(result)?;
-            let consumed = item.verified.map_or(count, |commit| commit.accepted().len);
-            if let Some(sample) = item.sample() {
-                for _ in 0..consumed { sample.rng.next_f32(); }
-            }
         }
         Ok(())
     }
