@@ -973,15 +973,13 @@ impl ScheduledWork for Loop {
     fn reserve(&mut self, request: &GenRequest, _: &mut ()) -> Result<Option<Seq>> {
         let hit = self.engine.prefix(&request.tokens);
         let cached = hit.map_or(0, |hit| hit.tokens);
-        let need = request.tokens.len() - cached + 16 + self.reserved_slots();
-        if !crate::kv::reclaim(&mut self.engine,
-            |engine| Ok(engine.free_slots() >= need), |engine| engine.evict_prefix(hit))?
-        {
+        let need = self.admission_pages(cached, request.tokens.len(), false);
+        if !self.engine.reclaim_pages(need, hit)? {
             if !self.active.is_empty() {
                 return Ok(None);
             }
-            anyhow::bail!("the prompt of {} tokens needs {need} KV cache slots; this server's pool holds {} (--kv-tokens)",
-                request.tokens.len(), self.engine.free_slots());
+            anyhow::bail!("the prompt of {} tokens needs {need} KV pages including active reservations; {} pages available (--kv-tokens)",
+                request.tokens.len(), self.engine.free_page_count());
         }
         self.engine.open_cached(hit, true).map(Some)
     }
@@ -1080,12 +1078,14 @@ impl Loop {
         self.stats.spec_emitted.store(self.spec_stats.1 as u64, Ordering::Relaxed);
     }
 
-    fn reserved_slots(&self) -> usize {
-        let page = self.engine.info.page;
+    fn admission_pages(&self, cached: usize, prompt: usize, resuming: bool) -> usize {
         let verify = self.engine.info.max_verify.max(1);
-        self.active.iter().map(|request| {
-            page + if request.pending.is_some() { verify } else { request.req.tokens.len() - request.fed }
-        }).sum()
+        let active: usize = self.active.iter().map(|request| {
+            let rows = if request.pending.is_some() { verify } else { request.req.tokens.len() - request.fed };
+            self.engine.pages_for(request.seq.len(), rows)
+        }).sum();
+        let pending = prompt - cached + if resuming { verify } else { 1 };
+        active + self.engine.pages_for(cached, pending)
     }
 
     fn activate(&mut self, req: GenRequest, seq: Seq, waiting: usize) {
@@ -1722,7 +1722,7 @@ impl Loop {
 
     /// Free KV pages for `pages` more, prompt-cache snapshots evicted (least worth first) as needed.
     fn make_room(&mut self, pages: usize) -> Result<bool> {
-        crate::kv::reclaim(&mut self.engine, |engine| Ok(engine.free_page_count() >= pages), |engine| engine.evict_prefix(None))
+        self.engine.reclaim_pages(pages, None)
     }
 
     /// Before a step: the KV pages every decoding request may take this step (a verify of max_verify rows). When the
@@ -1797,18 +1797,15 @@ impl Loop {
             let token_len=a.req.tokens.len();
             let hit = self.engine.prefix(&a.req.tokens);
             let cached = hit.map_or(0, |hit| hit.tokens);
-            let page = self.engine.info.page;
-            let reserved = self.reserved_slots();
-            let need = token_len - cached + 16 + reserved + self.engine.info.max_verify.max(1);
-            let fits = crate::kv::reclaim(&mut self.engine,
-                |engine| Ok(engine.free_slots() >= need), |engine| engine.evict_prefix(hit));
+            let need = self.admission_pages(cached, token_len, true);
+            let fits = self.engine.reclaim_pages(need, hit);
             if !fits.expect("page capacity check is infallible") {
                 if !self.active.is_empty() {
                     return false; // the running requests free pages first
                 }
                 // alone, nothing frees pages: it resumes without the headroom while its tokens fit, else it ends here
                 // (its output so far is sent) rather than holding every new request back
-                if self.engine.free_slots() < token_len - cached + page {
+                if self.engine.free_page_count() < self.engine.pages_for(cached, token_len - cached + 1) {
                     let a = self.preempted.pop_front().unwrap();
                     eprintln!("blaze: KV pool full ({} free slots): a preempted request of {} tokens no longer fits and \
                                ends at {} tokens of output", self.engine.free_slots(), token_len, a.generated.len());

@@ -16,7 +16,7 @@ use blaze_sys as sys;
 use std::ffi::{CString, c_int};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::Arc;
 use std::time::Instant;
 

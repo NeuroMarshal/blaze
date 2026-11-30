@@ -1065,6 +1065,10 @@ impl Engine {
         self.free_rows.len()
     }
 
+    pub(crate) fn reclaim_pages(&mut self, required: usize, keep: Option<PrefixHit>) -> Result<bool> {
+        crate::kv::reclaim(self, |engine| Ok(engine.free_page_count() >= required), |engine| engine.evict_prefix(keep))
+    }
+
     pub fn open(&mut self) -> Result<Seq> {
         self.open_cached(None, false)
     }
