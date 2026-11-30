@@ -258,7 +258,11 @@ impl ModelConfig {
         let ple = match t.get("ple_layer_ids").and_then(Value::as_array) {
             Some(ids) if !ids.is_empty() => Some(PleConfig {
                 // SGLang's _has_ple: layer_id + 1 in ple_layer_ids
-                layers: ids.iter().filter_map(Value::as_u64).filter(|&i| i >= 1).map(|i| i as usize - 1).collect(),
+                layers: ids.iter().map(|value| {
+                    let id = value.as_u64().and_then(|id| usize::try_from(id).ok())
+                        .filter(|id| (1..=n).contains(id)).context("PLE layer ID outside decoder layers")?;
+                    Ok(id - 1)
+                }).collect::<Result<_>>()?,
                 ngram_size: need(&t, "ngram_size")?,
                 heads_per_ngram: need(&t, "heads_per_ngram")?,
                 embed_dim: need(&t, "ple_embed_dim")?,
@@ -267,6 +271,8 @@ impl ModelConfig {
             _ => None,
         };
         if let Some(ple) = &ple {
+            ensure!(hc.is_some() && inkling_loop.is_none(), "PLE requires hyper-connection streams in the layered forward pass");
+            ensure!(ple.layers.len() == 1, "PLE row reader supports one layer per checkpoint");
             ensure!(walk.visits.iter().all(|visit| visit.pass == 0 || !ple.layers.contains(&visit.layer)),
                 "a repeated PLE layer needs separate n-gram and convolution state per visit");
         }

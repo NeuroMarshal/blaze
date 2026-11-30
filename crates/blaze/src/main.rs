@@ -87,11 +87,11 @@ struct EngineArgs {
     #[arg(long, default_value_t = 4)]
     prompt_cache_slots: usize,
     /// CPU threads reading PLE n-gram rows from the checkpoint
-    #[arg(long, default_value_t = 64)]
-    ple_threads: usize,
+    #[arg(long)]
+    ple_threads: Option<usize>,
     /// GiB of RAM for the PLE row cache (rows of the n-gram table kept at row granularity)
-    #[arg(long, default_value_t = 4.0)]
-    ple_cache_gib: f64,
+    #[arg(long)]
+    ple_cache_gib: Option<f64>,
     /// GPUs (tensor-parallel ranks)
     #[arg(long, aliases = ["tensor-parallel-size", "tp-size"], default_value_t = 1)]
     tp: usize,
@@ -190,11 +190,9 @@ impl EngineArgs {
         anyhow::ensure!(self.vram_reserve.is_none_or(|gib| gib.is_finite() && gib >= 0.0 && gib < usize::MAX as f64 / (1u64 << 30) as f64), "--vram-reserve must be finite and nonnegative");
         anyhow::ensure!(self.max_model_len.is_none_or(|n| n > 1), "--max-model-len must be at least 2");
         anyhow::ensure!(self.yarn_factor.is_none_or(|x| x.is_finite() && (1.0..=64.0).contains(&x)), "--yarn-factor must be finite and in [1,64]");
-        for (name,value) in [("expert-gpu1-gib",self.expert_gpu1_gib.unwrap_or_default()),("ple-cache-gib",self.ple_cache_gib)] {
-            anyhow::ensure!(value.is_finite() && value>=0., "--{name} must be finite and nonnegative");
-        }
+        anyhow::ensure!(self.expert_gpu1_gib.is_none_or(|v| v.is_finite() && v >= 0.), "--expert-gpu1-gib must be finite and nonnegative");
         anyhow::ensure!(self.expert_ram_gib.is_finite() && self.expert_ram_gib>=-1., "--expert-ram-gib must be finite and at least -1");
-        anyhow::ensure!(self.expert_threads>0 && self.ple_threads>0, "expert and PLE thread counts must be positive");
+        anyhow::ensure!(self.expert_threads > 0, "--expert-threads must be positive");
         anyhow::ensure!(self.kv_tokens=="auto" || self.kv_tokens.parse::<usize>().is_ok_and(|n|n>0), "--kv-tokens must be auto or a positive integer");
         Ok(())
     }
@@ -239,6 +237,8 @@ impl EngineArgs {
 
     fn runtime_overrides(&self) -> blaze::launch::RuntimeOverrides {
         blaze::launch::RuntimeOverrides {
+            ple_threads: self.ple_threads,
+            ple_cache_gib: self.ple_cache_gib,
             pp_chunk: self.pp_chunk,
             l2_prefetch_mib: self.l2_prefetch_mib,
             reserve_gib: self.vram_reserve,
@@ -358,8 +358,8 @@ impl EngineArgs {
                 full_logits,
                 capture_layers: Vec::new(),
                 cache_rows: self.cache_rows(),
-                ple_threads: self.ple_threads,
-                ple_cache_gib: self.ple_cache_gib,
+                ple_threads: runtime.ple_threads,
+                ple_cache_gib: runtime.ple_cache_gib,
                 max_verify,
                 kv_dtype: runtime.kv_dtype,
                 kv_layout: runtime.kv_layout,

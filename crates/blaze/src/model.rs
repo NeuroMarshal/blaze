@@ -1512,10 +1512,12 @@ impl Model {
             let shard0 = format!("{p}layers.{}.ple.ple_embedding.ngram_embedding.shard_0.weight", pc.layers[0]);
             let path = &ckpt.files[ckpt.info(&shard0)?.file];
             let cpath = CString::new(path.to_string_lossy().as_bytes())?;
-            let max_ids = opts.max_chunk.max(opts.max_seqs).max(opts.verify_rows()) * 2 * pc.heads_per_ngram;
+            let max_ids = opts.max_chunk.max(opts.max_seqs).max(opts.verify_rows())
+                .checked_mul(2).and_then(|n| n.checked_mul(pc.heads_per_ngram))
+                .and_then(|n| c_int::try_from(n).ok()).context("PLE batch exceeds the 32-bit row table capacity")?;
             let mut table = null_mut();
             let mut err = vec![0i8; 512];
-            if unsafe { sys::blz_ple_create(cpath.as_ptr(), max_ids as c_int, opts.ple_threads as c_int, opts.ple_cache_gib, &mut table, err.as_mut_ptr().cast(), err.len()) } != 0 {
+            if unsafe { sys::blz_ple_create(cpath.as_ptr(), max_ids, c_int::try_from(opts.ple_threads)?, opts.ple_cache_gib, &mut table, err.as_mut_ptr().cast(), err.len()) } != 0 {
                 let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr().cast()) }.to_string_lossy().into_owned();
                 bail!("PLE table: {msg}");
             }

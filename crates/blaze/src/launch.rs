@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeDefaults {
+    pub ple_threads: usize,
+    pub ple_cache_gib: f64,
     pub pp_chunk: usize,
     pub l2_prefetch_mib: Option<usize>,
     pub reserve_gib: f64,
@@ -37,6 +39,7 @@ pub struct RuntimeDefaults {
 impl Default for RuntimeDefaults {
     fn default() -> Self {
         Self {
+            ple_threads: 64, ple_cache_gib: 4.0,
             pp_chunk: 512, l2_prefetch_mib: None,
             reserve_gib: 0.8, elastic_reserve_gib: 0.8, image_limit: 999,
             kv_rotate: Default::default(), gemm: Default::default(), prefill_a16: Default::default(),
@@ -48,6 +51,8 @@ impl Default for RuntimeDefaults {
 
 #[derive(Clone, Copy, Default)]
 pub struct RuntimeOverrides {
+    pub ple_threads: Option<usize>,
+    pub ple_cache_gib: Option<f64>,
     pub pp_chunk: Option<usize>,
     pub l2_prefetch_mib: Option<usize>,
     pub reserve_gib: Option<f64>,
@@ -67,7 +72,15 @@ impl RuntimeOverrides {
         let defaults = model.runtime_defaults();
         let kv_layout = self.kv_layout.unwrap_or(defaults.kv_layout);
         model.sequence_storage().validate(kv_layout)?;
+        let ple_threads = self.ple_threads.unwrap_or(defaults.ple_threads);
+        let ple_cache_gib = self.ple_cache_gib.unwrap_or(defaults.ple_cache_gib);
+        ensure!(self.ple_threads.is_none() || model.ple.is_some(), "--ple-threads: the operation graph has no PLE row reader");
+        ensure!(self.ple_cache_gib.is_none() || model.ple.is_some(), "--ple-cache-gib: the operation graph has no PLE row cache");
+        ensure!((1..=i32::MAX as usize).contains(&ple_threads), "--ple-threads: PLE requires a positive 32-bit worker count");
+        ensure!(ple_cache_gib.is_finite() && ple_cache_gib >= 0.0 && ple_cache_gib < usize::MAX as f64 / (1u64 << 30) as f64,
+            "--ple-cache-gib: PLE row cache size must fit a nonnegative byte count");
         Ok(RuntimeDefaults {
+            ple_threads, ple_cache_gib,
             pp_chunk: self.pp_chunk.unwrap_or(defaults.pp_chunk),
             l2_prefetch_mib: self.l2_prefetch_mib.or(defaults.l2_prefetch_mib),
             reserve_gib: self.reserve_gib.unwrap_or(defaults.reserve_gib),
