@@ -10,10 +10,17 @@ pub(crate) enum Execution {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExpertWeights {
+    PerLayer,
+    AllLayers,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Architecture {
     pub identifiers: &'static [&'static str],
     pub execution: Execution,
     pub attention: LayerKind,
+    pub experts: ExpertWeights,
     pub kv_layout: KvLayout,
 }
 
@@ -22,6 +29,7 @@ pub(crate) const QWEN35: Architecture = Architecture {
         "Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM", "Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"],
     execution: Execution::Layered,
     attention: LayerKind::Full,
+    experts: ExpertWeights::PerLayer,
     kv_layout: KvLayout::Paged,
 };
 
@@ -34,6 +42,7 @@ pub(crate) const INKLING: Architecture = Architecture {
     identifiers: &["inkling2_loop", "inkling2_loop_text", "Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM"],
     execution: Execution::Recurrent,
     attention: LayerKind::Relative,
+    experts: ExpertWeights::AllLayers,
     kv_layout: KvLayout::Ring,
 };
 

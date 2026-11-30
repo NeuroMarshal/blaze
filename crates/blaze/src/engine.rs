@@ -772,6 +772,7 @@ impl Engine {
         dir: &Path, metadata: crate::config::CheckpointMetadata, pipeline: Option<crate::layer_walk::PipelineLayout>,
         mut opts: Options, world: usize, use_graphs: bool,
     ) -> Result<Self> {
+        ensure!(!metadata.model.uses_looped_executor(), "{} requires the recurrent execution plan; use serve or generate", metadata.model.architecture);
         ensure!(world > 0, "execution requires a rank");
         let stages = opts.pp_stages.max(1);
         let tp = if stages > 1 { opts.pp_tp.max(1) } else { world };

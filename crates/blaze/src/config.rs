@@ -419,7 +419,7 @@ impl ModelConfig {
         if !matches!(self.mlp, MlpConfig::Moe { .. }) {
             return Ok(Vec::new());
         }
-        if self.relative_attention() {
+        if self.checkpoint_layout.experts == crate::architecture::ExpertWeights::AllLayers {
             return Ok((0..self.layers.len()).collect());
         }
         let prefix = weights.text_prefix();
@@ -439,6 +439,7 @@ impl ModelConfig {
         Ok(routed)
     }
 
+    #[cfg(test)]
     pub(crate) fn relative_attention(&self) -> bool {
         self.layers.contains(&LayerKind::Relative)
     }

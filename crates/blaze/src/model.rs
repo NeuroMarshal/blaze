@@ -1206,9 +1206,6 @@ impl Model {
     /// The token embedding of a checkpoint as a pinned host table (shared by every rank; the GPUs read the rows
     /// they need over PCIe instead of keeping 1-2.5 GB in VRAM).
     pub(crate) fn load_embedding(dir: &Path, cfg: &ModelConfig) -> Result<HostMapped> {
-        if cfg.relative_attention() {
-            bail!("This loader does not support the checkpoint's relative attention. Use blaze serve --model <PATH>.");
-        }
         let ckpt = Checkpoint::open(dir)?;
         let name = format!("{}embed_tokens.weight", ckpt.text_prefix());
         let et = ckpt.info(&name)?;
