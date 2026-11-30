@@ -1360,12 +1360,15 @@ impl Loop {
         self.pens_fit(&edits).then_some(edits)
     }
 
+    fn sequence_rows<'a>(active: &'a mut [Active], order: &[usize]) -> Vec<&'a mut Seq> {
+        let mut rows: Vec<_> = active.iter_mut().map(|request| Some(&mut request.seq)).collect();
+        order.iter().map(|&index| rows[index].take().expect("duplicate request in execution batch")).collect()
+    }
+
     fn verify_predictions(
         &mut self, order: &[usize], tokens: &[&[i64]], parents: Option<&[&[i32]]>, edits: &[Penalty],
     ) -> Result<VerifyPredictions> {
-        let mut seq_ptrs: Vec<*mut Seq> = order.iter().map(|&i| &mut self.active[i].seq as *mut Seq).collect();
-        // SAFETY: Both callers sort distinct active request indices into verification order.
-        let mut seqs: Vec<&mut Seq> = seq_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
+        let mut seqs = Self::sequence_rows(&mut self.active, order);
         if edits.is_empty() {
             self.engine.verify_many_tree(&mut seqs, tokens, parents).map(VerifyPredictions::Greedy)
         } else {
@@ -1455,9 +1458,7 @@ impl Loop {
             }
         }
         // keep the rows whose inputs were accepted: the pending token and the matched drafts
-        let mut seq_ptrs: Vec<*mut Seq> = order.iter().map(|&i| &mut self.active[i].seq as *mut Seq).collect();
-        // SAFETY: `order` only contains distinct active request indices.
-        let mut seqs: Vec<&mut Seq> = seq_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
+        let mut seqs = Self::sequence_rows(&mut self.active, &order);
         self.engine.commit_many(&mut seqs, &accepted)?;
         drop(seqs);
         if self.eagle_on() {
@@ -1600,9 +1601,7 @@ impl Loop {
             }
             paths.push(path);
         }
-        let mut seq_ptrs: Vec<*mut Seq> = order.iter().map(|&i| &mut self.active[i].seq as *mut Seq).collect();
-        // SAFETY: `order` only contains distinct active request indices.
-        let mut seqs: Vec<&mut Seq> = seq_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
+        let mut seqs = Self::sequence_rows(&mut self.active, &order);
         let tc = Instant::now();
         self.engine.commit_many_tree(&mut seqs, &paths)?;
         drop(seqs);
@@ -1958,15 +1957,13 @@ impl Loop {
                 })
             })
             .collect();
-        // split borrows: collect &mut Seq in step order
-        let mut seq_ptrs: Vec<*mut Seq> = order.iter().map(|&i| &mut self.active[i].seq as *mut Seq).collect();
-        // SAFETY: `order` holds distinct indices, so the pointers are distinct and live for this call.
-        let mut seqs: Vec<&mut Seq> = seq_ptrs.iter_mut().map(|p| unsafe { &mut **p }).collect();
-        let tok_refs: Vec<&[i64]> = toks.iter().map(|t| t.as_slice()).collect();
         let headless = order.len() == 1 && chunk_len > 0 && {
             let a = &self.active[order[0]];
             a.pending.is_none() && a.fed + chunk_len < a.req.tokens.len()
         };
+        // split borrows: collect &mut Seq in step order
+        let mut seqs = Self::sequence_rows(&mut self.active, &order);
+        let tok_refs: Vec<&[i64]> = toks.iter().map(|t| t.as_slice()).collect();
         let (picks, lps): (Vec<i32>, Vec<Option<TokenLogprob>>) = if headless {
             self.engine.prefill_only(seqs[0], tok_refs[0])?;
             (vec![0], vec![None]) // no output is emitted until the final prompt chunk
