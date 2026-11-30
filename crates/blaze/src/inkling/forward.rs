@@ -540,6 +540,7 @@ impl Sequence {
 
 pub struct Options {
     pub graphs: bool,
+    pub adaptive_verify: bool,
     pub draft: Option<std::path::PathBuf>,
     pub lookup_draft: Option<LookupDraft>,
     pub dspark_tokens: usize,
@@ -625,6 +626,7 @@ impl Drop for Device {
 }
 
 pub struct Model {
+    pub(super) spec_cost: Option<crate::speculation::SpecCost>,
     kv_budget: Option<crate::kv::TokenBudget>,
     executor: resident::Executor,
     draft: Option<Draft>,
@@ -674,6 +676,7 @@ impl Model {
     fn load_model(path: &Path, opts: Options, metadata: &CheckpointMetadata, layout: &crate::layer_walk::PipelineLayout) -> Result<Self> {
         let Options {
             graphs,
+            adaptive_verify,
             draft: draft_path,
             lookup_draft,
             suffix_assist,
@@ -987,6 +990,7 @@ impl Model {
             global_kv_host: host_kv,
             kv_dtype,
             kv_layout,
+            spec_cost: adaptive_verify.then(Default::default),
             kv_budget: kv_tokens.map(crate::kv::TokenBudget::new),
             elastic_experts,
             elastic_headroom: reserve_bytes.unwrap_or(384 << 20),

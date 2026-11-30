@@ -334,6 +334,15 @@ pub(crate) struct SpecCost {
 }
 
 impl SpecCost {
+    pub(crate) fn choose_after_baseline(&self, max: &[usize], acc: &[&Acceptance]) -> Vec<usize> {
+        if self.decode.is_empty() { return vec![0; max.len()]; }
+        self.choose(max, acc)
+    }
+
+    pub(crate) fn note_round(&mut self, sequences: usize, rows: usize, seconds: f64) {
+        if rows == sequences { self.note_decode(sequences, seconds); } else { self.note_verify(rows, seconds); }
+    }
+
     pub(crate) fn note_decode(&mut self, sequences: usize, seconds: f64) {
         Self::note(&mut self.decode, sequences, seconds);
     }

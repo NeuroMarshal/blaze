@@ -1013,6 +1013,7 @@ fn main() -> Result<()> {
             let model = plan.prepare_serving(
                 &rt, &engine.model,
                 blaze::launch::ServingOptions {
+                    adaptive_verify: !spec_fixed,
                     step_tokens,
                     queue: service.max_queued_requests,
                     vision, vision_threads,

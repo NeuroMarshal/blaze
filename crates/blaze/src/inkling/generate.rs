@@ -115,6 +115,8 @@ struct GenerationState {
     verify_time: Duration,
     drafted: usize,
     accepted: usize,
+    acceptance: crate::speculation::Acceptance,
+    shadow: Option<u32>,
 }
 
 impl GenerationState {
@@ -144,7 +146,7 @@ impl GenerationState {
             pending: None, rng: sampling.seed.map_or_else(Rng::from_time, Rng::new), ids: Vec::new(),
             lookup_prompt, suffix: None,
             stopped: false, start, prompt_elapsed: None, draft_time: Duration::ZERO, verify_time: Duration::ZERO,
-            drafted: 0, accepted: 0,
+            drafted: 0, accepted: 0, acceptance: Default::default(), shadow: None,
         }))
     }
 
@@ -174,18 +176,28 @@ impl GenerationState {
             return Ok(false);
         }
         let limit = model.draft_limit().min(remaining);
-        if limit == 0 {
-            self.pending = Some(predicted_token(model.forward(&mut self.seq, anchor, Readout::next(sampling, &mut self.rng))?)?);
+        let round = Instant::now();
+        let mut draft = self.propose(model, anchor, limit, suffix)?;
+        if let Some(cost) = &model.spec_cost {
+            let chosen = cost.choose_after_baseline(&[draft.len()], &[&self.acceptance])[0];
+            self.trim_draft(&mut draft, chosen);
+        }
+        if draft.is_empty() {
+            let next = predicted_token(model.forward(&mut self.seq, anchor, Readout::next(sampling, &mut self.rng))?)?;
+            self.note_decode(next);
+            if let Some(cost) = &mut model.spec_cost {
+                cost.note_decode(1, round.elapsed().as_secs_f64());
+            }
             return Ok(true);
         }
 
-        let draft = self.propose(model, anchor, limit, suffix)?;
         let start = Instant::now();
         let sample = (!sampling.greedy()).then_some(SampleRow { params: sampling, rng: &mut self.rng });
         let Some((kept, next)) = model.verify(&mut self.seq, anchor, &draft, sample, &cancelled)? else {
             return Ok(false);
         };
         self.verify_time += start.elapsed();
+        if let Some(cost) = &mut model.spec_cost { cost.note_verify(draft.len() + 1, round.elapsed().as_secs_f64()); }
         Ok(self.accept(&draft, kept, next, is_stop, cancelled, publish))
     }
 
@@ -222,10 +234,21 @@ impl GenerationState {
         Ok(draft)
     }
 
+    fn trim_draft(&mut self, draft: &mut Vec<u32>, limit: usize) {
+        self.shadow = draft.first().copied().filter(|_| limit == 0);
+        draft.truncate(limit);
+    }
+
+    fn note_decode(&mut self, next: u32) {
+        if let Some(draft) = self.shadow.take() { self.acceptance.note(usize::from(draft == next), 1); }
+        self.pending = Some(next);
+    }
+
     fn accept(
         &mut self, draft: &[u32], kept: usize, next: u32,
         is_stop: impl Fn(u32) -> bool, cancelled: impl Fn() -> bool, mut publish: impl FnMut(u32) -> bool,
     ) -> bool {
+        self.acceptance.note(kept, draft.len().min(kept + 1));
         self.accepted += kept;
         self.drafted += draft.len();
         for &token in &draft[..kept] {
@@ -399,9 +422,20 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
         state.emit(anchor, &|id| job.stop_ids.contains(&(id as i32)), &mut |id| publish(job, &mut work.timing, stats, id));
         let remaining = state.max_tokens - state.ids.len();
         let draft = state.propose(model, anchor, model.draft_limit().min(remaining), suffix)?;
-        let input: Vec<_> = crate::speculation::verify_tokens(anchor, &draft).map(Input::Token).collect();
-        inputs.push((input, draft));
+        inputs.push((anchor, draft));
     }
+    if let Some(cost) = &model.spec_cost {
+        let max: Vec<_> = inputs.iter().map(|(_, draft)| draft.len()).collect();
+        let acc: Vec<_> = jobs.iter().take(count).map(|(_, _, work)| &work.generation.as_ref().unwrap().acceptance).collect();
+        let chosen = cost.choose_after_baseline(&max, &acc);
+        for (((_, _, work), (_, draft)), length) in jobs.iter_mut().zip(&mut inputs).zip(chosen) {
+            work.generation.as_mut().unwrap().trim_draft(draft, length);
+        }
+    }
+    let inputs: Vec<_> = inputs.into_iter().map(|(anchor, draft)| {
+        let rows: Vec<_> = crate::speculation::verify_tokens(anchor, &draft).map(Input::Token).collect();
+        (rows, draft)
+    }).collect();
     let mut shape = BatchShape::default();
     let limits = model.batch_limits(count);
     let mut steps = Vec::with_capacity(count);
@@ -418,6 +452,7 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
         steps.push(Step::new(&mut shape, &limits, &mut state.seq, input, readout, 0)?);
     }
     let verify_start = Instant::now();
+    let verified_rows = shape.rows;
     model.forward_steps(&mut steps, shape)?;
     let verify_elapsed = verify_start.elapsed();
     let picks: Vec<_> = steps.into_iter().map(|step| step.result).collect();
@@ -425,7 +460,7 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
     for (((_, job, work), (_, draft)), prediction) in jobs.iter_mut().zip(&inputs).zip(picks) {
         let state = work.generation.as_mut().unwrap();
         match prediction {
-            Some(Prediction::Token(id)) => state.pending = Some(id),
+            Some(Prediction::Token(id)) => state.note_decode(id),
             Some(Prediction::Verified(kept, next)) => {
                 let prior = state.ids.len();
                 state.verify_time += verify_elapsed;
@@ -438,6 +473,7 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
         }
     }
     let elapsed = t0.elapsed();
+    if let Some(cost) = &mut model.spec_cost { cost.note_round(count, verified_rows, elapsed.as_secs_f64()); }
     account_batch_routes(jobs, count, model.cpu_expert_routes() - before);
     stats.generation_tokens.fetch_add(emitted as u64, Ordering::Relaxed);
     stats.decode_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);

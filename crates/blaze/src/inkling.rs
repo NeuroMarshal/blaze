@@ -60,6 +60,7 @@ impl Options {
         };
         Ok(Self {
             graphs: launch.graphs,
+            adaptive_verify: false,
             device: 0,
             gpus: launch.pp,
             tensor_ranks: launch.tp,
