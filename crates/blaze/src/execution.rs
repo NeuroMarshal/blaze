@@ -3,37 +3,31 @@ use std::ops::Range;
 use crate::layer_walk::BoundVisit;
 
 pub(crate) trait ForwardOps {
-    type MixerOutput;
-
     fn visits(&self) -> &[BoundVisit];
     fn begin(&mut self) -> Result<()>;
-    fn stages(&self) -> Option<&[Range<usize>]> { None }
+    fn stages(&self) -> &[Range<usize>];
     fn enter_stage(&mut self, _first: BoundVisit) -> Result<()> { Ok(()) }
-    fn run_stage(&mut self, visits: Range<usize>) -> Result<()> {
-        for index in visits {
-            let visit = self.visits()[index];
-            let mixed = self.mix(visit)?;
-            self.feed_forward(index, visit, mixed)?;
-        }
-        Ok(())
-    }
-    fn mix(&mut self, visit: BoundVisit) -> Result<Self::MixerOutput>;
-    fn feed_forward(&mut self, index: usize, visit: BoundVisit, mixed: Self::MixerOutput) -> Result<()>;
+    fn run_stage(&mut self, visits: Range<usize>) -> Result<()>;
     fn finish(&mut self) -> Result<()>;
 }
 
 pub(crate) fn forward(ops: &mut impl ForwardOps) -> Result<()> {
     ops.begin()?;
-    if let Some(count) = ops.stages().map(|stages| stages.len()) {
-        for stage in 0..count {
-            let visits = ops.stages().unwrap()[stage].clone();
-            ops.enter_stage(ops.visits()[visits.start])?;
-            ops.run_stage(visits)?;
-        }
-    } else {
-        ops.run_stage(0..ops.visits().len())?;
+    for stage in 0..ops.stages().len() {
+        let visits = ops.stages()[stage].clone();
+        ops.enter_stage(ops.visits()[visits.start])?;
+        ops.run_stage(visits)?;
     }
     ops.finish()
+}
+
+pub(crate) fn run_visits(
+    visits: &[BoundVisit], range: Range<usize>, mut execute: impl FnMut(usize, BoundVisit) -> Result<()>,
+) -> Result<()> {
+    for index in range {
+        execute(index, visits[index])?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

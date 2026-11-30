@@ -781,6 +781,7 @@ pub struct Model {
     pub tp: Tp,
     layers: Vec<Layer>,
     visits: Vec<crate::layer_walk::BoundVisit>,
+    stage_visits: Range<usize>,
     /// the global index of `layers[0]` (pipeline stages hold a range of the layers), and the stage's hand-off
     /// counters (device: steps sent, steps received)
     layer0: usize,
@@ -941,6 +942,97 @@ struct LayeredStep<'a> {
 }
 
 impl LayeredStep<'_> {
+    fn mix(&mut self, visit: BoundVisit) -> Result<()> {
+        let model = self.model;
+        let (cfg, w, s) = (&model.cfg, &model.work, &model.stream);
+        let (h, eps) = (cfg.hidden, cfg.rms_eps);
+        let (t, n) = (self.rows, self.spans.len());
+        let (spans, sparse, verify, tree) = (self.spans, self.sparse, self.verify, self.tree);
+        let li = visit.layer - model.layer0;
+        let layer = &model.layers[li];
+        // the model's first layer (a later pipeline stage's first one continues the residual stream)
+        let first = visit.index == 0;
+        match &layer.mix {
+            Mixing::Norm { input, .. } => {
+                if first {
+                    check(unsafe { sys::blz_rmsnorm(w.residual.ptr(), null_mut(), input.ptr(), eps, t as c_int, h as c_int, 1, w.normed.ptr(), s.0) }, "rmsnorm")?;
+                } else {
+                    model.reduce_norm(input, t)?;
+                }
+            }
+            Mixing::Hyper { attn, .. } => {
+                let streams = w.streams.as_ref().unwrap();
+                if first {
+                    let c = cfg.hc.as_ref().unwrap().count;
+                    check(unsafe { sys::blz_hc_widen(w.residual.ptr(), t as c_int, c as c_int, h as c_int, streams.ptr(), s.0) }, "hc widen")?;
+                }
+                if let Some(ple) = &layer.ple {
+                    self.lap(4)?;
+                    model.ple_apply(ple, t, n, verify)?;
+                    self.lap(0)?;
+                    model.dump(&format!("l{li}_ple"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
+                }
+                model.hc_enter(attn, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
+                model.dump(&format!("l{li}_attn_in"), w.normed.ptr(), t, h)?;
+            }
+        }
+        if let Some(ci) = visit.capture {
+            let aux = model.aux.as_ref().unwrap();
+            let ncap = model.opts.capture_layers.len();
+            check(
+                unsafe {
+                    sys::cudaMemcpy2DAsync(aux.at::<u16>(ci * h).cast(), ncap * h * 2, w.residual.ptr::<u16>().cast(), h * 2, h * 2,
+                                           t, sys::MEMCPY_D2D, s.0)
+                },
+                "capture",
+            )?;
+        }
+        self.lap(4)?;
+        let phase = match &layer.mixer {
+            Mixer::Attention(attn) => {
+                model.attention(attn, visit.slot, t, spans, sparse, verify, tree)?;
+                1
+            }
+            Mixer::Gdn(gdn) => {
+                model.gdn(gdn, visit.slot, t, n, verify, tree)?;
+                2
+            }
+        };
+        model.prefetch_mlp(layer, t)?;
+        self.lap(phase)?;
+        Ok(())
+    }
+
+    fn feed_forward(&mut self, vi: usize, visit: BoundVisit) -> Result<()> {
+        let model = self.model;
+        let cfg = &model.cfg;
+        let w = &model.work;
+        let h = cfg.hidden;
+        let t = self.rows;
+        let li = visit.layer - model.layer0;
+        let layer = &model.layers[li];
+        match &layer.mix {
+            Mixing::Norm { post, .. } => model.reduce_norm(post, t)?,
+            Mixing::Hyper { attn, mlp } => {
+                model.dump(&format!("l{li}_attn_out"), w.x.ptr(), t, h)?;
+                model.hc_exit(attn, t)?;
+                let streams = w.streams.as_ref().unwrap();
+                model.hc_enter(mlp, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
+            }
+        }
+        self.lap(4)?;
+        model.mlp(vi, layer, t)?;
+        self.lap(3)?;
+        if let Mixing::Hyper { mlp, .. } = &layer.mix {
+            model.dump(&format!("l{li}_mlp_out"), w.x.ptr(), t, h)?;
+            model.hc_exit(mlp, t)?;
+            let streams = w.streams.as_ref().unwrap();
+            model.dump(&format!("l{li}_streams"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
+        }
+        Ok(())
+    }
+
+
     fn lap(&mut self, phase: usize) -> Result<()> {
         let Some(profile) = &mut self.profile else { return Ok(()) };
         let model = self.model;
@@ -958,7 +1050,17 @@ impl LayeredStep<'_> {
 }
 
 impl ForwardOps for LayeredStep<'_> {
-    type MixerOutput = ();
+    fn stages(&self) -> &[Range<usize>] {
+        std::slice::from_ref(&self.model.stage_visits)
+    }
+
+    fn run_stage(&mut self, visits: Range<usize>) -> Result<()> {
+        let model = self.model;
+        execution::run_visits(&model.visits, visits, |index, visit| {
+            self.mix(visit)?;
+            self.feed_forward(index, visit)
+        })
+    }
 
     fn visits(&self) -> &[BoundVisit] {
         &self.model.visits
@@ -1036,96 +1138,6 @@ impl ForwardOps for LayeredStep<'_> {
         }
         model.ple_request(t, n, verify)?;
         self.lap(0)
-    }
-
-    fn mix(&mut self, visit: BoundVisit) -> Result<()> {
-        let model = self.model;
-        let (cfg, w, s) = (&model.cfg, &model.work, &model.stream);
-        let (h, eps) = (cfg.hidden, cfg.rms_eps);
-        let (t, n) = (self.rows, self.spans.len());
-        let (spans, sparse, verify, tree) = (self.spans, self.sparse, self.verify, self.tree);
-        let li = visit.layer - model.layer0;
-        let layer = &model.layers[li];
-        // the model's first layer (a later pipeline stage's first one continues the residual stream)
-        let first = visit.index == 0;
-        match &layer.mix {
-            Mixing::Norm { input, .. } => {
-                if first {
-                    check(unsafe { sys::blz_rmsnorm(w.residual.ptr(), null_mut(), input.ptr(), eps, t as c_int, h as c_int, 1, w.normed.ptr(), s.0) }, "rmsnorm")?;
-                } else {
-                    model.reduce_norm(input, t)?;
-                }
-            }
-            Mixing::Hyper { attn, .. } => {
-                let streams = w.streams.as_ref().unwrap();
-                if first {
-                    let c = cfg.hc.as_ref().unwrap().count;
-                    check(unsafe { sys::blz_hc_widen(w.residual.ptr(), t as c_int, c as c_int, h as c_int, streams.ptr(), s.0) }, "hc widen")?;
-                }
-                if let Some(ple) = &layer.ple {
-                    self.lap(4)?;
-                    model.ple_apply(ple, t, n, verify)?;
-                    self.lap(0)?;
-                    model.dump(&format!("l{li}_ple"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
-                }
-                model.hc_enter(attn, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
-                model.dump(&format!("l{li}_attn_in"), w.normed.ptr(), t, h)?;
-            }
-        }
-        if let Some(ci) = visit.capture {
-            let aux = model.aux.as_ref().unwrap();
-            let ncap = model.opts.capture_layers.len();
-            check(
-                unsafe {
-                    sys::cudaMemcpy2DAsync(aux.at::<u16>(ci * h).cast(), ncap * h * 2, w.residual.ptr::<u16>().cast(), h * 2, h * 2,
-                                           t, sys::MEMCPY_D2D, s.0)
-                },
-                "capture",
-            )?;
-        }
-        self.lap(4)?;
-        let phase = match &layer.mixer {
-            Mixer::Attention(attn) => {
-                model.attention(attn, visit.slot, t, spans, sparse, verify, tree)?;
-                1
-            }
-            Mixer::Gdn(gdn) => {
-                model.gdn(gdn, visit.slot, t, n, verify, tree)?;
-                2
-            }
-        };
-        model.prefetch_mlp(layer, t)?;
-        self.lap(phase)?;
-        Ok(())
-    }
-
-    fn feed_forward(&mut self, vi: usize, visit: BoundVisit, (): ()) -> Result<()> {
-        let model = self.model;
-        let cfg = &model.cfg;
-        let w = &model.work;
-        let h = cfg.hidden;
-        let t = self.rows;
-        let li = visit.layer - model.layer0;
-        let layer = &model.layers[li];
-        match &layer.mix {
-            Mixing::Norm { post, .. } => model.reduce_norm(post, t)?,
-            Mixing::Hyper { attn, mlp } => {
-                model.dump(&format!("l{li}_attn_out"), w.x.ptr(), t, h)?;
-                model.hc_exit(attn, t)?;
-                let streams = w.streams.as_ref().unwrap();
-                model.hc_enter(mlp, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
-            }
-        }
-        self.lap(4)?;
-        model.mlp(vi, layer, t)?;
-        self.lap(3)?;
-        if let Mixing::Hyper { mlp, .. } = &layer.mix {
-            model.dump(&format!("l{li}_mlp_out"), w.x.ptr(), t, h)?;
-            model.hc_exit(mlp, t)?;
-            let streams = w.streams.as_ref().unwrap();
-            model.dump(&format!("l{li}_streams"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
-        }
-        Ok(())
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -1434,7 +1446,8 @@ impl Model {
             backbone.progress((i + 1 - layer0) as f64);
         }
         let stage = opts.pp.as_ref().map_or(0, |p| p.stage);
-        let visits = walk.on_stage(stage).copied().collect();
+        let visits: Vec<_> = walk.on_stage(stage).copied().collect();
+        ensure!(!visits.is_empty(), "pipeline stage {stage} has no bound visits");
         let crate::layer_walk::StateSlots { kv: n_full, recurrent: n_gdn } = walk.state[stage];
         let final_mix = if cfg.hc.is_some() {
             FinalMix::Hyper(load_hc(&ckpt, &format!("{p}hyper_connection_mixer."))?)
@@ -1656,6 +1669,7 @@ impl Model {
             dims,
             tp,
             layers,
+            stage_visits: 0..visits.len(),
             visits,
             layer0,
             pp: match opts.pp.clone() {

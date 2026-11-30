@@ -508,8 +508,6 @@ struct RecurrentStep<'a, 'b, 'input> {
 }
 
 impl ForwardOps for RecurrentStep<'_, '_, '_> {
-    type MixerOutput = usize;
-
     fn visits(&self) -> &[BoundVisit] {
         &self.model.walk.visits
     }
@@ -574,8 +572,8 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         Ok(())
     }
 
-    fn stages(&self) -> Option<&[std::ops::Range<usize>]> {
-        Some(&self.model.walk.stages)
+    fn stages(&self) -> &[Range<usize>] {
+        &self.model.walk.stages
     }
 
     fn enter_stage(&mut self, visit: BoundVisit) -> Result<()> {
@@ -635,16 +633,6 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
         Ok(())
     }
 
-    fn mix(&mut self, visit: BoundVisit) -> Result<usize> {
-        self.mix_visit(visit, false)
-    }
-
-    fn feed_forward(&mut self, _: usize, visit: BoundVisit, depth: usize) -> Result<()> {
-        self.feed_visit(visit, depth, false)?;
-        self.depth = depth;
-        Ok(())
-    }
-
     fn finish(&mut self) -> Result<()> {
         self.finish_step()
     }
@@ -652,12 +640,10 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
 
 impl RecurrentStep<'_, '_, '_> {
     fn enqueue_visits(&self, visits: Range<usize>, recording: bool) -> Result<()> {
-        for index in visits {
-            let visit = self.model.walk.visits[index];
+        execution::run_visits(&self.model.walk.visits, visits, |_, visit| {
             let depth = self.mix_visit(visit, recording)?;
-            self.feed_visit(visit, depth, recording)?;
-        }
-        Ok(())
+            self.feed_visit(visit, depth, recording)
+        })
     }
 
     fn depth_after(&self, visit: usize) -> usize {
