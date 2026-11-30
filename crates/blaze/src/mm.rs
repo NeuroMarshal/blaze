@@ -136,15 +136,15 @@ impl MmInput {
         for im in &self.images {
             for i in 0..im.tokens() {
                 if let Some(t) = tokens.get_mut(im.start + i) {
-                    *t = image_row_key(im.hash, i);
+                    *t = image_row_key(im.hash, i, im.start + i);
                 }
             }
         }
     }
 }
 
-pub(crate) fn image_row_key(hash: u64, row: usize) -> i64 {
-    let h = hash.wrapping_add((row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+pub(crate) fn image_row_key(hash: u64, row: usize, position: usize) -> i64 {
+    let h = (hash ^ (position as u64).rotate_left(29)).wrapping_add((row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
         .rotate_left(17).wrapping_mul(0xD6E8_FEB8_6659_FD93);
     ((h >> 2) | 1 << 62) as i64
 }

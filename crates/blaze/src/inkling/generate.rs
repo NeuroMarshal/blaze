@@ -129,7 +129,7 @@ impl GenerationState {
         let limit = model.prefix_boundary(&layout);
         let keys: Vec<_> = prompt[..limit].iter().enumerate().map(|(position, row)| match row {
             Input::Token(id) => i64::from(*id),
-            Input::Image { hash, offset, .. } => image_row_key(*hash ^ (*offset as u64).rotate_left(29), position),
+            Input::Image { hash, offset, .. } => image_row_key(*hash, *offset, position),
         }).collect();
         let Some(seq) = model.sequence(capacity, &keys, row, may_wait)? else { return Ok(None) };
         let cached_tokens = seq.len();

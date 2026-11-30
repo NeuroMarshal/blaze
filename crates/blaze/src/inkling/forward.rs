@@ -526,6 +526,7 @@ pub struct Sequence {
 }
 
 struct Prefix {
+    draft: Option<DraftCache>,
     _kv_lease: Option<crate::kv::TokenLease>,
     position: usize,
     visits: Vec<Vec<VisitState>>,
@@ -958,7 +959,6 @@ impl Model {
         }).transpose()?;
         let elastic_experts = world == 1 && expert_cache_mib == 0 && !host_kv && draft.is_none()
             && draft_path.is_none() && vision.is_none();
-        let cache_rows = if draft.is_some() { 0 } else { cache_rows };
         Ok(Self {
             executor,
             draft,
@@ -1098,7 +1098,7 @@ impl Model {
         if host_bytes > 0 && gpu::host_available_bytes().is_some_and(|available| available < host_bytes.saturating_add(reserve)) {
             return Ok(false);
         }
-        if self.draft.is_some() && slack > 0 {
+        if self.draft.is_some() {
             bytes[self.devices[self.walk.output_stage()].rank].1 += DraftCache::bytes(capacity, self.kv_dtype)?;
         }
         for (device, bytes) in bytes {
@@ -1134,6 +1134,26 @@ impl Model {
         result
     }
 
+    fn allocate_draft_cache(&self, capacity: usize) -> Result<Option<DraftCache>> {
+        self.draft.as_ref().map(|_| {
+            gpu::set_device(self.devices[self.walk.output_stage()].id)?;
+            DraftCache::new(capacity, self.kv_dtype)
+        }).transpose()
+    }
+
+    fn copy_draft_prefix(&self, source: &Option<DraftCache>, destination: &mut Option<DraftCache>, position: usize) -> Result<()> {
+        if let (Some(src), Some(dst)) = (source, destination) {
+            let device = &self.devices[self.walk.output_stage()];
+            gpu::set_device(device.id)?;
+            let stream = &device.compute.stream;
+            let copied = dst.copy_prefix(src, position, stream);
+            let completed = stream.sync();
+            copied?;
+            completed?;
+        }
+        Ok(())
+    }
+
     pub(super) fn remember_prefix(&mut self, seq: &Sequence, tokens: &[i64]) -> Result<()> {
         ensure!(seq.position == tokens.len(), "prefix does not match committed sequence position");
         if self.kv_budget.as_ref().is_some_and(|budget| !budget.fits(seq.position)) { return Ok(()); }
@@ -1146,7 +1166,9 @@ impl Model {
         if self.fits_sequence(seq.position, 0, tier, reserve)? {
             let mut visits = self.allocate_visits(seq.position, 0, tier)?;
             self.copy_state(&seq.visits, &mut visits, seq.position)?;
-            self.prefixes.insert(insertion, tokens.to_vec(), Prefix { position: seq.position, visits, _kv_lease: self.kv_budget.as_ref().map(|b| b.reserve(seq.position)).transpose()? }, SnapKind::Prompt);
+            let mut draft = self.allocate_draft_cache(seq.position)?;
+            self.copy_draft_prefix(&seq.draft, &mut draft, seq.position)?;
+            self.prefixes.insert(insertion, tokens.to_vec(), Prefix { position: seq.position, visits, draft, _kv_lease: self.kv_budget.as_ref().map(|b| b.reserve(seq.position)).transpose()? }, SnapKind::Prompt);
         }
         Ok(())
     }
@@ -1206,12 +1228,7 @@ impl Model {
                 history_copies.push((gpu::DevBuf::from_slice(&copies)?, copies.len() as i32));
             }
         }
-        let draft = if self.draft.is_some() {
-            gpu::set_device(self.devices[self.walk.output_stage()].id)?;
-            Some(DraftCache::new(capacity, self.kv_dtype)?)
-        } else {
-            None
-        };
+        let draft = self.allocate_draft_cache(capacity)?;
         let mut sequence = Sequence {
             _kv_lease: self.kv_budget.as_ref().map(|b| b.reserve(capacity)).transpose()?,
             draft,
@@ -1223,6 +1240,7 @@ impl Model {
         };
         if let Some(hit) = hit && let Some(prefix) = self.prefixes.get(hit) {
             self.copy_state(&prefix.visits, &mut sequence.visits, prefix.position)?;
+            self.copy_draft_prefix(&prefix.draft, &mut sequence.draft, prefix.position)?;
             sequence.position = prefix.position;
             self.prefixes.touch(hit, true);
         }

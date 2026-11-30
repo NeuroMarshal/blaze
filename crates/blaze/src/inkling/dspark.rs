@@ -80,6 +80,15 @@ impl Cache {
         KvRow::new(format, KV_HEADS, D)?.pools(slots)?.paired_bytes()
     }
 
+    pub(super) fn copy_prefix(&mut self, source: &Self, position: usize, stream: &crate::gpu::Stream) -> Result<()> {
+        ensure!(position <= self.capacity && position <= source.capacity, "DSpark prefix exceeds its cache");
+        for (dst, src) in self.kv.iter_mut().zip(&source.kv) {
+            dst.copy_prefix(src, position, stream)?;
+        }
+        self.conditioning.clone_from(&source.conditioning);
+        Ok(())
+    }
+
     pub fn new(capacity: usize, format: KvDtype) -> Result<Self> {
         let kv = (0..3)
             .map(|i| {
