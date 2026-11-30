@@ -549,6 +549,7 @@ pub struct Options {
     pub cache_rows: usize,
     pub expert_cache_mib: usize,
     pub reserve_bytes: Option<usize>,
+    pub gemm: crate::linear::GemmRoute,
     pub dflash_tokens: usize,
     pub experts: crate::expert_runtime::ExpertOptions,
     pub host_kv: bool,
@@ -673,6 +674,7 @@ impl Model {
             cache_rows,
             expert_cache_mib,
             reserve_bytes,
+            gemm,
             dflash_tokens,
             experts,
             host_kv,
@@ -856,11 +858,8 @@ impl Model {
                         let weights = resident::AttentionWeights::new(&attention)?;
                         Ok((layer, (attention, weights)))
                     }).collect::<Result<BTreeMap<_, _>>>()?;
-                    let mut compute = Compute::new(s.hidden * 2, projection_rows(peer_shape), s.hidden, prefill_chunk)?;
+                    let mut compute = Compute::new(s.hidden * 2, projection_rows(peer_shape), s.hidden, prefill_chunk, graphs)?;
                     compute.wide_controller = true;
-                    if !graphs {
-                        compute.disable_graphs();
-                    }
                     peers.push(AttentionPeer {
                         id: peer_id, rank: peer, shape: peer_shape.clone(), compute, scratch: make_scratch(peer_shape)?,
                         layers: peer_layers, input: gpu::DevBuf::new(rows * 6)?, partial: gpu::DevBuf::new(rows * 4)?,
@@ -919,12 +918,9 @@ impl Model {
                 (s.hidden * 2).max(s.q_width()),
                 s.vocab.saturating_mul(verify_limit + 1).max(projection_rows(shape)),
                 s.hidden,
-                prefill_chunk,
+                prefill_chunk, graphs,
             )?;
             compute.wide_controller = true;
-            if !graphs {
-                compute.disable_graphs();
-            }
             let end = expert_layer_start + expert_layer_count;
             let threads = experts.threads.div_ceil(gpus);
             let all_resident = expert_bytes + secondary.map_or(0, |(_, reserved)| reserved) >= all_experts;
@@ -943,7 +939,7 @@ impl Model {
             let device = &devices[last_device];
             gpu::set_device(device.id)?;
             super::dflash::Draft::load(path, &device.compute, device.id, ckpt.bytes("model.llm.embed.weight")?,
-                &norm_embed, s.vocab, s.unpadded_vocab, config, context, max_seqs, prefill_chunk, graphs)
+                &norm_embed, s.vocab, s.unpadded_vocab, config, context, max_seqs, prefill_chunk, graphs, gemm)
         }).transpose()?;
         let elastic_experts = world == 1 && expert_cache_mib == 0 && !host_kv && draft.is_none()
             && draft_path.is_none() && vision.is_none();

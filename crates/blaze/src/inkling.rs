@@ -42,7 +42,7 @@ impl Options {
             "--kv-rotate {:?}: relative Attention reads unrotated K/V rows", launch.kv_rotate);
         ensure!(launch.verify_attention == crate::model::VerifyAttention::Auto,
             "--verify-attention {:?}: relative Attention has no dense causal verify kernel", launch.verify_attention);
-        ensure!(matches!(launch.gemm, crate::linear::GemmRoute::Auto | crate::linear::GemmRoute::Bf16),
+        ensure!(draft.is_some() || matches!(launch.gemm, crate::linear::GemmRoute::Auto | crate::linear::GemmRoute::Bf16),
             "--gemm {:?}: relative decoder Linear projections bind BF16 weights", launch.gemm);
         ensure!(matches!(launch.attn_f16_acc, "auto" | "off"),
             "--attn-f16-acc {}: relative Attention accumulates in FP32", launch.attn_f16_acc);
@@ -67,6 +67,7 @@ impl Options {
             expert_cache_mib: 0,
             experts: launch.experts.clone(),
             reserve_bytes: launch.reserve_gib.map(|gib| (gib * (1u64 << 30) as f64) as usize),
+            gemm: launch.gemm,
             dflash_tokens: 4.min(draft_budget),
             host_kv: launch.kv_host,
             kv_dtype: runtime.kv_dtype,

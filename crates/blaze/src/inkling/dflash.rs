@@ -33,6 +33,7 @@ impl Draft {
         sequence_slots: usize,
         chunk: usize,
         graphs: bool,
+        route: crate::linear::GemmRoute,
     ) -> Result<Self> {
         let hidden = norm.len();
         ensure!(
@@ -41,7 +42,7 @@ impl Draft {
                 && cfg.mask_token < vocab as i64,
             "DFlash target embedding shape or mask token is invalid"
         );
-        let linear = compute.linear_context(device);
+        let linear = compute.linear_context(device, route);
         let mut table = HostMapped::new(embed.len())?;
         table.host_slice_mut().copy_from_slice(embed);
         let embed_norm =

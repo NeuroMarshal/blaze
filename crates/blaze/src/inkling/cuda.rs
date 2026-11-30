@@ -156,18 +156,12 @@ pub(super) struct Compute {
 }
 
 impl Compute {
-    pub(super) fn disable_graphs(&mut self) {
-        self.graphs = false;
-        self.controller_graphs = GraphCache::new(0);
-        self.attention_input_graphs = GraphCache::new(0);
-        self.moe_graphs = GraphCache::new(0);
-    }
-
     pub fn new(
         max_in: usize,
         max_out: usize,
         hidden: usize,
         prefill_chunk: usize,
+        graphs: bool,
     ) -> Result<Self> {
         let stream = Stream::new()?;
         let input = DevBuf::new((max_in * 3).max(hidden * prefill_chunk * 3) * 2)?;
@@ -181,7 +175,7 @@ impl Compute {
         let mut gemm = null_mut();
         check(unsafe { sys::blz_gemm_create(&mut gemm) }, "Inkling cuBLAS handle")?;
         Ok(Self {
-            graphs: true,
+            graphs,
             stream,
             gemm,
             input,
@@ -190,14 +184,14 @@ impl Compute {
             transfer,
             next_id,
             sampler: std::cell::RefCell::new(None),
-            controller_graphs: GraphCache::new(96),
-            attention_input_graphs: GraphCache::new(48),
-            moe_graphs: GraphCache::new(64),
+            controller_graphs: GraphCache::new(if graphs { 96 } else { 0 }),
+            attention_input_graphs: GraphCache::new(if graphs { 48 } else { 0 }),
+            moe_graphs: GraphCache::new(if graphs { 64 } else { 0 }),
             experts: None,
             #[cfg(test)]
             recurrent_batch,
             #[cfg(test)]
-            projection_graphs: GraphCache::new(if std::env::var_os("BLAZE_INKLING_GRAPHS").is_some_and(|value| value == "1") {
+            projection_graphs: GraphCache::new(if graphs && std::env::var_os("BLAZE_INKLING_GRAPHS").is_some_and(|value| value == "1") {
                 MAX_PROJECTION_GRAPHS
             } else { 0 }),
             tiled_skinny: prefill_chunk >= 256,
@@ -966,15 +960,8 @@ impl Compute {
         Ok(self.read_result(count))
     }
 
-    pub fn linear_context(&self, device: i32) -> crate::linear::LinCtx {
-        crate::linear::LinCtx {
-            gemm: self.gemm,
-            scratch: self.result.ptr(),
-            scratch_elems: self.result.bytes() / 2,
-            tune: std::sync::Arc::new(crate::tune::Tuning::open(device as usize)),
-            route: crate::linear::GemmRoute::Auto,
-            w4a4: crate::matmul::Nvfp4Rows::supported(),
-        }
+    pub fn linear_context(&self, device: i32, route: crate::linear::GemmRoute) -> crate::linear::LinCtx {
+        crate::linear::LinCtx::bind(self.gemm, self.result.ptr(), self.result.bytes() / 2, device as usize, route)
     }
 
 }
@@ -1618,7 +1605,7 @@ mod tests {
         };
         let matrix = Dense::from_bf16(&make_values(vocab * width, 13), vocab, width)?;
         let input = DevBuf::from_slice(&make_values(rows * width, 7))?;
-        let compute = Compute::new(width, rows * vocab, width, rows)?;
+        let compute = Compute::new(width, rows * vocab, width, rows, true)?;
         let single = (0..rows).map(|row| compute.read_device_scores(&matrix, input.at(row * width), vocab, 1))
             .collect::<Result<Vec<_>>>()?;
         for rows in [5, 6, 7, 8] {
@@ -1638,7 +1625,7 @@ mod tests {
         let capacity = window + PREFILL_ATTENTION_ROWS - 1;
         let end = 225;
         let mut scratch = AttentionScratch::new(1, 1, window, 8, end, 4).unwrap();
-        let mut gpu = Compute::new(128, 2048, 128, end).unwrap();
+        let mut gpu = Compute::new(128, 2048, 128, end, true).unwrap();
         let bias: Vec<_> = (0..window * 8).map(|i| to_bf16((i % 11) as f32 / 32.0)).collect();
         let bias = Dense::from_bf16(&bias, window, 8).unwrap();
         let weights: Vec<_> = (0..128 * 128).map(|i| to_bf16((i % 13) as f32 / 256.0)).collect();
@@ -1680,7 +1667,7 @@ mod tests {
         crate::gpu::set_device(0).unwrap();
         let width = 2304;
         let count = 131;
-        let mut gpu = Compute::new(2 * width, 12 * width, width, 512).unwrap();
+        let mut gpu = Compute::new(2 * width, 12 * width, width, 512, true).unwrap();
         let values = |count, seed: usize| {
             (0..count).map(move |i| ((i * 641 + (i % 113) * seed) % 719) as f32 / 431.0 - 0.83)
         };
@@ -1757,7 +1744,7 @@ mod tests {
         if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) { return; }
         crate::gpu::set_device(0).unwrap();
         let width = 2304;
-        let mut gpu = Compute::new(2 * width, 4 * width, width, 8).unwrap();
+        let mut gpu = Compute::new(2 * width, 4 * width, width, 8, true).unwrap();
         gpu.projection_graphs = GraphCache::new(MAX_PROJECTION_GRAPHS);
         let values = |len, scale: f32| (0..len).map(|i: usize| {
             (((i * 47 % 179) as f32 - 89.0) / (9 + i % 31) as f32) * scale
@@ -1811,7 +1798,7 @@ mod tests {
     fn router_logits_match_host_for_prefill_and_decode() {
         if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) { return; }
         crate::gpu::set_device(0).unwrap();
-        let mut gpu = Compute::new(96, 128, 96, 3).unwrap();
+        let mut gpu = Compute::new(96, 128, 96, 3, true).unwrap();
         gpu.projection_graphs = GraphCache::new(MAX_PROJECTION_GRAPHS);
         let values = |i: usize| to_bf16(((i * 31 % 113) as f32 - 50.0) / (3 + i % 19) as f32);
         let weights: Vec<_> = (0..11 * 96).map(values).collect();
@@ -1862,7 +1849,7 @@ mod tests {
     #[ignore = "requires a CUDA GPU"]
     fn convolution_taps_share_key_value_inputs() {
         crate::gpu::set_device(0).unwrap();
-        let mut gpu = Compute::new(32, 512, 32, 3).unwrap();
+        let mut gpu = Compute::new(32, 512, 32, 3, true).unwrap();
         gpu.projection_graphs = GraphCache::new(MAX_PROJECTION_GRAPHS);
         let weights: Vec<_> = (0..32 * 32).map(|i| to_bf16((i % 37) as f32 * 0.031 - 0.5)).collect();
         let projection = Dense::from_bf16(&weights, 32, 32).unwrap();
@@ -1889,7 +1876,7 @@ mod tests {
     #[ignore = "requires a CUDA GPU"]
     fn grouped_projection_graph_replays_with_new_input() {
         crate::gpu::set_device(0).unwrap();
-        let mut gpu = Compute::new(32, 32, 32, 1).unwrap();
+        let mut gpu = Compute::new(32, 32, 32, 1, true).unwrap();
         let matrix: Vec<_> = (0..32 * 32).map(|i| to_bf16(if i % 33 == 0 { 1.0 } else { 0.0 })).collect();
         let matrix = Dense::from_bf16(&matrix, 32, 32).unwrap();
         let expected: Vec<_> = [1.0, 2.0].into_iter().map(|value| {

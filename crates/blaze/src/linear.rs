@@ -209,6 +209,12 @@ impl std::str::FromStr for GemmRoute {
 }
 
 impl LinCtx {
+    pub(crate) fn bind(gemm: *mut sys::blz_gemm, scratch: *mut u16, scratch_elems: usize, rank: usize, route: GemmRoute) -> Self {
+        Self { gemm, scratch, scratch_elems, route, tune: std::sync::Arc::new(crate::tune::Tuning::open(rank)),
+            w4a4: crate::matmul::Nvfp4Rows::supported() }
+    }
+
+
     /// W4A4 for a weight (`act4`: its checkpoint calibrated NVFP4 activations).
     fn use_w4a4(&self, act4: bool) -> bool {
         self.w4a4 && match self.route {
