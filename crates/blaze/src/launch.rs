@@ -251,6 +251,11 @@ impl LaunchPlan {
         let images = if options.image_limit.trim().is_empty() { self.runtime.image_limit } else {
             server::parse_limit(options.image_limit).map_err(anyhow::Error::msg)?
         };
+        if let Some(threads) = options.vision_threads {
+            ensure!((1..=i32::MAX as usize).contains(&threads), "--vision-threads: CPU vision encoder requires a positive 32-bit thread count");
+            ensure!(matches!(options.vision, VisionMode::Cpu | VisionMode::Auto) && self.uses_layered_engine(),
+                "--vision-threads: this vision binding has no CPU encoder for the requested mode");
+        }
         let chat = self.checkpoint.metadata.model.chat_adapters(path, &text, options.vision != VisionMode::Off);
         let (sched, grammars, context, tower) = match self.executor {
             Executor::Looped(mut model) => {
@@ -275,14 +280,14 @@ impl LaunchPlan {
                         (crate::structured::Grammars::load(&path, &eos, vocab), t0.elapsed().as_secs_f64())
                     })?
                 };
-                let vision_bytes = vision::vram_need(path, options.vision, mm_kwargs.max_pixels);
+                let tower = vision::TowerPlan::prepare(path, options.vision, mm_kwargs.max_pixels)?;
+                let vision_bytes = tower.as_ref().map_or(0, vision::TowerPlan::vram);
                 let e = load_layered(self.checkpoint, self.runtime, vision_bytes)?;
                 // Auto checks remaining VRAM after the target model loads.
                 let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
                 let st = (options.vision != VisionMode::Off).then(|| crate::logging::stage(format!("vision tower ({})", format!("{:?}", options.vision).to_lowercase())));
-                let tower =
-                    vision::Vision::load(path, options.vision, options.vision_threads.unwrap_or((cores / 2).max(4)), e.input_device(), mm_kwargs.max_pixels,
-                                                options.encoder_batch)?;
+                let tower = tower.map(|plan| plan.load(path, options.vision_threads.unwrap_or((cores / 2).max(4)),
+                    e.input_device(), options.encoder_batch)).transpose()?;
                 if let Some(st) = st {
                     st.done(if tower.is_some() { "" } else { "none in the checkpoint" });
                 }

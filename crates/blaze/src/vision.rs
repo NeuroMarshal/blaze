@@ -922,33 +922,45 @@ const PLAN_PIXELS: u64 = 2048 * 2048;
 /// an image of `max_pixels` (the server's --mm-processor-kwargs), else of the processor's limit up to PLAN_PIXELS; 0 on
 /// the CPU or without a tower.
 pub fn vram_need(dir: &Path, mode: VisionMode, max_pixels: Option<u64>) -> usize {
-    let (VisionMode::Gpu | VisionMode::Auto) = mode else { return 0 };
-    let Ok(Some(cfg)) = VisionConfig::load(dir) else { return 0 };
-    let limit = ImageSettings::load(dir, &cfg).map(|s| s.max_pixels).unwrap_or(PLAN_PIXELS);
-    let pixels = max_pixels.unwrap_or(limit.min(PLAN_PIXELS));
-    let patches = (pixels / (cfg.patch * cfg.patch).max(1) as u64) as usize;
-    cfg.weight_bytes() + GpuEncoder::scratch_for(&cfg, patches) + (64 << 20)
+    TowerPlan::prepare(dir, mode, max_pixels).ok().flatten().map_or(0, |plan| plan.vram())
 }
 
-impl Vision {
-    /// The tower of the checkpoint in `dir`; None when `mode` is Off or the checkpoint has none. `max_pixels`: the
-    /// server's own limit (--mm-processor-kwargs), which `auto` plans the activations for (vram_need).
-    pub fn load(dir: &Path, mode: VisionMode, threads: usize, device: i32, max_pixels: Option<u64>, batch: EncoderBatch) -> Result<Option<Self>> {
+pub(crate) struct TowerPlan {
+    cfg: VisionConfig,
+    settings: ImageSettings,
+    patches: usize,
+    mode: VisionMode,
+}
+
+impl TowerPlan {
+    pub(crate) fn prepare(dir: &Path, mode: VisionMode, max_pixels: Option<u64>) -> Result<Option<Self>> {
         if mode == VisionMode::Off {
             return Ok(None);
         }
-        // auto: a tower this build does not run leaves the server text-only (gpu / cpu asked for it: an error)
         let cfg = match VisionConfig::load(dir) {
             Ok(Some(cfg)) => cfg,
-            Ok(None) => return Ok(None),
+            Ok(None) if mode == VisionMode::Auto => return Ok(None),
+            Ok(None) => bail!("--vision {mode:?}: checkpoint has no vision tower"),
             Err(e) if mode == VisionMode::Auto => {
                 eprintln!("blaze: image input off: {e:#}");
                 return Ok(None);
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.context(format!("--vision {mode:?}: cannot bind the vision tower"))),
         };
         let settings = ImageSettings::load(dir, &cfg)?;
-        let need = vram_need(dir, VisionMode::Gpu, max_pixels);
+        let pixels = max_pixels.unwrap_or(settings.max_pixels.min(PLAN_PIXELS));
+        let patches = (pixels / (cfg.patch * cfg.patch).max(1) as u64) as usize;
+        Ok(Some(Self { cfg, settings, patches, mode }))
+    }
+
+    pub(crate) fn vram(&self) -> usize {
+        if self.mode == VisionMode::Cpu { return 0; }
+        self.cfg.weight_bytes() + GpuEncoder::scratch_for(&self.cfg, self.patches) + (64 << 20)
+    }
+
+    pub(crate) fn load(self, dir: &Path, threads: usize, device: i32, batch: EncoderBatch) -> Result<Vision> {
+        let need = self.vram();
+        let Self { cfg, settings, patches: planned, mode } = self;
         let gpu_fits = || -> bool { gpu::set_device(device).is_ok() && gpu::mem_info().map(|(free, _)| free > need).unwrap_or(false) };
         let on_gpu = match mode {
             VisionMode::Gpu => true,
@@ -973,16 +985,19 @@ impl Vision {
         // auto: as many patches per pass as the memory plan keeps activations for (its largest image), so batching
         // small images never needs more than one large one; the CPU tower, a few large images' worth (its memory
         // is RAM)
-        let limit = settings.max_pixels;
-        let pixels = max_pixels.unwrap_or(limit.min(PLAN_PIXELS));
-        let planned = (pixels / (cfg.patch * cfg.patch).max(1) as u64) as usize;
         let batch_patches = if batch.patches > 0 { batch.patches } else if on_gpu { planned } else { 4 * planned };
         let batch_images = if batch.images > 0 { batch.images } else { usize::MAX };
         eprintln!(
             "blaze: vision tower: up to {batch_patches} patches{} in one pass",
             if batch_images < usize::MAX { format!(" and {batch_images} images") } else { String::new() }
         );
-        Ok(Some(Self { cfg, settings, enc: Mutex::new(enc), on_gpu, batch_patches, batch_images }))
+        Ok(Vision { cfg, settings, enc: Mutex::new(enc), on_gpu, batch_patches, batch_images })
+    }
+}
+
+impl Vision {
+    pub fn load(dir: &Path, mode: VisionMode, threads: usize, device: i32, max_pixels: Option<u64>, batch: EncoderBatch) -> Result<Option<Self>> {
+        TowerPlan::prepare(dir, mode, max_pixels)?.map(|plan| plan.load(dir, threads, device, batch)).transpose()
     }
 
     /// The embeddings of several images in passes of the tower within its batch limits, in order.
