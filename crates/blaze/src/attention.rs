@@ -1,3 +1,4 @@
+pub(crate) mod sparse;
 pub(crate) mod paged;
 pub(crate) mod relative;
 

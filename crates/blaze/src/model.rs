@@ -631,6 +631,8 @@ pub use crate::execution::Span;
 /// with the `identity` table); a prefill span stages its sequence's whole prefix into `stage` (rows = positions) and its
 /// rows select through `stage_rt` (position -> itself).
 struct HostKv {
+    use_cache: bool,
+    stage_all: bool,
     caches: Vec<[DevBuf; 5]>,
     lines: usize,
     compact: [DevBuf; 4],
@@ -806,6 +808,7 @@ pub struct Model {
     kv_global: DevBuf,
     /// QSA: compressed index keys per softmax layer [pages, 128] and the raw keys of each sequence's incomplete block
     /// [max_seqs, ratio, 128]
+    qsa_options: crate::attention::sparse::SparseOptions,
     qsa_comp: Vec<DevBuf>,
     qsa_ring: Vec<DevBuf>,
     // verify records (rows of the step, every verifying sequence's at its offset): PLE conv inputs [verify_rows,
@@ -1642,6 +1645,7 @@ impl Model {
         ensure!(matches!(opts.kv_rotate, KvRotate::Off | KvRotate::Auto) || kv_rotate.is_some(),
             "--kv-rotate {:?}: KV rotation requires dense softmax Attention with head dimension 64, 128, 256 or 512", opts.kv_rotate);
         let prefill_kernel = PagedAttention::bind_prefill(opts.prefill_attention, opts.kv_dtype, cfg.attn.head_dim, dims.heads, dims.kv_heads);
+        let qsa_options = if cfg.qsa.is_some() { crate::attention::sparse::SparseOptions::load()? } else { Default::default() };
         let mut model = Self {
             cfg,
             dims,
@@ -1671,6 +1675,7 @@ impl Model {
             rope_scale,
             kv,
             kv_global,
+            qsa_options,
             qsa_comp,
             qsa_ring,
             ple_record,
@@ -1818,6 +1823,8 @@ impl Model {
                      DevBuf::new(ctx * row_scales.max(4))?];
         let stage_rt: Vec<i32> = (0..ctx as i32).collect();
         self.host_kv = Some(HostKv {
+            use_cache: std::env::var_os("BLAZE_KV_HOST_NOCACHE").is_none(),
+            stage_all: std::env::var_os("BLAZE_KV_HOST_STAGE_ALL").is_some(),
             caches,
             lines,
             compact,
@@ -2830,13 +2837,7 @@ impl Model {
         // BLAZE_QSA_SPARSE_ALWAYS (check): 1 every step, decode / prefill only steps without / with a prefill span
         let sparse = if self.cfg.qsa.is_some() {
             let has_prefill = !verify && spans.iter().any(|sp| sp.len > 1);
-            let forced = match std::env::var("BLAZE_QSA_SPARSE_ALWAYS").ok().as_deref() {
-                Some("decode") => !has_prefill,
-                Some("prefill") => has_prefill,
-                Some(_) => true,
-                None => false,
-            };
-            let sparse = sparse || self.host_kv.is_some() || forced;
+            let sparse = sparse || self.host_kv.is_some() || self.qsa_options.force(has_prefill);
             self.qsa_index(a, slot, t, spans, sparse, verify)?;
             sparse
         } else {
@@ -2847,10 +2848,9 @@ impl Model {
             // in groups of SPARSE_ROWS rows: the split-K partials then need room for one group only
             let (table, counts, rows) = (w.qsa_table.as_ref().unwrap(), w.qsa_counts.as_ref().unwrap(), w.qsa_rows.as_ref().unwrap());
             // rows [r0, r0 + n) attend through `tab` (QSA_TABLE_STRIDE per row) to rows of the pool `pv`
-            let forced_splits: Option<usize> = std::env::var("BLAZE_QSA_SPLITS").ok().and_then(|v| v.parse().ok());
             let mha = |r0: usize, n: usize, pv: sys::blz_nvfp4_pool, tab: *const i32| -> Result<()> {
                 // as the dense calls (within the partial-result workspace), at most 16
-                let splits = match forced_splits {
+                let splits = match self.qsa_options.splits {
                     Some(requested) => self.attn_splits(n, 1, false, Some(requested))?,
                     None => self.attn_splits(n, 1, false, None)?.min(16),
                 };
@@ -2874,11 +2874,9 @@ impl Model {
                     let stage = kv::pool_view(h.stage.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), kvh, hd, format);
                     let no_cache = sys::blz_nvfp4_row_cache { tag: null_mut(), k_data: null_mut(), v_data: null_mut(), k_scale: null_mut(), v_scale: null_mut(), lines: 0 };
                     // BLAZE_KV_HOST_NOCACHE / BLAZE_KV_HOST_STAGE_ALL (checks): gathers without the row cache, every span staged
-                    let dbg = |k: &str| std::env::var_os(k).is_some();
-                    let cache = if dbg("BLAZE_KV_HOST_NOCACHE") { no_cache } else { h.cache(slot) };
-                    let stage_all = dbg("BLAZE_KV_HOST_STAGE_ALL");
+                    let cache = if h.use_cache { h.cache(slot) } else { no_cache };
                     for (i, sp) in spans.iter().enumerate() {
-                        if (sp.len > 1 && !verify) || stage_all {
+                        if (sp.len > 1 && !verify) || h.stage_all {
                             // a prefill span: its sequence's prefix (this chunk included) staged with sequential reads
                             check(
                                 unsafe {
