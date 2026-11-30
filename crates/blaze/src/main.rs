@@ -161,8 +161,7 @@ struct EngineArgs {
     /// eager decode steps instead of CUDA graphs
     #[arg(long, alias = "enforce-eager")]
     no_graphs: bool,
-    /// QSA models (Flash Next): KV pools in pinned host memory, read through a device row cache (decode) and a staged
-    /// prefix (prefill), their VRAM left to expert slots
+    /// Place KV rows in pinned host memory. Sparse Attention caches selected rows on the GPU.
     #[arg(long)]
     kv_host: bool,
     /// EAGLE-4 draft trees: frontier rows per depth (each node's top-k children; 0 or 1: chains; default 4 with an

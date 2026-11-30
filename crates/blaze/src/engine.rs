@@ -808,7 +808,7 @@ impl Engine {
         let ple_ranks = cfg.ple.as_ref().map_or(0..0, |ple| layout.ranks(layout.stage_by_layer[ple.layers[0]]));
         ensure!(walk.handoffs.iter().copied().eq((1..stages).map(|stage| (stage - 1, stage))),
             "pipeline transfer requires one forward edge between each consecutive stage");
-        if opts.kv_auto.is_none() && !(opts.kv_host && cfg.qsa.is_some()) {
+        if opts.kv_auto.is_none() && !opts.kv_host {
             let row = crate::kv::KvRow::new(opts.kv_dtype, shards.kv.len(), cfg.attn.head_dim)?;
             let per_layer = row.pools(opts.max_tokens)?.paired_bytes()?;
             let mut requirements = Vec::with_capacity(world);

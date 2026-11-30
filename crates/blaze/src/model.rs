@@ -471,7 +471,7 @@ use crate::kv::{self, KvRow};
 fn alloc_kv(opts: &Options, cfg: &ModelConfig, row: KvRow, n_full: usize, s: &Stream) -> Result<(Vec<[DevBuf; 4]>, Vec<DevBuf>)> {
     let KvRow { codes, scales } = row.pools(opts.max_tokens)?;
     let scales = scales.max(16);
-    let host = opts.kv_host && cfg.qsa.is_some();
+    let host = opts.kv_host;
     let buf = |b: usize| if host { DevBuf::host_mapped(b) } else { DevBuf::zeroed(b, s) };
     let mut kv = Vec::new();
     for _ in 0..n_full {
@@ -1241,6 +1241,11 @@ impl Model {
             opts.max_tokens = KV_PROBE_TOKENS.max(opts.max_chunk);
         }
         let cfg = metadata.model.clone();
+        if opts.kv_host {
+            ensure!(cfg.layers.iter().any(|kind| kind.uses_kv()), "--kv-host: the stage plan has no Attention KV rows to place");
+            ensure!(cfg.qsa.is_none() || matches!(opts.kv_dtype, KvDtype::Nvfp4FourOverSix | KvDtype::Nvfp4),
+                "--kv-host: the sparse Attention gather and row cache require NVFP4 KV storage");
+        }
         let ckpt = Checkpoint::open(dir)?;
         let routed = cfg.routed_layers(&ckpt)?;
         let mixed = !routed.is_empty() && routed.len() != cfg.layers.len();
@@ -1819,9 +1824,6 @@ impl Model {
     /// sequence (decode tokens select mostly the same rows), the compact pool of GATHER_ROWS rows, the staging pool of one
     /// sequence's prefix.
     fn init_host_kv(&mut self) -> Result<()> {
-        if !matches!(self.opts.kv_dtype, KvDtype::Nvfp4FourOverSix | KvDtype::Nvfp4) {
-            bail!("--kv-host keeps NVFP4 KV pools only (the row cache and gathers read NVFP4 rows): use an NVFP4 KV dtype");
-        }
         let s = &self.stream;
         let q = self.cfg.qsa.as_ref().unwrap();
         let KvRow { codes: row_codes, scales: row_scales } =
@@ -1873,7 +1875,7 @@ impl Model {
     /// context grows, QSA score rows; with --kv-host the pools are host memory and count apart, `host_kv_token_bytes`).
     fn kv_token_bytes(&self, pool_bytes: usize) -> usize {
         let n_full = self.kv.len();
-        let pools = if self.opts.kv_host && self.cfg.qsa.is_some() { 0.0 } else { 1.0 };
+        let pools = if self.opts.kv_host { 0.0 } else { 1.0 };
         let mut b = pools * pool_bytes as f64;
         if let Some(q) = &self.cfg.qsa {
             b += (n_full * q.head_dim * 2) as f64 / q.compress_ratio as f64 + (QSA_SCORE_ROWS * 4) as f64 / q.compress_ratio as f64;
@@ -1908,7 +1910,7 @@ impl Model {
         // contexts the pools serve at most: every live sequence and every prompt-cache snapshot at full length
         let cap = (self.opts.max_seqs + self.opts.cache_rows).max(1) * positions;
         let mut tokens = budget / per_token;
-        let host = self.opts.kv_host && self.cfg.qsa.is_some();
+        let host = self.opts.kv_host;
         if host {
             // pools in pinned RAM: every live sequence at full length, within an eighth of the available RAM (the
             // experts' pinned copies take the most of it)
