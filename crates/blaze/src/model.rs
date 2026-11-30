@@ -1473,11 +1473,12 @@ impl Model {
         let kv_row = KvRow::new(opts.kv_dtype, dims.kv_heads, hd)?;
         let (kv, qsa_comp) = alloc_kv(&opts, &cfg, kv_row, n_full, s)?;
         let kv_global = DevBuf::from_slice(&[1.0f32])?;
+        let state_rows = opts.max_seqs.checked_add(opts.cache_rows).context("sequence state row count overflows")?;
         let mut qsa_ring = Vec::new();
         let (mut qsa_record, mut qsa_ring_save) = (Vec::new(), Vec::new());
         if let Some(q) = &cfg.qsa {
             for _ in 0..n_full {
-                qsa_ring.push(DevBuf::zeroed(opts.max_seqs * q.compress_ratio * q.head_dim * 2, s)?);
+                qsa_ring.push(DevBuf::zeroed(state_rows * q.compress_ratio * q.head_dim * 2, s)?);
                 if opts.max_verify > 0 {
                     qsa_record.push(DevBuf::zeroed(opts.verify_rows() * q.head_dim * 2, s)?);
                     qsa_ring_save.push(DevBuf::zeroed(opts.max_seqs * q.compress_ratio * q.head_dim * 2, s)?);
@@ -1490,7 +1491,6 @@ impl Model {
             _ => None,
         };
         let req_to_token = DevBuf::zeroed(opts.max_seqs * cfg.max_positions.min(opts.max_tokens) * 4, s)?;
-        let state_rows = opts.max_seqs + opts.cache_rows;
         let (mut conv_state, mut rec_state) = (Vec::new(), Vec::new());
         if let Some(g) = &cfg.gdn {
             let channels = 2 * dims.k_heads * g.k_dim + dims.v_heads * g.v_dim;
@@ -2193,23 +2193,33 @@ impl Model {
     }
 
     /// Zero the GDN state of row `slot` (a new sequence starts from an empty state).
-    pub fn reset_state(&self, slot: usize) -> Result<()> {
-        let s = &self.stream;
+    fn state_buffers(&self, mut visit: impl FnMut(&DevBuf, usize) -> Result<()>) -> Result<()> {
         if let Some(g) = &self.cfg.gdn {
             let d = &self.dims;
             let channels = 2 * d.k_heads * g.k_dim + d.v_heads * g.v_dim;
-            let conv_bytes = channels * (g.conv_kernel - 1) * 2;
-            let rec_bytes = d.v_heads * g.k_dim * g.v_dim * 4;
-            for (c, r) in self.conv_state.iter().zip(&self.rec_state) {
-                check(unsafe { sys::cudaMemsetAsync(c.at::<u8>(slot * conv_bytes).cast(), 0, conv_bytes, s.0) }, "memset")?;
-                check(unsafe { sys::cudaMemsetAsync(r.at::<u8>(slot * rec_bytes).cast(), 0, rec_bytes, s.0) }, "memset")?;
+            for (conv, rec) in self.conv_state.iter().zip(&self.rec_state) {
+                visit(conv, channels * (g.conv_kernel - 1) * 2)?;
+                visit(rec, d.v_heads * g.k_dim * g.v_dim * 4)?;
             }
         }
-        if let (Some((conv, hist)), Some(pc), Some(hc)) = (&self.ple_state, &self.cfg.ple, &self.cfg.hc) {
-            let bytes = hc.count * self.cfg.hidden * (pc.conv_kernel - 1) * pc.ngram_size * 2;
-            check(unsafe { sys::cudaMemsetAsync(conv.at::<u8>(slot * bytes).cast(), 0, bytes, s.0) }, "memset")?;
+        if let Some(q) = &self.cfg.qsa {
+            for ring in &self.qsa_ring {
+                visit(ring, q.compress_ratio * q.head_dim * 2)?;
+            }
+        }
+        if let (Some((conv, _)), Some(pc), Some(hc)) = (&self.ple_state, &self.cfg.ple, &self.cfg.hc) {
+            visit(conv, hc.count * self.cfg.hidden * (pc.conv_kernel - 1) * pc.ngram_size * 2)?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_state(&self, slot: usize) -> Result<()> {
+        self.state_buffers(|buffer, bytes| check(unsafe {
+            sys::cudaMemsetAsync(buffer.at::<u8>(slot * bytes).cast(), 0, bytes, self.stream.0)
+        }, "reset sequence state"))?;
+        if let Some((_, hist)) = &self.ple_state {
             let eos = self.cfg.eos.unwrap();
-            s.sync()?;
+            self.stream.sync()?;
             hist.upload_at(slot * 16, &[eos, eos])?;
         }
         Ok(())
@@ -2619,16 +2629,8 @@ impl Model {
                 "state copy",
             )
         };
-        if let Some(g) = &self.cfg.gdn {
-            let d = &self.dims;
-            let channels = 2 * d.k_heads * g.k_dim + d.v_heads * g.v_dim;
-            for (c, r) in self.conv_state.iter().zip(&self.rec_state) {
-                copy(c, channels * (g.conv_kernel - 1) * 2)?;
-                copy(r, d.v_heads * g.k_dim * g.v_dim * 4)?;
-            }
-        }
-        if let (Some((conv, hist)), Some(pc), Some(hc)) = (&self.ple_state, &self.cfg.ple, &self.cfg.hc) {
-            copy(conv, hc.count * self.cfg.hidden * (pc.conv_kernel - 1) * pc.ngram_size * 2)?;
+        self.state_buffers(&copy)?;
+        if let Some((_, hist)) = &self.ple_state {
             copy(hist, 16)?;
         }
         Ok(())
