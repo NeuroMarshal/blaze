@@ -118,7 +118,7 @@ pub struct LaunchOptions<'a> {
     pub draft: Option<&'a Path>,
     pub mtp_model: Option<&'a Path>,
     pub mtp_head_vocab: usize,
-    pub mtp_head_cands: usize,
+    pub mtp_head_cands: Option<usize>,
     pub speculation: Method,
     pub mtp_window: usize,
     pub draft_limits: DraftOverrides,
@@ -157,6 +157,8 @@ pub struct LaunchPlan {
     executor: Executor,
     pub draft_limits: DraftLimits,
     pub speculation: Method,
+    pub mtp_head_cands: usize,
+    pub mtp_window: usize,
     pub effective: Value,
     pub runtime: RuntimeDefaults,
 }
@@ -184,6 +186,7 @@ impl LaunchOptions<'_> {
             "--spec-method {} needs --draft-model", self.speculation);
         let looped = model.uses_looped_executor();
         let runtime = self.runtime.resolve(model)?;
+        let explicit_mtp = self.speculation == Method::Mtp;
         if self.speculation == Method::Auto && self.mtp_window > 0 && self.draft.is_none() {
             self.speculation = Method::Mtp;
         }
@@ -224,7 +227,14 @@ impl LaunchOptions<'_> {
                 Executor::Looped(options)
             }
         };
-        Ok(LaunchPlan { checkpoint, executor, effective, runtime, draft_limits, speculation: self.speculation })
+        let (mtp_window, mtp_head_cands) = if !looped && self.speculation == Method::Mtp {
+            let window = if self.mtp_window == 0 { 8192 } else { self.mtp_window };
+            let cands = self.mtp_head_cands.unwrap_or(if explicit_mtp && self.mtp_head_vocab == 0 { 32768 } else { 0 });
+            (window, cands)
+        } else { (0, 0) };
+        effective["mtp_window"] = json!(mtp_window);
+        effective["mtp_head_cands"] = json!(mtp_head_cands);
+        Ok(LaunchPlan { checkpoint, executor, effective, runtime, draft_limits, speculation: self.speculation, mtp_window, mtp_head_cands })
     }
 }
 
@@ -251,7 +261,6 @@ impl LaunchPlan {
     pub fn prepare_serving(
         self, runtime: &tokio::runtime::Runtime, path: &Path, options: ServingOptions<'_>,
         load_layered: impl FnOnce(PreparedCheckpoint, RuntimeDefaults, usize) -> Result<Engine>,
-        scheduler_config: impl FnOnce(&Engine, &Text) -> Result<SchedConfig>,
     ) -> Result<ServingModel> {
         let stage = crate::logging::stage("tokenizer and chat template");
         let text = Arc::new(Text::load(path)?);
@@ -307,7 +316,8 @@ impl LaunchPlan {
                     st.done(if tower.is_some() { "" } else { "none in the checkpoint" });
                 }
                 let max_context = e.info.ctx_stride;
-                let cfg = scheduler_config(&e, &text)?;
+                let cfg = SchedConfig::for_launch(self.speculation, self.draft_limits, self.mtp_head_cands > 0, &e.info, &text,
+                    options.step_tokens, options.queue, options.adaptive_verify)?;
                 let sched = Scheduler::start(e, cfg);
                 let grammars = {
                     let st = (!grammar_job.is_finished()).then(|| crate::logging::stage("grammar compiler (finishing)"));
@@ -335,90 +345,142 @@ impl LaunchPlan {
     }
 
     pub fn generate(
-        self, path: &Path, text: &Text, prompt: &str, max_tokens: usize, logits: bool,
+        self, path: &Path, text: Arc<Text>, prompt: &str, max_tokens: usize, logits: bool,
         load_layered: impl FnOnce(PreparedCheckpoint, RuntimeDefaults) -> Result<Engine>,
     ) -> Result<()> {
-        if let Executor::Looped(mut options) = self.executor {
-            anyhow::ensure!(!logits, "--logits requires a readout with vocabulary scores");
-            options.max_seqs = 1;
-            options.cache_rows = 0;
-            let mut model = crate::inkling::Model::with_prepared(path, options, &self.checkpoint)?;
-            let ids = crate::inkling::tokenize_prompt(&model, text, prompt, &[])?;
-            let params = crate::sampler::SamplingParams { temperature: 0.0, ..Default::default() };
-            let output = crate::inkling::generate(&mut model, text, &ids, max_tokens, &params, || false, |_| true)?;
-            let completion = text.decode(&output.ids)?;
-            if ids.len() <= 200 {
-                print!("{prompt}");
+        ensure!(max_tokens > 0, "--max-tokens must be positive");
+        let decode_log = std::env::var("BLAZE_DECODE_LOG").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let profile = std::env::var_os("BLAZE_PROFILE_DECODE").is_some();
+        let diagnostics = logits || profile || decode_log > 0;
+        match self.executor {
+            Executor::Looped(mut options) => {
+                ensure!(!logits, "--logits requires a readout with vocabulary scores");
+                options.max_seqs = 1;
+                options.cache_rows = 0;
+                let rt = tokio::runtime::Builder::new_current_thread().build()?;
+                let sched = rt.block_on(crate::inkling::start_worker(path.to_owned(), options, self.checkpoint, text.clone(), 1))?;
+                run_prompt(sched, &text, prompt, max_tokens)
             }
-            println!("{completion}");
-            let prefill = output.prompt_elapsed.as_secs_f64();
-            let decode = output.decode_elapsed.as_secs_f64();
-            let prompt_tokens = ids.len();
-            let tokens = output.ids.len();
-            eprintln!("blaze: prompt {prompt_tokens} tokens in {prefill:.2} s ({:.0} tok/s), {tokens} tokens decoded in {decode:.2} s ({:.1} tok/s)",
-                prompt_tokens as f64 / prefill, tokens as f64 / decode);
-            return Ok(());
+            Executor::Layered => {
+                let e = load_layered(self.checkpoint, self.runtime)?;
+                if diagnostics {
+                    ensure!(self.speculation == Method::None,
+                        "per-step decode diagnostics require single-token execution, incompatible with the requested drafter");
+                    return generate_diagnostics(e, &text, prompt, max_tokens, logits, profile, decode_log);
+                }
+                let cfg = SchedConfig::for_launch(self.speculation, self.draft_limits, self.mtp_head_cands > 0,
+                    &e.info, &text, e.info.max_chunk, 1, false)?;
+                run_prompt(Scheduler::start(e, cfg), &text, prompt, max_tokens)
+            }
         }
-        let mut e = load_layered(self.checkpoint, self.runtime)?;
-        let ids: Vec<i64> = text.encode(prompt)?.into_iter().map(i64::from).collect();
-        let mut seq = e.open()?;
-        let t1 = Instant::now();
-        let next = e.prefill(&mut seq, &ids)?;
-        let prefill = t1.elapsed().as_secs_f64();
-        let mut out = vec![next as u32];
-        let stdout = std::io::stdout();
-        if ids.len() > 200 {
-            eprintln!("blaze: prompt of {} tokens", ids.len());
-            print!("{}", text.decode(&out)?);
-        } else {
-            print!("{prompt}{}", text.decode(&out)?);
+    }
+}
+
+fn run_prompt(scheduler: Scheduler, text: &Text, prompt: &str, max_tokens: usize) -> Result<()> {
+    use crate::sched::{Finish, GenEvent, GenRequest};
+    let ids = text.encode(prompt)?;
+    let n = ids.len();
+    ensure!(n > 0, "generation needs a non-empty prompt");
+    let params = crate::sampler::SamplingParams { temperature: 0.0, ..Default::default() };
+    let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut req = GenRequest::new(ids.into_iter().map(i64::from).collect(), params, events, Default::default());
+    req.max_tokens = max_tokens;
+    req.stop_ids = text.eos.iter().map(|&id| i32::try_from(id)).collect::<Result<_, _>>()?;
+    let started = Instant::now();
+    scheduler.submit(req).map_err(|err| anyhow::anyhow!("generation admission failed: {err:?}"))?;
+    let mut first = None;
+    let mut count = 0usize;
+    let mut decode = text.stream_decoder();
+    let mut stdout = std::io::stdout().lock();
+    if n <= 200 {
+        write!(stdout, "{prompt}")?;
+    }
+    loop {
+        match rx.blocking_recv() {
+            Some(GenEvent::Token(id, _)) => {
+                first.get_or_insert_with(Instant::now);
+                count += 1;
+                if let Some(piece) = decode(u32::try_from(id)?)? {
+                    write!(stdout, "{piece}")?;
+                    stdout.flush()?;
+                }
+            }
+            Some(GenEvent::Started { .. }) => {}
+            Some(GenEvent::Done(Finish::Length | Finish::Stop)) => break,
+            Some(GenEvent::Done(Finish::Cancelled)) => anyhow::bail!("generation cancelled"),
+            Some(GenEvent::Embedding(_)) => anyhow::bail!("generation returned an embedding"),
+            Some(GenEvent::Error(reason)) => anyhow::bail!("{reason}"),
+            None => anyhow::bail!("generation worker exited before completion"),
         }
+    }
+    writeln!(stdout)?;
+    let first = first.unwrap_or_else(Instant::now);
+    let prefill = first.duration_since(started).as_secs_f64();
+    let elapsed = first.elapsed().as_secs_f64();
+    let decoded = count.saturating_sub(1);
+    eprintln!("blaze: prompt {n} tokens in {prefill:.2} s ({:.0} tok/s), {decoded} tokens decoded in {elapsed:.2} s ({:.1} tok/s)",
+        n as f64 / prefill.max(1e-9), decoded as f64 / elapsed.max(1e-9));
+    Ok(())
+}
+
+fn generate_diagnostics(mut e: Engine, text: &Text, prompt: &str, max_tokens: usize,
+                        logits: bool, profile: bool, every: usize) -> Result<()> {
+    let ids: Vec<i64> = text.encode(prompt)?.into_iter().map(i64::from).collect();
+    let mut seq = e.open()?;
+    let t1 = Instant::now();
+    let next = e.prefill(&mut seq, &ids)?;
+    let prefill = t1.elapsed().as_secs_f64();
+    let mut out = vec![next as u32];
+    let stdout = std::io::stdout();
+    if ids.len() > 200 {
+        eprintln!("blaze: prompt of {} tokens", ids.len());
+        print!("{}", text.decode(&out)?);
+    } else {
+        print!("{prompt}{}", text.decode(&out)?);
+    }
+    stdout.lock().flush()?;
+    if logits {
+        show_top(&e, text)?;
+    }
+    // BLAZE_PROFILE_DECODE: profile the decode only (nsys --capture-range=cudaProfilerApi)
+    if profile {
+        crate::gpu::profiler(true)?;
+    }
+    let t2 = Instant::now();
+    // BLAZE_DECODE_LOG=N: decode speed of every N tokens on stderr
+    let mut lap = Instant::now();
+    while out.len() < max_tokens && !text.eos.contains(out.last().unwrap()) {
+        if every > 0 && out.len() % every == 0 && out.len() > 1 {
+            eprintln!("blaze: tokens {}..{}: {:.1} tok/s", out.len() - every, out.len(), every as f64 / lap.elapsed().as_secs_f64());
+            lap = Instant::now();
+        }
+        let last = [*out.last().unwrap() as i64];
+        let next = e.step(&mut [&mut seq], &[&last])?[0];
+        let prev = text.decode(&out)?;
+        out.push(next as u32);
+        let all = text.decode(&out)?;
+        print!("{}", &all[prev.len().min(all.len())..]);
         stdout.lock().flush()?;
         if logits {
             show_top(&e, text)?;
         }
-        // BLAZE_PROFILE_DECODE: profile the decode only (nsys --capture-range=cudaProfilerApi)
-        let profile = std::env::var_os("BLAZE_PROFILE_DECODE").is_some();
-        if profile {
-            crate::gpu::profiler(true)?;
-        }
-        let t2 = Instant::now();
-        // BLAZE_DECODE_LOG=N: decode speed of every N tokens on stderr
-        let every: usize = std::env::var("BLAZE_DECODE_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let mut lap = Instant::now();
-        while out.len() < max_tokens && !text.eos.contains(out.last().unwrap()) {
-            if every > 0 && out.len() % every == 0 && out.len() > 1 {
-                eprintln!("blaze: tokens {}..{}: {:.1} tok/s", out.len() - every, out.len(), every as f64 / lap.elapsed().as_secs_f64());
-                lap = Instant::now();
-            }
-            let last = [*out.last().unwrap() as i64];
-            let next = e.step(&mut [&mut seq], &[&last])?[0];
-            let prev = text.decode(&out)?;
-            out.push(next as u32);
-            let all = text.decode(&out)?;
-            print!("{}", &all[prev.len().min(all.len())..]);
-            stdout.lock().flush()?;
-            if logits {
-                show_top(&e, text)?;
-            }
-        }
-        let decode = t2.elapsed().as_secs_f64();
-        if profile {
-            crate::gpu::profiler(false)?;
-        }
-        println!();
-        eprintln!(
-            "blaze: prompt {} tokens in {:.2} s ({:.0} tok/s), {} tokens decoded in {:.2} s ({:.1} tok/s)",
-            ids.len(),
-            prefill,
-            ids.len() as f64 / prefill,
-            out.len() - 1,
-            decode,
-            (out.len() - 1) as f64 / decode.max(1e-9)
-        );
-        e.close(seq);
-        Ok(())
     }
+    let decode = t2.elapsed().as_secs_f64();
+    if profile {
+        crate::gpu::profiler(false)?;
+    }
+    println!();
+    eprintln!(
+        "blaze: prompt {} tokens in {:.2} s ({:.0} tok/s), {} tokens decoded in {:.2} s ({:.1} tok/s)",
+        ids.len(),
+        prefill,
+        ids.len() as f64 / prefill,
+        out.len() - 1,
+        decode,
+        (out.len() - 1) as f64 / decode.max(1e-9)
+    );
+    e.close(seq);
+    Ok(())
 }
 
 fn show_top(e: &Engine, text: &Text) -> Result<()> {
@@ -440,7 +502,7 @@ mod tests {
             context: Some(8192), yarn_factor: None, chunk: 1024,
             runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Nvfp4FourOverSix), ..Default::default() }, kv_host: false,
             mtp_window: 0, kv_tokens: None,
-            experts: crate::expert_runtime::ExpertOptions { threads: 8, ..Default::default() }, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0, mtp_head_cands: 0,
+            experts: crate::expert_runtime::ExpertOptions { threads: 8, ..Default::default() }, draft: Some(Path::new("draft")), mtp_model: None, mtp_head_vocab: 0, mtp_head_cands: None,
             draft_limits: DraftOverrides { tokens: Some(4), ..Default::default() }, draft_head: Default::default(),
             speculation: Method::Auto, vision: VisionMode::Off,
         }

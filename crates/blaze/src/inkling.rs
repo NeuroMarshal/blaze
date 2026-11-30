@@ -44,8 +44,8 @@ impl Options {
             "--pp-chunk {}: recurrent pipeline stages pass a complete batch with its residual history", runtime.pp_chunk);
         ensure!(runtime.l2_prefetch_mib.unwrap_or(0) == 0,
             "--l2-prefetch-mib: recurrent Linear has no side-stream weight prefetch binding");
-        ensure!(launch.mtp_head_cands == 0,
-            "--mtp-head-cands {}: the recurrent draft head scores contiguous vocabulary rows and cannot gather candidate IDs", launch.mtp_head_cands);
+        ensure!(launch.mtp_head_cands.unwrap_or(0) == 0,
+            "--mtp-head-cands {}: the recurrent draft head scores contiguous vocabulary rows and cannot gather candidate IDs", launch.mtp_head_cands.unwrap_or(0));
         ensure!(matches!(runtime.prefill_a16, crate::model::PrefillA16::None),
             "--prefill-a16 {:?}: relative Attention binds BF16 projections and has no NVFP4 input precision override", runtime.prefill_a16);
         ensure!(matches!(runtime.kv_rotate, crate::model::KvRotate::Auto | crate::model::KvRotate::Off),

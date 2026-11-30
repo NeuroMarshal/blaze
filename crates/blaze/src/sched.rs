@@ -248,6 +248,25 @@ pub struct SchedConfig {
     pub frequent: Vec<u64>,
 }
 
+impl SchedConfig {
+    pub(crate) fn for_launch(method: crate::launch::Method, limits: crate::launch::DraftLimits, draft_cands: bool,
+                             engine: &crate::engine::Info, text: &crate::text::Text, step_tokens: usize,
+                             max_requests: usize, spec_adaptive: bool) -> Result<Self> {
+        use crate::launch::Method;
+        let spec_method = match (method, engine.draft_window > 0) {
+            (Method::Ngram | Method::None, _) => SpecMethod::Ngram,
+            (Method::Suffix, _) | (Method::Auto, false) => SpecMethod::Suffix,
+            (_, true) => SpecMethod::Eagle,
+            (_, false) => anyhow::bail!("--spec-method {method} needs an active drafter"),
+        };
+        Ok(Self {
+            step_tokens, max_requests, spec_adaptive, spec_method, draft_cands,
+            spec_tokens: limits.tokens, suffix_assist: limits.suffix_assist,
+            frequent: if draft_cands { text.frequent_ids(engine.vocab, 12288, 6144, 6144, 3072) } else { Vec::new() },
+        })
+    }
+}
+
 /// Where drafts come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecMethod {

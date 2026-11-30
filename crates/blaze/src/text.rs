@@ -60,6 +60,11 @@ impl Text {
         self.tok.decode(ids, false).map_err(|e| anyhow!("decode: {e}"))
     }
 
+    pub(crate) fn stream_decoder(&self) -> impl FnMut(u32) -> Result<Option<String>> + '_ {
+        let mut stream = self.tok.decode_stream(false);
+        move |id| stream.step(id).map_err(|e| anyhow!("decode: {e}"))
+    }
+
     pub fn token_id(&self, token: &str) -> Option<u32> {
         self.tok.token_to_id(token)
     }

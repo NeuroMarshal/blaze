@@ -253,9 +253,9 @@ impl EngineArgs {
         }
     }
 
-    fn launch_plan(&self, speculation: Method, draft_tokens: Option<usize>, vision: blaze::vision::VisionMode) -> Result<blaze::launch::LaunchPlan> {
+    fn launch_plan(&mut self, speculation: Method, draft_tokens: Option<usize>, vision: blaze::vision::VisionMode) -> Result<blaze::launch::LaunchPlan> {
         self.validate()?;
-        blaze::launch::LaunchOptions {
+        let plan = blaze::launch::LaunchOptions {
             graphs: !self.no_graphs,
             tp: self.tp,
             pp: self.pp,
@@ -272,13 +272,19 @@ impl EngineArgs {
             draft: self.draft_model.as_deref(),
             mtp_model: self.mtp_model.as_deref(),
             mtp_head_vocab: self.mtp_head_vocab,
-            mtp_head_cands: self.mtp_head_cands.unwrap_or(0),
+            mtp_head_cands: self.mtp_head_cands,
             speculation,
             mtp_window: self.mtp_window,
             draft_limits: self.draft_overrides(draft_tokens),
             draft_head: self.draft_head_vram,
             vision,
-        }.resolve(&self.model)
+        }.resolve(&self.model)?;
+        if !plan.speculation.uses_external_draft() {
+            self.draft_model = None;
+        }
+        self.mtp_window = plan.mtp_window;
+        self.mtp_head_cands = Some(plan.mtp_head_cands);
+        Ok(plan)
     }
 
     fn load_with(
@@ -934,10 +940,6 @@ fn main() -> Result<()> {
                                 spec_method, thinking_budget, max_tokens, step_tokens, vision);
             }
             blaze::logging::event(blaze::logging::Level::Debug, "startup.config", serde_json::json!({"config":effective}));
-            if matches!(spec_method, Method::Ngram | Method::Suffix | Method::None) {
-                engine.draft_model = None;
-                engine.mtp_window = 0;
-            }
             let api_keys = service.keys()?;
             let name = served_model_name
                 .unwrap_or_else(|| engine.model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
@@ -962,15 +964,6 @@ fn main() -> Result<()> {
             };
             let media_domains = allowed_media_domains.split(',').map(str::trim)
                 .filter(|domain| !domain.is_empty()).map(str::to_owned).collect();
-            if spec_method == Method::Mtp && plan.uses_layered_engine() {
-                // the checkpoint's own MTP head drafts chains
-                if engine.mtp_window == 0 {
-                    engine.mtp_window = 8192;
-                }
-                if engine.mtp_head_cands.is_none() && engine.mtp_head_vocab == 0 {
-                    engine.mtp_head_cands = Some(32768);
-                }
-            }
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
             // the API's port first: a port in use fails now, not after minutes of load, and until the model is ready every
             // request gets 503 with the load's progress
@@ -991,53 +984,20 @@ fn main() -> Result<()> {
                     media_domains,
                 },
                 |checkpoint, runtime, vram| engine.load_with(None, false, vram, vision == blaze::vision::VisionMode::Gpu, Some((checkpoint, runtime, limits))),
-                |e, text| {
-                    let drafter = e.info.draft_window > 0;
-                    let drafts = limits.tokens;
-                    {
-                        let source = if spec_method == Method::Ngram { "n-gram lookup" } else if !drafter { "suffix decoding" } else if e.info.tree_width > 1 { "EAGLE-4 trees" } else { "the drafter" };
-                        let tree = if e.info.tree_width > 1 { format!(" (width {}, depth up to {})", e.info.tree_width, e.info.tree_levels) } else { String::new() };
-                        eprintln!(
-                            "blaze: speculation: {}; L2 prefetch {}",
-                            if drafts == 0 || e.info.max_verify == 0 {
-                                "off".to_string()
-                            } else {
-                                format!("{source}{tree}, {drafts} drafts, {} verify rows", e.info.max_verify)
-                            },
-                            engine.l2_prefetch_mib.map_or_else(|| "auto per GPU".to_owned(), |mib| format!("{mib} MiB"))
-                        );
-                    }
-                    let vocab = e.info.vocab;
-                    Ok(blaze::sched::SchedConfig {
-                        step_tokens,
-                        max_requests: service.max_queued_requests,
-                        spec_tokens: drafts,
-                        spec_adaptive: !spec_fixed,
-                        suffix_assist: limits.suffix_assist,
-                        draft_cands: engine.mtp_head_cands.unwrap_or(0) > 0 && engine.mtp_window > 0,
-                        frequent: if engine.mtp_head_cands.unwrap_or(0) > 0 && engine.mtp_window > 0 { text.frequent_ids(vocab, 12288, 6144, 6144, 3072) } else { Vec::new() },
-                        spec_method: match (spec_method, drafter) {
-                            (Method::Ngram | Method::None, _) => blaze::sched::SpecMethod::Ngram,
-                            (Method::Suffix, _) | (Method::Auto, false) => blaze::sched::SpecMethod::Suffix,
-                            (_, true) => blaze::sched::SpecMethod::Eagle,
-                            (_, false) => anyhow::bail!("--spec-method {spec_method} needs an active drafter"),
-                        },
-                    })
-                },
             )?;
             rt.block_on(blaze::server::serve(early, cfg, model))
         }
-        Command::Generate { engine, prompt, prompt_file, max_tokens, logits } => {
+        Command::Generate { mut engine, prompt, prompt_file, max_tokens, logits } => {
             let prompt = match prompt_file {
                 Some(f) => prompt + &std::fs::read_to_string(f)?,
                 None => prompt,
             };
-            let text = blaze::text::Text::load(&engine.model)?;
+            let text = std::sync::Arc::new(blaze::text::Text::load(&engine.model)?);
             let speculation = if engine.mtp_window > 0 { Method::Mtp } else if engine.draft_model.is_some() { Method::Draft } else { Method::None };
-            let plan = engine.launch_plan(speculation, Some(if speculation == Method::Draft { 4 } else { 3 }), blaze::vision::VisionMode::Off)?;
+            let plan = engine.launch_plan(speculation, None, blaze::vision::VisionMode::Off)?;
             let limits = plan.draft_limits;
             engine.validate()?;
-            plan.generate(&engine.model, &text, &prompt, max_tokens, logits, |checkpoint, runtime| {
+            plan.generate(&engine.model, text, &prompt, max_tokens, logits, |checkpoint, runtime| {
                 engine.load_with(None, logits, 0, false, Some((checkpoint, runtime, limits)))
             })
         }
