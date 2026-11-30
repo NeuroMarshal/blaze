@@ -305,7 +305,7 @@ pub const BLZ_KV_BF16: c_int = 2;
 pub const BLZ_KV_TQ3: c_int = 3;
 
 unsafe extern "C" {
-    pub fn blz_kv_ring_slots(slots: *mut i32, start: c_int, capacity: c_int, rows: c_int, position: *const i32, stream: cudaStream_t) -> cudaError_t;
+    pub fn blz_kv_sequence_slots(slots: *mut i32, start: c_int, capacity: c_int, rows: c_int, position: *const i32, table: *const i32, stream: cudaStream_t) -> cudaError_t;
     pub fn blz_nvfp4_kv_store(k: *const c_void, v: *const c_void, k_stride: i64, v_stride: i64, dtype: c_int,
                               loc: *const c_void, loc_type: c_int, tokens: i64, heads: c_int, dim: c_int,
                               k_data: *mut u8, v_data: *mut u8, k_scale: *mut u8, v_scale: *mut u8, k_g: *const f32,

@@ -6,7 +6,7 @@ use crate::execution::Span;
 use crate::expert_runtime::MoeEngine;
 use crate::graph::GraphCache;
 use crate::gpu::{DevBuf, HostMapped, Stream, check};
-use crate::kv::RingKv;
+use crate::kv::SequenceKv;
 use crate::matmul::{Bf16Kernel, Matmul};
 use anyhow::{Context, Result, ensure};
 use blaze_sys as sys;
@@ -1087,7 +1087,7 @@ impl AttentionScratch {
         &self, gpu: &Compute, matrices: [&Dense; N], qkv: &DevBuf, offsets: [usize; 5],
         bias: &Dense, output: &Dense, conv: &AttentionConv<'_>, clip: &AttentionClip<'_>,
         destination: AttentionOutput<'_>, decode: bool, graph: AttentionGraph<'_>,
-        segments: impl ExactSizeIterator<Item = (Span, &'a RingKv, &'a [DevBuf; 4], Option<&'a [DevBuf; 4]>)>,
+        segments: impl ExactSizeIterator<Item = (Span, &'a SequenceKv, &'a [DevBuf; 4], Option<&'a [DevBuf; 4]>)>,
     ) -> Result<()> {
         let rows = segments.len();
         if rows == 1 || !decode {
@@ -1110,7 +1110,7 @@ impl AttentionScratch {
     }
 
     fn project_attention_device<const N: usize>(
-        &self, gpu: &Compute, kv: &RingKv, matrices: [&Dense; N], qkv: &DevBuf, offsets: [usize; 5],
+        &self, gpu: &Compute, kv: &SequenceKv, matrices: [&Dense; N], qkv: &DevBuf, offsets: [usize; 5],
         bias: &Dense, output: &Dense, start: usize, rows: usize, conv: &AttentionConv<'_>, clip: &AttentionClip<'_>,
         histories: &[DevBuf; 4], candidate: Option<&[DevBuf; 4]>, destination: AttentionOutput<'_>, graph: AttentionGraph<'_>,
     ) -> Result<()> {
@@ -1168,7 +1168,7 @@ impl AttentionScratch {
     }
 
     fn project_decode_attention(
-        &self, gpu: &Compute, kv: &RingKv, projections: &[*mut u16], bias: &Dense, output: &Dense, start: usize,
+        &self, gpu: &Compute, kv: &SequenceKv, projections: &[*mut u16], bias: &Dense, output: &Dense, start: usize,
         conv: &AttentionConv<'_>, clip: &AttentionClip<'_>, histories: &[DevBuf; 4], destination: AttentionOutput<'_>, graph: AttentionGraph<'_>,
     ) -> Result<()> {
         let position = graph.map_or(std::ptr::null(), |(_, position)| position);
@@ -1225,7 +1225,7 @@ impl AttentionScratch {
     }
 
     fn attend_tiles(
-        &self, gpu: &Compute, kv: &RingKv, projections: &[*mut u16], slots: *const i32,
+        &self, gpu: &Compute, kv: &SequenceKv, projections: &[*mut u16], slots: *const i32,
         bias: &Dense, start: usize, rows: usize,
         conv: &AttentionConv<'_>, clip: &AttentionClip<'_>, device_history: Option<&[DevBuf; 4]>,
         verify: bool, collect_rows: bool, position: *const i32,
@@ -1325,7 +1325,7 @@ impl AttentionScratch {
         }, "Inkling prefill KV convolution")
     }
 
-    fn relative_attention<'a>(&self, gpu: &'a Compute, kv: &RingKv, extent: usize) -> RelativeAttention<'a> {
+    fn relative_attention<'a>(&self, gpu: &'a Compute, kv: &SequenceKv, extent: usize) -> RelativeAttention<'a> {
         RelativeAttention {
             stream: &gpu.stream, kv: kv.read_view(), heads: self.heads, kv_heads: self.kv_heads,
             extent, scale: KV_GLOBAL_SCALE, partial: self.tiles.ptr(),
@@ -1333,7 +1333,7 @@ impl AttentionScratch {
     }
 
     fn attend_tile(
-        &self, gpu: &Compute, kv: &RingKv, [query, gate, sink, relative]: [*const u16; 4], bias: &Dense,
+        &self, gpu: &Compute, kv: &SequenceKv, [query, gate, sink, relative]: [*const u16; 4], bias: &Dense,
         pos: usize, count: usize, verify: bool, output: *mut u16,
     ) -> Result<()> {
         bias.run(gpu, relative, self.relative.ptr(), count * self.heads)?;
@@ -1343,7 +1343,7 @@ impl AttentionScratch {
         unsafe { attention.enqueue((rows, step)) }
     }
 
-    fn attend_one(&self, gpu: &Compute, kv: &RingKv, [query, gate, sink, relative]: [*const u16; 4],
+    fn attend_one(&self, gpu: &Compute, kv: &SequenceKv, [query, gate, sink, relative]: [*const u16; 4],
         bias: &Dense, position: usize, device_position: *const i32) -> Result<()> {
         bias.run(gpu, relative, self.relative.ptr(), self.heads)?;
         let rows = RelativeRows { query, gate, sink, bias: self.relative.ptr(), output: self.attended.ptr() };
@@ -1357,7 +1357,7 @@ impl AttentionScratch {
     }
 
     #[cfg(test)]
-    pub fn run_rows(&mut self, gpu: &mut Compute, kv: &RingKv, rows: &[AttentionRow<'_>], bias: &Dense,
+    pub fn run_rows(&mut self, gpu: &mut Compute, kv: &SequenceKv, rows: &[AttentionRow<'_>], bias: &Dense,
                     output: &Dense, start: usize, conv: Option<AttentionConv<'_>>, verify: bool) -> Result<Vec<f32>> {
         if let [row] = rows {
             let [q, gate, sink, relative, key, value] = row.fields();
@@ -1416,7 +1416,7 @@ impl AttentionScratch {
                 let slots_at = offset.next_multiple_of(16);
                 let mut offset = slots_at;
                 for p in pos..pos + count {
-                    staging[offset..offset + 4].copy_from_slice(&((p % kv.capacity()) as i32).to_ne_bytes());
+                    staging[offset..offset + 4].copy_from_slice(&(kv.slot(p) as i32).to_ne_bytes());
                     offset += 4;
                 }
                 check(unsafe {
@@ -1451,7 +1451,7 @@ impl AttentionScratch {
     pub fn run(
         &mut self,
         gpu: &mut Compute,
-        kv: &RingKv,
+        kv: &SequenceKv,
         q: &[u16],
         gate: &[u16],
         sink: &[u16],
@@ -1543,7 +1543,7 @@ mod tests {
         let mapped_slots: Vec<i32> = (0..start + rows).map(|pos| ((5 * pos + 19) % capacity) as i32).collect();
         let ring_writes = DevBuf::from_slice(&ring_slots)?;
         let indexed_writes = DevBuf::from_slice(&mapped_slots[first..])?;
-        let table = DevBuf::from_slice(&mapped_slots)?;
+
         let scale = DevBuf::from_slice(&[KV_GLOBAL_SCALE])?;
         let keys = values(capacity * HEAD_DIM, 19)?;
         let vals = values(capacity * HEAD_DIM, 23)?;
@@ -1559,12 +1559,11 @@ mod tests {
             query: query.ptr(), gate: gate.ptr(), sink: sink.ptr(), bias: relative.ptr(), output: output.ptr(),
         };
         for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
-            let ring = RingKv::new(capacity, window, 1, HEAD_DIM, false, dtype)?;
-            let indexed = RingKv::new(capacity, window, 1, HEAD_DIM, false, dtype)?;
+            let ring = SequenceKv::new(capacity, window, 1, HEAD_DIM, false, dtype)?;
+            let indexed = SequenceKv::new(capacity, window, 1, HEAD_DIM, false, dtype)?.bind_slots(mapped_slots.clone())?;
             ring.store_rows(0, keys.ptr(), vals.ptr(), ring_writes.ptr(), capacity, &scale, &stream)?;
             indexed.store_rows(0, keys.ptr(), vals.ptr(), indexed_writes.ptr(), capacity, &scale, &stream)?;
-            let mut indexed_view = indexed.read_view();
-            indexed_view.slots = table.ptr();
+            let indexed_view = indexed.read_view();
             let run = |kv, step, count| -> Result<Vec<u16>> {
                 let attention = RelativeAttention { stream: &stream, kv, heads, kv_heads: 1, extent,
                     scale: KV_GLOBAL_SCALE, partial: partial.ptr() };
@@ -1644,8 +1643,8 @@ mod tests {
             value: row(128, p, 19).into(),
         }).collect();
         for dtype in [KvDtype::Bf16, KvDtype::Nvfp4, KvDtype::Nvfp4FourOverSix] {
-            let serial = RingKv::new(capacity, window, 1, HEAD_DIM, false, dtype).unwrap();
-            let batch = RingKv::new(capacity, window, 1, HEAD_DIM, false, dtype).unwrap();
+            let serial = SequenceKv::new(capacity, window, 1, HEAD_DIM, false, dtype).unwrap();
+            let batch = SequenceKv::new(capacity, window, 1, HEAD_DIM, false, dtype).unwrap();
             let expected: Vec<_> = rows.iter().enumerate().flat_map(|(pos, row)| {
                 scratch.run_rows(&mut gpu, &serial, std::slice::from_ref(row), &bias, &output, pos, None, true).unwrap()
             }).collect();
@@ -1935,7 +1934,7 @@ mod tests {
         let scale = DevBuf::from_slice(&[KV_GLOBAL_SCALE])?;
         let values = DevBuf::new(HEAD_DIM * 2)?;
         for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
-            let kv = RingKv::new(133, 129, 1, HEAD_DIM, false, dtype)?;
+            let kv = SequenceKv::new(133, 129, 1, HEAD_DIM, false, dtype)?;
             let attention = RelativeAttention { stream: &stream, kv: kv.read_view(), heads: 1, kv_heads: 1, extent: 129,
                 scale: KV_GLOBAL_SCALE, partial: partial.ptr() };
             let rows = || RelativeRows { query: query.ptr(), gate: gate.ptr(), sink: sink.ptr(), bias: bias.ptr(), output: output.ptr() };
@@ -1984,7 +1983,7 @@ mod tests {
             .flat_map(|dtype| [(dtype, false), (dtype, true)])
         {
             let capacity = if host { 2 } else { 5 };
-            let kv = RingKv::new(capacity, 2, 1, HEAD_DIM, host, dtype).unwrap();
+            let kv = SequenceKv::new(capacity, 2, 1, HEAD_DIM, host, dtype).unwrap();
             for (position, k, v) in [(3, 0.5, -10.0), (4, -0.125, 2.0), (5, 0.25, 5.0)] {
                 let ks: [u16; HEAD_DIM] = std::array::from_fn(|i| to_bf16(key(i, k)));
                 let vs: [u16; HEAD_DIM] = std::array::from_fn(|i| to_bf16(value(i, v)));

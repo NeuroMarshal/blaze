@@ -154,7 +154,7 @@ fn query_groups(spans: &[Span]) -> impl Iterator<Item = (usize, usize, usize, us
 mod tests {
     use super::*;
     use crate::gpu::DevBuf;
-    use crate::kv::{KvDtype, KvPosition, RingKv, pool_view};
+    use crate::kv::{KvDtype, KvPosition, SequenceKv, pool_view};
 
     #[test]
     #[ignore = "requires CUDA"]
@@ -185,7 +185,7 @@ mod tests {
             partial_output: partial_output.ptr(), partial_stats: partial_stats.ptr(),
         };
         let run = |first| -> Result<(Vec<u16>, Vec<u16>)> {
-            let kv = RingKv::new(capacity, rows, 1, dim, false, dtype)?;
+            let kv = SequenceKv::new(capacity, rows, 1, dim, false, dtype)?;
             unsafe { kv.enqueue_slots(table.ptr(), KvPosition::Host(first), rows, &stream) }?;
             kv.store_rows(0, keys.ptr(), values.ptr(), table.ptr(), rows, &scale, &stream)?;
             let pages = Pages {

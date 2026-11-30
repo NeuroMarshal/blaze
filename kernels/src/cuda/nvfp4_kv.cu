@@ -21,11 +21,11 @@ namespace {
 
 constexpr int kPerThread = 8;
 
-__global__ void ring_slots(int* slots, int start, int capacity, int rows, const int* position) {
+__global__ void sequence_slots(int* slots, int start, int capacity, int rows, const int* position, const int* table) {
     const auto row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row < static_cast<unsigned>(rows)) {
         const auto first = static_cast<unsigned>(position ? *position : start);
-        slots[row] = (first + row) % static_cast<unsigned>(capacity);
+        slots[row] = table ? table[first + row] : (first + row) % static_cast<unsigned>(capacity);
     }
 }
 
@@ -171,11 +171,11 @@ cudaError_t store_for_index(blz_index_t loc_type, const void* k, const void* v, 
 }  // namespace
 }  // namespace blaze
 
-extern "C" cudaError_t blz_kv_ring_slots(int* slots, int start, int capacity, int rows, const int* position,
+extern "C" cudaError_t blz_kv_sequence_slots(int* slots, int start, int capacity, int rows, const int* position, const int* table,
                                         cudaStream_t stream) {
     if (!slots || start < 0 || capacity < 1 || rows < 1)
         return cudaErrorInvalidValue;
-    blaze::ring_slots<<<1 + (rows - 1) / 128, 128, 0, stream>>>(slots, start, capacity, rows, position);
+    blaze::sequence_slots<<<1 + (rows - 1) / 128, 128, 0, stream>>>(slots, start, capacity, rows, position, table);
     return cudaGetLastError();
 }
 

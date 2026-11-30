@@ -5,7 +5,7 @@ use crate::execution::{self, BatchShape, ForwardOps, Readout as OutputRows, Span
 use std::cell::Cell;
 use std::ops::Range;
 use crate::gpu::{self, DevBuf, DeviceTransfer, HostMapped, Stream, check};
-use crate::kv::RingKv;
+use crate::kv::SequenceKv;
 use crate::layer_walk::{BoundVisit, LoopEntry};
 use crate::sampler::SamplingRow;
 use crate::speculation::{CommitRows, Verification, VerifiedCommit};
@@ -42,7 +42,7 @@ impl RelativeAttention {
     fn project<'a>(
         &self, weights: &AttentionWeights, shape: &Shape, local: bool, scratch: &AttentionScratch, gpu: &Compute,
         input: &DevBuf, offsets: [usize; 5], destination: AttentionOutput<'_>, decode: bool, graph: AttentionGraph<'_>,
-        segments: impl ExactSizeIterator<Item = (Span, &'a RingKv, &'a [DevBuf; 4], Option<&'a [DevBuf; 4]>)>,
+        segments: impl ExactSizeIterator<Item = (Span, &'a SequenceKv, &'a [DevBuf; 4], Option<&'a [DevBuf; 4]>)>,
     ) -> Result<()> {
         let conv = AttentionConv {
             weights: &weights.kv,

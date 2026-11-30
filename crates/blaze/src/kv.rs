@@ -212,7 +212,13 @@ impl WindowReservation {
     }
 }
 
-pub(crate) struct RingKv {
+struct IndexedSlots {
+    host: Vec<i32>,
+    device: DevBuf,
+}
+
+pub(crate) struct SequenceKv {
+    slots: Option<IndexedSlots>,
     storage: DevBuf,
     capacity: usize,
     window: usize,
@@ -246,13 +252,14 @@ pub(crate) fn pool_view(
     }
 }
 
-impl RingKv {
+impl SequenceKv {
     pub(crate) fn new(capacity: usize, window: usize, heads: usize, dim: usize, host: bool, dtype: KvDtype) -> Result<Self> {
         ensure!(window > 0 && window <= capacity, "invalid KV window {window} for capacity {capacity}");
         let row = KvRow::new(dtype, heads, dim)?;
         let bytes = row.pools(capacity)?.paired_bytes()?;
         let alloc = if host { DevBuf::host_mapped } else { DevBuf::new };
         Ok(Self {
+            slots: None,
             storage: alloc(bytes)?,
             capacity,
             window,
@@ -261,6 +268,18 @@ impl RingKv {
             dtype,
             row,
         })
+    }
+
+    pub(crate) fn bind_slots(mut self, positions: Vec<i32>) -> Result<Self> {
+        ensure!(!positions.is_empty() && positions.iter().all(|&slot| slot >= 0 && (slot as usize) < self.capacity),
+            "indexed KV table contains a slot outside the row pool");
+        let device = DevBuf::from_slice(&positions)?;
+        self.slots = Some(IndexedSlots { host: positions, device });
+        Ok(self)
+    }
+
+    pub(crate) fn slot(&self, position: usize) -> usize {
+        self.slots.as_ref().map_or_else(|| position % self.capacity, |table| table.host[position] as usize)
     }
 
     pub(crate) fn capacity(&self) -> usize {
@@ -278,7 +297,7 @@ impl RingKv {
     pub(crate) fn read_view(&self) -> KvRead {
         KvRead {
             planes: self.pointers(0), capacity: self.capacity, window: self.window,
-            slots: std::ptr::null(), is_host: self.is_host(),
+            slots: self.slots.as_ref().map_or(std::ptr::null(), |table| table.device.ptr()), is_host: self.is_host(),
         }
     }
 
@@ -290,7 +309,7 @@ impl RingKv {
         };
         let capacity = c_int::try_from(self.capacity)?;
         let rows = c_int::try_from(rows)?;
-        check(unsafe { sys::blz_kv_ring_slots(slots, start, capacity, rows, device, stream.0) }, "ring KV slot indices")
+        check(unsafe { sys::blz_kv_sequence_slots(slots, start, capacity, rows, device, self.read_view().slots, stream.0) }, "KV write slots")
     }
 
     pub(crate) fn pointers(&self, slot: usize) -> [*mut u8; 4] {
@@ -310,13 +329,17 @@ impl RingKv {
         let mut first = position - rows;
         let destination_capacity = self.capacity;
         let row = self.row;
+        let destination_slots = &self.slots;
         let widths = [row.codes, row.codes, row.scales, row.scales];
         let ranges = std::iter::from_fn(|| {
             if first == position {
                 return None;
             }
-            let (src, dst) = (first % source.capacity, first % destination_capacity);
-            let count = (position - first).min(source.capacity - src).min(destination_capacity - dst);
+            let (src, dst) = (source.slot(first), destination_slots.as_ref().map_or_else(|| first % destination_capacity, |t| t.host[first] as usize));
+            let limit = (position - first).min(source.capacity - src).min(destination_capacity - dst);
+            let count = if destination_slots.is_none() && source.slots.is_none() { limit } else {
+                (1..limit).find(|&i| source.slot(first + i) != src + i || destination_slots.as_ref().is_some_and(|t| t.host[first + i] as usize != dst + i)).unwrap_or(limit)
+            };
             first += count;
             let destination = row.offsets(destination_capacity, dst);
             Some(row.offsets(source.capacity, src).into_iter().zip(destination).zip(widths)
@@ -334,7 +357,7 @@ impl RingKv {
         scale: &DevBuf,
         stream: &Stream,
     ) -> Result<()> {
-        self.store_rows(position % self.capacity, key, value, zero.ptr(), 1, scale, stream)
+        self.store_rows(self.slot(position), key, value, zero.ptr(), 1, scale, stream)
     }
 
     pub(crate) fn store_rows(&self, base: usize, key: *const u16, value: *const u16, slots: *const i32,
@@ -422,7 +445,7 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn ring_slot_indices_wrap_for_host_and_replayed_device_positions() -> Result<()> {
         let stream = Stream::new()?;
-        let kv = RingKv::new(7, 5, 1, 128, false, KvDtype::Bf16)?;
+        let kv = SequenceKv::new(7, 5, 1, 128, false, KvDtype::Bf16)?;
         let indices = DevBuf::new(4 * size_of::<i32>())?;
         let position = DevBuf::from_slice(&[0i32])?;
         let graphs = crate::graph::GraphCache::new(1);
@@ -449,7 +472,8 @@ mod tests {
         for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
             let dim = 256;
             let row = KvRow::new(dtype, 1, dim)?;
-            let widths = [row.codes, row.codes, row.scales, row.scales];
+            let destination_slots = &self.slots;
+        let widths = [row.codes, row.codes, row.scales, row.scales];
             let mut data = Vec::new();
             for (plane, width) in widths.into_iter().enumerate() {
                 for slot in 0..5 {
@@ -458,8 +482,8 @@ mod tests {
             }
             let seed = DevBuf::from_slice(&data)?;
             for (from_host, to_host) in [(false, false), (false, true), (true, false), (true, true)] {
-                let mut source = RingKv::new(5, 4, 1, dim, from_host, dtype)?;
-                let mut restored = RingKv::new(7, 4, 1, dim, to_host, dtype)?;
+                let mut source = SequenceKv::new(5, 4, 1, dim, from_host, dtype)?;
+                let mut restored = SequenceKv::new(7, 4, 1, dim, to_host, dtype)?;
                 let mut result = DevBuf::new(restored.storage.bytes())?;
                 source.storage.copy_regions(&seed, [(0, 0, seed.bytes())], &stream)?;
                 if !to_host {

@@ -8,7 +8,7 @@ use crate::config::{CheckpointMetadata, InklingLoop, MlpConfig, ModelConfig};
 use crate::expert_rg16;
 use crate::expert_runtime::MoeEngine;
 use crate::gpu;
-use crate::kv::{KvRow, RingKv, WindowReservation};
+use crate::kv::{KvRow, SequenceKv, WindowReservation};
 use crate::layer_walk::{attention_shards, tensor_channels};
 use crate::linear::Cut;
 use crate::prefix_cache::{PrefixCache, SnapKind};
@@ -464,7 +464,7 @@ impl Layer {
 struct VisitState {
     decode_graph: crate::graph::GraphCache<()>,
     stage_graph: crate::graph::GraphCache<(usize, bool)>,
-    kv: RingKv,
+    kv: SequenceKv,
     history: [gpu::DevBuf; 4],
     verification: Option<[gpu::DevBuf; 4]>,
 }
@@ -1034,7 +1034,7 @@ impl Model {
                 Ok(VisitState {
                     decode_graph: crate::graph::GraphCache::new(1),
                     stage_graph: crate::graph::GraphCache::new(4),
-                    kv: RingKv::new(reservation.slots, reservation.visible, rank.shape.kv.len(), self.cfg.dim, tier.in_host(local), self.kv_dtype)?,
+                    kv: SequenceKv::new(reservation.slots, reservation.visible, rank.shape.kv.len(), self.cfg.dim, tier.in_host(local), self.kv_dtype)?,
                     history: resident::histories(rank.shape.widths, self.cfg.conv - 1)?,
                     verification: (slack > 0).then(|| resident::histories(rank.shape.widths, self.cfg.conv + slack)).transpose()?,
                 })
