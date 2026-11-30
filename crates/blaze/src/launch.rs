@@ -144,6 +144,7 @@ impl LaunchOptions<'_> {
 }
 
 pub struct ServingOptions<'a> {
+    pub step_tokens: usize,
     pub queue: usize,
     pub vision: VisionMode,
     pub vision_threads: Option<usize>,
@@ -177,7 +178,8 @@ impl LaunchPlan {
             None => Default::default(),
         };
         match self.executor {
-            Executor::Looped(model) => {
+            Executor::Looped(mut model) => {
+                model.prefill_step = model.prefill_step.min(options.step_tokens);
                 let images = if options.image_limit.is_empty() { 4 } else {
                     server::parse_limit(options.image_limit).map_err(anyhow::Error::msg)?
                 };

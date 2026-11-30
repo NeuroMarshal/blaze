@@ -298,6 +298,63 @@ impl DeviceSampler {
     }
 }
 
+pub(crate) fn sample_logits(logits: &[f32], p: &SamplingParams, rng: &mut Rng) -> u32 {
+    let (best, &max) = logits
+        .iter()
+        .enumerate()
+        .rev()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .unwrap();
+    if p.greedy() {
+        return best as u32;
+    }
+    if p.top_k <= 0 && p.top_p == 1.0 && p.min_p == 0.0 {
+        let mut weights: Vec<_> = logits.iter().map(|&l| ((l - max) / p.temperature).exp()).collect();
+        let mut pick = rng.next_f32() * weights.iter().sum::<f32>();
+        for (i, w) in weights.drain(..).enumerate() {
+            pick -= w;
+            if pick < 0.0 {
+                return i as u32;
+            }
+        }
+        return best as u32;
+    }
+    let mut cands: Vec<_> = logits.iter().enumerate().collect();
+    let k = usize::try_from(p.top_k).ok().filter(|&k| k > 0).unwrap_or(cands.len());
+    let compare = |(a_id, a): &(usize, &f32), (b_id, b): &(usize, &f32)| {
+        b.total_cmp(a).then(a_id.cmp(b_id))
+    };
+    if k < cands.len() {
+        cands.select_nth_unstable_by(k, compare);
+        cands.truncate(k);
+    }
+    cands.sort_unstable_by(compare);
+    let weights: Vec<_> = cands.iter().map(|&(_, l)| ((l - max) / p.temperature).exp()).collect();
+    let mut keep = weights.len();
+    if p.top_p < 1.0 {
+        let threshold = weights.iter().sum::<f32>() * p.top_p;
+        let mut mass = 0.0;
+        for (i, &w) in weights.iter().enumerate() {
+            mass += w;
+            if mass >= threshold {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+    if p.min_p > 0.0 {
+        keep = weights[..keep].iter().take_while(|&&w| w >= p.min_p).count().max(1);
+    }
+    let mut pick = rng.next_f32() * weights[..keep].iter().sum::<f32>();
+    for (&(id, _), &w) in cands[..keep].iter().zip(&weights) {
+        pick -= w;
+        if pick < 0.0 {
+            return id as u32;
+        }
+    }
+    cands[keep - 1].0 as u32
+}
+
 pub fn sample(cands: &crate::engine::Cands, _p: &SamplingParams, rng: &mut Rng) -> i32 {
     rng.next_f32();
     cands.selected

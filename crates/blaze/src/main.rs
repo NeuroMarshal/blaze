@@ -1004,6 +1004,7 @@ fn main() -> Result<()> {
             let model = plan.prepare_serving(
                 &rt, &engine.model,
                 blaze::launch::ServingOptions {
+                    step_tokens,
                     queue: service.max_queued_requests,
                     vision, vision_threads,
                     processor_kwargs: mm_processor_kwargs.as_deref(),

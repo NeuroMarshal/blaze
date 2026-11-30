@@ -124,7 +124,7 @@ impl GenerationState {
         ensure!(max_tokens > 0 && !prompt.is_empty(), "prompt and generation budget must be non-empty");
         let capacity = prompt.len().checked_add(max_tokens).context("context budget overflows")?;
         let start = Instant::now();
-        let layout = PrefillLayout::new(prompt.len(), model.prefill_chunk(), model.prefill_wide_min(),
+        let layout = PrefillLayout::new(prompt.len(), model.prefill_step, model.prefill_wide_min(),
             super::cuda::PREFILL_ATTENTION_ROWS);
         let limit = model.prefix_boundary(&layout);
         let keys: Vec<_> = prompt[..limit].iter().enumerate().map(|(position, row)| match row {
@@ -261,63 +261,6 @@ fn predicted_token(out: Option<Prediction>) -> Result<u32> {
     }
 }
 
-pub(super) fn draw(logits: &[f32], p: &SamplingParams, rng: &mut Rng) -> u32 {
-    let (best, &max) = logits
-        .iter()
-        .enumerate()
-        .rev()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .unwrap();
-    if p.greedy() {
-        return best as u32;
-    }
-    if p.top_k <= 0 && p.top_p == 1.0 && p.min_p == 0.0 {
-        let mut weights: Vec<_> = logits.iter().map(|&l| ((l - max) / p.temperature).exp()).collect();
-        let mut pick = rng.next_f32() * weights.iter().sum::<f32>();
-        for (i, w) in weights.drain(..).enumerate() {
-            pick -= w;
-            if pick < 0.0 {
-                return i as u32;
-            }
-        }
-        return best as u32;
-    }
-    let mut cands: Vec<_> = logits.iter().enumerate().collect();
-    let k = usize::try_from(p.top_k).ok().filter(|&k| k > 0).unwrap_or(cands.len());
-    let compare = |(a_id, a): &(usize, &f32), (b_id, b): &(usize, &f32)| {
-        b.total_cmp(a).then(a_id.cmp(b_id))
-    };
-    if k < cands.len() {
-        cands.select_nth_unstable_by(k, compare);
-        cands.truncate(k);
-    }
-    cands.sort_unstable_by(compare);
-    let weights: Vec<_> = cands.iter().map(|&(_, l)| ((l - max) / p.temperature).exp()).collect();
-    let mut keep = weights.len();
-    if p.top_p < 1.0 {
-        let threshold = weights.iter().sum::<f32>() * p.top_p;
-        let mut mass = 0.0;
-        for (i, &w) in weights.iter().enumerate() {
-            mass += w;
-            if mass >= threshold {
-                keep = i + 1;
-                break;
-            }
-        }
-    }
-    if p.min_p > 0.0 {
-        keep = weights[..keep].iter().take_while(|&&w| w >= p.min_p).count().max(1);
-    }
-    let mut pick = rng.next_f32() * weights[..keep].iter().sum::<f32>();
-    for (&(id, _), &w) in cands[..keep].iter().zip(&weights) {
-        pick -= w;
-        if pick < 0.0 {
-            return id as u32;
-        }
-    }
-    cands[keep - 1].0 as u32
-}
-
 pub(crate) async fn start_worker(
     path: PathBuf, mut options: Options, checkpoint: crate::launch::PreparedCheckpoint, text: Arc<Text>, queue: usize,
 ) -> Result<Scheduler> {
@@ -367,7 +310,8 @@ fn advance_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveStep
     }
     let greedy = jobs[0].1.params.greedy();
     let prefill = jobs[0].2.generation.as_ref().unwrap().prompt_elapsed.is_none();
-    let limits = BatchShape { rows: model.prefill_chunk(), outputs: model.readout_rows(), sequences: jobs.len() };
+    let rows = if prefill { model.prefill_step } else { model.prefill_chunk() };
+    let limits = BatchShape { rows, outputs: model.readout_rows(), sequences: jobs.len() };
     let candidates = jobs.iter().map(|(_, job, work)| {
         let state = work.generation.as_ref().unwrap();
         if state.prompt_elapsed.is_none() != prefill || job.abandoned() || job.params.greedy() != greedy

@@ -556,6 +556,7 @@ pub struct Options {
     pub kv_dtype: KvDtype,
     pub max_image_tokens: usize,
     pub prefill_chunk: usize,
+    pub prefill_step: usize,
     pub prefill_attention: super::PrefillAttention,
 }
 
@@ -641,6 +642,7 @@ pub struct Model {
     elastic_headroom: usize,
     vision: Option<Vision>,
     prefill_chunk: usize,
+    pub(super) prefill_step: usize,
     prefixes: PrefixCache<Prefix>,
 }
 
@@ -681,8 +683,10 @@ impl Model {
             kv_dtype,
             max_image_tokens,
             prefill_chunk,
+            prefill_step,
             prefill_attention,
         } = opts;
+        ensure!((1..=prefill_chunk).contains(&prefill_step), "prefill step must fit its execution buffers");
         super::validate_kv_dtype(kv_dtype)?;
         ensure!(max_seqs > 0, "model requires a sequence slot");
         let cfg = &metadata.model;
@@ -968,6 +972,7 @@ impl Model {
             elastic_headroom: reserve_bytes.unwrap_or(384 << 20),
             vision,
             prefill_chunk,
+            prefill_step,
             prefixes: PrefixCache::new(cache_rows),
         })
     }

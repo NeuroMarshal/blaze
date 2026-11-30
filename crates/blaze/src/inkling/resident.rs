@@ -1234,7 +1234,7 @@ impl Model {
                 logits.clear();
                 logits.extend(row.iter().copied().map(from_bf16));
                 cpu::softcap(&mut logits, s.logit_cap);
-                super::super::generate::draw(&logits, sample.params, sample.rng)
+                crate::sampler::sample_logits(&logits, sample.params, sample.rng)
             });
             let result = if let Some(draft) = cpu_draft {
                 let (kept, next) = crate::speculation::match_picks(draft, picks);

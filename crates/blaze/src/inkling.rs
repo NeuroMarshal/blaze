@@ -77,6 +77,7 @@ impl Options {
             dspark_tokens,
             dspark_head_vocab: launch.mtp_head_vocab,
             prefill_chunk: launch.chunk,
+            prefill_step: launch.chunk,
             max_image_tokens: if launch.vision == VisionMode::Off { 0 } else { 1024 },
         })
     }
