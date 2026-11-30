@@ -149,6 +149,26 @@ fn resolve(command: clap::Command, mut args: Vec<OsString>) -> Result<(Vec<OsStr
             sources.insert((*key).into(), Value::String("preset".into()));
         }
     }
+    if let Some(key) = obj.keys().find(|key| key.replace('_', "-") == "expert-options").cloned()
+        && let Some(config) = obj[&key].as_str()
+    {
+        let cli_defer = args.iter().filter_map(|arg| arg.to_str())
+            .any(|arg| arg == "--expert-defer" || arg.starts_with("--expert-defer="));
+        let cli = args.iter().enumerate().find_map(|(i, arg)| {
+            let arg = arg.to_str()?;
+            if arg == "--expert-options" {
+                Some((i + 1, args.get(i + 1)?.to_str()?, false))
+            } else {
+                arg.strip_prefix("--expert-options=").map(|value| (i, value, true))
+            }
+        });
+        let merged = crate::expert_runtime::ExpertOptions::config_options(config, cli_defer, cli.map(|(_, value, _)| value));
+        if let Some((i, _, inline)) = cli {
+            args[i] = if inline { format!("--expert-options={merged}").into() } else { merged.into() };
+        } else if cli_defer {
+            obj.insert(key, Value::String(merged));
+        }
+    }
     let obj = &*obj;
     let serve = command.find_subcommand(subcommand).context("missing serving subcommand")?;
     let mut defaults = Vec::<OsString>::new();

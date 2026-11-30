@@ -82,6 +82,23 @@ impl ExpertOptions {
         Ok(path.map(|p| CString::new(p.as_os_str().as_encoded_bytes())).transpose()?)
     }
 
+    pub(crate) fn config_options(raw: &str, cli_defer: bool, cli_options: Option<&str>) -> String {
+        let cli = cli_options.unwrap_or_default();
+        if cli_options == Some("") {
+            return String::new();
+        }
+        let cli_keys: Vec<_> = cli.split(',').filter_map(|part| part.split_once('=').map(|(key, _)| key)).collect();
+        let mut options: Vec<_> = raw.split(',').filter(|part| {
+            if part.is_empty() { return false; }
+            let Some((key, _)) = part.split_once('=') else { return true };
+            !cli_keys.contains(&key) && !(cli_defer && matches!(key, "defer" | "defer_last" | "defer_min_rank"))
+        }).collect();
+        if !cli.is_empty() {
+            options.push(cli);
+        }
+        options.join(",")
+    }
+
     pub(crate) fn engine_options(&self, defaults: &str, bindings: &[String]) -> Result<CString> {
         let mut options = vec![defaults.to_owned()];
         for (env, key) in [("BLAZE_MOE_WIDE_A8", "wide_a8"), ("BLAZE_MOE_WIDE_FP4", "wide_fp4")] {
