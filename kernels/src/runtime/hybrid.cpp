@@ -293,6 +293,7 @@ cudaError_t HybridMoe::forward(int layer, const uint16_t* x, int tokens, const i
                                uint16_t* out, cudaStream_t stream, bool allow_defer) {
   const expert::Geometry geo = store_->geometry();
   const int E = store_->num_experts();
+  const bool deferral = ws_.defer && cfg_.defer_last >= 0;
   const blz_moe_layer l{geo.hidden,
                         geo.inter,
                         E,
@@ -303,7 +304,7 @@ cudaError_t HybridMoe::forward(int layer, const uint16_t* x, int tokens, const i
                         int64_t(stride_),
                         mult0_ + size_t(layer) * E * 3,
                         resident_only() ? nullptr : heat_dev_ + size_t(layer) * E,
-                        cfg_.defer_last >= 0 && allow_defer && layer < cfg_.defer_last,
+                        deferral && allow_defer && layer < cfg_.defer_last,
                         cfg_.defer_min_rank,
                         w,
                         cfg_.imm_heat,
@@ -313,7 +314,6 @@ cudaError_t HybridMoe::forward(int layer, const uint16_t* x, int tokens, const i
                         resident_only(),
                         extra_pool_,
                         capacity_[0]};
-  const bool deferral = cfg_.defer_last >= 0;
   cudaError_t err = deferral ? blz_moe_defer_collect(geo.hidden, tokens, &ws_, stream) : cudaSuccess;
   if (err != cudaSuccess) return err;
   err = blz_moe_gpu_route_layer(&l, layer, x, tokens, ids, &ws_, stream);
