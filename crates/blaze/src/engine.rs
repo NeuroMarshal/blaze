@@ -970,7 +970,7 @@ impl Engine {
             pp_chunk: if stages > 1 { opts_pp_chunk } else { 0 },
             workers,
             last_verify: Vec::new(),
-            pages: crate::kv::PagePool::new(info.max_tokens, info.page)?,
+            pages: crate::kv::PagePool::with_layout(info.max_tokens, info.page, opts.kv_layout)?,
             free_rows: (0..info.max_seqs).rev().collect(),
             free_cache_rows: (info.max_seqs..info.max_seqs + info.cache_rows).rev().collect(),
             prefixes: PrefixCache::new(info.cache_rows),

@@ -337,6 +337,7 @@ pub struct Options {
     /// every live sequence may verify in the same step); 0: none.
     pub max_verify: usize,
     pub kv_dtype: KvDtype,
+    pub kv_layout: kv::KvLayout,
     /// Keep K and V rotated in the cache (blz_rht_rows), Q rotated the same way and the attention output rotated back:
     /// the scores and output are those of the plain vectors, but large channels spread before the quantizer sees them
     /// (QuaRot, TurboQuant: Hadamard; RotorQuant's block rotations); dense attention models only.

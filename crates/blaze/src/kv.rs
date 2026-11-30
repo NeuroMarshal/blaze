@@ -19,17 +19,79 @@ impl KvLayout {
     }
 }
 
+enum FreePages {
+    Stack(Vec<u32>),
+    Ring { bits: Vec<u64>, cursor: usize, count: usize },
+}
+
+impl FreePages {
+    fn new(pages: usize, layout: KvLayout) -> Self {
+        match layout {
+            KvLayout::Paged => Self::Stack((0..pages as u32).rev().collect()),
+            KvLayout::Ring => {
+                let mut bits = vec![u64::MAX; pages.div_ceil(64)];
+                if let Some(last) = bits.last_mut() && pages % 64 != 0 {
+                    *last = (1 << (pages % 64)) - 1;
+                }
+                Self::Ring { bits, cursor: 0, count: pages }
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Stack(pages) => pages.len(),
+            Self::Ring { count, .. } => *count,
+        }
+    }
+
+    fn take(&mut self) -> u32 {
+        match self {
+            Self::Stack(pages) => pages.pop().expect("reserved KV page"),
+            Self::Ring { bits, cursor, count } => {
+                assert!(*count > 0, "reserved KV ring slot");
+                let mut word = *cursor / 64 % bits.len();
+                let mut available = bits[word] & (u64::MAX << (*cursor % 64));
+                while available == 0 {
+                    word = (word + 1) % bits.len();
+                    available = bits[word];
+                }
+                let bit = available.trailing_zeros() as usize;
+                bits[word] &= !(1 << bit);
+                let page = word * 64 + bit;
+                *cursor = page + 1;
+                *count -= 1;
+                page as u32
+            }
+        }
+    }
+
+    fn release(&mut self, page: usize) {
+        match self {
+            Self::Stack(pages) => pages.push(page as u32),
+            Self::Ring { bits, count, .. } => {
+                bits[page / 64] |= 1 << (page % 64);
+                *count += 1;
+            }
+        }
+    }
+}
+
 pub(crate) struct PagePool {
     page: usize,
-    free: Vec<u32>,
+    free: FreePages,
     refs: Vec<u32>,
 }
 
 impl PagePool {
     pub(crate) fn new(slots: usize, page: usize) -> Result<Self> {
+        Self::with_layout(slots, page, KvLayout::Paged)
+    }
+
+    pub(crate) fn with_layout(slots: usize, page: usize, layout: KvLayout) -> Result<Self> {
         ensure!(page > 0 && slots <= i32::MAX as usize, "invalid KV page capacity");
         let pages = slots / page;
-        Ok(Self { page, free: (0..pages as u32).rev().collect(), refs: vec![0; pages] })
+        Ok(Self { page, free: FreePages::new(pages, layout), refs: vec![0; pages] })
     }
 
     pub(crate) fn free_pages(&self) -> usize {
@@ -49,7 +111,7 @@ impl PagePool {
     pub(crate) fn append(&mut self, slots: &mut Vec<u32>) -> u32 {
         let position = slots.len();
         let slot = if position.is_multiple_of(self.page) {
-            let page = self.free.pop().expect("reserved KV page");
+            let page = self.free.take();
             self.refs[page as usize] = 1;
             page * self.page as u32
         } else {
@@ -85,7 +147,7 @@ impl PagePool {
                 let page = slot as usize / self.page;
                 self.refs[page] -= 1;
                 if self.refs[page] == 0 {
-                    self.free.push(page as u32);
+                    self.free.release(page);
                 }
             }
         }

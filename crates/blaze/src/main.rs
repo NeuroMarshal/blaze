@@ -357,6 +357,7 @@ impl EngineArgs {
                 ple_cache_gib: self.ple_cache_gib,
                 max_verify: self.spec_defaults()?.0,
                 kv_dtype: runtime.kv_dtype,
+                kv_layout: runtime.kv_layout,
                 kv_rotate: self.kv_rotate,
                 prefill_a16: self.prefill_a16,
                 gemm: self.gemm,
