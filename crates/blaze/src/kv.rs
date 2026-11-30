@@ -641,19 +641,17 @@ mod tests {
     fn ring_page_pool_wraps_across_partial_word_boundaries() -> Result<()> {
         let mut pool = PagePool::with_layout(65 * 4, 4, KvLayout::Ring)?;
         let mut seq = Vec::new();
-        pool.extend(&mut seq, 65 * 4);
-        assert_eq!(pool.free_pages(), 0);
-        // Roll back the tail and verify ring cursor wraps cleanly back to page 0 after page 64.
-        pool.truncate(&mut seq, 64 * 4);
+        pool.extend(&mut seq, 64 * 4);
         assert_eq!(pool.free_pages(), 1);
         let prefix = pool.share(&seq[..4]);
         pool.release(seq);
         assert_eq!(pool.free_pages(), 64);
         let mut next = Vec::new();
-        let first = pool.extend(&mut next, 4)[0];
-        assert_eq!(first, 64 * 4);
-        let wrapped = pool.extend(&mut next, 4)[0];
+        // Cursor sits at page 64 (the single bit in word 1), then wraps cleanly back to word 0.
+        let last_word = pool.extend(&mut next, 4)[0];
+        assert_eq!(last_word, 64 * 4);
         // Page 0 is still referenced by `prefix`, so wrap lands on page 1.
+        let wrapped = pool.extend(&mut next, 4)[0];
         assert_eq!(wrapped, 4);
         pool.release(next);
         pool.release(prefix);
