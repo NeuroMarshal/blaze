@@ -334,7 +334,7 @@ impl DFlash {
         let block_meta_start = (max_items * (w * 16 + 128)).next_multiple_of(64);
         let meta_bytes = (block_meta_start + nq * 24 + max_items * 16 + 64 * 6).next_multiple_of(4096);
         Ok(Self {
-            graphs: GraphCache::new(if graphs { 16 } else { 0 }),
+            graphs: GraphCache::new(if graphs && world == 1 { 16 } else { 0 }),
             fc: lin(&[("fc".to_string(), Cut::All)])?,
             hidden_norm: vec("hidden_norm.weight")?,
             norm: vec("norm.weight")?,
@@ -458,11 +458,7 @@ impl DFlash {
                     self.block(target, n, &meta, steps)?;
                     self.candidates(target, n, steps, meta.anchors)
                 };
-                if self.world == 1 {
-                    self.graphs.launch((n, steps), target.stream, forward)?;
-                } else {
-                    forward()?;
-                }
+                self.graphs.launch((n, steps), target.stream, forward)?;
             }
             Ok(())
         })();

@@ -422,7 +422,7 @@ impl Mtp {
             record: b(MAX_CHAIN * max_items * 8)?,
             staging: HostMapped::new(meta_bytes)?,
             meta: b(meta_bytes)?,
-            graphs: WarmGraphCache::new(MAX_GRAPHS),
+            graphs: WarmGraphCache::new(if model.opts.draft_graphs { MAX_GRAPHS } else { 0 }),
             dumped: false,
             cfg,
         };
@@ -593,11 +593,7 @@ impl Mtp {
             return self.run_dump(model, plan, &fwds[n_ext..], Path::new(&dir));
         }
         let key = (plan.k, n_items, self.use_cands);
-        let enqueue = if model.opts.draft_graphs {
-            self.graphs.launch(key, &model.stream, || self.chain(model, n_items, &fwds[n_ext..]))
-        } else {
-            self.chain(model, n_items, &fwds[n_ext..])
-        };
+        let enqueue = self.graphs.launch(key, &model.stream, || self.chain(model, n_items, &fwds[n_ext..]));
         if let Err(error) = enqueue {
             let _ = s.sync();
             return Err(error);

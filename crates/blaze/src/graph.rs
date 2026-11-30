@@ -127,6 +127,7 @@ impl<K: Eq + Hash + Clone> WarmGraphCache<K> {
     }
 
     pub(crate) fn launch(&self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>) -> Result<()> {
+        if self.limit == 0 { return enqueue(); }
         let mut graphs = self.graphs.borrow_mut();
         if let Some(graph) = graphs.get(&key) {
             return graph.launch(stream);

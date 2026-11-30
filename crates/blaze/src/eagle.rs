@@ -384,7 +384,7 @@ impl Draft {
             record: b(MAX_CHAIN * max_items * 8)?,
             staging: HostMapped::new(meta_bytes)?,
             meta: b(meta_bytes)?,
-            graphs: WarmGraphCache::new(MAX_DRAFT_GRAPHS),
+            graphs: WarmGraphCache::new(if model.opts.draft_graphs { MAX_DRAFT_GRAPHS } else { 0 }),
             tree_shape: (tk, td),
             tree,
             dumped: 0,
@@ -542,11 +542,7 @@ impl Draft {
         self.extend(model, plan, &fwds[..n_ext], &ext_start)?;
         if plan.k > 0 {
             let key: DraftKey = (plan.k, n_items, (0, 0));
-            if model.opts.draft_graphs {
-                self.graphs.launch(key, &model.stream, || self.chain(model, n_items, &fwds[n_ext..]))?;
-            } else {
-                self.chain(model, n_items, &fwds[n_ext..])?;
-            }
+            self.graphs.launch(key, &model.stream, || self.chain(model, n_items, &fwds[n_ext..]))?;
         }
         if plan.k == 0 {
             s.sync()?;
@@ -577,11 +573,7 @@ impl Draft {
         // as in `run`: the extend eagerly, the growth through one graph per (items, width, depth)
         self.extend(model, plan, &fwds[..n_ext], &ext_start)?;
         let key: DraftKey = (0, n_items, (k, d));
-        if model.opts.draft_graphs {
-            self.graphs.launch(key, &model.stream, || self.grow(model, n_items, &fwds[n_ext..]))?;
-        } else {
-            self.grow(model, n_items, &fwds[n_ext..])?;
-        }
+        self.graphs.launch(key, &model.stream, || self.grow(model, n_items, &fwds[n_ext..]))?;
         model.stream.sync()?;
         let t = self.tree.as_ref().unwrap();
         // every item's tree at its stride in the buffers; the nodes of the d levels grown come first
