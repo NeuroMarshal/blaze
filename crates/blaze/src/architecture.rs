@@ -99,6 +99,7 @@ fn decoder(t: &Value, n: usize, attention: LayerKind) -> Result<Composition> {
 
 #[derive(Debug)]
 pub(crate) struct Architecture {
+    pub chat: fn(&std::path::Path, &crate::text::Text, bool) -> crate::server::ChatAdapters,
     pub compose: fn(&Value, usize, LayerKind) -> Result<Composition>,
     pub identifiers: &'static [&'static str],
     pub execution: Execution,
@@ -116,6 +117,7 @@ impl PartialEq for Architecture {
 impl Eq for Architecture {}
 
 pub(crate) const QWEN35: Architecture = Architecture {
+    chat: |path, _, _| crate::server::ChatAdapters::standard(path),
     compose: decoder,
     identifiers: &[
         "qwen3_5",
@@ -144,6 +146,9 @@ const QWEN4_EXP: Architecture = Architecture {
 };
 
 pub(crate) const INKLING: Architecture = Architecture {
+    chat: |path, text, vision| crate::server::ChatAdapters::token_chat(
+        path, crate::inkling::chat_markers(text), vision.then_some(crate::inkling::decode_image),
+    ),
     compose: crate::inkling::compose,
     identifiers: &[
         "inkling2_loop",

@@ -1,6 +1,6 @@
 use crate::engine::Engine;
 use crate::sched::{SchedConfig, Scheduler};
-use crate::server::{self, ChatAdapters, MmConfig, ServingModel};
+use crate::server::{self, MmConfig, ServingModel};
 use crate::text::Text;
 use crate::config::{CheckpointMetadata, ModelConfig};
 use crate::attention::PrefillAttention;
@@ -251,24 +251,19 @@ impl LaunchPlan {
         let images = if options.image_limit.trim().is_empty() { self.runtime.image_limit } else {
             server::parse_limit(options.image_limit).map_err(anyhow::Error::msg)?
         };
-        match self.executor {
+        let chat = self.checkpoint.metadata.model.chat_adapters(path, &text, options.vision != VisionMode::Off);
+        let (sched, grammars, context, tower) = match self.executor {
             Executor::Looped(mut model) => {
                 model.adaptive_verify = options.adaptive_verify;
                 model.prefill_step = model.prefill_step.min(options.step_tokens);
                 mm_kwargs.validate_native_patches().map_err(|reason| anyhow::anyhow!("--mm-processor-kwargs: {reason}"))?;
                 ensure!(options.encoder_batch.images <= 1 && options.encoder_batch.patches == 0,
                     "--mm-encoder-batch / --mm-encoder-patches: the native patch encoder runs one complete image per pass");
-                let media = MmConfig::new(None, mm_kwargs, images, options.low_detail_pixels, options.fetch_timeout,
-                    options.fetch_max_bytes, options.media_domains);
                 let context = model.context;
-                let decode_image = (model.max_image_tokens > 0)
-                    .then_some(crate::inkling::decode_image as server::ImageDecoder);
                 let sched = runtime.block_on(crate::inkling::start_worker(
                     path.to_owned(), model, self.checkpoint, text.clone(), options.queue,
                 ))?;
-                let markers = crate::inkling::chat_markers(&text);
-                let chat = ChatAdapters::token_chat(path, markers, decode_image);
-                Ok(ServingModel::new(sched, text, None, context, vocab, media, chat))
+                (sched, None, context, None)
             }
             Executor::Layered => {
                 // the grammar compiler of structured outputs and forced tool calls (llguidance's token trie: about 1.5 s for a
@@ -291,17 +286,7 @@ impl LaunchPlan {
                 if let Some(st) = st {
                     st.done(if tower.is_some() { "" } else { "none in the checkpoint" });
                 }
-                let mm = server::MmConfig::new(
-                    tower.map(std::sync::Arc::new),
-                    mm_kwargs,
-                    images,
-                    options.low_detail_pixels,
-                    options.fetch_timeout,
-                    options.fetch_max_bytes,
-                    options.media_domains,
-                );
                 let max_context = e.info.ctx_stride;
-                let vocab = e.info.vocab;
                 let cfg = scheduler_config(&e, &text)?;
                 let sched = Scheduler::start(e, cfg);
                 let grammars = {
@@ -321,9 +306,12 @@ impl LaunchPlan {
                         }
                     }
                 };
-                Ok(ServingModel::new(sched, text, grammars, max_context, vocab, mm, ChatAdapters::standard(path)))
+                (sched, grammars, max_context, tower.map(Arc::new))
             }
-        }
+        };
+        let media = MmConfig::new(tower, mm_kwargs, images, options.low_detail_pixels, options.fetch_timeout,
+            options.fetch_max_bytes, options.media_domains);
+        Ok(ServingModel::new(sched, text, grammars, context, vocab, media, chat))
     }
 
     pub fn generate(

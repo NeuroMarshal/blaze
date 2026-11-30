@@ -11,7 +11,6 @@ mod tokenize;
 mod control;
 
 pub use media::{MmConfig, parse_limit};
-pub(crate) use media::ImageDecoder;
 
 use crate::sampler::SamplingParams;
 use crate::sched::{Finish, GenEvent, GenRequest, Scheduler, ThinkBudget, TokenLogprob};

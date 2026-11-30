@@ -156,6 +156,10 @@ pub(crate) fn need(v: &Value, key: &str) -> Result<usize> {
 }
 
 impl ModelConfig {
+    pub(crate) fn chat_adapters(&self, path: &Path, text: &crate::text::Text, vision: bool) -> crate::server::ChatAdapters {
+        (self.checkpoint_layout.chat)(path, text, vision)
+    }
+
     pub(crate) fn runtime_defaults(&self) -> crate::launch::RuntimeDefaults {
         (self.checkpoint_layout.defaults)()
     }
