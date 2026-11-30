@@ -5,10 +5,10 @@ use serde_json::{Map, Value};
 use std::ffi::OsString;
 
 pub fn parse<T: Parser + CommandFactory + FromArgMatches>() -> Result<(T, Value)> {
-    let (args, snapshot) = resolve(T::command(), std::env::args_os().collect())?;
+    let (args, mut sources) = resolve(T::command(), std::env::args_os().collect())?;
     let matches = T::command().get_matches_from(args);
     let parsed = T::from_arg_matches(&matches)?;
-    let mut effective = snapshot;
+    let mut effective = Value::Object(Map::new());
     if let Some(("serve", m)) = matches.subcommand() {
         let command = T::command();
         let serve = command.find_subcommand("serve").context("no serve command")?;
@@ -19,6 +19,14 @@ pub fn parse<T: Parser + CommandFactory + FromArgMatches>() -> Result<(T, Value)
                 continue;
             }
             let key = id.as_str().replace('_', "-");
+            if sources.get(&key).is_none() {
+                let source = match m.value_source(id.as_str()) {
+                    Some(clap::parser::ValueSource::CommandLine) => "cli",
+                    Some(clap::parser::ValueSource::EnvVariable) => "env",
+                    _ => "default",
+                };
+                sources[&key] = Value::String(source.into());
+            }
             if key == "api-key" {
                 obj.insert(key, Value::String("[REDACTED]".into()));
                 continue;
@@ -33,6 +41,7 @@ pub fn parse<T: Parser + CommandFactory + FromArgMatches>() -> Result<(T, Value)
                 obj.insert(key, if values.len() == 1 { values[0].clone() } else { Value::Array(values) });
             }
         }
+        obj.insert("option_sources".into(), sources);
     }
     Ok((parsed, effective))
 }
@@ -132,10 +141,12 @@ fn resolve(command: clap::Command, mut args: Vec<OsString>) -> Result<(Vec<OsStr
         None => Value::Object(Map::new()),
     };
     let obj = value.as_object_mut().context("--config must contain a flat JSON object of CLI options")?;
+    let mut sources = Map::new();
     // the preset's options under the file's
     for (key, v) in preset.unwrap_or_default() {
-        if !obj.keys().any(|k| k.replace('_', "-") == *key) {
+        if !obj.iter().any(|(k, v)| k.replace('_', "-") == *key && !v.is_null()) {
             obj.insert((*key).into(), Value::String((*v).into()));
+            sources.insert((*key).into(), Value::String("preset".into()));
         }
     }
     let obj = &*obj;
@@ -151,9 +162,12 @@ fn resolve(command: clap::Command, mut args: Vec<OsString>) -> Result<(Vec<OsStr
         let explicit = args.iter().any(|a| {
             names.iter().any(|name| a.to_string_lossy() == format!("--{name}") || a.to_string_lossy().starts_with(&format!("--{name}=")))
         });
-        if explicit || value.is_null() {
+        if value.is_null() { continue; }
+        if explicit {
+            sources.remove(arg.get_long().unwrap());
             continue;
         }
+        sources.entry(arg.get_long().unwrap()).or_insert_with(|| Value::String("config".into()));
         let name = format!("--{}", arg.get_long().unwrap());
         if matches!(arg.get_action(), ArgAction::SetTrue) {
             match value.as_bool() {
@@ -174,7 +188,7 @@ fn resolve(command: clap::Command, mut args: Vec<OsString>) -> Result<(Vec<OsStr
         }
     }
     args.splice(2..2, defaults);
-    Ok((args, Value::Object(Map::new())))
+    Ok((args, Value::Object(sources)))
 }
 
 #[cfg(test)]
