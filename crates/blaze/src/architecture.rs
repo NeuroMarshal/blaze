@@ -1,8 +1,10 @@
-use crate::config::{InklingLoop, LayerKind, MlpConfig, need, usize_of};
+mod qwen;
+
+use crate::config::{AttnConfig, GdnConfig, HcConfig, InklingLoop, LayerKind, MlpConfig, PleConfig, QsaConfig, RopeConfig, usize_of};
 use crate::kv::{KvLayout, SequenceStorage};
 use crate::launch::RuntimeDefaults;
 use crate::layer_walk::LayerWalk;
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,17 +13,18 @@ pub(crate) enum Execution {
     Recurrent,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ExpertWeights {
-    PerLayer,
-    AllLayers,
-}
-
 pub(crate) struct Composition {
     pub layers: Vec<LayerKind>,
     pub walk: LayerWalk,
     pub inkling_loop: Option<InklingLoop>,
     pub mlp: MlpConfig,
+    pub gdn: Option<GdnConfig>,
+    pub rope: RopeConfig,
+    pub hc: Option<HcConfig>,
+    pub ple: Option<PleConfig>,
+    pub qsa: Option<QsaConfig>,
+    pub max_positions: usize,
+    pub mtp_layers: usize,
 }
 
 pub(crate) fn layer_types(t: &Value, n: usize, softmax: LayerKind) -> Result<Vec<LayerKind>> {
@@ -54,58 +57,15 @@ pub(crate) fn layer_types(t: &Value, n: usize, softmax: LayerKind) -> Result<Vec
     Ok(layers)
 }
 
-fn decoder(t: &Value, n: usize, attention: LayerKind) -> Result<Composition> {
-    let layers = layer_types(t, n, attention)?;
-    let repeat = t
-        .get("loop_config")
-        .filter(|v| !v.is_null())
-        .map(|v| -> Result<_> {
-            let fields = v.as_object().context("loop_config must be an object")?;
-            ensure!(
-                fields
-                    .keys()
-                    .all(|key| matches!(key.as_str(), "core_start" | "core_end" | "num_passes")),
-                "this checkpoint layout supports a fixed repeated core without custom loop state"
-            );
-            Ok((
-                need(v, "core_start")?..need(v, "core_end")?,
-                need(v, "num_passes")?,
-            ))
-        })
-        .transpose()?;
-    let walk = LayerWalk::new(n, repeat)?.ordered_stages();
-    let mlp = match usize_of(t, "num_experts") {
-        Some(experts) if experts > 0 => MlpConfig::Moe {
-            experts,
-            top_k: need(t, "num_experts_per_tok")?,
-            intermediate: need(t, "moe_intermediate_size")?,
-            shared_intermediate: usize_of(t, "shared_expert_intermediate_size").unwrap_or(0),
-            norm_topk: t
-                .get("norm_topk_prob")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-        },
-        _ => MlpConfig::Dense {
-            intermediate: need(t, "intermediate_size")?,
-        },
-    };
-    Ok(Composition {
-        layers,
-        walk,
-        mlp,
-        inkling_loop: None,
-    })
-}
-
 #[derive(Debug)]
 pub(crate) struct Architecture {
     pub chat: fn(&std::path::Path, &crate::text::Text, bool) -> crate::server::ChatAdapters,
-    pub compose: fn(&Value, usize, LayerKind) -> Result<Composition>,
+    pub compose: fn(&Value, &Value, usize, LayerKind, &AttnConfig) -> Result<Composition>,
     pub identifiers: &'static [&'static str],
     pub execution: Execution,
     pub sequence_storage: SequenceStorage,
     pub attention: LayerKind,
-    pub experts: ExpertWeights,
+    pub routed_layers: fn(&crate::weights::Checkpoint, usize) -> Result<Vec<usize>>,
     pub defaults: fn() -> RuntimeDefaults,
 }
 
@@ -118,7 +78,7 @@ impl Eq for Architecture {}
 
 pub(crate) const QWEN35: Architecture = Architecture {
     chat: |path, _, _| crate::server::ChatAdapters::standard(path),
-    compose: decoder,
+    compose: qwen::decoder,
     identifiers: &[
         "qwen3_5",
         "qwen3_5_text",
@@ -132,7 +92,7 @@ pub(crate) const QWEN35: Architecture = Architecture {
     execution: Execution::Layered,
     sequence_storage: SequenceStorage::SharedPages,
     attention: LayerKind::Full,
-    experts: ExpertWeights::PerLayer,
+    routed_layers: qwen::routed_layers,
     defaults: RuntimeDefaults::default,
 };
 
@@ -159,7 +119,7 @@ pub(crate) const INKLING: Architecture = Architecture {
     execution: Execution::Recurrent,
     sequence_storage: SequenceStorage::VisitRings,
     attention: LayerKind::Relative,
-    experts: ExpertWeights::AllLayers,
+    routed_layers: |_, layers| Ok((0..layers).collect()),
     defaults: || RuntimeDefaults { pp_chunk: 0, l2_prefetch_mib: Some(0), kv_layout: KvLayout::Ring, reserve_gib: 0.5, elastic_reserve_gib: 0.375, image_limit: 4, ..Default::default() },
 };
 

@@ -62,11 +62,13 @@ impl InklingLoop {
 }
 
 pub(crate) fn compose(
+    root: &Value,
     t: &Value,
     n: usize,
     attention: crate::config::LayerKind,
+    _: &crate::config::AttnConfig,
 ) -> Result<crate::architecture::Composition> {
-    use crate::config::{LayerKind, MlpConfig};
+    use crate::config::{LayerKind, MlpConfig, RopeConfig, RopeScaling, usize_of};
     let repeated = InklingLoop::parse(t, n)?;
     let layers = crate::architecture::layer_types(t, n, attention)?;
     anyhow::ensure!(
@@ -93,5 +95,9 @@ pub(crate) fn compose(
         walk,
         mlp,
         inkling_loop: Some(repeated),
+        gdn: None, hc: None, ple: None, qsa: None,
+        rope: RopeConfig { theta: 0.0, rotary_dim: 0, mrope_section: Vec::new(), mrope_interleaved: false, scaling: RopeScaling::None },
+        max_positions: usize_of(t, "max_position_embeddings").or_else(|| usize_of(t, "model_max_length")).unwrap_or(32768),
+        mtp_layers: usize_of(t, "mtp_num_hidden_layers").or_else(|| usize_of(&root["mtp_config"], "num_hidden_layers")).unwrap_or(0),
     })
 }

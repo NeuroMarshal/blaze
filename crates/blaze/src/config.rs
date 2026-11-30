@@ -1,7 +1,7 @@
 //! The model's own `config.json`, read into what the graph builder needs. Unknown fields stay reachable through
 //! `raw`; shapes that the config leaves implicit (e.g. the gated attention output) are taken from the weights.
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow};
 use crate::layer_walk::{LayerWalk, attention_shards, tensor_slice};
 use serde_json::Value;
 use std::ops::Range;
@@ -230,7 +230,6 @@ impl ModelConfig {
         let t = root.get("text_config").unwrap_or(root).clone();
         let hidden = need(&t, "hidden_size")?;
         let n = need(&t, "num_hidden_layers")?;
-        let crate::architecture::Composition { layers, walk, inkling_loop, mlp } = (layout.compose)(&t, n, layout.attention)?;
         let heads = need(&t, "num_attention_heads")?;
         anyhow::ensure!(heads > 0, "config: num_attention_heads must be positive");
         let attn = AttnConfig {
@@ -238,63 +237,9 @@ impl ModelConfig {
             kv_heads: usize_of(&t, "num_key_value_heads").unwrap_or(heads),
             head_dim: usize_of(&t, "head_dim").unwrap_or(hidden / heads),
         };
-        let gdn = if layers.contains(&LayerKind::Linear) {
-            Some(GdnConfig {
-                k_heads: need(&t, "linear_num_key_heads")?,
-                v_heads: need(&t, "linear_num_value_heads")?,
-                k_dim: need(&t, "linear_key_head_dim")?,
-                v_dim: need(&t, "linear_value_head_dim")?,
-                conv_kernel: usize_of(&t, "linear_conv_kernel_dim").unwrap_or(4),
-                sigmoid_gate: t.get("output_gate_type").and_then(Value::as_str) == Some("sigmoid"),
-            })
-        } else {
-            None
-        };
-        let rope = if inkling_loop.is_some() {
-            RopeConfig { theta: 0.0, rotary_dim: 0, mrope_section: Vec::new(), mrope_interleaved: false, scaling: RopeScaling::None }
-        } else {
-            Self::rope(&t, attn.head_dim)?
-        };
-        let hc = usize_of(&t, "hc_count").filter(|&c| c > 1).map(|count| HcConfig {
-            count,
-            lowrank: usize_of(&t, "hc_lowrank").unwrap_or(16),
-        });
-        let ple = match t.get("ple_layer_ids").and_then(Value::as_array) {
-            Some(ids) if !ids.is_empty() => Some(PleConfig {
-                // SGLang's _has_ple: layer_id + 1 in ple_layer_ids
-                layers: ids.iter().map(|value| {
-                    let id = value.as_u64().and_then(|id| usize::try_from(id).ok())
-                        .filter(|id| (1..=n).contains(id)).context("PLE layer ID outside decoder layers")?;
-                    Ok(id - 1)
-                }).collect::<Result<_>>()?,
-                ngram_size: need(&t, "ngram_size")?,
-                heads_per_ngram: need(&t, "heads_per_ngram")?,
-                embed_dim: need(&t, "ple_embed_dim")?,
-                conv_kernel: usize_of(&t, "ple_conv_kernel_size").unwrap_or(4),
-            }),
-            _ => None,
-        };
-        if let Some(ple) = &ple {
-            ensure!(hc.is_some() && inkling_loop.is_none(), "PLE requires hyper-connection streams in the layered forward pass");
-            ensure!(ple.layers.len() == 1, "PLE row reader supports one layer per checkpoint");
-            ensure!(walk.visits.iter().all(|visit| visit.pass == 0 || !ple.layers.contains(&visit.layer)),
-                "a repeated PLE layer needs separate n-gram and convolution state per visit");
-        }
-        let qsa = usize_of(&t, "indexer_n_heads").map(|heads| -> Result<QsaConfig> {
-            let (budget, ratio) = (need(&t, "indexer_budget")?, need(&t, "indexer_compress_ratio")?);
-            // a select row holds up to (budget / ratio) * ratio + ratio - 1 slots (blz_qsa_select: top blocks of
-            // `ratio` keys and the trailing partial block) in a table row of QSA_TABLE_STRIDE
-            let blocks = budget / ratio.max(1);
-            if ratio == 0 || blocks == 0 || blocks > 2048 || blocks * ratio + ratio - 1 > QSA_TABLE_STRIDE {
-                anyhow::bail!("indexer_budget {budget} / indexer_compress_ratio {ratio}: a selection of at most 2048 blocks and \
-                               {QSA_TABLE_STRIDE} slots is supported");
-            }
-            Ok(QsaConfig { heads, head_dim: need(&t, "indexer_head_dim")?, budget, compress_ratio: ratio })
-        });
-        let qsa = match qsa {
-            Some(q) => Some(q?),
-            None => None,
-        };
+        let crate::architecture::Composition {
+            layers, walk, inkling_loop, mlp, gdn, rope, hc, ple, qsa, max_positions, mtp_layers,
+        } = (layout.compose)(root, &t, n, layout.attention, &attn)?;
         let eos = t.get("eos_token_id").or_else(|| root.get("eos_token_id")).and_then(Value::as_i64);
         Ok(Self {
             architecture: architecture.to_owned(),
@@ -309,55 +254,18 @@ impl ModelConfig {
                 .or_else(|| t.get("tie_word_embeddings"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            max_positions: usize_of(&t, "max_position_embeddings")
-                .or_else(|| inkling_loop.as_ref().and_then(|_| usize_of(&t, "model_max_length")))
-                .unwrap_or(32768),
+            max_positions,
             attn,
             gdn,
             mlp,
             rope,
-            mtp_layers: usize_of(&t, "mtp_num_hidden_layers")
-                .or_else(|| inkling_loop.as_ref().and_then(|_| usize_of(&root["mtp_config"], "num_hidden_layers")))
-                .unwrap_or(0),
+            mtp_layers,
             hc,
             ple,
             qsa,
             inkling_loop,
             eos,
             raw: t,
-        })
-    }
-
-    fn rope(t: &Value, head_dim: usize) -> Result<RopeConfig> {
-        // Newer configs nest everything in rope_parameters; older ones use rope_theta / rope_scaling.
-        let p = t.get("rope_parameters").or_else(|| t.get("rope_scaling")).cloned().unwrap_or(Value::Null);
-        let f = |k: &str| p.get(k).and_then(Value::as_f64).or_else(|| t.get(k).and_then(Value::as_f64));
-        let theta = f("rope_theta").unwrap_or(10000.0);
-        let partial = f("partial_rotary_factor").unwrap_or(1.0);
-        let mrope_section = p
-            .get("mrope_section")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect())
-            .unwrap_or_default();
-        let scaling = match p.get("rope_type").or_else(|| p.get("type")).and_then(Value::as_str) {
-            Some("yarn") => RopeScaling::Yarn {
-                factor: f("factor").ok_or_else(|| anyhow!("yarn rope without factor"))?,
-                original_max: p
-                    .get("original_max_position_embeddings")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| anyhow!("yarn rope without original_max_position_embeddings"))? as usize,
-                beta_fast: f("beta_fast").unwrap_or(32.0),
-                beta_slow: f("beta_slow").unwrap_or(1.0),
-            },
-            None | Some("default") => RopeScaling::None,
-            Some(other) => bail!("rope type {other} is not supported yet"),
-        };
-        Ok(RopeConfig {
-            theta,
-            rotary_dim: ((head_dim as f64) * partial).round() as usize,
-            mrope_section,
-            mrope_interleaved: p.get("mrope_interleaved").and_then(Value::as_bool).unwrap_or(false),
-            scaling,
         })
     }
 
@@ -369,24 +277,7 @@ impl ModelConfig {
         if !matches!(self.mlp, MlpConfig::Moe { .. }) {
             return Ok(Vec::new());
         }
-        if self.checkpoint_layout.experts == crate::architecture::ExpertWeights::AllLayers {
-            return Ok((0..self.layers.len()).collect());
-        }
-        let prefix = weights.text_prefix();
-        let has = |prefix: String| weights.tensors.range(prefix.clone()..).next()
-            .is_some_and(|(key, _)| key.starts_with(&prefix));
-        let mut routed = Vec::new();
-        for layer in 0..self.layers.len() {
-            let mlp = format!("{prefix}layers.{layer}.mlp.");
-            let expert = has(format!("{mlp}gate.")) || has(format!("{mlp}experts."));
-            let dense = has(format!("{mlp}gate_proj."));
-            ensure!(expert != dense, "{mlp} needs exactly one feed-forward layout (dense or routed experts)");
-            if expert {
-                routed.push(layer);
-            }
-        }
-        ensure!(!routed.is_empty(), "checkpoint config specifies routed experts but no routed layers were found");
-        Ok(routed)
+        (self.checkpoint_layout.routed_layers)(weights, self.layers.len())
     }
 
     #[cfg(test)]
