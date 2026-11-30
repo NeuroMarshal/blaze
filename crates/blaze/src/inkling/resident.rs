@@ -905,7 +905,7 @@ impl RecurrentStep<'_, '_, '_> {
             for window in windows {
                 let input = window.start * s.hidden;
                 let route = window.start * s.top_k;
-                compute.enqueue_experts(model.expert_layers[id], workspace.input.at(input), window.len(),
+                compute.enqueue_experts(model.expert_offsets[visit.stage] + visit.weight, workspace.input.at(input), window.len(),
                     workspace.routes.at(route), workspace.route_weights.at(route), raw.wrapping_add(input))?;
             }
             Ok(())

@@ -45,6 +45,7 @@ impl LayerWalk {
             *count += 1;
             BoundVisit {
                 index, layer: visit.layer, pass: visit.pass, stage, slot, handoff,
+                weight: layout.weight_by_layer[visit.layer],
                 capture: taps.iter().position(|&tap| tap == index),
             }
         }).collect();
@@ -63,6 +64,7 @@ impl LayerWalk {
 
 #[derive(Clone, Copy)]
 pub(crate) struct BoundVisit {
+    pub(crate) weight: usize,
     pub(crate) index: usize,
     pub(crate) layer: usize,
     pub(crate) pass: usize,
@@ -231,6 +233,8 @@ fn pipeline_ranges(layers: usize, stages: usize, co_located: Option<Range<usize>
 pub(crate) struct PipelineLayout {
     pub(crate) layers_by_stage: Vec<Vec<Range<usize>>>,
     pub(crate) stage_by_layer: Vec<usize>,
+    weight_by_layer: Vec<usize>,
+    packed_weights: Vec<Range<usize>>,
     ranks_per_stage: usize,
 }
 
@@ -239,12 +243,23 @@ impl PipelineLayout {
         ensure!(tp > 0 && stages.checked_mul(tp).is_some(), "invalid {stages}-stage pipeline with {tp} tensor ranks per stage");
         let layers_by_stage = pipeline_ranges(layers, stages, co_located, ordered)?;
         let mut stage_by_layer = vec![0; layers];
+        let mut weight_by_layer = vec![0; layers];
+        let mut packed_weights = Vec::with_capacity(stages);
+        let mut packed = 0;
         for (stage, ranges) in layers_by_stage.iter().enumerate() {
-            for range in ranges {
-                stage_by_layer[range.clone()].fill(stage);
+            let start = packed;
+            for layer in ranges.iter().cloned().flatten() {
+                stage_by_layer[layer] = stage;
+                weight_by_layer[layer] = packed - start;
+                packed += 1;
             }
+            packed_weights.push(start..packed);
         }
-        Ok(Self { layers_by_stage, stage_by_layer, ranks_per_stage: tp })
+        Ok(Self { layers_by_stage, stage_by_layer, weight_by_layer, packed_weights, ranks_per_stage: tp })
+    }
+
+    pub(crate) fn weights(&self, stage: usize) -> Range<usize> {
+        self.packed_weights[stage].clone()
     }
 
     pub(crate) fn ranks(&self, stage: usize) -> Range<usize> {

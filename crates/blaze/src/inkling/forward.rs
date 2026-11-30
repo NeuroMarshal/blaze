@@ -647,7 +647,7 @@ pub struct Model {
     head: Dense,
     norm_embed: Vec<f32>,
     devices: Vec<Device>,
-    expert_layers: Vec<usize>,
+    expert_offsets: Vec<usize>,
     context: usize,
     global_kv_host: bool,
     kv_dtype: KvDtype,
@@ -817,11 +817,8 @@ impl Model {
         };
         loaded.sort_unstable_by_key(|(id, _)| *id);
         let layers: Vec<_> = loaded.into_iter().map(|(_, layer)| layer).collect();
-        let mut layer_map = vec![0; layers.len()];
         let expert_layout: Vec<_> = layout.layers_by_stage.iter().flatten().cloned().flatten().collect();
-        for (index, &layer) in expert_layout.iter().enumerate() {
-            layer_map[layer] = index;
-        }
+        let expert_offsets = (0..gpus).map(|stage| layout.weights(stage).start).collect();
         ensure!(s.hidden.is_multiple_of(16) && s.intermediate.is_multiple_of(16)
             && (1..=16).contains(&s.top_k) && s.top_k <= s.experts,
             "Inkling does not support this HybridMoe geometry");
@@ -851,7 +848,6 @@ impl Model {
         let executor = resident::Executor::new(&devices_by_rank, layout, &layers, &s, prefill_chunk,
             capture, &walk, &norm_embed, &norm_final, &query_final)?;
         let mut prefill_wide_min = 1;
-        let mut expert_layer_start = 0;
         let make_scratch = |shape: &RankShape| -> Result<AttentionScratch> {
             let mut scratch = AttentionScratch::new(shape.query.len(), shape.kv.len(), s.extent, s.relative, prefill_chunk, s.conv)?;
             scratch.set_prefill_attention(prefill_attention);
@@ -900,9 +896,9 @@ impl Model {
                 None
             };
             let scratch = make_scratch(shape)?;
-            let expert_layer_count = layout.layers_by_stage[stage].iter().map(|range| range.len()).sum::<usize>();
+            let expert_range = layout.weights(stage);
             let expert_stride = expert_rg16::record_bytes(s.hidden, s.intermediate);
-            let all_experts = expert_stride * s.experts * expert_layer_count;
+            let all_experts = expert_stride * s.experts * expert_range.len();
             let vision_reserve = if stage == last_device && vision.is_some() {
                 max_image_tokens * 4 * 32768
             } else {
@@ -949,15 +945,13 @@ impl Model {
                 prefill_chunk, graphs,
             )?;
             compute.wide_controller = true;
-            let end = expert_layer_start + expert_layer_count;
             let (threads, cores) = experts.stage_workers(stage, gpus)?;
             let all_resident = expert_bytes + secondary.map_or(0, |(_, reserved)| reserved) >= all_experts;
-            let engine = MoeEngine::packed(&store, expert_layer_start..end, id, expert_bytes, secondary, s.top_k,
+            let engine = MoeEngine::packed(&store, expert_range, id, expert_bytes, secondary, s.top_k,
                 &experts, threads, &cores, prefill_chunk, all_resident, true, (s.gate_cap, s.up_cap))?;
             prefill_wide_min = prefill_wide_min.max(engine.wide_min_tokens());
             let resident_moe = engine.resident_only();
             compute.attach_expert_engine(engine);
-            expert_layer_start = end;
             devices.push(Device {
                 id, rank, shape: shape.clone(), compute, scratch, resident_moe, parallel,
             });
@@ -988,7 +982,7 @@ impl Model {
             head,
             norm_embed,
             devices,
-            expert_layers: layer_map,
+            expert_offsets,
             context,
             global_kv_host: host_kv,
             kv_dtype,

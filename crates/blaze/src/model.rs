@@ -950,7 +950,7 @@ impl LayeredStep<'_> {
         let (h, eps) = (cfg.hidden, cfg.rms_eps);
         let (t, n) = (self.rows, self.spans.len());
         let (spans, sparse, verify, tree) = (self.spans, self.sparse, self.verify, self.tree);
-        let li = visit.layer - model.layer0;
+        let li = visit.weight;
         let layer = &model.layers[li];
         // the model's first layer (a later pipeline stage's first one continues the residual stream)
         let first = visit.index == 0;
@@ -1003,7 +1003,7 @@ impl LayeredStep<'_> {
         let w = &model.work;
         let h = cfg.hidden;
         let t = self.rows;
-        let li = visit.layer - model.layer0;
+        let li = visit.weight;
         let layer = &model.layers[li];
         match &layer.mix {
             Mixing::Norm { post, .. } => model.reduce_norm(post, t)?,
@@ -3230,7 +3230,7 @@ impl Model {
         let seq_start: *const i32 = self.commit_meta.at(k * 4);
         let slots: *const i32 = self.commit_meta.at(k * 4 + 2);
         for visit in &self.visits {
-            let Mixer::Gdn(g) = &self.layers[visit.layer - self.layer0].mixer else { continue };
+            let Mixer::Gdn(g) = &self.layers[visit.weight].mixer else { continue };
             let slot = visit.slot;
             let [qkv, gg, beta] = &self.records[slot];
             check(
@@ -3382,7 +3382,7 @@ impl Model {
                 )?;
                 down.run(&self.lin, w.shared_act.ptr(), inter, t, w.x.ptr(), h, s)?;
                 if let Some(next) = self.visits.get(vi + 1) {
-                    self.prefetch(self.layers[next.layer - self.layer0].mixer.projections()[0], t)?;
+                    self.prefetch(self.layers[next.weight].mixer.projections()[0], t)?;
                 }
                 Ok(())
             }
