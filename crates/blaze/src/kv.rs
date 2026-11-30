@@ -11,6 +11,16 @@ pub enum KvLayout {
 }
 
 impl KvLayout {
+    pub(crate) fn visit_bytes(self, row: KvRow, slots: usize, positions: usize, host_rows: bool) -> Result<(usize, usize)> {
+        let rows = row.pools(slots)?.paired_bytes()?;
+        let table = match self {
+            Self::Paged => positions.checked_mul(size_of::<i32>()).context("KV slot table size overflows")?,
+            Self::Ring => 0,
+        };
+        let total = rows.checked_add(table).context("KV visit size overflows")?;
+        Ok(if host_rows { (table, total) } else { (total, table) })
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Paged => "paged",
