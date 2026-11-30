@@ -381,9 +381,72 @@ fn header(link: &HostMapped) -> *mut u64 {
 
 // coordinator
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StageOptions {
+    architecture: String,
+    kv_dtype: crate::kv::KvDtype,
+    kv_layout: crate::kv::KvLayout,
+    kv_rotate: crate::model::KvRotate,
+    prefill_attention: crate::attention::PrefillAttention,
+    verify_attention: crate::model::VerifyAttention,
+    attn_f16_acc: Option<bool>,
+    prefill_a16: crate::model::PrefillA16,
+    gemm: crate::linear::GemmRoute,
+    max_context: Option<usize>,
+    yarn_factor: Option<f64>,
+    max_tokens: usize,
+    max_chunk: usize,
+    max_seqs: usize,
+    cache_rows: usize,
+    max_verify: usize,
+    full_logits: bool,
+    graphs: bool,
+}
+
+impl StageOptions {
+    fn new(opts: &Options, architecture: &str, graphs: bool) -> Self {
+        Self {
+            architecture: architecture.to_owned(),
+            kv_dtype: opts.kv_dtype, kv_layout: opts.kv_layout, kv_rotate: opts.kv_rotate,
+            prefill_attention: opts.prefill_attention, verify_attention: opts.verify_attention,
+            attn_f16_acc: opts.attn_f16_acc, prefill_a16: opts.prefill_a16, gemm: opts.gemm,
+            max_context: opts.max_context, yarn_factor: opts.yarn_factor, max_tokens: opts.max_tokens,
+            max_chunk: opts.max_chunk, max_seqs: opts.max_seqs, cache_rows: opts.cache_rows,
+            max_verify: opts.max_verify, full_logits: opts.full_logits, graphs,
+        }
+    }
+
+    fn bind(&self, opts: &mut Options, model: &crate::config::ModelConfig) -> Result<()> {
+        anyhow::ensure!(model.architecture == self.architecture, "pipeline expects {}, worker loaded {}", self.architecture, model.architecture);
+        model.sequence_storage().validate(self.kv_layout)?;
+        anyhow::ensure!(self.max_tokens > 0 && self.max_chunk > 0 && self.max_seqs > 0,
+            "pipeline stage requires positive KV, step and sequence capacities");
+        anyhow::ensure!(opts.draft.is_none() && opts.mtp_window == 0,
+            "--draft-model / --mtp-window: a remote pipeline stage receives target steps and cannot run a local drafter");
+        opts.kv_auto = None;
+        opts.kv_dtype = self.kv_dtype;
+        opts.kv_layout = self.kv_layout;
+        opts.kv_rotate = self.kv_rotate;
+        opts.prefill_attention = self.prefill_attention;
+        opts.verify_attention = self.verify_attention;
+        opts.attn_f16_acc = self.attn_f16_acc;
+        opts.prefill_a16 = self.prefill_a16;
+        opts.gemm = self.gemm;
+        opts.max_context = self.max_context;
+        opts.yarn_factor = self.yarn_factor;
+        opts.max_tokens = self.max_tokens;
+        opts.max_chunk = self.max_chunk;
+        opts.max_seqs = self.max_seqs;
+        opts.cache_rows = self.cache_rows;
+        opts.max_verify = self.max_verify;
+        opts.full_logits = self.full_logits;
+        Ok(())
+    }
+}
+
 /// The rank of a remote stage: a relay of the engine's commands to the stage worker at `addr`, and the forwarder of
 /// the rows its link (`prev`, written by the stage before it) receives.
-pub(super) fn connect(addr: &str, rank: &crate::model::PpRank, prev: Arc<HostMapped>) -> Result<Worker> {
+pub(super) fn connect(addr: &str, rank: &crate::model::PpRank, prev: Arc<HostMapped>, opts: &Options, architecture: &str, graphs: bool) -> Result<Worker> {
     let cmd = TcpStream::connect(addr).map_err(|e| anyhow!("pipeline stage {} at {addr}: {e}", rank.stage))?;
     cmd.set_nodelay(true)?;
     let data = TcpStream::connect(addr)?;
@@ -392,10 +455,11 @@ pub(super) fn connect(addr: &str, rank: &crate::model::PpRank, prev: Arc<HostMap
     for v in [rank.stage, rank.stages, rank.layers.start, rank.layers.end, prev.bytes()] {
         hello.usize(v);
     }
+    hello.0.extend(serde_json::to_vec(&StageOptions::new(opts, architecture, graphs))?);
     let (mut cw, mut cr) = (BufWriter::new(cmd.try_clone()?), BufReader::new(cmd));
     send_frame(&mut cw, &hello.0)?;
     let mut dw = BufWriter::new(data.try_clone()?);
-    send_frame(&mut dw, b"data")?;
+    send_frame(&mut dw, b"stage-options-v1")?;
     let (ctx, crx) = channel::<Cmd>();
     let (rtx, rrx) = channel::<Result<Reply>>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -456,6 +520,7 @@ pub(super) fn connect(addr: &str, rank: &crate::model::PpRank, prev: Arc<HostMap
         let failed = first.is_err();
         let _ = rtx.send(first);
         if failed {
+            stop.store(true, Ordering::Release);
             return;
         }
         while let Ok(c) = crx.recv() {
@@ -492,14 +557,18 @@ pub fn serve(listen: &str, dir: &Path, mut opts: Options, use_graphs: bool) -> R
     let (data, _) = listener.accept()?;
     data.set_nodelay(true)?;
     let mut dr = BufReader::new(data);
-    if recv_frame(&mut dr)? != b"data" {
-        bail!("{peer}: the second connection is not the rows'");
+    if recv_frame(&mut dr)? != b"stage-options-v1" {
+        bail!("{peer}: pipeline peers require the same stage-options protocol");
     }
     eprintln!("blaze: stage {stage} of {stages} (layers {l0}..{l1}) for {peer}");
     if stage.checked_add(1) != Some(stages) {
         bail!("a remote stage must be the last one for now (stage {stage} of {stages})");
     }
     let mut metadata = crate::config::CheckpointMetadata::load(dir)?;
+    let stage_options: StageOptions = serde_json::from_slice(&hello[h.p..]).context("pipeline stage launch options")?;
+    stage_options.bind(&mut opts, &metadata.model)?;
+    let use_graphs = use_graphs && stage_options.graphs;
+    opts.draft_graphs &= use_graphs;
     metadata.model.configure_context(opts.yarn_factor, opts.max_context)?;
     let metadata = Arc::new(metadata);
     let cfg = &metadata.model;
@@ -515,7 +584,6 @@ pub fn serve(listen: &str, dir: &Path, mut opts: Options, use_graphs: bool) -> R
     link.host_slice_mut()[..crate::model::PP_LINK_HEADER].fill(0);
     let link = Arc::new(link);
     opts.pp = Some(crate::model::PpRank { stage, stages, layers: l0..l1, prev: Some(link.clone()), next: None, tp_rank: 0, tp: 1 });
-    opts.kv_auto = None;
     // rows from the coordinator into the link, then its flag for the GPU
     {
         let link = link.clone();

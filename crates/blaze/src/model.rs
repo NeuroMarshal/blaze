@@ -392,7 +392,7 @@ pub struct Options {
 }
 
 /// The rotation of the cached K and V (--kv-rotate).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum KvRotate {
     /// Hadamard where the model takes a rotation (dense softmax layers), else off: measured closer to a BF16 cache
     /// on both test models (35B ppl gap to BF16 KV 0.39% -> 0.21%; 27B per-token divergence -2.3%), same memory
@@ -423,7 +423,7 @@ impl KvRotate {
 
 /// Projections kept at 16-bit inputs on prefill under a W4A4 route (--prefill-a16): their outputs persist over the
 /// context, so the activations' FP4 rounding would stay in every later token's attention or recurrence.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum PrefillA16 {
     /// every NVFP4 weight as --gemm routes it
     #[default]
@@ -437,7 +437,7 @@ pub enum PrefillA16 {
 pub use crate::attention::PrefillAttention;
 
 /// Dense causal verify kernel selection; tree, windowed and non-NVFP4 calls retain the register kernel.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum VerifyAttention {
     #[default]
     Auto,

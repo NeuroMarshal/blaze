@@ -181,7 +181,7 @@ pub struct LinCtx {
 }
 
 /// The compute of NVFP4 linear layers on many rows (`--gemm`), chosen from the GPU's tensor cores and the checkpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GemmRoute {
     /// W4A4 on FP4 tensor cores where the GPU has them and the checkpoint is calibrated for NVFP4 activations, else
     /// BF16

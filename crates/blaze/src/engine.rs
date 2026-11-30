@@ -777,6 +777,7 @@ impl Engine {
         dir: &Path, metadata: crate::config::CheckpointMetadata, layout: crate::layer_walk::PipelineLayout,
         mut opts: Options, world: usize, use_graphs: bool,
     ) -> Result<Self> {
+        opts.draft_graphs &= use_graphs;
         ensure!(!metadata.model.uses_looped_executor(), "{} requires the recurrent execution plan; use serve or generate", metadata.model.architecture);
         ensure!(world > 0, "execution requires a rank");
         let stages = opts.pp_stages.max(1);
@@ -890,7 +891,7 @@ impl Engine {
             // a stage on another machine: a relay to its stage worker
             if let Some((_, addr)) = opts.pp_remote.iter().find(|(s, _)| *s == rank) {
                 let r = ranks[rank].as_ref().ok_or_else(|| anyhow!("--pp-remote without --pp"))?;
-                workers.push(remote::connect(addr, r, r.prev.clone().unwrap())?);
+                workers.push(remote::connect(addr, r, r.prev.clone().unwrap(), &opts, &metadata.model.architecture, use_graphs)?);
                 continue;
             }
             let (ctx, crx) = channel();

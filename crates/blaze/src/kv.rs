@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use blaze_sys as sys;
 use std::ffi::c_int;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum KvLayout {
     #[default]
     Paged,
@@ -232,7 +232,7 @@ pub(crate) fn reclaim<T>(
 }
 
 /// KV cache format of the softmax layers (vLLM's --kv-cache-dtype).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum KvDtype {
     /// NVFP4 with the block scale searched per block (max/6, max/4 and E4M3 steps around: four over six)
     Nvfp4FourOverSix,
