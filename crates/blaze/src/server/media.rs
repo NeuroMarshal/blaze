@@ -93,6 +93,9 @@ pub(super) fn image_parts(body: &Value) -> Checked<Vec<(String, Option<String>)>
                     _ => (None, None),
                 };
                 let Some(url) = url else { return Err(bad_param("messages", format!("an '{t}' content part needs a url"))) };
+                if let Some(d) = detail.as_deref().filter(|d| !["auto", "high", "low"].contains(d)) {
+                    return Err(bad_param("messages", format!("image_url.detail must be auto, low or high, not '{d}'")));
+                }
                 out.push((url, detail));
             }
             t if OTHER.contains(&t) => {
@@ -205,6 +208,12 @@ async fn load_for_prompt<T: Send + 'static>(
     }).await.map_err(|err| error(StatusCode::INTERNAL_SERVER_ERROR, format!("image loading failed: {err}")))?
 }
 
+fn processor_options(cfg: &MmConfig, body: &Value) -> Checked<Overrides> {
+    let request = body.get("mm_processor_kwargs").filter(|v| !v.is_null())
+        .map(Overrides::parse).transpose().map_err(|e| bad_param("mm_processor_kwargs", e))?;
+    Ok(cfg.kwargs.clone().over(request.unwrap_or_default()))
+}
+
 pub(crate) type ImageDecoder = fn(&[u8]) -> Result<RgbImage>;
 
 pub(super) async fn decode_for_prompt(
@@ -224,8 +233,22 @@ pub(super) async fn decode_for_prompt(
     if cfg.allowed_domains.is_empty() && urls.iter().any(|(url, _)| !url.starts_with("data:")) {
         return Err(bad_param("messages", "remote images require --allowed-media-domains"));
     }
+    let options = processor_options(cfg, body)?;
+    options.validate_native_patches().map_err(|e| bad_param("mm_processor_kwargs", e))?;
+    let low = cfg.low_detail_pixels;
     load_for_prompt(st, urls, cfg.fetch_timeout, move |_, images| {
-        images.iter().map(|image| decode(&image.bytes).map_err(|err| bad_param("messages", err.to_string()))).collect()
+        images.iter().map(|image| {
+            let img = decode(&image.bytes).map_err(|err| bad_param("messages", err.to_string()))?;
+            let cap = if low > 0 && image.detail.as_deref() == Some("low") {
+                Some(low.min(options.max_pixels.unwrap_or(low)))
+            } else { options.max_pixels };
+            match cap {
+                Some(cap) if options.do_resize == Some(false) && img.w as u64 * img.h as u64 > cap =>
+                    Err(bad_param("mm_processor_kwargs", "image exceeds max_pixels with do_resize disabled")),
+                Some(cap) => Ok(img.limit_pixels(cap)),
+                None => Ok(img),
+            }
+        }).collect()
     }).await
 }
 
@@ -244,11 +267,7 @@ pub(super) async fn gather(st: &Arc<AppState>, body: &Value) -> Checked<Vec<Part
         return Err(bad_param("messages", format!("At most {} image(s) may be provided in one prompt.", cfg.limit_images)));
     }
     // request kwargs over the server's over the checkpoint's
-    let request = match body.get("mm_processor_kwargs").filter(|v| !v.is_null()) {
-        Some(v) => Overrides::parse(v).map_err(|e| bad_param("mm_processor_kwargs", e))?,
-        None => Overrides::default(),
-    };
-    let base = vision.settings.apply(&cfg.kwargs.clone().over(request));
+    let base = vision.settings.apply(&processor_options(cfg, body)?);
     if base.min_pixels > base.max_pixels {
         return Err(bad_param("mm_processor_kwargs", format!("min_pixels {} is above max_pixels {}", base.min_pixels, base.max_pixels)));
     }
@@ -268,8 +287,6 @@ pub(super) async fn gather(st: &Arc<AppState>, body: &Value) -> Checked<Vec<Part
             if detail.as_deref() == Some("low") && cfg.low_detail_pixels > 0 {
                 settings.max_pixels = settings.max_pixels.min(cfg.low_detail_pixels);
                 settings.min_pixels = settings.min_pixels.min(settings.max_pixels);
-            } else if let Some(d) = detail.as_deref().filter(|d| !["auto", "high", "low"].contains(d)) {
-                return Err(bad_param("messages", format!("image_url.detail must be auto, low or high, not '{d}'")));
             }
             let grid = settings.merged_grid(w as usize, h as usize).map_err(|e| bad_param("messages", e))?;
             tokens += grid.0 * grid.1;

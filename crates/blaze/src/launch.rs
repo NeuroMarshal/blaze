@@ -171,12 +171,20 @@ impl LaunchPlan {
         let vocab = self.checkpoint.metadata.model.vocab;
         stage.done(format!("vocabulary {vocab}, end tokens {:?}", text.eos));
 
+        let mm_kwargs: vision::Overrides = match options.processor_kwargs.filter(|s| !s.trim().is_empty()) {
+            Some(j) => vision::Overrides::parse(&serde_json::from_str(j).map_err(|e| anyhow::anyhow!("--mm-processor-kwargs: {e}"))?)
+                .map_err(|e| anyhow::anyhow!("--mm-processor-kwargs: {e}"))?,
+            None => Default::default(),
+        };
         match self.executor {
             Executor::Looped(model) => {
                 let images = if options.image_limit.is_empty() { 4 } else {
                     server::parse_limit(options.image_limit).map_err(anyhow::Error::msg)?
                 };
-                let media = MmConfig::new(None, Default::default(), images, 0, options.fetch_timeout,
+                mm_kwargs.validate_native_patches().map_err(|reason| anyhow::anyhow!("--mm-processor-kwargs: {reason}"))?;
+                ensure!(options.encoder_batch.images <= 1 && options.encoder_batch.patches == 0,
+                    "--mm-encoder-batch / --mm-encoder-patches: the native patch encoder runs one complete image per pass");
+                let media = MmConfig::new(None, mm_kwargs, images, options.low_detail_pixels, options.fetch_timeout,
                     options.fetch_max_bytes, options.media_domains);
                 let context = model.context;
                 let decode_image = (model.max_image_tokens > 0)
@@ -197,11 +205,6 @@ impl LaunchPlan {
                         let t0 = Instant::now();
                         (crate::structured::Grammars::load(&path, &eos, vocab), t0.elapsed().as_secs_f64())
                     })?
-                };
-                let mm_kwargs: vision::Overrides = match options.processor_kwargs.filter(|s| !s.trim().is_empty()) {
-                    Some(j) => vision::Overrides::parse(&serde_json::from_str(j).map_err(|e| anyhow::anyhow!("--mm-processor-kwargs: {e}"))?)
-                        .map_err(|e| anyhow::anyhow!("--mm-processor-kwargs: {e}"))?,
-                    None => Default::default(),
                 };
                 let vision_bytes = vision::vram_need(path, options.vision, mm_kwargs.max_pixels);
                 let e = load_layered(self.checkpoint, self.runtime, vision_bytes)?;

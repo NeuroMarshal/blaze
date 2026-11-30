@@ -128,6 +128,15 @@ pub struct Overrides {
 }
 
 impl Overrides {
+    pub(crate) fn validate_native_patches(&self) -> std::result::Result<(), String> {
+        if self.min_pixels.is_some() || self.do_rescale.is_some() || self.rescale_factor.is_some()
+            || self.do_normalize.is_some() || self.mean.is_some() || self.std.is_some() {
+            return Err("native patch Vision uses fixed RGB normalization and does not upscale to a minimum pixel count".into());
+        }
+        Ok(())
+    }
+
+
     /// One scope of kwargs. As in vLLM's Qwen-VL processor info, `size` holds the edges as pixel counts, `min_pixels` /
     /// `max_pixels` are equivalent and win over them; a null value overrides nothing.
     fn level(v: &Value, what: &str) -> std::result::Result<Self, String> {
@@ -297,6 +306,19 @@ pub struct RgbImage {
     pub w: usize,
     pub h: usize,
     pub data: Vec<u8>,
+}
+
+impl RgbImage {
+    pub(crate) fn limit_pixels(self, limit: u64) -> Self {
+        let pixels = self.w as u64 * self.h as u64;
+        if pixels <= limit || limit == 0 {
+            return self;
+        }
+        let scale = (limit as f64 / pixels as f64).sqrt();
+        let w = ((self.w as f64 * scale) as usize).max(1).min(limit as usize);
+        let h = ((self.h as f64 * scale) as usize).max(1).min(limit as usize / w);
+        Self { data: resize_bicubic(&self, w, h), w, h }
+    }
 }
 
 /// vLLM's VLLM_MAX_IMAGE_PIXELS: the largest decoded image.
