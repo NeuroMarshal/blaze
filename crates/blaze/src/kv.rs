@@ -335,6 +335,114 @@ impl WindowReservation {
     }
 }
 
+pub(crate) struct SharedVisitPool {
+    storage: std::sync::Arc<DevBuf>,
+    pool: std::sync::Arc<std::sync::Mutex<PagePool>>,
+    capacity: usize,
+    page: usize,
+    heads: usize,
+    dim: usize,
+    dtype: KvDtype,
+    row: KvRow,
+}
+
+struct SharedLease {
+    pool: std::sync::Arc<std::sync::Mutex<PagePool>>,
+    owned: Vec<u32>,
+}
+
+impl Drop for SharedLease {
+    fn drop(&mut self) {
+        let owned = std::mem::take(&mut self.owned);
+        if !owned.is_empty()
+            && let Ok(mut guard) = self.pool.lock()
+        {
+            guard.release(owned);
+        }
+    }
+}
+
+impl SharedVisitPool {
+    pub(crate) fn new(slots: usize, page: usize, heads: usize, dim: usize, dtype: KvDtype, host: bool) -> Result<Self> {
+        ensure!(page > 0, "KV page size must be positive");
+        let capacity = slots / page * page;
+        ensure!(capacity >= page, "shared KV pool must hold at least one page");
+        let row = KvRow::new(dtype, heads, dim)?;
+        let bytes = row.pools(capacity)?.paired_bytes()?;
+        let storage = if host { DevBuf::host_mapped(bytes)? } else { DevBuf::new(bytes)? };
+        Ok(Self {
+            storage: std::sync::Arc::new(storage),
+            pool: std::sync::Arc::new(std::sync::Mutex::new(PagePool::new(capacity, page)?)),
+            capacity,
+            page,
+            heads,
+            dim,
+            dtype,
+            row,
+        })
+    }
+
+    pub(crate) fn free_pages(&self) -> usize {
+        self.pool.lock().unwrap().free_pages()
+    }
+
+    pub(crate) fn total_pages(&self) -> usize {
+        self.capacity / self.page
+    }
+
+    pub(crate) fn allocate(&self, context: usize, shared: Option<(&SequenceKv, usize)>, stream: &Stream) -> Result<Option<SequenceKv>> {
+        ensure!(context > 0, "KV sequence context must be positive");
+        let total_slots = context.div_ceil(self.page) * self.page;
+        if total_slots > self.capacity {
+            return Ok(None);
+        }
+        let (prefix_ref, full, tail) = match shared {
+            Some((prefix, pos)) if pos > 0 && pos <= context && std::sync::Arc::ptr_eq(&prefix.storage, &self.storage) => {
+                let full = (pos / self.page) * self.page;
+                (Some((prefix, pos)), full, pos - full)
+            }
+            _ => (None, 0, 0),
+        };
+        let need_pages = (total_slots - full) / self.page;
+        let owned = {
+            let mut pool = self.pool.lock().unwrap();
+            if pool.free_pages() < need_pages {
+                return Ok(None);
+            }
+            let mut owned = if full > 0 {
+                let (prefix, _) = prefix_ref.unwrap();
+                let slots = prefix.slots.as_ref().context("missing indexed slot table for CoW KV prefix")?;
+                anyhow::ensure!(slots.host.len() >= full, "CoW KV prefix slot table shorter than shared boundary");
+                let u32_slots: Vec<u32> = slots.host[..full].iter().map(|&s| s as u32).collect();
+                pool.share(&u32_slots)
+            } else {
+                Vec::with_capacity(total_slots)
+            };
+            pool.extend(&mut owned, need_pages * self.page);
+            owned
+        };
+        let positions: Vec<i32> = owned[..context].iter().map(|&s| s as i32).collect();
+        let _lease = Some(SharedLease { pool: self.pool.clone(), owned });
+        let mut seq = SequenceKv {
+            storage: self.storage.clone(),
+            _lease,
+            reserved: context,
+            slots: None,
+            capacity: self.capacity,
+            window: context,
+            heads: self.heads,
+            dim: self.dim,
+            dtype: self.dtype,
+            row: self.row,
+        }.bind_slots(positions)?;
+        if tail > 0 {
+            let (prefix, pos) = prefix_ref.unwrap();
+            seq.copy_range(prefix, full, pos, stream)?;
+        }
+        Ok(Some(seq))
+    }
+}
+
 pub(crate) struct VisitPages {
     storage: std::sync::Arc<DevBuf>,
     pool: PagePool,
@@ -359,7 +467,7 @@ impl VisitPages {
         let mut allocated = Vec::with_capacity(reservation.slots);
         self.pool.extend(&mut allocated, reservation.slots);
         let positions = (0..context).map(|p| allocated[p % reservation.slots] as i32).collect();
-        SequenceKv { storage: self.storage.clone(), reserved: reservation.slots, slots: None,
+        SequenceKv { storage: self.storage.clone(), _lease: None, reserved: reservation.slots, slots: None,
             capacity: self.capacity, window: reservation.visible, heads: self.heads, dim: self.dim,
             dtype: self.dtype, row: self.row }.bind_slots(positions)
     }
@@ -399,6 +507,7 @@ impl SlotView<'_> {
 pub(crate) struct SequenceKv {
     slots: Option<IndexedSlots>,
     storage: std::sync::Arc<DevBuf>,
+    _lease: Option<SharedLease>,
     reserved: usize,
     capacity: usize,
     window: usize,
@@ -441,6 +550,7 @@ impl SequenceKv {
         Ok(Self {
             slots: None,
             storage: std::sync::Arc::new(alloc(bytes)?),
+            _lease: None,
             reserved: capacity,
             capacity,
             window,
@@ -486,6 +596,10 @@ impl SequenceKv {
         self.storage.is_host()
     }
 
+    pub(crate) fn shares_storage(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.storage, &other.storage)
+    }
+
     pub(crate) fn read_view(&self) -> KvRead {
         KvRead {
             planes: self.pointers(0), capacity: self.capacity, window: self.window,
@@ -521,20 +635,27 @@ impl SequenceKv {
     }
 
     pub(crate) fn copy_prefix(&mut self, source: &Self, position: usize, stream: &Stream) -> Result<()> {
-        ensure!(self.dtype == source.dtype && self.heads == source.heads && self.dim == source.dim, "KV cache layouts differ");
         let rows = position.min(self.window).min(source.window);
-        let mut first = position - rows;
+        self.copy_range(source, position - rows, position, stream)
+    }
+
+    pub(crate) fn copy_range(&mut self, source: &Self, start: usize, end: usize, stream: &Stream) -> Result<()> {
+        ensure!(self.dtype == source.dtype && self.heads == source.heads && self.dim == source.dim, "KV cache layouts differ");
+        if start >= end {
+            return Ok(());
+        }
+        let mut first = start;
         let destination_capacity = self.capacity;
         let row = self.row;
         let src_map = source.slot_view();
         let dst_map = SlotView { table: self.slots.as_ref().map(|s| s.host.as_slice()), capacity: destination_capacity };
-        ensure!(src_map.covers(position) && dst_map.covers(position), "prefix exceeds indexed KV reservation");
+        ensure!(src_map.covers(end) && dst_map.covers(end), "prefix exceeds indexed KV reservation");
         let widths = [row.codes, row.codes, row.scales, row.scales];
         let ranges = std::iter::from_fn(|| {
-            if first == position {
+            if first == end {
                 return None;
             }
-            let (src, count) = src_map.run(first, position - first);
+            let (src, count) = src_map.run(first, end - first);
             let (dst, count) = dst_map.run(first, count);
             first += count;
             let destination = row.offsets(destination_capacity, dst);
@@ -641,6 +762,27 @@ mod tests {
             pool.release(prefix);
             assert_eq!(pool.free_pages(), 3);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_visit_pool_shares_full_pages_and_copies_only_tail() -> Result<()> {
+        let mut pool = PagePool::new(64, 16)?;
+        assert_eq!(pool.free_pages(), 4);
+        // Simulate sequence of 35 tokens (2 full 16-token pages + 3 tail tokens -> 3 pages reserved).
+        let mut seq_pages = Vec::new();
+        pool.extend(&mut seq_pages, 48);
+        assert_eq!(pool.free_pages(), 1);
+        // Snapshot at pos=35 shares first 32 tokens (2 pages) and allocates 1 private tail page for tokens 32..35.
+        let mut snap_pages = pool.share(&seq_pages[..32]);
+        pool.extend(&mut snap_pages, 16);
+        assert_eq!(pool.free_pages(), 0);
+        // Releasing sequence frees only its private 3rd page (16..32 remain pinned by snapshot).
+        pool.release(seq_pages);
+        assert_eq!(pool.free_pages(), 1);
+        // Releasing snapshot frees all remaining 3 pages cleanly.
+        pool.release(snap_pages);
+        assert_eq!(pool.free_pages(), 4);
         Ok(())
     }
 

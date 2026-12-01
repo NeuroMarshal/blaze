@@ -735,6 +735,17 @@ static cudaError_t launch_decode_window(const uint16_t* q, const uint8_t* k, con
         const uint16_t* gate, uint16_t* out, float* partial, int heads, int kv_heads,
         int capacity, int window, const int* position, int extent, int rows, int tiles, float scale,
         const int* slots, cudaStream_t stream) {
+    if (rows > 1 && rows <= 16 && heads / kv_heads == 3) {
+        const auto err = blaze::fa::launch_relative_verify_mma<HEAD_DIM, Packed, Indexed>(
+            reinterpret_cast<const __nv_bfloat16*>(q), k, v, ks, vs,
+            reinterpret_cast<const __nv_bfloat16*>(bias), partial, heads, kv_heads,
+            capacity, window, position, extent, rows, tiles, scale, slots, stream);
+        if (err != cudaSuccess) return err;
+        attention_merge<false, true, false><<<dim3(heads, 1, rows), HEAD_DIM, 0, stream>>>(partial,
+            reinterpret_cast<const __nv_bfloat16*>(sink), reinterpret_cast<const __nv_bfloat16*>(gate),
+            reinterpret_cast<__nv_bfloat16*>(out), tiles);
+        return cudaGetLastError();
+    }
     if (heads / kv_heads == 3) {
         attention_tiles_gqa<Packed, true, true, Indexed, 3><<<dim3(kv_heads, rows, tiles), HEAD_DIM, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(q), k, v, ks, vs,
@@ -809,8 +820,13 @@ static cudaError_t launch_relative_prefill(
     const auto* gated = reinterpret_cast<const __nv_bfloat16*>(gate);
     auto* result = reinterpret_cast<__nv_bfloat16*>(out);
     const int valid = start + rows - max(0, start + 1 - window);
-    if (tensor && rows >= blaze::fa::kPromptQueries && valid >= 128) {
-        const int span = max(128, ((valid + 256 * blaze::fa::kPromptKeys - 1) / (256 * blaze::fa::kPromptKeys)) * blaze::fa::kPromptKeys);
+    if (tensor && rows >= 16 && valid >= 128) {
+        const int q_blocks = (rows + blaze::fa::kPromptQueries - 1) / blaze::fa::kPromptQueries;
+        const int max_splits = min(256, (16 * 256) / max(1, rows));
+        const int head_blocks = (heads / kv_heads == 3 ? kv_heads : heads) * q_blocks;
+        const int desired = (256 + head_blocks - 1) / head_blocks;
+        const int splits_cap = max(1, min(max_splits, desired));
+        const int span = max(128, ((valid + splits_cap * blaze::fa::kPromptKeys - 1) / (splits_cap * blaze::fa::kPromptKeys)) * blaze::fa::kPromptKeys);
         const int splits = (valid + span - 1) / span;
         const auto err = ks
             ? blaze::fa::launch_window_prefill<HEAD_DIM, true, Indexed>(query, keys, values, ks, vs, biases, scratch,

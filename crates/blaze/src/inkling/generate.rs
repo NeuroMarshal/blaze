@@ -148,7 +148,7 @@ impl GenerationState {
         } else { Vec::new() };
         Ok(Some(Self {
             seq, layout, keys, cached_tokens, max_tokens, prompt_boundary,
-            points: cache_points(requested_points, 1, cached_tokens, limit),
+            points: cache_points(requested_points, model.cache_granularity(), cached_tokens, limit),
             pending: None, rng: sampling.seed.map_or_else(Rng::from_time, Rng::new), ids: Vec::new(),
             lookup_prompt, suffix: None,
             stopped: false, start, prompt_elapsed: None, draft_time: Duration::ZERO, verify_time: Duration::ZERO,
@@ -352,6 +352,10 @@ impl StepBackend for RecurrentBackend {
 
     fn cached_prefixes(&self) -> usize {
         self.model.cached_prefixes()
+    }
+
+    fn kv_pages(&self) -> (usize, usize) {
+        self.model.kv_page_stats()
     }
 }
 

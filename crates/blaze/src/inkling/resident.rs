@@ -620,8 +620,14 @@ impl ForwardOps for RecurrentStep<'_, '_, '_> {
             self.steps[0].seq.visits[device.rank][visit.slot].kv.check_span(position, rows)?;
         }
         let max_tiles = crate::attention::relative::MAX_TILES;
-        let local_tiles = self.model.loops.window.div_ceil(64).clamp(1, max_tiles);
-        let global_tiles = (position + rows).div_ceil(64).next_power_of_two().clamp(16, max_tiles);
+        let (local_tiles, global_tiles) = if rows > 1 {
+            (8, if position + rows <= 2048 { 8 } else { 32 })
+        } else {
+            (
+                self.model.loops.window.div_ceil(64).clamp(1, max_tiles),
+                (position + rows).div_ceil(64).next_power_of_two().clamp(16, max_tiles),
+            )
+        };
         self.upload_position(first.stage)?;
         let state = &self.steps[0].seq.visits[device.rank][first.slot];
         state.stage_graph.launch_or(

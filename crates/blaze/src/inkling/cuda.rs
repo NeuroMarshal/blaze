@@ -1311,11 +1311,16 @@ impl AttentionScratch {
             self.convolve_kv(gpu, conv, projections, history, 0, history, rows)?;
         }
         let mut first = 0;
+        let flash_batch = !verify && self.prefill_kernel.for_step(true) == PrefillKernel::Flash && !kv.is_host();
         while first < rows {
             let pos = start + first;
             let max_count = (rows - first).min(self.projection_batch);
             let max_tiles = kv.window().min(pos + max_count).div_ceil(64).clamp(1, MAX_TILES);
-            let count = max_count.min(self.batch * MAX_TILES / max_tiles);
+            let count = if flash_batch && max_count >= 16 {
+                max_count
+            } else {
+                max_count.min(self.batch * MAX_TILES / max_tiles)
+            };
             let oldest = (pos + 1).saturating_sub(kv.window());
             ensure!(pos + count - oldest <= kv.capacity(), "Inkling prefill would overwrite live KV");
             let filtered_at = if grouped { first * width } else {
@@ -1625,15 +1630,18 @@ mod tests {
                 count: verify_rows,
                 tile_limit: 16,
             };
-            assert_eq!(&scalar[..verify_count], run(ring.read_view(), verify_window, verify_count)?.as_slice(),
-                "{dtype:?} verify window ring");
+            let verify_ring = run(ring.read_view(), verify_window, verify_count)?;
             let verify_window = RelativeStep::VerifyWindow {
                 position: position.ptr(),
                 count: verify_rows,
                 tile_limit: 16,
             };
-            assert_eq!(&scalar[..verify_count], run(indexed_view, verify_window, verify_count)?.as_slice(),
-                "{dtype:?} verify window indexed");
+            let verify_indexed = run(indexed_view, verify_window, verify_count)?;
+            assert_eq!(verify_ring, verify_indexed, "{dtype:?} verify window ring vs indexed");
+            for (index, (&expected, &actual)) in scalar[..verify_count].iter().zip(&verify_ring).enumerate() {
+                assert!((from_bf16(expected) - from_bf16(actual)).abs() < 0.002,
+                    "{dtype:?} verify window at {index}: {} vs {}", from_bf16(actual), from_bf16(expected));
+            }
             for step in [start, start + rows - 1] {
                 position.upload(&[step as i32])?;
                 let decode = || RelativeStep::Decode { position: step };
@@ -1641,6 +1649,67 @@ mod tests {
                 let expected = run(ring.read_view(), decode(), heads * HEAD_DIM)?;
                 assert_eq!(expected, run(indexed_view, decode(), heads * HEAD_DIM)?, "{dtype:?} decode");
                 assert_eq!(expected, run(indexed_view, dynamic(), heads * HEAD_DIM)?, "{dtype:?} dynamic decode");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA GPU"]
+    fn relative_verify_mma_matches_scalar_on_long_context() -> Result<()> {
+        crate::gpu::set_device(0)?;
+        let stream = Stream::new()?;
+        let (heads, kv_heads, window, extent, start) = (24usize, 8usize, 4096usize, 1024usize, 4096usize);
+        let max_rows = 12usize;
+        let capacity = window + max_rows;
+        let values = |count: usize, salt: usize| -> Result<DevBuf> {
+            let data: Vec<u16> = (0..count)
+                .map(|i| to_bf16(((i.wrapping_mul(7919).wrapping_add(i / 31 * salt) % 509) as f32 - 254.0) / 512.0))
+                .collect();
+            DevBuf::from_slice(&data)
+        };
+        let mapped_slots: Vec<i32> = (0..start + max_rows).map(|pos| ((7 * pos + 13) % capacity) as i32).collect();
+        let ring_writes: Vec<i32> = (0..start + max_rows).map(|pos| (pos % capacity) as i32).collect();
+        let scale = DevBuf::from_slice(&[KV_GLOBAL_SCALE])?;
+        let keys = values((start + max_rows) * kv_heads * HEAD_DIM, 19)?;
+        let vals = values((start + max_rows) * kv_heads * HEAD_DIM, 23)?;
+        let count = max_rows * heads * HEAD_DIM;
+        let query = values(count, 29)?;
+        let gate = values(count, 31)?;
+        let sink = values(max_rows * heads, 37)?;
+        let relative = values(max_rows * heads * extent, 41)?;
+        let partial = DevBuf::new(max_rows * heads * MAX_TILES * (HEAD_DIM + 2) * 4)?;
+        let output = DevBuf::new(count * 2)?;
+        let position = DevBuf::from_slice(&[start as i32])?;
+        let ring_idx = DevBuf::from_slice(&ring_writes[start + 1 - window..])?;
+        let mapped_idx = DevBuf::from_slice(&mapped_slots[start + 1 - window..])?;
+        let tensors = || RelativeRows {
+            query: query.ptr(), gate: gate.ptr(), sink: sink.ptr(), bias: relative.ptr(), output: output.ptr(),
+        };
+        for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
+            let ring = SequenceKv::new(capacity, window, kv_heads, HEAD_DIM, false, dtype)?;
+            let indexed = SequenceKv::new(capacity, window, kv_heads, HEAD_DIM, false, dtype)?.bind_slots(mapped_slots.clone())?;
+            let k_tail = keys.at::<u16>((start + 1 - window) * kv_heads * HEAD_DIM);
+            let v_tail = vals.at::<u16>((start + 1 - window) * kv_heads * HEAD_DIM);
+            ring.store_rows(0, k_tail, v_tail, ring_idx.ptr(), window + max_rows - 1, &scale, &stream)?;
+            indexed.store_rows(0, k_tail, v_tail, mapped_idx.ptr(), window + max_rows - 1, &scale, &stream)?;
+            let run = |kv, step, out_count| -> Result<Vec<u16>> {
+                let attention = RelativeAttention { stream: &stream, kv, heads, kv_heads, extent,
+                    scale: KV_GLOBAL_SCALE, partial: partial.ptr() };
+                unsafe { attention.enqueue((tensors(), step)) }?;
+                stream.sync()?;
+                output.download(out_count)
+            };
+            let scalar = run(ring.read_view(), RelativeStep::Prefill { start, count: max_rows, kernel: PrefillKernel::Split }, count)?;
+            for rows in [5usize, 8, 12] {
+                let out_count = rows * heads * HEAD_DIM;
+                let ring_out = run(ring.read_view(), RelativeStep::VerifyWindow { position: position.ptr(), count: rows, tile_limit: 32 }, out_count)?;
+                let idx_out = run(indexed.read_view(), RelativeStep::VerifyWindow { position: position.ptr(), count: rows, tile_limit: 32 }, out_count)?;
+                assert_eq!(ring_out, idx_out, "{dtype:?} rows={rows}");
+                for (i, (&exp, &got)) in scalar[..out_count].iter().zip(&ring_out).enumerate() {
+                    assert!((from_bf16(exp) - from_bf16(got)).abs() < 0.002,
+                        "{dtype:?} rows={rows} at {i}: {} vs {}", from_bf16(got), from_bf16(exp));
+                }
             }
         }
         Ok(())

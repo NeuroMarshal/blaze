@@ -500,6 +500,7 @@ pub(crate) trait StepBackend: 'static {
         crate::health::StepShape { decoding: 0, prefilling: jobs.len(), prefill: None, spec: false }
     }
     fn cached_prefixes(&self) -> usize { 0 }
+    fn kv_pages(&self) -> (usize, usize) { (0, 0) }
 }
 
 #[derive(Default)]
@@ -556,13 +557,16 @@ impl<B: StepBackend> RequestWorker<B> {
 
     fn health_tick(&mut self, waiting: usize) {
         self.sync_health_counters();
+        let kv_pages = self.backend.kv_pages();
+        self.stats.kv_pages_free.store(kv_pages.0, Ordering::Relaxed);
+        self.stats.kv_pages_total.store(kv_pages.1, Ordering::Relaxed);
         let spec = crate::health::SpecCounts {
             rounds: self.stats.spec_rounds.load(Ordering::Relaxed) as usize,
             emitted: self.stats.spec_emitted.load(Ordering::Relaxed) as usize,
             accepted: self.stats.spec_accepted.load(Ordering::Relaxed) as usize,
             drafted: self.stats.spec_drafted.load(Ordering::Relaxed) as usize,
         };
-        self.health.tick(self.active.len(), waiting, (0, 0), self.backend.cached_prefixes(), spec);
+        self.health.tick(self.active.len(), waiting, kv_pages, self.backend.cached_prefixes(), spec);
     }
 }
 
