@@ -10,6 +10,14 @@ const SLOW_STEP_SECS: f64 = 5.0;
 const SLOW_STEP_LINES: u32 = 5;
 
 #[derive(Default, Clone, Copy)]
+pub struct SpecCounts {
+    pub rounds: usize,
+    pub emitted: usize,
+    pub accepted: usize,
+    pub drafted: usize,
+}
+
+#[derive(Default, Clone, Copy)]
 pub struct Interval {
     pub requests: u64,
     pub errors: u64,
@@ -58,7 +66,7 @@ pub struct Health {
     pub req_log: bool,
     since: Instant,
     pub cur: Interval,
-    spec0: (usize, usize),
+    spec0: SpecCounts,
     /// decayed mean step time (s)
     mean: [f64;2],
     slow_lines: u32,
@@ -73,7 +81,7 @@ impl Health {
             req_log: crate::logging::options().requests,
             since: Instant::now(),
             cur: Interval::default(),
-            spec0: (0, 0),
+            spec0: SpecCounts::default(),
             mean: [0.0;2],
             slow_lines: 0,
             next_id: 0,
@@ -100,7 +108,7 @@ impl Health {
     }
 
     /// End of a scheduler round: the interval's line when it is due and anything happened.
-    pub fn tick(&mut self, running: usize, waiting: usize, kv_pages: (usize, usize), snapshots: usize, spec: (usize, usize)) {
+    pub fn tick(&mut self, running: usize, waiting: usize, kv_pages: (usize, usize), snapshots: usize, spec: SpecCounts) {
         self.cur.waiting_max = self.cur.waiting_max.max(waiting);
         let Some(every) = self.every else { return };
         let dt = self.since.elapsed();
@@ -108,7 +116,10 @@ impl Health {
             return;
         }
         let c = std::mem::take(&mut self.cur);
-        let (verifies, emitted) = (spec.0 - self.spec0.0, spec.1 - self.spec0.1);
+        let verifies = spec.rounds.saturating_sub(self.spec0.rounds);
+        let emitted = spec.emitted.saturating_sub(self.spec0.emitted);
+        let accepted = spec.accepted.saturating_sub(self.spec0.accepted);
+        let drafted = spec.drafted.saturating_sub(self.spec0.drafted);
         self.spec0 = spec;
         self.since = Instant::now();
         self.slow_lines = 0;
@@ -116,6 +127,8 @@ impl Health {
             return;
         }
         let secs = dt.as_secs_f64();
+        let has_kv = kv_pages.1 > 0;
+        let has_spec_detail = verifies > 0 && drafted > 0;
         crate::logging::event(crate::logging::Level::Info, "engine.stats", serde_json::json!({
             "interval_s":secs,"running":running,"waiting":waiting,"waiting_peak":c.waiting_max,
             "completed":c.requests,"errors":c.errors,"cancelled":c.cancelled,"preempted":c.preempted,"kv_full":c.kv_full,
@@ -124,9 +137,12 @@ impl Health {
             "output_tokens":c.tokens,"output_tok_s_wall":c.tokens as f64/secs,
             "admitted_prompt_tokens":c.prompt,"cached_tokens":c.cached,
             "step_mean_ms":1e3*c.step_secs/c.steps.max(1) as f64,"step_max_ms":c.step_max*1e3,
-            "kv_usage_pct":100.0*(kv_pages.1.saturating_sub(kv_pages.0)) as f64/kv_pages.1.max(1) as f64,
-            "kv_pages_free":kv_pages.0,"kv_pages_total":kv_pages.1,"cache_entries":snapshots,
-            "spec_tokens_per_verify":if verifies>0 {Some(emitted as f64/verifies as f64)}else{None}
+            "kv_usage_pct":has_kv.then(|| 100.0*(kv_pages.1.saturating_sub(kv_pages.0)) as f64/kv_pages.1 as f64),
+            "kv_pages_free":has_kv.then_some(kv_pages.0),"kv_pages_total":has_kv.then_some(kv_pages.1),"cache_entries":snapshots,
+            "spec_tokens_per_verify":if verifies>0 {Some(emitted as f64/verifies as f64)}else{None},
+            "spec_accepted":has_spec_detail.then_some(accepted),
+            "spec_drafted":has_spec_detail.then_some(drafted),
+            "spec_rounds":has_spec_detail.then_some(verifies)
         }));
     }
 }

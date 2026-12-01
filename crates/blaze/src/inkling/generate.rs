@@ -19,7 +19,6 @@ pub struct Generation {
     pub stop: bool,
     pub prompt_elapsed: std::time::Duration,
     pub decode_elapsed: std::time::Duration,
-    cached_tokens: usize,
 }
 
 pub enum Input {
@@ -104,7 +103,7 @@ pub fn generate(
         .context("sequence did not fit")?;
     let suffix = SuffixCorpus::default();
     while state.advance(model, prompt, sampling, &suffix, |id| text.eos.contains(&id), &cancelled, &mut publish)? {}
-    state.result(model).context("request cancelled")
+    state.result().context("request cancelled")
 }
 
 struct GenerationState {
@@ -291,15 +290,10 @@ impl GenerationState {
         model.remember_prefix(&self.seq, &self.keys, SnapKind::Finish, false)
     }
 
-    fn result(self, model: &Model) -> Option<Generation> {
+    fn result(self) -> Option<Generation> {
         let prompt_elapsed = self.prompt_elapsed?;
-        if self.chain.drafted > 0 {
-            crate::eprintln!("{} proposed in {:.3}s, verified in {:.3}s; accepted {} / {} draft tokens", model.draft_name(),
-                self.draft_time.as_secs_f64(), self.verify_time.as_secs_f64(), self.chain.accepted, self.chain.drafted);
-        }
         Some(Generation {
             ids: self.ids, stop: self.stopped, prompt_elapsed, decode_elapsed: self.start.elapsed(),
-            cached_tokens: self.cached_tokens,
         })
     }
 }
@@ -338,6 +332,24 @@ impl StepBackend for RecurrentBackend {
         advance_batch(&mut self.model, &self.suffix, jobs, stop, stats)
     }
 
+    fn on_start(&mut self, job: &GenRequest, work: &mut ActiveRequest, running: usize, waiting: usize, stats: &SchedStats) {
+        begin_request(job, work, stats, running, waiting);
+    }
+
+    fn on_cancel(&mut self, job: &GenRequest, mut work: ActiveRequest) {
+        log_finished(&self.model, job, &mut work, Finish::Cancelled);
+    }
+
+    fn step_shape(&self, jobs: &ActiveSteps<ActiveRequest>) -> crate::health::StepShape {
+        let decoding = jobs.iter()
+            .filter(|(_, _, work)| work.generation.as_ref().is_some_and(|s| s.prompt_elapsed.is_some()))
+            .count();
+        let prefill = jobs.iter().find_map(|(_, _, work)| {
+            work.generation.as_ref().filter(|s| s.prompt_elapsed.is_none()).map(|s| (s.seq.len(), work.input.len()))
+        });
+        crate::health::StepShape { decoding, prefilling: jobs.len() - decoding, prefill, spec: self.model.draft_limit() > 0 }
+    }
+
     fn cached_prefixes(&self) -> usize {
         self.model.cached_prefixes()
     }
@@ -359,6 +371,12 @@ pub(crate) async fn start_worker(
     ).await
 }
 
+struct DecodeProgress {
+    last: Instant,
+    tokens: usize,
+    spec: (usize, usize, usize),
+}
+
 struct ActiveRequest {
     input: Vec<Input>,
     generation: Option<GenerationState>,
@@ -366,6 +384,10 @@ struct ActiveRequest {
     cpu_routes: u64,
     batched: bool,
     timing: TokenTiming,
+    progress: DecodeProgress,
+    prefill_work: usize,
+    prefill_secs: f64,
+    finished_logged: bool,
 }
 
 fn start_job(model: &Model, text: &Text, job: &mut GenRequest, cache: &mut EmbedCache) -> Result<ActiveRequest> {
@@ -373,7 +395,11 @@ fn start_job(model: &Model, text: &Text, job: &mut GenRequest, cache: &mut Embed
         "generation option is unavailable for this model");
     let ids = std::mem::take(&mut job.tokens).into_iter().map(u32::try_from).collect::<std::result::Result<_, _>>()?;
     let input = inputs_from_tokens(model, text, ids, &std::mem::take(&mut job.images), cache)?;
-    Ok(ActiveRequest { input, generation: None, started: false, cpu_routes: 0, batched: false, timing: TokenTiming::default() })
+    Ok(ActiveRequest {
+        input, generation: None, started: false, cpu_routes: 0, batched: false, timing: TokenTiming::default(),
+        progress: DecodeProgress { last: Instant::now(), tokens: 0, spec: (0, 0, 0) },
+        prefill_work: 0, prefill_secs: 0.0, finished_logged: false,
+    })
 }
 
 fn open_job(model: &mut Model, job: &GenRequest, work: &mut ActiveRequest, row: usize, may_wait: bool) -> Result<bool> {
@@ -434,11 +460,13 @@ fn prefill_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>, count
     let mut shape = BatchShape::default();
     let limits = model.batch_limits(count);
     let mut steps = Vec::with_capacity(count);
+    let mut starts = Vec::with_capacity(count);
     for (_, job, work) in jobs.iter_mut().take(count) {
-        begin_request(job, work, stats);
+        begin_request(job, work, stats, count, stats.waiting());
         let state = work.generation.as_mut().unwrap();
         let prompt = &work.input;
         let start = state.seq.len();
+        starts.push(start);
         let end = state.prefill_end(start);
         let readout = if end == prompt.len() { Readout::next(&job.params, &mut state.rng) } else { Readout::None };
         let skip = model.prefill_skip_features(prompt.len(), start, end - start);
@@ -446,13 +474,17 @@ fn prefill_batch(model: &mut Model, jobs: &mut ActiveSteps<ActiveRequest>, count
     }
     let rows = shape.rows;
     model.forward_steps(&mut steps, shape)?;
+    let elapsed = t0.elapsed();
+    let step_secs = elapsed.as_secs_f64();
     let picks: Vec<_> = steps.into_iter().map(|step| step.result).collect();
-    for ((_, _, work), prediction) in jobs.iter_mut().zip(picks) {
+    for (((_, job, work), prediction), start) in jobs.iter_mut().zip(picks).zip(starts) {
+        let end = work.generation.as_ref().unwrap().seq.len();
+        let chunk = end - start;
+        let chunk_secs = step_secs * chunk as f64 / rows.max(1) as f64;
+        log_prefill_progress(job, work, end, chunk, chunk_secs);
         let state = work.generation.as_mut().unwrap();
-        let end = state.seq.len();
         state.finish_prefill(model, end, end == work.input.len(), prediction)?;
     }
-    let elapsed = t0.elapsed();
     account_batch_routes(jobs, count, model.cpu_expert_routes() - before);
     stats.record_prefill(rows, elapsed, model.cached_prefixes());
     Ok(())
@@ -463,9 +495,13 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
     let before = model.cpu_expert_routes();
     let mut inputs = Vec::with_capacity(count);
     for (_, job, work) in jobs.iter_mut().take(count) {
-        let state = work.generation.as_mut().unwrap();
+        let cached_tokens = work.generation.as_ref().unwrap().cached_tokens;
+        let (generation, timing, progress, prefill_work, prefill_secs) =
+            (&mut work.generation, &mut work.timing, &mut work.progress, work.prefill_work, work.prefill_secs);
+        let state = generation.as_mut().unwrap();
         let anchor = state.pending.take().unwrap();
-        state.emit(anchor, &|id| job.stop_ids.contains(&(id as i32)), &mut |id| publish(job, &mut work.timing, stats, id));
+        state.emit(anchor, &|id| job.stop_ids.contains(&(id as i32)),
+            &mut |id| publish_token(job, timing, progress, prefill_work, prefill_secs, cached_tokens, stats, id));
         let remaining = state.max_tokens - state.ids.len();
         let draft = state.propose(model, anchor, model.draft_limit().min(remaining - 1), suffix,
             |id| job.stop_ids.contains(&(id as i32)))?;
@@ -506,29 +542,43 @@ fn decode_batch(model: &mut Model, suffix: &SuffixCorpus, jobs: &mut ActiveSteps
     let mut emitted = count;
     let mut spec_rounds = 0usize;
     let mut spec_emitted = 0usize;
+    let mut spec_accepted = 0usize;
+    let mut spec_drafted = 0usize;
     for (((_, job, work), (_, draft)), prediction) in jobs.iter_mut().zip(&inputs).zip(picks) {
-        let state = work.generation.as_mut().unwrap();
+        let cached_tokens = work.generation.as_ref().unwrap().cached_tokens;
+        let (generation, timing, progress, prefill_work, prefill_secs) =
+            (&mut work.generation, &mut work.timing, &mut work.progress, work.prefill_work, work.prefill_secs);
+        let state = generation.as_mut().unwrap();
         match prediction {
             Some(Prediction::Token(id)) => state.note_decode(id),
             Some(Prediction::Verified(kept, next)) => {
                 let prior = state.ids.len();
+                let draft_len = draft.len();
+                let acc_before = state.chain.accepted;
+                let draft_before = state.chain.drafted;
                 state.verify_time += verify_elapsed;
                 state.accept(draft, kept, next, |id| job.stop_ids.contains(&(id as i32)),
-                    || stop.load(Ordering::Relaxed) || job.abandoned(), |id| publish(job, &mut work.timing, stats, id));
+                    || stop.load(Ordering::Relaxed) || job.abandoned(),
+                    |id| publish_token(job, timing, progress, prefill_work, prefill_secs, cached_tokens, stats, id));
                 let delta = state.ids.len() - prior;
                 emitted += delta;
-                spec_rounds += 1;
-                spec_emitted += 1 + delta;
+                if draft_len > 0 {
+                    spec_rounds += 1;
+                    spec_emitted += 1 + delta;
+                    spec_accepted += state.chain.accepted - acc_before;
+                    spec_drafted += state.chain.drafted - draft_before;
+                }
             }
             Some(Prediction::Cancelled) => {}
             None => anyhow::bail!("decode batch returned no prediction"),
         }
+        log_decode_progress(model, job, work);
     }
     let elapsed = t0.elapsed();
     if let Some(cost) = &mut model.spec_cost { cost.note_round(count, verified_rows, elapsed.as_secs_f64()); }
     account_batch_routes(jobs, count, model.cpu_expert_routes() - before);
     stats.record_decode(emitted, elapsed);
-    stats.record_spec(spec_rounds, spec_emitted);
+    stats.record_spec(spec_rounds, spec_emitted, spec_accepted, spec_drafted);
     Ok(())
 }
 
@@ -539,76 +589,237 @@ fn account_batch_routes(jobs: &mut ActiveSteps<ActiveRequest>, count: usize, rou
     }
 }
 
-fn begin_request(job: &GenRequest, work: &mut ActiveRequest, stats: &SchedStats) {
+fn begin_request(job: &GenRequest, work: &mut ActiveRequest, stats: &SchedStats, running: usize, waiting: usize) {
     if work.started { return; }
     let prompt_tokens = work.input.len();
-    let cached_tokens = work.generation.as_ref().unwrap().cached_tokens;
+    let cached_tokens = work.generation.as_ref().map_or(0, |s| s.cached_tokens);
+    let max_tokens = work.generation.as_ref().map_or(job.max_tokens, |s| s.max_tokens);
     stats.record_started(job, prompt_tokens, cached_tokens);
     work.started = true;
+    work.progress.last = Instant::now();
+    if crate::logging::options().requests {
+        crate::logging::event(crate::logging::Level::Info, "request.admitted", serde_json::json!({
+            "request_id": job.trace.id,
+            "choice": job.trace.choice,
+            "prompt_tokens": prompt_tokens,
+            "cached_tokens": cached_tokens,
+            "max_tokens": max_tokens,
+            "queue_ms": job.trace.received.elapsed().as_secs_f64() * 1e3,
+            "running": running,
+            "waiting": waiting,
+            "sampling": job.params,
+        }));
+    }
 }
 
-fn publish(job: &GenRequest, timing: &mut TokenTiming, stats: &SchedStats, id: u32) -> bool {
-    timing.record(Instant::now(), job.trace.received, stats);
+#[allow(clippy::too_many_arguments)]
+fn publish_token(
+    job: &GenRequest, timing: &mut TokenTiming, progress: &mut DecodeProgress,
+    prefill_work: usize, prefill_secs: f64, cached_tokens: usize, stats: &SchedStats, id: u32,
+) -> bool {
+    let now = Instant::now();
+    if timing.record(now, job.trace.received, stats) {
+        if crate::logging::options().requests {
+            crate::logging::event(crate::logging::Level::Info, "request.first_token", serde_json::json!({
+                "request_id": job.trace.id,
+                "choice": job.trace.choice,
+                "ttft_ms": now.duration_since(job.trace.received).as_secs_f64() * 1e3,
+                "prefill_tokens": prefill_work,
+                "cached_tokens": cached_tokens,
+                "prefill_tok_s": prefill_work as f64 / prefill_secs.max(1e-9),
+            }));
+        }
+        progress.last = now;
+        progress.tokens = 1;
+        progress.spec = (0, 0, 0);
+    }
     job.events.send(GenEvent::Token(id as i32, None)).is_ok()
+}
+
+fn log_prefill_progress(job: &GenRequest, work: &mut ActiveRequest, end: usize, chunk_tokens: usize, chunk_secs: f64) {
+    if chunk_tokens == 0 {
+        return;
+    }
+    work.prefill_work += chunk_tokens;
+    work.prefill_secs += chunk_secs;
+    let every = crate::logging::options().progress_secs;
+    if crate::logging::options().requests
+        && ((every > 0.0 && work.progress.last.elapsed().as_secs_f64() >= every)
+            || crate::logging::enabled(crate::logging::Level::Debug))
+    {
+        let prompt_tokens = work.input.len();
+        let cached_tokens = work.generation.as_ref().map_or(0, |s| s.cached_tokens);
+        crate::logging::event(crate::logging::Level::Info, "request.prefill", serde_json::json!({
+            "request_id": job.trace.id,
+            "choice": job.trace.choice,
+            "processed_tokens": end,
+            "prompt_tokens": prompt_tokens,
+            "cached_tokens": cached_tokens,
+            "progress_pct": 100.0 * end as f64 / prompt_tokens.max(1) as f64,
+            "chunk_tokens": chunk_tokens,
+            "chunk_ms": chunk_secs * 1e3,
+            "chunk_tok_s": chunk_tokens as f64 / chunk_secs.max(1e-9),
+            "prefill_tok_s": work.prefill_work as f64 / work.prefill_secs.max(1e-9),
+        }));
+        work.progress.last = Instant::now();
+    }
+}
+
+fn log_decode_progress(model: &Model, job: &GenRequest, work: &mut ActiveRequest) {
+    let interval = crate::logging::options().progress_secs;
+    if !crate::logging::options().requests || interval <= 0.0 {
+        return;
+    }
+    let dt = work.progress.last.elapsed().as_secs_f64();
+    if dt < interval {
+        return;
+    }
+    let Some(state) = work.generation.as_ref() else { return };
+    let output_tokens = state.ids.len();
+    let d_acc = state.chain.accepted.saturating_sub(work.progress.spec.0);
+    let d_draft = state.chain.drafted.saturating_sub(work.progress.spec.1);
+    let d_rounds = state.chain.rounds.saturating_sub(work.progress.spec.2);
+    let has_spec = d_rounds > 0 && d_draft > 0;
+    crate::logging::event(crate::logging::Level::Info, "request.decode", serde_json::json!({
+        "request_id": job.trace.id,
+        "choice": job.trace.choice,
+        "output_tokens": output_tokens,
+        "context_tokens": state.seq.len(),
+        "decode_tok_s": output_tokens.saturating_sub(work.progress.tokens) as f64 / dt.max(1e-9),
+        "spec_method": has_spec.then_some(model.draft_name()),
+        "spec_accepted": has_spec.then_some(d_acc),
+        "spec_drafted": has_spec.then_some(d_draft),
+        "spec_rounds": has_spec.then_some(d_rounds),
+    }));
+    work.progress.last = Instant::now();
+    work.progress.tokens = output_tokens;
+    work.progress.spec = (state.chain.accepted, state.chain.drafted, state.chain.rounds);
+}
+
+fn log_finished(model: &Model, job: &GenRequest, work: &mut ActiveRequest, reason: Finish) {
+    if work.finished_logged || !work.started || !crate::logging::options().requests {
+        return;
+    }
+    work.finished_logged = true;
+    let prompt_tokens = work.input.len();
+    let (cached_tokens, output_tokens, spec, draft_ms, verify_ms) = match work.generation.as_ref() {
+        Some(state) => (
+            state.cached_tokens,
+            state.ids.len(),
+            state.chain.summary(),
+            state.draft_time.as_secs_f64() * 1e3,
+            state.verify_time.as_secs_f64() * 1e3,
+        ),
+        None => (0, 0, None, 0.0, 0.0),
+    };
+    let decode_secs = work.timing.first.zip(work.timing.last).map_or(0.0, |(first, last)| last.duration_since(first).as_secs_f64());
+    let has_prefill = work.prefill_work > 0 && work.prefill_secs > 0.0;
+    let has_decode = output_tokens > 1 && decode_secs > 0.0;
+    crate::logging::event(crate::logging::Level::Info, "request.finished", serde_json::json!({
+        "request_id": job.trace.id,
+        "choice": job.trace.choice,
+        "finish_reason": format!("{reason:?}"),
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "output_tokens": output_tokens,
+        "e2e_ms": job.trace.received.elapsed().as_secs_f64() * 1e3,
+        "ttft_ms": work.timing.first.map(|t| t.duration_since(job.trace.received).as_secs_f64() * 1e3),
+        "prefill_ms": has_prefill.then_some(work.prefill_secs * 1e3),
+        "prefill_tok_s": has_prefill.then(|| work.prefill_work as f64 / work.prefill_secs),
+        "decode_ms": has_decode.then_some(decode_secs * 1e3),
+        "decode_tok_s": has_decode.then(|| (output_tokens - 1) as f64 / decode_secs),
+        "tpot_ms": has_decode.then(|| decode_secs * 1e3 / (output_tokens - 1) as f64),
+        "spec_method": spec.map(|_| model.draft_name()),
+        "spec_accepted": spec.map(|(acc, _, _)| acc),
+        "spec_drafted": spec.map(|(_, draft, _)| draft),
+        "spec_rounds": spec.map(|(_, _, rounds)| rounds),
+        "spec_draft_ms": spec.map(|_| draft_ms),
+        "spec_verify_ms": spec.map(|_| verify_ms),
+        "cpu_routes": (work.cpu_routes > 0).then_some(work.cpu_routes),
+        "cpu_routes_batched": (work.cpu_routes > 0).then_some(work.batched),
+    }));
 }
 
 fn advance_job(
     model: &mut Model, suffix: &mut SuffixCorpus, job: &mut GenRequest, work: &mut ActiveRequest, stop: &AtomicBool, stats: &SchedStats,
 ) -> Result<Option<Finish>> {
     let cancelled = || stop.load(Ordering::Relaxed) || job.abandoned();
-    let prompt_tokens = work.input.len();
     if !work.started {
         if cancelled() {
             return Ok(Some(Finish::Cancelled));
         }
-        begin_request(job, work, stats);
+        begin_request(job, work, stats, stats.running.load(Ordering::Relaxed).max(1), stats.waiting());
     }
-    let state = work.generation.as_mut().unwrap();
-    let mut publish = |id| publish(job, &mut work.timing, stats, id);
     let cpu_before = model.cpu_expert_routes();
+    let cached_tokens = work.generation.as_ref().unwrap().cached_tokens;
+    let prefill_work = work.prefill_work;
+    let prefill_secs = work.prefill_secs;
+    let (generation, input, timing, progress) = (&mut work.generation, &work.input, &mut work.timing, &mut work.progress);
+    let state = generation.as_mut().unwrap();
     let position = state.seq.len();
     let generated = state.ids.len();
+    let accepted_before = state.chain.accepted;
     let drafted_before = state.chain.drafted;
     let prefill = state.prompt_elapsed.is_none();
     let start = Instant::now();
-    let pending = state.advance(model, &work.input, &job.params, suffix,
-        |id| job.stop_ids.contains(&(id as i32)), cancelled, &mut publish)?;
+    let pending = {
+        let mut publish = |id| publish_token(job, timing, progress, prefill_work, prefill_secs, cached_tokens, stats, id);
+        state.advance(model, input, &job.params, suffix,
+            |id| job.stop_ids.contains(&(id as i32)), cancelled, &mut publish)?
+    };
     let elapsed = start.elapsed();
     work.cpu_routes += model.cpu_expert_routes() - cpu_before;
     if prefill {
-        let rows = state.seq.len() - position;
+        let end = work.generation.as_ref().unwrap().seq.len();
+        let rows = end - position;
+        log_prefill_progress(job, work, end, rows, elapsed.as_secs_f64());
         stats.record_prefill(rows, elapsed, model.cached_prefixes());
     } else {
+        let state = work.generation.as_ref().unwrap();
         let tokens = state.ids.len() - generated;
+        let d_acc = state.chain.accepted - accepted_before;
+        let d_draft = state.chain.drafted - drafted_before;
         stats.record_decode(tokens, elapsed);
-        if state.chain.drafted > drafted_before {
-            stats.record_spec(1, tokens);
+        if d_draft > 0 {
+            stats.record_spec(1, tokens, d_acc, d_draft);
         }
+        log_decode_progress(model, job, work);
     }
     if pending {
         return Ok(None);
     }
     if cancelled() {
+        log_finished(model, job, work, Finish::Cancelled);
         return Ok(Some(Finish::Cancelled));
     }
-    if let Err(err) = state.cache_completion(model, &work.input) {
-        crate::eprintln!("prefix cache: {err:#}");
+    let prefill_work = work.prefill_work;
+    let prefill_secs = work.prefill_secs;
+    {
+        let (generation, input, timing, progress) = (&mut work.generation, &work.input, &mut work.timing, &mut work.progress);
+        let state = generation.as_mut().unwrap();
+        if state.prompt_elapsed.is_none() {
+            log_finished(model, job, work, Finish::Cancelled);
+            return Ok(Some(Finish::Cancelled));
+        }
+        if let Err(err) = state.cache_completion(model, input) {
+            crate::eprintln!("prefix cache: {err:#}");
+        }
+        stats.cache_entries.store(model.cached_prefixes(), Ordering::Relaxed);
+        if state.stopped && let Some(&token) = state.ids.last() {
+            publish_token(job, timing, progress, prefill_work, prefill_secs, state.cached_tokens, stats, token);
+        }
+        if model.suffix_assist > 0 || matches!(model.lookup_draft(), Some(LookupDraft::Suffix(_))) {
+            suffix.keep(state.ids.iter().map(|&id| id as i32));
+        }
     }
-    stats.cache_entries.store(model.cached_prefixes(), Ordering::Relaxed);
-    let Some(result) = work.generation.take().unwrap().result(model) else {
-        return Ok(Some(Finish::Cancelled));
+    let reason = if work.generation.as_ref().is_some_and(|s| s.stopped) {
+        Finish::Stop
+    } else if cancelled() {
+        Finish::Cancelled
+    } else {
+        Finish::Length
     };
-    if result.stop && let Some(&token) = result.ids.last() {
-        publish(token);
-    }
-    if model.suffix_assist > 0 || matches!(model.lookup_draft(), Some(LookupDraft::Suffix(_))) {
-        suffix.keep(result.ids.iter().map(|&id| id as i32));
-    }
-    let prefilled = prompt_tokens - result.cached_tokens;
-    crate::eprintln!(
-        "Inkling {prefilled} prompt tokens in {:.3}s, {} generated tokens in {:.3}s, {} CPU expert routes{}, {} prompt tokens cached",
-        result.prompt_elapsed.as_secs_f64(), result.ids.len(), result.decode_elapsed.as_secs_f64(),
-        work.cpu_routes, if work.batched { " (shared batch estimate)" } else { "" }, result.cached_tokens
-    );
-    Ok(Some(if result.stop { Finish::Stop } else if cancelled() { Finish::Cancelled } else { Finish::Length }))
+    log_finished(model, job, work, reason);
+    work.generation = None;
+    Ok(Some(reason))
 }

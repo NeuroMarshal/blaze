@@ -125,6 +125,9 @@ const GREEN: &str = "32";
 const RED: &str = "1;31";
 const BLUE: &str = "1;34";
 const YELLOW: &str = "1;33";
+const BOLD_CYAN: &str = "1;36";
+const BOLD_GREEN: &str = "1;32";
+const BOLD_MAGENTA: &str = "1;35";
 /// Request ids take one of these colours by their hash: the lines of one request stand out among the others.
 const ID_COLORS: [&str; 6] = ["35", "33", "34", "32", "36", "91"];
 
@@ -323,8 +326,58 @@ fn take_s(m: &mut Map<String, Value>, k: &str) -> Option<String> {
         v => v.to_string(),
     })
 }
-fn tok_s(x: f64) -> String {
-    paint(BOLD, &format!("{} tok/s", num(x)))
+fn prefill_tok_s(x: f64) -> String {
+    paint(BOLD_CYAN, &format!("{} tok/s", num(x)))
+}
+fn decode_tok_s(x: f64) -> String {
+    paint(BOLD_GREEN, &format!("{} tok/s", num(x)))
+}
+fn spec_rate_color(pct: f64) -> &'static str {
+    if pct >= 50.0 {
+        BOLD_GREEN
+    } else if pct >= 25.0 {
+        YELLOW
+    } else {
+        RED
+    }
+}
+fn spec_summary(m: &mut Map<String, Value>, show_totals: bool) -> Option<String> {
+    let method = take_s(m, "spec_method");
+    let accepted = take_f(m, "spec_accepted");
+    let drafted = take_f(m, "spec_drafted");
+    let rounds = take_f(m, "spec_rounds");
+    let draft_ms = take_f(m, "spec_draft_ms");
+    let verify_ms = take_f(m, "spec_verify_ms");
+    let (Some(acc), Some(draft)) = (accepted, drafted.filter(|&d| d > 0.0)) else {
+        return None;
+    };
+    let pct = 100.0 * acc / draft;
+    let rate_code = spec_rate_color(pct);
+    let prefix = method.map_or_else(|| "spec ".to_owned(), |name| format!("spec {} ", paint(BOLD_MAGENTA, &name)));
+    if let Some(r) = rounds.filter(|&r| r > 0.0) {
+        let avg_acc = acc / r;
+        let avg_draft = draft / r;
+        let tok_step = 1.0 + avg_acc;
+        let ratio = paint(rate_code, &format!("{}/{}", num(avg_acc), num(avg_draft)));
+        let pct_s = paint(rate_code, &format!("{}%", num(pct)));
+        let step_s = paint(BOLD_MAGENTA, &format!("{} tok/step", num(tok_step)));
+        let mut details = pct_s;
+        if show_totals {
+            let _ = write!(details, " · {}/{}", num(acc), num(draft));
+        }
+        let _ = write!(details, " · {step_s}");
+        if show_totals
+            && let (Some(dms), Some(vms)) = (draft_ms, verify_ms)
+            && dms + vms > 0.0
+        {
+            let _ = write!(details, " · draft {}, verify {}", dur(dms / 1e3), dur(vms / 1e3));
+        }
+        Some(format!("{prefix}{ratio} ({details})"))
+    } else {
+        let ratio = paint(rate_code, &format!("{}/{}", num(acc), num(draft)));
+        let pct_s = paint(rate_code, &format!("{}%", num(pct)));
+        Some(format!("{prefix}{ratio} ({pct_s})"))
+    }
 }
 /// A count or time the sentence is about, in bold.
 fn hi(text: impl AsRef<str>) -> String {
@@ -395,7 +448,8 @@ fn render(name: &str, m: &mut Map<String, Value>) -> (Target, String) {
             let cached = take_f(m, "cached_tokens").unwrap_or(0.0);
             let _ = write!(s, "admitted · prompt {} tokens", hi(num(prompt)));
             if cached > 0.0 {
-                let _ = write!(s, " ({} cached, {}%)", num(cached), num((100.0 * cached / prompt.max(1.0)).round()));
+                let text = format!("{} cached, {}%", num(cached), num((100.0 * cached / prompt.max(1.0)).round()));
+                let _ = write!(s, " ({})", paint(CYAN, &text));
             }
             if let Some(x) = take_f(m, "max_tokens") {
                 let _ = write!(s, " · up to {} new", num(x));
@@ -418,17 +472,17 @@ fn render(name: &str, m: &mut Map<String, Value>) -> (Target, String) {
             if let (Some(n), Some(ms)) = (take_f(m, "chunk_tokens"), take_f(m, "chunk_ms")) {
                 let _ = write!(s, " · chunk of {} in {}", num(n), dur(ms / 1e3));
                 if let Some(r) = take_f(m, "chunk_tok_s") {
-                    let _ = write!(s, " ({} tok/s)", num(r));
+                    let _ = write!(s, " ({})", paint(CYAN, &format!("{} tok/s", num(r))));
                 }
             }
             if let Some(r) = take_f(m, "prefill_tok_s") {
-                let _ = write!(s, " · average {}", tok_s(r));
+                let _ = write!(s, " · average {}", prefill_tok_s(r));
                 if r > 0.0 && prompt > fed {
                     let _ = write!(s, " · ETA {}", paint(YELLOW, &dur((prompt - fed) / r)));
                 }
             }
             if let Some(c) = take_f(m, "cached_tokens").filter(|&c| c > 0.0) {
-                let _ = write!(s, " · {} cached", num(c));
+                let _ = write!(s, " · {}", paint(CYAN, &format!("{} cached", num(c))));
             }
         }
         "request.first_token" => {
@@ -439,11 +493,11 @@ fn render(name: &str, m: &mut Map<String, Value>) -> (Target, String) {
             if let Some(n) = take_f(m, "prefill_tokens") {
                 let _ = write!(s, " · prefilled {} tokens", num(n));
                 if let Some(r) = take_f(m, "prefill_tok_s").filter(|_| n > 0.0) {
-                    let _ = write!(s, " at {}", tok_s(r));
+                    let _ = write!(s, " at {}", prefill_tok_s(r));
                 }
             }
             if let Some(c) = take_f(m, "cached_tokens").filter(|&c| c > 0.0) {
-                let _ = write!(s, " · {} from the prefix cache", num(c));
+                let _ = write!(s, " · {}", paint(CYAN, &format!("{} from the prefix cache", num(c))));
             }
         }
         "request.decode" => {
@@ -452,31 +506,55 @@ fn render(name: &str, m: &mut Map<String, Value>) -> (Target, String) {
                 let _ = write!(s, " · context {}", num(c));
             }
             if let Some(r) = take_f(m, "decode_tok_s") {
-                let _ = write!(s, " · {}", tok_s(r));
+                let _ = write!(s, " · {}", decode_tok_s(r));
+            }
+            if let Some(spec) = spec_summary(m, false) {
+                let _ = write!(s, " · {spec}");
             }
         }
         "request.finished" => {
             let reason = take_s(m, "finish_reason").unwrap_or_default().to_lowercase();
-            let _ = write!(s, "{} finished ({reason})", paint(GREEN, "✔"));
+            let mark = match reason.as_str() {
+                "cancelled" => paint(YELLOW, "✖"),
+                "length" => paint(YELLOW, "✔"),
+                _ => paint(GREEN, "✔"),
+            };
+            let _ = write!(s, "{mark} finished ({reason})");
             let prompt = take_f(m, "prompt_tokens").unwrap_or(0.0);
             let _ = write!(s, " · prompt {}", num(prompt));
             if let Some(c) = take_f(m, "cached_tokens").filter(|&c| c > 0.0) {
-                let _ = write!(s, " ({} cached)", num(c));
+                let _ = write!(s, " ({})", paint(CYAN, &format!("{} cached", num(c))));
             }
             let _ = write!(s, " → {} tokens", hi(num(take_f(m, "output_tokens").unwrap_or(0.0))));
             if let Some(ms) = take_f(m, "e2e_ms") {
                 let _ = write!(s, " in {}", hi(dur(ms / 1e3)));
             }
-            if let (Some(ms), Some(r)) = (take_f(m, "prefill_ms"), take_f(m, "prefill_tok_s")) {
-                let _ = write!(s, " · prefill {} ({})", dur(ms / 1e3), tok_s(r));
+            if let Some(ms) = take_f(m, "ttft_ms") {
+                let _ = write!(s, " · ttft {}", hi(dur(ms / 1e3)));
+            }
+            let prefill_ms = take_f(m, "prefill_ms");
+            let prefill_r = take_f(m, "prefill_tok_s");
+            if let (Some(ms), Some(r)) = (prefill_ms, prefill_r) {
+                let _ = write!(s, " · prefill {} ({})", dur(ms / 1e3), prefill_tok_s(r));
             }
             let decode = take_f(m, "decode_ms");
-            if let (Some(ms), Some(r)) = (decode, take_f(m, "decode_tok_s")) {
-                let _ = write!(s, " · decode {} ({}", dur(ms / 1e3), tok_s(r));
-                if let Some(t) = take_f(m, "tpot_ms") {
+            let decode_r = take_f(m, "decode_tok_s");
+            let tpot = take_f(m, "tpot_ms");
+            if let (Some(ms), Some(r)) = (decode, decode_r) {
+                let _ = write!(s, " · decode {} ({}", dur(ms / 1e3), decode_tok_s(r));
+                if let Some(t) = tpot {
                     let _ = write!(s, ", {} a token", dur(t / 1e3));
                 }
                 s.push(')');
+            }
+            if let Some(spec) = spec_summary(m, true) {
+                let _ = write!(s, " · {spec}");
+            }
+            let cpu = take_f(m, "cpu_routes");
+            let batched = take(m, "cpu_routes_batched") == Some(Value::Bool(true));
+            if let Some(n) = cpu.filter(|&n| n > 0.0) {
+                let text = if batched { format!("cpu routes {} (batch)", num(n)) } else { format!("cpu routes {}", num(n)) };
+                let _ = write!(s, " · {}", paint(YELLOW, &text));
             }
         }
         "engine.stats" => {
@@ -491,19 +569,32 @@ fn render(name: &str, m: &mut Map<String, Value>) -> (Target, String) {
             }
             let pre = take_f(m, "prefill_tokens").unwrap_or(0.0);
             let pre_r = take_f(m, "prefill_tok_s").unwrap_or(0.0);
-            let _ = write!(s, " · prefill {} ({} tokens)", tok_s(if pre > 0.0 { pre_r } else { 0.0 }), num(pre));
+            let _ = write!(s, " · prefill {} ({} tokens)", prefill_tok_s(if pre > 0.0 { pre_r } else { 0.0 }), num(pre));
             let out = take_f(m, "output_tokens").unwrap_or(0.0);
             let dec = take_f(m, "decode_tok_s").unwrap_or(0.0);
-            let _ = write!(s, " · decode {} ({} tokens", tok_s(if out > 0.0 { dec } else { 0.0 }), num(out));
+            let _ = write!(s, " · decode {} ({} tokens", decode_tok_s(if out > 0.0 { dec } else { 0.0 }), num(out));
             if let Some(x) = take_f(m, "output_tok_s_wall") {
                 let _ = write!(s, ", {} tok/s over the wall clock", num(x));
             }
             s.push(')');
-            if let Some(x) = take_f(m, "spec_tokens_per_verify") {
-                let _ = write!(s, " · {} tokens per verify", hi(num(x)));
+            let tpv = take_f(m, "spec_tokens_per_verify");
+            let s_acc = take_f(m, "spec_accepted");
+            let s_draft = take_f(m, "spec_drafted");
+            let s_rounds = take_f(m, "spec_rounds");
+            if let (Some(tpv), Some(acc), Some(draft), Some(rounds)) = (tpv, s_acc, s_draft, s_rounds)
+                && rounds > 0.0 && draft > 0.0
+            {
+                let pct = 100.0 * acc / draft;
+                let code = spec_rate_color(pct);
+                let _ = write!(s, " · spec {} ({} · {})",
+                    paint(code, &format!("{}/{}", num(acc / rounds), num(draft / rounds))),
+                    paint(code, &format!("{}%", num(pct))),
+                    paint(BOLD_MAGENTA, &format!("{} tok/step", num(tpv))));
+            } else if let Some(x) = tpv {
+                let _ = write!(s, " · {} tokens per verify", paint(BOLD_MAGENTA, &num(x)));
             }
             if let (Some(p), Some(c)) = (take_f(m, "admitted_prompt_tokens"), take_f(m, "cached_tokens")) {
-                let _ = write!(s, " · admitted prompts {} ({} cached)", num(p), num(c));
+                let _ = write!(s, " · admitted prompts {} ({})", num(p), paint(CYAN, &format!("{} cached", num(c))));
             }
             if let (Some(u), Some(free), Some(total)) = (take_f(m, "kv_usage_pct"), take_f(m, "kv_pages_free"), take_f(m, "kv_pages_total")) {
                 let _ = write!(s, " · KV {} used ({} of {} pages free)", hi(format!("{}%", num((u * 10.0).round() / 10.0))), num(free), num(total));
@@ -1086,6 +1177,56 @@ mod tests {
     }
 
     #[test]
+    fn spec_metrics_render_cleanly_on_decode_finished_and_stats() {
+        let mut m = json!({
+            "request_id":"330accbfdeadbeef","choice":0,"finish_reason":"Stop","prompt_tokens":72875,
+            "cached_tokens":70819,"output_tokens":4132,"e2e_ms":61000.0,"ttft_ms":1250.0,
+            "prefill_ms":1210.0,"decode_ms":54802.0,"prefill_tok_s":1699.2,"decode_tok_s":75.4,"tpot_ms":13.26,
+            "spec_method":"DFlash2","spec_accepted":2548,"spec_drafted":6331,"spec_rounds":1583,
+            "spec_draft_ms":4221.0,"spec_verify_ms":50560.0,"cpu_routes":0,"cpu_routes_batched":false
+        }).as_object().unwrap().clone();
+        let (_, s) = render("request.finished", &mut m);
+        let s = bare(&s);
+        assert!(s.contains("ttft 1.25 s"), "{s}");
+        assert!(s.contains("prefill 1.21 s (1699 tok/s)"), "{s}");
+        assert!(s.contains("decode 54.8 s (75.4 tok/s, 13.3 ms a token)"), "{s}");
+        assert!(s.contains("spec DFlash2 1.61/4 (40.2% · 2548/6331 · 2.61 tok/step · draft 4.22 s, verify 50.6 s)"), "{s}");
+        assert!(!s.contains("cpu routes"), "{s}");
+        assert!(m.is_empty(), "{m:?}");
+
+        let mut m = json!({
+            "request_id":"330accbfdeadbeef","choice":0,"finish_reason":"Length","prompt_tokens":1000,
+            "cached_tokens":0,"output_tokens":10,"e2e_ms":500.0,"cpu_routes":42,"cpu_routes_batched":true
+        }).as_object().unwrap().clone();
+        let (_, s) = render("request.finished", &mut m);
+        let s = bare(&s);
+        assert!(s.contains("cpu routes 42 (batch)"), "{s}");
+        assert!(m.is_empty(), "{m:?}");
+
+        let mut m = json!({
+            "request_id":"330accbfdeadbeef","choice":0,"output_tokens":512,"context_tokens":73387,
+            "decode_tok_s":78.5,"spec_method":"DFlash2","spec_accepted":200,"spec_drafted":300,"spec_rounds":100
+        }).as_object().unwrap().clone();
+        let (_, s) = render("request.decode", &mut m);
+        let s = bare(&s);
+        assert_eq!(s, "decoding · 512 tokens out · context 73387 · 78.5 tok/s · spec DFlash2 2/3 (66.7% · 3 tok/step)");
+        assert!(m.is_empty(), "{m:?}");
+
+        let mut m = json!({
+            "interval_s":5.0,"running":1,"waiting":0,"waiting_peak":0,"completed":0,"errors":0,"cancelled":0,
+            "preempted":0,"kv_full":0,"prefill_tokens":0,"prefill_tok_s":0.0,"decode_tok_s":76.0,"output_tokens":380,
+            "output_tok_s_wall":76.0,"admitted_prompt_tokens":0,"cached_tokens":0,"step_mean_ms":34.4,"step_max_ms":40.1,
+            "kv_usage_pct":null,"kv_pages_free":null,"kv_pages_total":null,"cache_entries":3,
+            "spec_tokens_per_verify":2.61,"spec_accepted":2548,"spec_drafted":6331,"spec_rounds":1583
+        }).as_object().unwrap().clone();
+        let (_, s) = render("engine.stats", &mut m);
+        let s = bare(&s);
+        assert!(!s.contains("KV "), "{s}");
+        assert!(s.contains("spec 1.61/4 (40.2% · 2.61 tok/step)"), "{s}");
+        assert!(m.is_empty(), "{m:?}");
+    }
+
+    #[test]
     fn runtime_messages_find_their_component() {
         assert_eq!(legacy_target("", "VRAM (GiB) on GPU0: weights 5.85"), "memory");
         assert_eq!(legacy_target("experts", "17926 tok in 60 s"), "experts");
@@ -1130,17 +1271,24 @@ mod tests {
         engine.done("KV pool 786432 tokens, context 524288");
         event(Level::Info, "http.received", json!({"request_id":"b1aaad814c854bb98d2acd6479ba8e6b","peer":"192.168.10.134:53886","method":"POST",
             "path":"/v1/chat/completions","user_agent":"opencode/2.1.4","content_length":"1379844"}));
+        event(Level::Info, "request.admitted", json!({"request_id":"b1aaad814c854bb98d2acd6479ba8e6b","choice":0,"prompt_tokens":72875,
+            "cached_tokens":70819,"max_tokens":8192,"queue_ms":0.4,"running":1,"waiting":0,"sampling":{"temperature":0.7,"top_p":0.95}}));
         event(Level::Info, "request.prefill", json!({"request_id":"b1aaad814c854bb98d2acd6479ba8e6b","choice":0,"processed_tokens":16384,
             "prompt_tokens":396108,"cached_tokens":0,"progress_pct":4.13,"chunk_tokens":2048,"chunk_ms":667.1,"chunk_tok_s":3069.9,"prefill_tok_s":3192.8,"kv_pages_free":525568}));
+        event(Level::Info, "request.first_token", json!({"request_id":"b1aaad814c854bb98d2acd6479ba8e6b","choice":0,"ttft_ms":1218.0,
+            "prefill_tokens":2056,"cached_tokens":70819,"prefill_tok_s":1699.2}));
+        event(Level::Info, "request.decode", json!({"request_id":"b1aaad814c854bb98d2acd6479ba8e6b","choice":0,"output_tokens":380,
+            "context_tokens":73255,"decode_tok_s":76.2,"spec_method":"DFlash2","spec_accepted":200,"spec_drafted":300,"spec_rounds":100}));
         event(Level::Info, "engine.stats", json!({"interval_s":5.02,"running":1,"waiting":0,"waiting_peak":0,"completed":0,"errors":0,"cancelled":0,
-            "preempted":1,"kv_full":0,"prefill_tokens":16384,"prefill_tok_s":3255.3,"decode_tok_s":0.0,"output_tokens":0,"output_tok_s_wall":0.0,
-            "admitted_prompt_tokens":396108,"cached_tokens":0,"step_mean_ms":630.2,"step_max_ms":702.9,"kv_usage_pct":4.1,"kv_pages_free":525568,
-            "kv_pages_total":548000,"cache_entries":2,"spec_tokens_per_verify":null}));
+            "preempted":0,"kv_full":0,"prefill_tokens":2056,"prefill_tok_s":1699.2,"decode_tok_s":75.4,"output_tokens":380,"output_tok_s_wall":75.7,
+            "admitted_prompt_tokens":72875,"cached_tokens":70819,"step_mean_ms":34.6,"step_max_ms":42.1,"kv_usage_pct":4.1,"kv_pages_free":525568,
+            "kv_pages_total":548000,"cache_entries":2,"spec_tokens_per_verify":2.61,"spec_accepted":2548,"spec_drafted":6331,"spec_rounds":1583}));
         event(Level::Info, "request.finished", json!({"request_id":"b1aaad814c854bb98d2acd6479ba8e6b","choice":0,"finish_reason":"Stop",
-            "prompt_tokens":67514,"cached_tokens":63868,"output_tokens":349,"e2e_ms":4852.9,"prefill_ms":1656.7,"decode_ms":2246.5,
-            "prefill_tok_s":2200.8,"decode_tok_s":154.9,"tpot_ms":6.46}));
+            "prompt_tokens":72875,"cached_tokens":70819,"output_tokens":4132,"e2e_ms":56012.0,"ttft_ms":1218.0,"prefill_ms":1210.0,"decode_ms":54802.0,
+            "prefill_tok_s":1699.2,"decode_tok_s":75.4,"tpot_ms":13.26,"spec_method":"DFlash2","spec_accepted":2548,"spec_drafted":6331,
+            "spec_rounds":1583,"spec_draft_ms":4221.0,"spec_verify_ms":50560.0}));
         event(Level::Info, "http.finished", json!({"request_id":"b1aaad814c854bb98d2acd6479ba8e6b","path":"/v1/chat/completions","status":200,
-            "elapsed_ms":8507.3,"response_bytes":3743,"complete":true}));
+            "elapsed_ms":56015.3,"response_bytes":1029120,"complete":true}));
     }
 
     #[test]

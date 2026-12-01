@@ -88,6 +88,7 @@ struct Active {
     token_timing: TokenTiming,
     progress: Instant,
     progress_tokens: usize,
+    progress_spec: (usize, usize, usize),
     prefill_work: usize,
     prefill_secs: f64,
     /// tokens of the request's prompt; `req.tokens` holds more after a preemption (the prompt and the output it had,
@@ -241,6 +242,7 @@ pub struct SchedConfig {
     /// suffix index expects more of them accepted (0: off)
     pub suffix_assist: usize,
     pub spec_method: SpecMethod,
+    pub spec_label: &'static str,
     /// MTP candidate head: every request keeps the set of token ids it has seen, handed to the drafter with its items
     pub draft_cands: bool,
     /// the ids every candidate set starts with (a bit per token id; empty: the lowest FREQUENT_IDS)
@@ -248,7 +250,8 @@ pub struct SchedConfig {
 }
 
 impl SchedConfig {
-    pub(crate) fn for_launch(method: crate::launch::Method, limits: crate::launch::DraftLimits, draft_cands: bool,
+    pub(crate) fn for_launch(method: crate::launch::Method, draft_kind: Option<crate::drafter::Kind>,
+                             limits: crate::launch::DraftLimits, draft_cands: bool,
                              engine: &crate::engine::Info, text: &crate::text::Text, step_tokens: usize,
                              max_requests: usize, spec_adaptive: bool) -> Result<Self> {
         use crate::launch::Method;
@@ -258,8 +261,15 @@ impl SchedConfig {
             (_, true) => SpecMethod::Eagle,
             (_, false) => anyhow::bail!("--spec-method {method} needs an active drafter"),
         };
+        let spec_label = match (spec_method, method, draft_kind) {
+            (SpecMethod::Ngram, _, _) => "ngram",
+            (SpecMethod::Suffix, _, _) => "suffix",
+            (SpecMethod::Eagle, Method::Mtp, _) => "MTP",
+            (SpecMethod::Eagle, Method::Dflash, _) | (SpecMethod::Eagle, _, Some(crate::drafter::Kind::DFlash)) => "DFlash2",
+            (SpecMethod::Eagle, _, _) => "EAGLE-4",
+        };
         Ok(Self {
-            step_tokens, max_requests, spec_adaptive, spec_method, draft_cands,
+            step_tokens, max_requests, spec_adaptive, spec_method, spec_label, draft_cands,
             spec_tokens: limits.tokens, suffix_assist: limits.suffix_assist,
             frequent: if draft_cands { text.frequent_ids(engine.vocab, 12288, 6144, 6144, 3072) } else { Vec::new() },
         })
@@ -297,6 +307,8 @@ pub struct SchedStats {
     pub cache_entries: AtomicUsize,
     pub spec_rounds: AtomicU64,
     pub spec_emitted: AtomicU64,
+    pub spec_accepted: AtomicU64,
+    pub spec_drafted: AtomicU64,
     pub ttft: crate::telemetry::Histogram,
     pub queue_time: crate::telemetry::Histogram,
     pub request_time: crate::telemetry::Histogram,
@@ -341,10 +353,12 @@ impl SchedStats {
         }
     }
 
-    pub(crate) fn record_spec(&self, rounds: usize, emitted: usize) {
+    pub(crate) fn record_spec(&self, rounds: usize, emitted: usize, accepted: usize, drafted: usize) {
         if rounds > 0 {
             self.spec_rounds.fetch_add(rounds as u64, Ordering::Relaxed);
             self.spec_emitted.fetch_add(emitted as u64, Ordering::Relaxed);
+            self.spec_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
+            self.spec_drafted.fetch_add(drafted as u64, Ordering::Relaxed);
         }
     }
 }
@@ -480,7 +494,22 @@ pub(crate) trait StepBackend: 'static {
         let _ = (jobs, stop, stats);
         (0, Ok(()))
     }
+    fn on_start(&mut self, _request: &GenRequest, _work: &mut Self::Request, _running: usize, _waiting: usize, _stats: &SchedStats) {}
+    fn on_cancel(&mut self, _request: &GenRequest, _work: Self::Request) {}
+    fn step_shape(&self, jobs: &ActiveSteps<Self::Request>) -> crate::health::StepShape {
+        crate::health::StepShape { decoding: 0, prefilling: jobs.len(), prefill: None, spec: false }
+    }
     fn cached_prefixes(&self) -> usize { 0 }
+}
+
+#[derive(Default)]
+struct StatsSnapshot {
+    prompt: u64,
+    cached: u64,
+    prefill_tokens: u64,
+    prefill_micros: u64,
+    generation_tokens: u64,
+    decode_micros: u64,
 }
 
 struct RequestWorker<B: StepBackend> {
@@ -489,6 +518,52 @@ struct RequestWorker<B: StepBackend> {
     free_rows: Vec<usize>,
     wait_for_release: bool,
     stats: Arc<SchedStats>,
+    health: crate::health::Health,
+    last_stats: StatsSnapshot,
+}
+
+impl<B: StepBackend> RequestWorker<B> {
+    fn new(backend: B, free_rows: Vec<usize>, stats: Arc<SchedStats>) -> Self {
+        Self {
+            active: VecDeque::new(),
+            backend,
+            free_rows,
+            wait_for_release: false,
+            stats,
+            health: crate::health::Health::from_env(),
+            last_stats: StatsSnapshot::default(),
+        }
+    }
+
+    fn sync_health_counters(&mut self) {
+        let take_delta = |atomic: &AtomicU64, prev: &mut u64| -> u64 {
+            let cur = atomic.load(Ordering::Relaxed);
+            let delta = cur.saturating_sub(*prev);
+            *prev = cur;
+            delta
+        };
+        let s = &self.stats;
+        let l = &mut self.last_stats;
+        self.health.cur.prompt += take_delta(&s.prompt_tokens, &mut l.prompt);
+        self.health.cur.cached += take_delta(&s.cached_tokens, &mut l.cached);
+        self.health.cur.prefill_work += take_delta(&s.prefill_tokens, &mut l.prefill_tokens);
+        self.health.cur.prefill_secs += take_delta(&s.prefill_micros, &mut l.prefill_micros) as f64 * 1e-6;
+        let generated = take_delta(&s.generation_tokens, &mut l.generation_tokens);
+        self.health.cur.tokens += generated;
+        self.health.cur.decode_tokens += generated;
+        self.health.cur.decode_secs += take_delta(&s.decode_micros, &mut l.decode_micros) as f64 * 1e-6;
+    }
+
+    fn health_tick(&mut self, waiting: usize) {
+        self.sync_health_counters();
+        let spec = crate::health::SpecCounts {
+            rounds: self.stats.spec_rounds.load(Ordering::Relaxed) as usize,
+            emitted: self.stats.spec_emitted.load(Ordering::Relaxed) as usize,
+            accepted: self.stats.spec_accepted.load(Ordering::Relaxed) as usize,
+            drafted: self.stats.spec_drafted.load(Ordering::Relaxed) as usize,
+        };
+        self.health.tick(self.active.len(), waiting, (0, 0), self.backend.cached_prefixes(), spec);
+    }
 }
 
 impl<B: StepBackend> ScheduledWork for RequestWorker<B> {
@@ -504,9 +579,14 @@ impl<B: StepBackend> ScheduledWork for RequestWorker<B> {
     }
 
     fn waiting_cancelled(&mut self, prepared: bool) {
+        self.health.cur.cancelled += 1;
         if prepared {
             self.wait_for_release = false;
         }
+    }
+
+    fn admission_failed(&mut self) {
+        self.health.cur.errors += 1;
     }
 
     fn prepare(&mut self, request: &mut GenRequest) -> Result<B::Request> {
@@ -520,27 +600,36 @@ impl<B: StepBackend> ScheduledWork for RequestWorker<B> {
         Ok(opened.then_some(row))
     }
 
-    fn start(&mut self, request: GenRequest, prepared: B::Request, row: usize, _: usize) {
+    fn start(&mut self, request: GenRequest, mut prepared: B::Request, row: usize, waiting: usize) {
         let allocated = self.free_rows.pop();
         debug_assert_eq!(allocated, Some(row));
+        self.backend.on_start(&request, &mut prepared, self.active.len() + 1, waiting, &self.stats);
         self.active.push_back((row, request, prepared));
         self.stats.running.store(self.active.len(), Ordering::Relaxed);
         self.stats.cache_entries.store(self.backend.cached_prefixes(), Ordering::Relaxed);
+        self.sync_health_counters();
     }
 
     fn shutdown(&mut self) {
-        for (_, job, _) in self.active.drain(..) {
+        for (_, job, work) in self.active.drain(..) {
+            self.backend.on_cancel(&job, work);
+            self.health.cur.requests += 1;
+            self.health.cur.cancelled += 1;
             job.finish(&self.stats, Finish::Cancelled);
         }
         self.stats.running.store(0, Ordering::Relaxed);
         self.stats.cache_entries.store(self.backend.cached_prefixes(), Ordering::Relaxed);
+        self.health_tick(0);
     }
 
     fn reap_cancelled(&mut self) {
         let mut index = 0;
         while index < self.active.len() {
             if self.active[index].1.abandoned() {
-                let (row, job, _) = self.active.remove(index).unwrap();
+                let (row, job, work) = self.active.remove(index).unwrap();
+                self.backend.on_cancel(&job, work);
+                self.health.cur.requests += 1;
+                self.health.cur.cancelled += 1;
                 job.finish(&self.stats, Finish::Cancelled);
                 self.free_rows.push(row);
                 self.wait_for_release = false;
@@ -552,10 +641,21 @@ impl<B: StepBackend> ScheduledWork for RequestWorker<B> {
         self.stats.cache_entries.store(self.backend.cached_prefixes(), Ordering::Relaxed);
     }
 
-    fn tick(&mut self, stop: &AtomicBool, _: usize) {
+    fn idle(&mut self) {
+        self.health_tick(0);
+    }
+
+    fn tick(&mut self, stop: &AtomicBool, waiting: usize) {
+        if self.active.is_empty() {
+            return;
+        }
+        let shape = self.backend.step_shape(&self.active);
         if self.active.len() > 1 {
+            let t0 = Instant::now();
             let (count, ran) = self.backend.advance_batch(&mut self.active, stop, &self.stats);
             if let Err(err) = ran {
+                self.health.step(t0.elapsed().as_secs_f64(), shape);
+                self.health.cur.errors += count as u64;
                 let message = format!("{err:#}");
                 for (row, job, _) in self.active.drain(..count) {
                     job.fail(&self.stats, anyhow::anyhow!("{message}"));
@@ -564,27 +664,46 @@ impl<B: StepBackend> ScheduledWork for RequestWorker<B> {
                 self.wait_for_release = false;
                 self.stats.running.store(self.active.len(), Ordering::Relaxed);
                 self.stats.cache_entries.store(self.backend.cached_prefixes(), Ordering::Relaxed);
+                self.health_tick(waiting);
                 return;
             }
             if count > 0 {
+                self.health.step(t0.elapsed().as_secs_f64(), shape);
                 self.active.rotate_left(count);
+                self.health_tick(waiting);
                 return;
             }
         }
         let Some((_, job, request)) = self.active.front_mut() else { return };
-        match self.backend.advance(job, request, stop, &self.stats) {
+        let t0 = Instant::now();
+        let outcome = self.backend.advance(job, request, stop, &self.stats);
+        self.health.step(t0.elapsed().as_secs_f64(), shape);
+        match outcome {
             Ok(None) => {
                 self.active.rotate_left(1);
+                self.health_tick(waiting);
                 return;
             }
-            Ok(Some(reason)) => job.finish(&self.stats, reason),
-            Err(err) => job.fail(&self.stats, err),
+            Ok(Some(reason)) => {
+                self.health.cur.requests += 1;
+                match reason {
+                    Finish::Length => self.health.cur.lengths += 1,
+                    Finish::Cancelled => self.health.cur.cancelled += 1,
+                    Finish::Stop => {}
+                }
+                job.finish(&self.stats, reason);
+            }
+            Err(err) => {
+                self.health.cur.errors += 1;
+                job.fail(&self.stats, err);
+            }
         }
         let (row, _, _) = self.active.pop_front().unwrap();
         self.free_rows.push(row);
         self.wait_for_release = false;
         self.stats.running.store(self.active.len(), Ordering::Relaxed);
         self.stats.cache_entries.store(self.backend.cached_prefixes(), Ordering::Relaxed);
+        self.health_tick(waiting);
     }
 }
 
@@ -618,7 +737,7 @@ impl Scheduler {
                     active: Vec::new(),
                     pen_turn: 0,
                     pen_split_logged: false,
-                    spec_stats: (0, 0),
+                    spec_stats: crate::health::SpecCounts::default(),
                     spec_log: SpecLog::default(),
                     tree_depth: 0,
                     tree_rate: Vec::new(),
@@ -653,11 +772,7 @@ impl Scheduler {
             if ready.send(Ok(())).is_err() {
                 return;
             }
-            let mut worker = RequestWorker {
-                backend, active: VecDeque::new(),
-                free_rows: (0..max_seqs.min(max_requests)).rev().collect(),
-                wait_for_release: false, stats,
-            };
+            let mut worker = RequestWorker::new(backend, (0..max_seqs.min(max_requests)).rev().collect(), stats);
             schedule(&mut worker, rx, &stop);
         })?;
         status.await.map_err(|_| anyhow::anyhow!("model worker exited during startup"))??;
@@ -852,11 +967,7 @@ mod scheduler_lifecycle_tests {
         };
         let (first, _first_receiver) = request(1);
         let (second, _second_receiver) = request(2);
-        let mut worker = RequestWorker {
-            backend: State::default(),
-            active: VecDeque::new(),
-            free_rows: vec![1, 0], wait_for_release: false, stats: Arc::new(SchedStats::default()),
-        };
+        let mut worker = RequestWorker::new(State::default(), vec![1, 0], Arc::new(SchedStats::default()));
         let stop = AtomicBool::new(false);
         let mut waiting = VecDeque::from([(first, None), (second, None)]);
         for _ in 0..5 {
@@ -965,8 +1076,8 @@ impl GenRequest {
 
 #[derive(Default)]
 pub(crate) struct TokenTiming {
-    first: Option<Instant>,
-    last: Option<Instant>,
+    pub(crate) first: Option<Instant>,
+    pub(crate) last: Option<Instant>,
 }
 
 impl TokenTiming {
@@ -990,7 +1101,7 @@ struct Loop {
     pen_turn: usize,
     pen_split_logged: bool,
     /// speculative verifies and the tokens they emitted
-    spec_stats: (usize, usize),
+    spec_stats: crate::health::SpecCounts,
     /// BLAZE_SPEC_LOG=n: every n tree rounds, their mean rows, kept rows and times on stderr
     spec_log: SpecLog,
     /// EAGLE-4 trees: levels the next drafting call grows (up to the drafter's depth), chosen by measurement: the decayed
@@ -1161,8 +1272,10 @@ impl Loop {
         self.stats.kv_pages_free.store(self.engine.free_page_count(), Ordering::Relaxed);
         self.stats.kv_pages_total.store(self.engine.info.max_tokens / self.engine.info.page.max(1), Ordering::Relaxed);
         self.stats.cache_entries.store(self.engine.cached_prefixes(), Ordering::Relaxed);
-        self.stats.spec_rounds.store(self.spec_stats.0 as u64, Ordering::Relaxed);
-        self.stats.spec_emitted.store(self.spec_stats.1 as u64, Ordering::Relaxed);
+        self.stats.spec_rounds.store(self.spec_stats.rounds as u64, Ordering::Relaxed);
+        self.stats.spec_emitted.store(self.spec_stats.emitted as u64, Ordering::Relaxed);
+        self.stats.spec_accepted.store(self.spec_stats.accepted as u64, Ordering::Relaxed);
+        self.stats.spec_drafted.store(self.spec_stats.drafted as u64, Ordering::Relaxed);
     }
 
     fn admission_pages(&self, cached: usize, prompt: usize, resuming: bool) -> usize {
@@ -1212,6 +1325,7 @@ impl Loop {
             token_timing: TokenTiming::default(),
             progress: Instant::now(),
             progress_tokens: 0,
+            progress_spec: (0, 0, 0),
             prefill_work: 0,
             prefill_secs: 0.0,
             orig_len: req.tokens.len(),
@@ -1266,6 +1380,7 @@ impl Loop {
             }
             a.progress = now;
             a.progress_tokens = 1;
+            a.progress_spec = (a.chain.accepted, a.chain.drafted, a.chain.rounds);
         }
         let sampled = pick;
         let mut pick = pick;
@@ -1311,10 +1426,22 @@ impl Loop {
         }
         let interval = crate::logging::options().progress_secs;
         if self.health.req_log && interval > 0.0 && a.progress.elapsed().as_secs_f64() >= interval {
-            crate::logging::event(crate::logging::Level::Info,"request.decode",serde_json::json!({"request_id":a.req.trace.id,"choice":a.req.trace.choice,
-                "output_tokens":a.generated.len(),"context_tokens":position,"decode_tok_s":a.generated.len().saturating_sub(a.progress_tokens) as f64/a.progress.elapsed().as_secs_f64()}));
+            let d_acc = a.chain.accepted.saturating_sub(a.progress_spec.0);
+            let d_draft = a.chain.drafted.saturating_sub(a.progress_spec.1);
+            let d_rounds = a.chain.rounds.saturating_sub(a.progress_spec.2);
+            let has_spec = d_rounds > 0 && d_draft > 0;
+            crate::logging::event(crate::logging::Level::Info,"request.decode",serde_json::json!({
+                "request_id":a.req.trace.id,"choice":a.req.trace.choice,
+                "output_tokens":a.generated.len(),"context_tokens":position,
+                "decode_tok_s":a.generated.len().saturating_sub(a.progress_tokens) as f64/a.progress.elapsed().as_secs_f64(),
+                "spec_method":has_spec.then_some(self.cfg.spec_label),
+                "spec_accepted":has_spec.then_some(d_acc),
+                "spec_drafted":has_spec.then_some(d_draft),
+                "spec_rounds":has_spec.then_some(d_rounds),
+            }));
             a.progress = now;
             a.progress_tokens = a.generated.len();
+            a.progress_spec = (a.chain.accepted, a.chain.drafted, a.chain.rounds);
         }
         let stop = a.req.stop_ids.contains(&pick);
         if let Some(c) = a.req.constraint.as_mut()
@@ -1539,15 +1666,18 @@ impl Loop {
             });
             let a = &mut self.active[i];
             if !draft.is_empty() {
-                a.chain.note_verified(draft.len(), emitted - 1, finish.is_some());
+                let matched = emitted - 1;
+                a.chain.note_verified(draft.len(), matched, finish.is_some());
+                self.spec_stats.accepted += matched;
+                self.spec_stats.drafted += draft.len();
             } else if let Some(d) = shadow[i] {
                 a.chain.set_shadow(Some(d));
                 if let Some(&last) = a.generated.last() {
                     a.chain.note_decode(last as i64);
                 }
             }
-            self.spec_stats.0 += 1;
-            self.spec_stats.1 += emitted;
+            self.spec_stats.rounds += 1;
+            self.spec_stats.emitted += emitted;
             accepted.push(emitted);
             if let Some(f) = finish {
                 finished.push((i, f));
@@ -1690,8 +1820,15 @@ impl Loop {
                     self.tree_calib.note(s, path.contains(&r));
                 }
             }
-            self.spec_stats.0 += 1;
-            self.spec_stats.1 += path.len();
+            let max_depth = v.depth.iter().copied().max().unwrap_or(0);
+            if max_depth > 0 {
+                let matched = path.len().saturating_sub(1);
+                a.chain.note_tree(max_depth, matched);
+                self.spec_stats.accepted += matched;
+                self.spec_stats.drafted += max_depth;
+            }
+            self.spec_stats.rounds += 1;
+            self.spec_stats.emitted += path.len();
             if let Some(f) = finish {
                 finished.push((i, f));
             }
@@ -1782,12 +1919,21 @@ impl Loop {
         }
         if self.health.req_log {
             let decode = a.token_timing.first.zip(a.token_timing.last).map_or(0.0, |(first,last)|last.duration_since(first).as_secs_f64());
-            crate::logging::event(crate::logging::Level::Info,"request.finished",serde_json::json!({"request_id":a.req.trace.id,"choice":a.req.trace.choice,
+            let spec = a.chain.summary();
+            crate::logging::event(crate::logging::Level::Info,"request.finished",serde_json::json!({
+                "request_id":a.req.trace.id,"choice":a.req.trace.choice,
                 "finish_reason":format!("{reason:?}"),"prompt_tokens":a.orig_len,"cached_tokens":a.cached,"output_tokens":a.generated.len(),
-                "e2e_ms":a.req.trace.received.elapsed().as_secs_f64()*1e3,"prefill_ms":a.prefill_secs*1e3,"decode_ms":decode*1e3,
+                "e2e_ms":a.req.trace.received.elapsed().as_secs_f64()*1e3,
+                "ttft_ms":a.token_timing.first.map(|t| t.duration_since(a.req.trace.received).as_secs_f64()*1e3),
+                "prefill_ms":a.prefill_secs*1e3,"decode_ms":decode*1e3,
                 "prefill_tok_s":a.prefill_work as f64/a.prefill_secs.max(1e-9),
                 "decode_tok_s":if a.generated.len()>1 && decode>0.0 {Some((a.generated.len()-1) as f64/decode)}else{None},
-                "tpot_ms":if a.generated.len()>1 {Some(decode*1e3/(a.generated.len()-1) as f64)}else{None}}));
+                "tpot_ms":if a.generated.len()>1 {Some(decode*1e3/(a.generated.len()-1) as f64)}else{None},
+                "spec_method":spec.map(|_| self.cfg.spec_label),
+                "spec_accepted":spec.map(|(acc, _, _)| acc),
+                "spec_drafted":spec.map(|(_, draft, _)| draft),
+                "spec_rounds":spec.map(|(_, _, rounds)| rounds),
+            }));
         }
         if reason != Finish::Cancelled && keep {
             let mut tokens = a.req.tokens[..a.orig_len].to_vec();

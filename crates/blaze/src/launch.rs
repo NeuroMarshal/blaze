@@ -178,6 +178,7 @@ impl PreparedCheckpoint {
 pub struct LaunchPlan {
     checkpoint: PreparedCheckpoint,
     backend: ExecutionBackend,
+    draft_kind: Option<crate::drafter::Kind>,
     pub draft_limits: DraftLimits,
     pub speculation: Method,
     pub mtp_head_cands: usize,
@@ -262,7 +263,7 @@ impl LaunchOptions<'_> {
         } else if self.speculation == Method::Mtp { (self.mtp_window, 0) } else { (0, 0) };
         effective["mtp_window"] = json!(mtp_window);
         effective["mtp_head_cands"] = json!(mtp_head_cands);
-        Ok(LaunchPlan { checkpoint, backend, effective, runtime, draft_limits, speculation: self.speculation, mtp_window, mtp_head_cands })
+        Ok(LaunchPlan { checkpoint, backend, draft_kind: kind, effective, runtime, draft_limits, speculation: self.speculation, mtp_window, mtp_head_cands })
     }
 }
 
@@ -300,7 +301,7 @@ impl LaunchPlan {
             ExecutionBackend::Standard => {
                 let e = load_standard(self.checkpoint, self.runtime)?;
                 let context = e.info.ctx_stride;
-                let cfg = SchedConfig::for_launch(self.speculation, self.draft_limits, self.mtp_head_cands > 0,
+                let cfg = SchedConfig::for_launch(self.speculation, self.draft_kind, self.draft_limits, self.mtp_head_cands > 0,
                     &e.info, &text, step_tokens.unwrap_or(e.info.max_chunk), queue, adaptive)?;
                 Ok((Scheduler::start(e, cfg), context))
             }

@@ -391,11 +391,12 @@ pub(crate) struct ChainTracker<T> {
     shadow: Option<T>,
     pub(crate) drafted: usize,
     pub(crate) accepted: usize,
+    pub(crate) rounds: usize,
 }
 
 impl<T> Default for ChainTracker<T> {
     fn default() -> Self {
-        Self { acceptance: Acceptance::default(), shadow: None, drafted: 0, accepted: 0 }
+        Self { acceptance: Acceptance::default(), shadow: None, drafted: 0, accepted: 0, rounds: 0 }
     }
 }
 
@@ -423,6 +424,20 @@ impl<T: Copy + Eq> ChainTracker<T> {
         self.acceptance.note(matched, tried);
         self.drafted += drafted;
         self.accepted += matched;
+        self.rounds += 1;
+    }
+
+    pub(crate) fn note_tree(&mut self, max_depth: usize, matched: usize) {
+        if max_depth == 0 {
+            return;
+        }
+        self.rounds += 1;
+        self.drafted += max_depth;
+        self.accepted += matched.min(max_depth);
+    }
+
+    pub(crate) fn summary(&self) -> Option<(usize, usize, usize)> {
+        (self.rounds > 0 && self.drafted > 0).then_some((self.accepted, self.drafted, self.rounds))
     }
 
     pub(crate) fn truncate_at_stop(draft: &mut Vec<T>, is_stop: impl Fn(T) -> bool) {
@@ -620,6 +635,16 @@ mod tests {
         assert_eq!((tracker.drafted, tracker.accepted), (3, 2));
         tracker.note_verified(3, 1, true);
         assert_eq!((tracker.drafted, tracker.accepted), (6, 3));
+        assert_eq!(tracker.summary(), Some((3, 6, 2)));
+
+        let mut tree_tracker = ChainTracker::<i64>::default();
+        assert_eq!(tree_tracker.summary(), None);
+        tree_tracker.note_verified(0, 0, false);
+        tree_tracker.note_tree(0, 2);
+        assert_eq!(tree_tracker.summary(), None);
+        tree_tracker.note_tree(4, 3);
+        tree_tracker.note_tree(4, 6);
+        assert_eq!(tree_tracker.summary(), Some((7, 8, 2)));
     }
 
     #[test]
