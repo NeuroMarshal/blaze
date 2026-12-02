@@ -6,10 +6,34 @@
 
 namespace {
 
+__global__ void ngram_commit_kernel(int64_t* hist, int64_t previous, int64_t last, bool single) {
+  hist[0] = single ? hist[1] : previous;
+  hist[1] = last;
+}
+
 constexpr int kThreads = 256;
 
 __device__ __forceinline__ float bf(uint16_t v) { return __uint_as_float(uint32_t(v) << 16); }
 __device__ __forceinline__ uint16_t to_bf(float v) { return __bfloat16_as_ushort(__float2bfloat16(v)); }
+
+__device__ __forceinline__ void unpack8(const uint4& v, float f[8]) {
+  const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    f[2 * i] = __uint_as_float(w[i] << 16);
+    f[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
+  }
+}
+
+__device__ __forceinline__ uint4 pack8(const float f[8]) {
+  uint32_t w[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(f[2 * i], f[2 * i + 1]);
+    w[i] = *reinterpret_cast<const uint32_t*>(&h);
+  }
+  return make_uint4(w[0], w[1], w[2], w[3]);
+}
 
 template <int N>
 __device__ __forceinline__ void block_sum(float (&v)[N], float (*red)[kThreads / 32]) {
@@ -40,14 +64,37 @@ __global__ void __launch_bounds__(kThreads) grouped_rmsnorm_kernel(const uint16_
   const uint16_t* xr = x + (row * groups + g) * dim;
   const uint16_t* wr = w + int64_t(g) * dim;
   float ss[1] = {0.0f};
-  for (int i = threadIdx.x; i < dim; i += kThreads) {
-    const float v = bf(xr[i]);
-    ss[0] += v * v;
+  if ((dim & 7) == 0) {
+    const int vecs = dim >> 3;
+    const uint4* xv = reinterpret_cast<const uint4*>(xr);
+    for (int i = threadIdx.x; i < vecs; i += kThreads) {
+      float vf[8];
+      unpack8(xv[i], vf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) ss[0] += vf[k] * vf[k];
+    }
+    block_sum(ss, red);
+    const float inv = rsqrtf(ss[0] / float(dim) + eps);
+    const uint4* wv = reinterpret_cast<const uint4*>(wr);
+    uint4* ov = reinterpret_cast<uint4*>(out + (row * groups + g) * dim);
+    for (int i = threadIdx.x; i < vecs; i += kThreads) {
+      float vf[8], wf[8], outf[8];
+      unpack8(xv[i], vf);
+      unpack8(wv[i], wf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) outf[k] = vf[k] * inv * (1.0f + wf[k]);
+      ov[i] = pack8(outf);
+    }
+  } else {
+    for (int i = threadIdx.x; i < dim; i += kThreads) {
+      const float v = bf(xr[i]);
+      ss[0] += v * v;
+    }
+    block_sum(ss, red);
+    const float inv = rsqrtf(ss[0] / float(dim) + eps);
+    uint16_t* o = out + (row * groups + g) * dim;
+    for (int i = threadIdx.x; i < dim; i += kThreads) o[i] = to_bf(bf(xr[i]) * inv * (1.0f + bf(wr[i])));
   }
-  block_sum(ss, red);
-  const float inv = rsqrtf(ss[0] / float(dim) + eps);
-  uint16_t* o = out + (row * groups + g) * dim;
-  for (int i = threadIdx.x; i < dim; i += kThreads) o[i] = to_bf(bf(xr[i]) * inv * (1.0f + bf(wr[i])));
 }
 
 template <int HC>
@@ -62,20 +109,52 @@ __global__ void __launch_bounds__(kThreads) hc_combine_kernel(uint16_t* __restri
   float acc[HC];
 #pragma unroll
   for (int c = 0; c < HC; ++c) acc[c] = 0.0f;
-  for (int i = threadIdx.x; i < width; i += kThreads) {
-    const float v = bf(nr[i]);
+  if ((dim & 7) == 0 && (ld_y & 7) == 0) {
+    const int vec_w = width >> 3, vec_d = dim >> 3;
+    const uint4* nrv = reinterpret_cast<const uint4*>(nr);
+    for (int i = threadIdx.x; i < vec_w; i += kThreads) {
+      float vf[8];
+      unpack8(nrv[i], vf);
 #pragma unroll
-    for (int c = 0; c < HC; ++c) acc[c] = fmaf(v, bf(inject[int64_t(c) * width + i]), acc[c]);
-  }
-  block_sum(acc, red);
-  float a[HC];
+      for (int c = 0; c < HC; ++c) {
+        float inf[8];
+        unpack8(reinterpret_cast<const uint4*>(inject + int64_t(c) * width)[i], inf);
 #pragma unroll
-  for (int c = 0; c < HC; ++c) a[c] = 2.0f / (1.0f + __expf(-acc[c] / float(HC)));
-  uint16_t* sr = streams + row * width;
-  const uint16_t* yr = y + row * ld_y;
-  for (int i = threadIdx.x; i < width; i += kThreads) {
-    const int c = i / dim;
-    sr[i] = to_bf(bf(sr[i]) + a[c] * bf(yr[i - c * dim]));
+        for (int k = 0; k < 8; ++k) acc[c] = fmaf(vf[k], inf[k], acc[c]);
+      }
+    }
+    block_sum(acc, red);
+    float a[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) a[c] = 2.0f / (1.0f + __expf(-acc[c] / float(HC)));
+    uint4* srv = reinterpret_cast<uint4*>(streams + row * width);
+    const uint4* yrv = reinterpret_cast<const uint4*>(y + row * ld_y);
+    for (int i = threadIdx.x; i < vec_w; i += kThreads) {
+      const int c = i / vec_d;
+      const float ac = a[c];
+      float sf[8], yf[8], outf[8];
+      unpack8(srv[i], sf);
+      unpack8(yrv[i - c * vec_d], yf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) outf[k] = sf[k] + ac * yf[k];
+      srv[i] = pack8(outf);
+    }
+  } else {
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+      const float v = bf(nr[i]);
+#pragma unroll
+      for (int c = 0; c < HC; ++c) acc[c] = fmaf(v, bf(inject[int64_t(c) * width + i]), acc[c]);
+    }
+    block_sum(acc, red);
+    float a[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) a[c] = 2.0f / (1.0f + __expf(-acc[c] / float(HC)));
+    uint16_t* sr = streams + row * width;
+    const uint16_t* yr = y + row * ld_y;
+    for (int i = threadIdx.x; i < width; i += kThreads) {
+      const int c = i / dim;
+      sr[i] = to_bf(bf(sr[i]) + a[c] * bf(yr[i - c * dim]));
+    }
   }
 }
 
@@ -94,10 +173,26 @@ __global__ void __launch_bounds__(kThreads) hc_gate_partial_kernel(const uint16_
 #pragma unroll
   for (int c = 0; c < HC; ++c) acc[c] = 0.0f;
   const int i0 = chunk * kGateChunk, i1 = min(width, i0 + kGateChunk);
-  for (int i = i0 + threadIdx.x; i < i1; i += kThreads) {
-    const float v = bf(nr[i]);
+  if ((width & 7) == 0) {
+    const int v0 = i0 >> 3, v1 = i1 >> 3;
+    const uint4* nrv = reinterpret_cast<const uint4*>(nr);
+    for (int i = v0 + threadIdx.x; i < v1; i += kThreads) {
+      float vf[8];
+      unpack8(nrv[i], vf);
 #pragma unroll
-    for (int c = 0; c < HC; ++c) acc[c] = fmaf(v, bf(inject[int64_t(c) * width + i]), acc[c]);
+      for (int c = 0; c < HC; ++c) {
+        float inf[8];
+        unpack8(reinterpret_cast<const uint4*>(inject + int64_t(c) * width)[i], inf);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[c] = fmaf(vf[k], inf[k], acc[c]);
+      }
+    }
+  } else {
+    for (int i = i0 + threadIdx.x; i < i1; i += kThreads) {
+      const float v = bf(nr[i]);
+#pragma unroll
+      for (int c = 0; c < HC; ++c) acc[c] = fmaf(v, bf(inject[int64_t(c) * width + i]), acc[c]);
+    }
   }
   block_sum(acc, red);
   if (threadIdx.x < HC) partial[(int64_t(row) * gridDim.x + chunk) * HC + threadIdx.x] = acc[threadIdx.x];
@@ -116,11 +211,27 @@ __global__ void __launch_bounds__(kThreads) hc_apply_kernel(uint16_t* __restrict
   }
   __syncthreads();
   const int width = HC * dim;
-  uint16_t* sr = streams + int64_t(row) * width;
-  const uint16_t* yr = y + int64_t(row) * ld_y;
-  for (int i = blockIdx.x * kThreads + threadIdx.x; i < width; i += gridDim.x * kThreads) {
-    const int c = i / dim;
-    sr[i] = to_bf(bf(sr[i]) + a[c] * bf(yr[i - c * dim]));
+  if ((dim & 7) == 0 && (ld_y & 7) == 0) {
+    const int vec_w = width >> 3, vec_d = dim >> 3;
+    uint4* srv = reinterpret_cast<uint4*>(streams + int64_t(row) * width);
+    const uint4* yrv = reinterpret_cast<const uint4*>(y + int64_t(row) * ld_y);
+    for (int i = blockIdx.x * kThreads + threadIdx.x; i < vec_w; i += gridDim.x * kThreads) {
+      const int c = i / vec_d;
+      const float ac = a[c];
+      float sf[8], yf[8], outf[8];
+      unpack8(srv[i], sf);
+      unpack8(yrv[i - c * vec_d], yf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) outf[k] = sf[k] + ac * yf[k];
+      srv[i] = pack8(outf);
+    }
+  } else {
+    uint16_t* sr = streams + int64_t(row) * width;
+    const uint16_t* yr = y + int64_t(row) * ld_y;
+    for (int i = blockIdx.x * kThreads + threadIdx.x; i < width; i += gridDim.x * kThreads) {
+      const int c = i / dim;
+      sr[i] = to_bf(bf(sr[i]) + a[c] * bf(yr[i - c * dim]));
+    }
   }
 }
 
@@ -185,13 +296,39 @@ __global__ void __launch_bounds__(kThreads) ple_gate_kernel(const uint16_t* __re
   const int c = blockIdx.x % hc;
   const int64_t base = (row * hc + c) * dim;
   float d[1] = {0.0f};
-  for (int i = threadIdx.x; i < dim; i += kThreads) d[0] = fmaf(bf(key_n[base + i]), bf(query_n[base + i]), d[0]);
-  block_sum(d, red);
-  const float x = d[0] * rsqrtf(float(dim));
-  const float sq = copysignf(sqrtf(fmaxf(fabsf(x), 1e-6f)), x);
-  const float g = 1.0f / (1.0f + __expf(-sq));
-  const uint16_t* vr = value + row * dim;
-  for (int i = threadIdx.x; i < dim; i += kThreads) gated[base + i] = to_bf(g * bf(vr[i]));
+  if ((dim & 7) == 0) {
+    const int vecs = dim >> 3;
+    const uint4* kv = reinterpret_cast<const uint4*>(key_n + base);
+    const uint4* qv = reinterpret_cast<const uint4*>(query_n + base);
+    for (int i = threadIdx.x; i < vecs; i += kThreads) {
+      float kf[8], qf[8];
+      unpack8(kv[i], kf);
+      unpack8(qv[i], qf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) d[0] = fmaf(kf[k], qf[k], d[0]);
+    }
+    block_sum(d, red);
+    const float x = d[0] * rsqrtf(float(dim));
+    const float sq = copysignf(sqrtf(fmaxf(fabsf(x), 1e-6f)), x);
+    const float g = 1.0f / (1.0f + __expf(-sq));
+    const uint4* vv = reinterpret_cast<const uint4*>(value + row * dim);
+    uint4* gv = reinterpret_cast<uint4*>(gated + base);
+    for (int i = threadIdx.x; i < vecs; i += kThreads) {
+      float vf[8], outf[8];
+      unpack8(vv[i], vf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) outf[k] = g * vf[k];
+      gv[i] = pack8(outf);
+    }
+  } else {
+    for (int i = threadIdx.x; i < dim; i += kThreads) d[0] = fmaf(bf(key_n[base + i]), bf(query_n[base + i]), d[0]);
+    block_sum(d, red);
+    const float x = d[0] * rsqrtf(float(dim));
+    const float sq = copysignf(sqrtf(fmaxf(fabsf(x), 1e-6f)), x);
+    const float g = 1.0f / (1.0f + __expf(-sq));
+    const uint16_t* vr = value + row * dim;
+    for (int i = threadIdx.x; i < dim; i += kThreads) gated[base + i] = to_bf(g * bf(vr[i]));
+  }
 }
 
 // One thread per (sequence, channel); kernel 4, dilation 3: 9 earlier inputs.
@@ -314,5 +451,11 @@ extern "C" cudaError_t blz_ple_conv(const uint16_t* gated_n, const uint16_t* gat
   const dim3 grid(unsigned((channels + 127) / 128), unsigned(seqs));
   ple_conv_kernel<<<grid, 128, 0, stream>>>(gated_n, gated, seq_start, slots, channels, weight, state, write_state,
                                             streams);
+  return cudaGetLastError();
+}
+
+
+extern "C" cudaError_t blz_ngram_commit(int64_t* hist, int64_t previous, int64_t last, int single, cudaStream_t stream) {
+  ngram_commit_kernel<<<1, 1, 0, stream>>>(hist, previous, last, single);
   return cudaGetLastError();
 }

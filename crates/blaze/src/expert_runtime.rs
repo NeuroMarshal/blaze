@@ -226,6 +226,24 @@ impl MoeEngine {
             sys::blz_moe_engine_forward(self.0, layer as i32, x, tokens as i32, ids, weights, out, stream.0)
         }, "moe")
     }
+
+    pub(crate) fn can_split_narrow(&self, tokens: usize, stream: &Stream) -> bool {
+        tokens > 0 && unsafe { sys::blz_moe_engine_can_split_narrow(self.0, tokens as i32, stream.0) != 0 }
+    }
+
+    pub(crate) unsafe fn forward_begin(&self, layer: usize, x: *const u16, tokens: usize, ids: *const i32,
+        weights: *const f32, stream: &Stream) -> Result<()> {
+        check(unsafe {
+            sys::blz_moe_engine_forward_begin(self.0, layer as i32, x, tokens as i32, ids, weights, stream.0)
+        }, "moe begin")
+    }
+
+    pub(crate) unsafe fn forward_end(&self, layer: usize, tokens: usize, weights: *const f32,
+        out: *mut u16, stream: &Stream) -> Result<()> {
+        check(unsafe {
+            sys::blz_moe_engine_forward_end(self.0, layer as i32, tokens as i32, weights, out, stream.0)
+        }, "moe end")
+    }
 }
 
 impl Drop for MoeEngine {

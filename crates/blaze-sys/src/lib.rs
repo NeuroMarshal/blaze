@@ -124,6 +124,9 @@ unsafe extern "C" {
     pub fn blz_gdn_recurrent(qkv: *const bf16, g: *const f32, beta: *const f32, seq_start: *const i32,
                              slots: *const i32, seqs: c_int, tokens: c_int, k_heads: c_int, v_heads: c_int, dk: c_int,
                              dv: c_int, state: *mut f32, out: *mut bf16, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_gdn_conv_prefill(x: *const bf16, ldx: i64, seq_start: *const i32, slots: *const i32, tokens: c_int,
+                                channels: c_int, kernel: c_int, weight: *const bf16, state: *mut bf16, out: *mut bf16,
+                                stream: cudaStream_t) -> cudaError_t;
     pub fn blz_gdn_conv_ex(x: *const bf16, ldx: i64, seq_start: *const i32, slots: *const i32, seqs: c_int,
                            channels: c_int, kernel: c_int, weight: *const bf16, state: *mut bf16, out: *mut bf16,
                            write_state: c_int, s: cudaStream_t) -> cudaError_t;
@@ -131,6 +134,13 @@ unsafe extern "C" {
                                 slots: *const i32, seqs: c_int, tokens: c_int, k_heads: c_int, v_heads: c_int, dk: c_int,
                                 dv: c_int, state: *mut f32, out: *mut bf16, write_state: c_int, s: cudaStream_t)
                                 -> cudaError_t;
+    pub fn blz_gdn_conv_commit_batch(qkv_ptrs: *const *mut bf16, weight_ptrs: *const *const bf16,
+                                     state_ptrs: *const *mut bf16, layers: c_int, meta: *const i32, channels: c_int,
+                                     kernel: c_int, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_gdn_recurrent_commit_batch(qkv_ptrs: *const *const bf16, g_ptrs: *const *const f32,
+                                          beta_ptrs: *const *const f32, state_ptrs: *const *mut f32, layers: c_int,
+                                          meta: *const i32, k_heads: c_int, v_heads: c_int, dk: c_int, dv: c_int,
+                                          s: cudaStream_t) -> cudaError_t;
     pub fn blz_argmax_bf16(logits: *const bf16, rows: c_int, vocab: c_int, ld: i64, out: *mut i32,
                            s: cudaStream_t) -> cudaError_t;
     pub fn blz_argmax_part(logits: *const bf16, rows: c_int, vocab: c_int, ld: i64, col0: c_int, pairs: *mut f32,
@@ -290,8 +300,17 @@ pub struct blz_nvfp4_row_cache {
 
 unsafe extern "C" {
     pub fn blz_nvfp4_row_cache_invalidate(cache: blz_nvfp4_row_cache, loc: blz_index_ptr, n: i64, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_nvfp4_qsa_sparse_prefill_counts(
+        q: *const c_void, q_stride_row: i64, q_stride_head: i64, q_heads: c_int, pool: blz_nvfp4_pool,
+        req_to_token: *const i32, req_stride: i64, req_indices: blz_index_ptr, indices: *const i32,
+        idx_stride_row: i64, idx_stride_group: i64, topk: c_int, counts: *const i32, cu_q: *const i32,
+        kv_lens: *const i32, stage_cu: *const i32, batch: c_int, total_q: c_int, scale: f32, dtype: c_int,
+        out: *mut c_void, out_stride_row: i64, out_stride_head: i64, s: cudaStream_t,
+    ) -> cudaError_t;
     pub fn blz_nvfp4_qsa_stage(pool: blz_nvfp4_pool, req_to_token: *const i32, req_stride: i64, req_indices: blz_index_ptr, cu_k: *const i32,
                                batch: c_int, max_k: i64, out: blz_nvfp4_pool, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_kv_host_publish(packed: blz_nvfp4_pool, host: blz_nvfp4_pool, cache: blz_nvfp4_row_cache,
+                               slots: *const i64, rows: c_int, s: cudaStream_t) -> cudaError_t;
     pub fn blz_kv_host_gather(pool: blz_nvfp4_pool, cache: blz_nvfp4_row_cache, table: *const i32, ldt: i64, counts: *const i32, rows: c_int,
                               max_count: c_int, out: blz_nvfp4_pool, out_stride: i64, fills: *mut i32, fill_n: *mut i32, fill_cap: c_int,
                               s: cudaStream_t) -> cudaError_t;
@@ -421,7 +440,7 @@ pub const BLZ_TOPK_LIMIT: usize = 128;
 pub const BLZ_GEMV_WIDE_MAX_ROWS: usize = 8;
 pub const BLZ_GEMV_WIDE_MAX_K: usize = 16384;
 pub const BLZ_GEMV_WIDE_MAX_SMEM: usize = 96 * 1024;
-pub const BLZ_MOE_MAX_TOKENS: usize = 8;
+pub const BLZ_MOE_MAX_TOKENS: usize = 16;
 
 unsafe extern "C" {
     pub fn blz_nvfp4_gemv(x: *const bf16, ldx: i64, w: *const u8, scale: *const u8, alpha: *const f32, y: *mut bf16,
@@ -549,6 +568,11 @@ unsafe extern "C" {
     pub fn blz_moe_engine_reserve_extra_gpu(e: *mut blz_moe_engine, bytes: usize, stream: cudaStream_t) -> cudaError_t;
     pub fn blz_moe_engine_forward(e: *mut blz_moe_engine, layer: c_int, x: *const bf16, tokens: c_int, ids: *const i32,
                                   w: *const f32, out: *mut bf16, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_moe_engine_can_split_narrow(e: *const blz_moe_engine, tokens: c_int, s: cudaStream_t) -> c_int;
+    pub fn blz_moe_engine_forward_begin(e: *mut blz_moe_engine, layer: c_int, x: *const bf16, tokens: c_int, ids: *const i32,
+                                        w: *const f32, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_moe_engine_forward_end(e: *mut blz_moe_engine, layer: c_int, tokens: c_int, w: *const f32, out: *mut bf16,
+                                      s: cudaStream_t) -> cudaError_t;
 }
 
 // Hyper-connections and per-layer n-gram embeddings
@@ -576,6 +600,9 @@ unsafe extern "C" {
                           -> cudaError_t;
     pub fn blz_ple_gate(key_n: *const bf16, query_n: *const bf16, value: *const bf16, rows: c_int, hc: c_int, dim: c_int,
                         gated: *mut bf16, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_ngram_commit(hist: *mut i64, previous: i64, last: i64, single: c_int, stream: cudaStream_t) -> cudaError_t;
+    pub fn blz_qsa_commit_ring(buffers: *const *mut u16, layers: c_int, ratio: c_int, dim: c_int, row: usize, slot: usize,
+                               start: usize, accepted: usize, offset: usize, save: c_int, stream: cudaStream_t) -> cudaError_t;
     pub fn blz_ple_conv(gated_n: *const bf16, gated: *const bf16, seq_start: *const i32, slots: *const i32, seqs: c_int,
                         channels: c_int, kernel: c_int, dilation: c_int, weight: *const bf16, state: *mut bf16,
                         write_state: c_int, streams: *mut bf16, s: cudaStream_t) -> cudaError_t;

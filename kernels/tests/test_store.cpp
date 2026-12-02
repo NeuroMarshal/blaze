@@ -171,7 +171,7 @@ int check(bool modelopt, const std::string& prefix) {
             prefix + std::to_string(l) + ".mlp.experts." + std::to_string(e) + "." + proj[m] + "_proj.";
         std::vector<uint8_t> gb(4);
         std::memcpy(gb.data(), &x.g[m], 4);
-        auto& sh = shard[(l + e) % 2];  // tensors of one expert spread over both shards
+        auto& sh = shard[(l + e + m) % 2];  // tensors of one expert spread over both shards
         sh.push_back({base + (modelopt ? "weight" : "weight_packed"), "U8", {rows, k / 2}, x.c[m]});
         sh.push_back({base + "weight_scale", "F8_E4M3", {rows, k / 16}, x.s[m]});
         sh.push_back({base + (modelopt ? "weight_scale_2" : "weight_global_scale"), "F32", {1}, gb});
@@ -194,6 +194,22 @@ int check(bool modelopt, const std::string& prefix) {
     std::printf("geometry or prefix mismatch\n");
     ++bad;
   }
+  std::vector<uint8_t> streamed(ex.size() * store.record_stride(), 0xab);
+  std::atomic<size_t> completed{0};
+  for (size_t first = 0; first < ex.size(); first += 2) {
+    store.stream_load([](int, int e) { return e != 1; },
+                      [&](int l, int e) { return streamed.data() + (size_t(l) * E + e) * store.record_stride(); },
+                      [](int, int, uint8_t*) {}, 4, completed, first, std::min(first + 2, ex.size()));
+  }
+  if (completed != size_t(L * (E - 1)) * store.record_stride()) ++bad;
+  std::vector<uint8_t> streamed_defer(ex.size() * store.record_stride(), 0xab);
+  std::atomic<size_t> completed_defer{0};
+  store.stream_load([](int, int e) { return e != 1; },
+                    [&](int l, int e) { return streamed_defer.data() + (size_t(l) * E + e) * store.record_stride(); },
+                    [](int, int, uint8_t*) {}, 4, completed_defer, 0, ex.size(),
+                    [](int, int) { return true; });
+  if (completed_defer != size_t(L * (E - 1)) * store.record_stride()) ++bad;
+  if (streamed_defer != streamed) ++bad;
   std::vector<uint8_t> want(store.record_stride()), got(store.record_stride());
   for (size_t i = 0; i < ex.size(); ++i) {
     const Expert& x = ex[i];
@@ -201,6 +217,12 @@ int check(bool modelopt, const std::string& prefix) {
     std::fill(want.begin(), want.end(), 0);
     expert::pack_record(geo, x.c[0].data(), x.s[0].data(), x.c[1].data(), x.s[1].data(), x.c[2].data(), x.s[2].data(),
                         want.data());
+    const uint8_t* record = streamed.data() + i * store.record_stride();
+    if (e == 1) {
+      if (!std::all_of(record, record + store.record_stride(), [](uint8_t v) { return v == 0xab; })) ++bad;
+    } else if (std::memcmp(record, want.data(), store.record_stride()) != 0) {
+      ++bad;
+    }
     store.read(l, e, got.data());
     bool rec_ok = std::memcmp(want.data(), got.data(), want.size()) == 0;
     std::fill(got.begin(), got.end(), 0);

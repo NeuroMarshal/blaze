@@ -4,11 +4,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace blaze {
 
@@ -65,6 +70,22 @@ HybridMoe::HybridMoe(const HybridConfig& cfg) : cfg_(cfg) {
     HeatProfile profile = load_heat(cfg_.swap.heat_path, L, E);
     heat = std::move(profile.recent), heat_long = std::move(profile.longterm);
   }
+  if (heat.size() == n && store_->main_layers() < L) {
+    const size_t main_n = size_t(store_->main_layers()) * E;
+    double sum = 0.0, mtp_max = 0.0;
+    size_t pos_cnt = 0;
+    for (size_t i = 0; i < main_n; ++i)
+      if (heat[i] > 0.0) {
+        sum += heat[i];
+        ++pos_cnt;
+      }
+    for (size_t i = main_n; i < n; ++i) mtp_max = std::max(mtp_max, heat[i]);
+    if (pos_cnt > 0 && mtp_max == 0.0) {
+      const double seed = (sum / double(pos_cnt)) * 1.5;
+      std::fill(heat.begin() + main_n, heat.end(), seed);
+      if (heat_long.size() == n) std::fill(heat_long.begin() + main_n, heat_long.end(), seed);
+    }
+  }
   if (heat_long.size() != n) heat_long = heat;
   placement_ = place_experts(L, E, heat, capacity_[0] - spare[0], capacity_[1] - spare[1], capacity_[2] - spare[2],
                              heat_long, cfg_.layer_begin, cfg_.layer_end);
@@ -97,12 +118,41 @@ HybridMoe::HybridMoe(const HybridConfig& cfg) : cfg_(cfg) {
                              std::to_string(avail >> 20) + " MiB available, " + std::to_string(host_reserve >> 20) +
                              " MiB must stay free (lower the RAM budget)");
   if (capacity_[2] > 0) {
-    // the kernel zeroes and pins every page: about 1 GiB/s
     char label[96];
     std::snprintf(label, sizeof(label), "pinning %.1f GiB of host RAM for %d RAM-tier expert slots",
                   arena / double(1 << 30), capacity_[2]);
     Stage stage(label);
-    check(cudaHostAlloc(reinterpret_cast<void**>(&ram_), arena, cudaHostAllocPortable), "RAM arena");
+    bool pinned = false;
+#ifdef __linux__
+    void* mem = mmap(nullptr, arena, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem != MAP_FAILED) {
+      // First-touch of a multi-GiB pinned arena can otherwise stall every loader on THP compaction.
+      madvise(mem, arena, MADV_NOHUGEPAGE);
+      const int pt = std::max(1, std::min(16, cfg_.load_threads));
+      const size_t slice = ((arena + size_t(pt) - 1) / size_t(pt) + 4095) & ~size_t(4095);
+      std::vector<std::thread> touchers;
+      for (int t = 0; t < pt; ++t) {
+        const size_t b0 = size_t(t) * slice;
+        if (b0 >= arena) break;
+        const size_t b1 = std::min(arena, b0 + slice);
+        touchers.emplace_back([mem, b0, b1] {
+          volatile uint8_t* p = static_cast<volatile uint8_t*>(mem);
+          for (size_t off = b0; off < b1; off += 4096) p[off] = 0;
+        });
+      }
+      for (auto& th : touchers) th.join();
+      if (cudaHostRegister(mem, arena, cudaHostRegisterPortable) == cudaSuccess) {
+        ram_ = static_cast<uint8_t*>(mem);
+        ram_arena_bytes_ = arena;
+        ram_mmap_ = true;
+        pinned = true;
+      } else {
+        cudaGetLastError();
+        munmap(mem, arena);
+      }
+    }
+#endif
+    if (!pinned) check(cudaHostAlloc(reinterpret_cast<void**>(&ram_), arena, cudaHostAllocPortable), "RAM arena");
     stage.end("%.2f GiB/s", arena / double(1 << 30) / std::max(1e-9, stage.seconds()));
   }
   for (size_t i = 0; i < n; ++i)
@@ -209,7 +259,16 @@ HybridMoe::~HybridMoe() {
     for (cudaStream_t st : {swap_stream_[1], d2h_stream_[1]})
       if (st) cudaStreamDestroy(st);
   }
-  if (ram_) cudaFreeHost(ram_);
+  if (ram_) {
+    if (ram_mmap_) {
+#ifdef __linux__
+      cudaHostUnregister(ram_);
+      munmap(ram_, ram_arena_bytes_);
+#endif
+    } else {
+      cudaFreeHost(ram_);
+    }
+  }
   if (mail_) cudaFreeHost(mail_);
   if (heat_host_) cudaFreeHost(heat_host_);
   if (table_host_) cudaFreeHost(table_host_);
@@ -227,48 +286,10 @@ HybridStats HybridMoe::stats() const {
 }
 
 void HybridMoe::load_tiers() {
-  // Experts are laid out from the checkpoint straight into their tier: RAM-tier records into the pinned arena,
-  // GPU-tier records through a pinned staging buffer per loader thread.
+  // Experts are streamed sequentially from checkpoint shards in large O_DIRECT windows, packed in parallel onto
+  // CPU cores directly into the RAM arena or temporary buffers uploaded asynchronously to GPU0 / GPU1.
   const int L = store_->num_layers(), E = store_->num_experts();
   const size_t n = size_t(L) * E;
-  std::atomic<size_t> next{0}, done_bytes{0};
-  std::atomic<bool> failed{false};
-  std::string error;
-  auto work = [&] {
-    try {
-      uint8_t* staging = nullptr;
-      cudaStream_t streams[2] = {nullptr, nullptr};
-      check(cudaHostAlloc(reinterpret_cast<void**>(&staging), stride_, cudaHostAllocPortable), "staging");
-      for (size_t i; !failed && (i = next++) < n;) {
-        const Tier t = placement_.tier[i];
-        if (t == Tier::kSsd) continue;
-        const int l = int(i / E), e = int(i % E);
-        // O_DIRECT: the checkpoint bypasses the page cache, which would otherwise hold it next to the pinned copies
-        // and push the rest of the host memory to swap.
-        if (t == Tier::kRam) {
-          store_->read(l, e, ram_slot(placement_.slot[i]), true);
-        } else {
-          store_->read(l, e, staging, true);
-          const int dev = t == Tier::kGpu0 ? cfg_.gpu0 : cfg_.gpu1;
-          uint8_t* dst = gpu_slot(t, placement_.slot[i]);
-          check(cudaSetDevice(dev), "set device");
-          cudaStream_t& s = streams[t == Tier::kGpu0 ? 0 : 1];
-          if (!s) check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
-          check(cudaMemcpyAsync(dst, staging, stride_, cudaMemcpyHostToDevice, s), "upload");
-          check(cudaStreamSynchronize(s), "upload sync");
-        }
-        done_bytes += stride_;
-      }
-      for (int d = 0; d < 2; ++d)
-        if (streams[d]) {
-          cudaSetDevice(d == 0 ? cfg_.gpu0 : cfg_.gpu1);
-          cudaStreamDestroy(streams[d]);
-        }
-      cudaFreeHost(staging);
-    } catch (const std::exception& ex) {
-      if (!failed.exchange(true)) error = ex.what();
-    }
-  };
   size_t total = 0;
   for (size_t i = 0; i < n; ++i) total += placement_.tier[i] == Tier::kSsd ? 0 : stride_;
   const int threads = std::max(1, cfg_.load_threads);
@@ -276,51 +297,176 @@ void HybridMoe::load_tiers() {
   std::snprintf(label, sizeof(label), "reading %.1f GiB of experts from the checkpoint (%d threads, O_DIRECT)",
                 total / double(1 << 30), threads);
   Stage stage(label, double(total), "B");
-  std::atomic<int> running{threads};
-  std::vector<std::thread> pool;
-  for (int t = 0; t < threads; ++t) pool.emplace_back([&] { work(), --running; });
-  while (running > 0) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    stage.progress(double(done_bytes));
+
+  struct GpuUploader {
+    int dev = -1;
+    cudaStream_t stream = nullptr;
+    uint8_t* pinned[2] = {nullptr, nullptr};
+    cudaEvent_t done[2] = {nullptr, nullptr};
+    int next = 0;
+    std::mutex mu;
+  } gpu_up[2];
+
+  const int gpu_devs[2] = {cfg_.gpu0, cfg_.gpu1};
+  std::mutex scratch_mu;
+  std::vector<uint8_t*> scratch_free;
+  std::vector<uint8_t*> scratch_all;
+
+  auto cleanup_resources = [&] {
+    for (int d = 0; d < 2; ++d) {
+      if (gpu_up[d].dev < 0) continue;
+      cudaSetDevice(gpu_up[d].dev);
+      if (gpu_up[d].stream) cudaStreamSynchronize(gpu_up[d].stream);
+      for (int h = 0; h < 2; ++h) {
+        if (gpu_up[d].done[h]) cudaEventDestroy(gpu_up[d].done[h]);
+        if (gpu_up[d].pinned[h]) cudaFreeHost(gpu_up[d].pinned[h]);
+      }
+      if (gpu_up[d].stream) cudaStreamDestroy(gpu_up[d].stream);
+    }
+    for (uint8_t* p : scratch_all) std::free(p);
+  };
+
+  try {
+    for (int d = 0; d < 2; ++d) {
+      if (gpu_devs[d] < 0) continue;
+      gpu_up[d].dev = gpu_devs[d];
+      check(cudaSetDevice(gpu_up[d].dev), "set device");
+      check(cudaStreamCreateWithFlags(&gpu_up[d].stream, cudaStreamNonBlocking), "upload stream");
+      for (int h = 0; h < 2; ++h) {
+        check(cudaHostAlloc(reinterpret_cast<void**>(&gpu_up[d].pinned[h]), stride_, cudaHostAllocPortable), "staging");
+        check(cudaEventCreateWithFlags(&gpu_up[d].done[h], cudaEventDisableTiming), "upload event");
+      }
+    }
+
+    std::atomic<size_t> done_bytes{0};
+    std::atomic<bool> stop_progress{false};
+    std::thread progress([&] {
+      while (!stop_progress.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        stage.progress(double(done_bytes.load(std::memory_order_relaxed)));
+      }
+    });
+
+    auto want = [&](int l, int e) { return placement_.tier[size_t(l) * E + e] != Tier::kSsd; };
+    auto defer_scales = [&](int l, int e) { return placement_.tier[size_t(l) * E + e] != Tier::kRam; };
+    auto acquire_dst = [&](int l, int e) -> uint8_t* {
+      const size_t i = size_t(l) * E + e;
+      if (placement_.tier[i] == Tier::kRam) return ram_slot(placement_.slot[i]);
+      std::lock_guard<std::mutex> lk(scratch_mu);
+      if (!scratch_free.empty()) {
+        uint8_t* p = scratch_free.back();
+        scratch_free.pop_back();
+        return p;
+      }
+      uint8_t* p = static_cast<uint8_t*>(std::aligned_alloc(64, stride_));
+      if (!p) throw std::bad_alloc();
+      scratch_all.push_back(p);
+      return p;
+    };
+    auto on_complete = [&](int l, int e, uint8_t* dst) {
+      const size_t i = size_t(l) * E + e;
+      const Tier t = placement_.tier[i];
+      if (t == Tier::kRam) return;
+      const int d = t == Tier::kGpu0 ? 0 : 1;
+      GpuUploader& up = gpu_up[d];
+      uint8_t* gpu_dst = gpu_slot(t, placement_.slot[i]);
+      {
+        std::lock_guard<std::mutex> lk(up.mu);
+        check(cudaSetDevice(up.dev), "set device");
+        const int h = up.next;
+        up.next ^= 1;
+        check(cudaEventSynchronize(up.done[h]), "upload wait");
+        std::memcpy(up.pinned[h], dst, stride_);
+        check(cudaMemcpyAsync(gpu_dst, up.pinned[h], stride_, cudaMemcpyHostToDevice, up.stream), "upload");
+        check(cudaEventRecord(up.done[h], up.stream), "upload event");
+      }
+      {
+        std::lock_guard<std::mutex> lk(scratch_mu);
+        scratch_free.push_back(dst);
+      }
+    };
+
+    try {
+      store_->stream_load(want, acquire_dst, on_complete, threads, done_bytes, 0, n, defer_scales);
+      for (int d = 0; d < 2; ++d) {
+        if (gpu_up[d].dev < 0) continue;
+        check(cudaSetDevice(gpu_up[d].dev), "set device");
+        check(cudaStreamSynchronize(gpu_up[d].stream), "upload sync");
+      }
+    } catch (...) {
+      stop_progress.store(true, std::memory_order_release);
+      progress.join();
+      throw;
+    }
+    stop_progress.store(true, std::memory_order_release);
+    progress.join();
+    check(cudaSetDevice(cfg_.gpu0), "set gpu0");
+    const double s = stage.seconds();
+    stage.end("%.1f GiB at %.2f GB/s", done_bytes / double(1 << 30), done_bytes / std::max(1e-9, s) / 1e9);
+  } catch (...) {
+    cleanup_resources();
+    cudaSetDevice(cfg_.gpu0);
+    throw;
   }
-  for (auto& t : pool) t.join();
-  if (failed) throw std::runtime_error(error);
-  const double s = stage.seconds();
-  stage.end("%.1f GiB at %.2f GB/s", done_bytes / double(1 << 30), done_bytes / std::max(1e-9, s) / 1e9);
+  cleanup_resources();
+  check(cudaSetDevice(cfg_.gpu0), "set gpu0");
+}
+
+namespace {
+blz_moe_layer make_moe_layer(const HybridConfig& cfg, const ExpertStore& store, size_t stride,
+                             const int32_t* slot0_dev, const int32_t* slot1_dev, const uint8_t* pool0,
+                             const float* mult0, uint32_t* heat_dev, bool resident_only, const uint8_t* extra_pool,
+                             int base_slots, int layer, const float* w, bool deferral, bool allow_defer) {
+  const expert::Geometry geo = store.geometry();
+  const int E = store.num_experts();
+  return blz_moe_layer{geo.hidden,
+                       geo.inter,
+                       E,
+                       cfg.topk,
+                       slot0_dev + size_t(layer) * E,
+                       cfg.gpu1 >= 0 ? slot1_dev + size_t(layer) * E : nullptr,
+                       pool0,
+                       int64_t(stride),
+                       mult0 + size_t(layer) * E * 3,
+                       resident_only ? nullptr : heat_dev + size_t(layer) * E,
+                       deferral && allow_defer && layer < cfg.defer_last,
+                       cfg.defer_min_rank,
+                       w,
+                       cfg.imm_heat,
+                       cfg.defer_ssd_rank >= 0 ? cfg.defer_ssd_rank : cfg.defer_min_rank,
+                       cfg.gate_cap,
+                       cfg.up_cap,
+                       resident_only,
+                       extra_pool,
+                       base_slots};
+}
+}  // namespace
+
+cudaError_t HybridMoe::forward_begin(int layer, const uint16_t* x, int tokens, const int32_t* ids, const float* w,
+                                     cudaStream_t stream, bool allow_defer) {
+  const bool deferral = ws_.defer && cfg_.defer_last >= 0;
+  const blz_moe_layer l = make_moe_layer(cfg_, *store_, stride_, slot0_dev_, slot1_dev_, pool0_, mult0_, heat_dev_,
+                                         resident_only(), extra_pool_, capacity_[0], layer, w, deferral, allow_defer);
+  cudaError_t err = deferral ? blz_moe_defer_collect(l.hidden, tokens, &ws_, stream) : cudaSuccess;
+  if (err != cudaSuccess) return err;
+  return blz_moe_gpu_route_layer(&l, layer, x, tokens, ids, &ws_, stream);
+}
+
+cudaError_t HybridMoe::forward_end(int layer, int tokens, const float* w, uint16_t* out, cudaStream_t stream,
+                                   bool allow_defer) {
+  const bool deferral = ws_.defer && cfg_.defer_last >= 0;
+  const blz_moe_layer l = make_moe_layer(cfg_, *store_, stride_, slot0_dev_, slot1_dev_, pool0_, mult0_, heat_dev_,
+                                         resident_only(), extra_pool_, capacity_[0], layer, w, deferral, allow_defer);
+  const cudaError_t err = deferral ? blz_moe_wait_defer(&ws_, stream) : blz_moe_wait_cpu(&ws_, stream);
+  if (err != cudaSuccess) return err;
+  return blz_moe_combine(&l, tokens, w, &ws_, nullptr, out, stream);
 }
 
 cudaError_t HybridMoe::forward(int layer, const uint16_t* x, int tokens, const int32_t* ids, const float* w,
                                uint16_t* out, cudaStream_t stream, bool allow_defer) {
-  const expert::Geometry geo = store_->geometry();
-  const int E = store_->num_experts();
-  const bool deferral = ws_.defer && cfg_.defer_last >= 0;
-  const blz_moe_layer l{geo.hidden,
-                        geo.inter,
-                        E,
-                        cfg_.topk,
-                        slot0_dev_ + size_t(layer) * E,
-                        cfg_.gpu1 >= 0 ? slot1_dev_ + size_t(layer) * E : nullptr,
-                        pool0_,
-                        int64_t(stride_),
-                        mult0_ + size_t(layer) * E * 3,
-                        resident_only() ? nullptr : heat_dev_ + size_t(layer) * E,
-                        deferral && allow_defer && layer < cfg_.defer_last,
-                        cfg_.defer_min_rank,
-                        w,
-                        cfg_.imm_heat,
-                        cfg_.defer_ssd_rank >= 0 ? cfg_.defer_ssd_rank : cfg_.defer_min_rank,
-                        cfg_.gate_cap,
-                        cfg_.up_cap,
-                        resident_only(),
-                        extra_pool_,
-                        capacity_[0]};
-  cudaError_t err = deferral ? blz_moe_defer_collect(geo.hidden, tokens, &ws_, stream) : cudaSuccess;
+  const cudaError_t err = forward_begin(layer, x, tokens, ids, w, stream, allow_defer);
   if (err != cudaSuccess) return err;
-  err = blz_moe_gpu_route_layer(&l, layer, x, tokens, ids, &ws_, stream);
-  if (err != cudaSuccess) return err;
-  err = deferral ? blz_moe_wait_defer(&ws_, stream) : blz_moe_wait_cpu(&ws_, stream);
-  if (err != cudaSuccess) return err;
-  return blz_moe_combine(&l, tokens, w, &ws_, nullptr, out, stream);
+  return forward_end(layer, tokens, w, out, stream, allow_defer);
 }
 
 }  // namespace blaze

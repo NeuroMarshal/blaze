@@ -53,6 +53,45 @@ __device__ __forceinline__ void copy_row(const uint8_t* ak, const uint8_t* av, c
   }
 }
 
+__global__ void kv_host_tag_writes(blz_nvfp4_row_cache cache, const int64_t* slots, int rows) {
+  const int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r < rows && slots[r] >= 0) {
+    const int slot = int(slots[r]);
+    atomicExch(cache.tag + slot % cache.lines, slot);
+  }
+}
+
+__global__ void kv_host_publish(blz_nvfp4_pool packed, blz_nvfp4_pool host, blz_nvfp4_row_cache cache,
+                                const int64_t* slots, int rows) {
+  const int r = blockIdx.x * kWarps + (threadIdx.x >> 5);
+  if (r >= rows || slots[r] < 0) return;
+  const int slot = int(slots[r]), lane = threadIdx.x & 31;
+  const RowWords rw = row_words(packed);
+  copy_row(packed.k_data, packed.v_data, packed.k_scale, packed.v_scale, r,
+           const_cast<uint8_t*>(host.k_data), const_cast<uint8_t*>(host.v_data),
+           const_cast<uint8_t*>(host.k_scale), const_cast<uint8_t*>(host.v_scale), slot, rw, lane);
+  const int line = slot % cache.lines;
+  if (cache.tag[line] == slot)
+    copy_row(packed.k_data, packed.v_data, packed.k_scale, packed.v_scale, r,
+             cache.k_data, cache.v_data, cache.k_scale, cache.v_scale, line, rw, lane);
+}
+
+__global__ void kv_host_publish_one(blz_nvfp4_pool packed, blz_nvfp4_pool host, blz_nvfp4_row_cache cache,
+                                    const int64_t* slots) {
+  const int64_t raw = slots[0];
+  if (raw < 0) return;
+  const int slot = int(raw), lane = threadIdx.x & 31;
+  const int line = slot % cache.lines;
+  if (lane == 0) cache.tag[line] = slot;
+  __syncwarp();
+  const RowWords rw = row_words(packed);
+  copy_row(packed.k_data, packed.v_data, packed.k_scale, packed.v_scale, 0,
+           const_cast<uint8_t*>(host.k_data), const_cast<uint8_t*>(host.v_data),
+           const_cast<uint8_t*>(host.k_scale), const_cast<uint8_t*>(host.v_scale), slot, rw, lane);
+  copy_row(packed.k_data, packed.v_data, packed.k_scale, packed.v_scale, 0,
+           cache.k_data, cache.v_data, cache.k_scale, cache.v_scale, line, rw, lane);
+}
+
 // grid: (ceil(max_count / kWarps), rows), block: 32 * kWarps; a warp per (row, selected slot)
 __global__ void kv_host_gather_kernel(blz_nvfp4_pool pool, blz_nvfp4_row_cache cache, const int32_t* __restrict__ table,
                                       int64_t ldt, const int32_t* __restrict__ counts, blz_nvfp4_pool out,
@@ -126,5 +165,22 @@ extern "C" cudaError_t blz_kv_host_fill(blz_nvfp4_row_cache cache, blz_nvfp4_poo
   const int blocks = (fill_cap + 255) / 256 < 1024 ? (fill_cap + 255) / 256 : 1024;
   blaze::kv_host_clear_kernel<<<blocks, 256, 0, stream>>>(cache, fills, fill_n, fill_cap);
   blaze::kv_host_claim_kernel<<<blocks * 4, 32 * blaze::kWarps, 0, stream>>>(cache, out, fills, fill_n, fill_cap);
+  return cudaGetLastError();
+}
+
+
+extern "C" cudaError_t blz_kv_host_publish(blz_nvfp4_pool packed, blz_nvfp4_pool host, blz_nvfp4_row_cache cache,
+                                           const int64_t* slots, int rows, cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  if (packed.format != BLZ_KV_NVFP4 || host.format != packed.format) return cudaErrorNotSupported;
+  if (packed.heads != host.heads || packed.dim != host.dim || packed.heads * packed.dim % 64 || cache.lines <= 0)
+    return cudaErrorInvalidValue;
+  if (rows == 1) {
+    blaze::kv_host_publish_one<<<1, 32, 0, stream>>>(packed, host, cache, slots);
+    return cudaGetLastError();
+  }
+  blaze::kv_host_tag_writes<<<(rows + 255) / 256, 256, 0, stream>>>(cache, slots, rows);
+  blaze::kv_host_publish<<<(rows + blaze::kWarps - 1) / blaze::kWarps, blaze::kWarps * 32, 0, stream>>>(
+      packed, host, cache, slots, rows);
   return cudaGetLastError();
 }

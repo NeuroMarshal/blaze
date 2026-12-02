@@ -53,6 +53,14 @@ cudaError_t blz_moe_engine_reserve_extra_gpu(blz_moe_engine* e, size_t bytes, cu
 /// The resident_fast option allows an asynchronous wide pass when every expert is on one GPU and swap is disabled.
 cudaError_t blz_moe_engine_forward(blz_moe_engine* e, int layer, const uint16_t* x, int tokens, const int32_t* ids,
                                    const float* w, uint16_t* out, cudaStream_t stream);
+/// \brief Split narrow MoE forward (tokens <= BLZ_MOE_MAX_TOKENS): begin kicks off GPU0/CPU/GPU1 route computation
+/// and returns immediately so independent GPU0 ops (e.g. shared_expert) can run on the same stream before end() waits
+/// and combines.
+int blz_moe_engine_can_split_narrow(const blz_moe_engine* e, int tokens, cudaStream_t stream);
+cudaError_t blz_moe_engine_forward_begin(blz_moe_engine* e, int layer, const uint16_t* x, int tokens, const int32_t* ids,
+                                         const float* w, cudaStream_t stream);
+cudaError_t blz_moe_engine_forward_end(blz_moe_engine* e, int layer, int tokens, const float* w, uint16_t* out,
+                                       cudaStream_t stream);
 
 #ifdef __cplusplus
 }

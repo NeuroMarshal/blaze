@@ -3,6 +3,8 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
 
 #include "blaze/nvfp4.h"
 #include "blaze/qsa.h"
@@ -51,11 +53,29 @@ __device__ __forceinline__ void load_raw(const blz_nvfp4_pool& pool, int32_t row
 // The 32 values of a share (codes c, scale bytes s2) as floats.
 __device__ __forceinline__ void dequant32(const uint4& c, uint32_t s2, float g, float out[32]) {
   const uint32_t words[4] = {c.x, c.y, c.z, c.w};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(s2 & 0xffffu), __NV_E4M3);
+  const float2 sf = __half22float2(*reinterpret_cast<const __half2*>(&sh));
+  const float s0 = sf.x * g, s1 = sf.y * g;
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const float sc = w < 2 ? s0 : s1;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const __half2_raw cvt =
+          __nv_cvt_fp4x2_to_halfraw2(__nv_fp4x2_storage_t((words[w] >> (8 * b)) & 0xffu), __NV_E2M1);
+      const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&cvt));
+      out[8 * w + 2 * b] = f.x * sc;
+      out[8 * w + 2 * b + 1] = f.y * sc;
+    }
+  }
+#else
   const float s0 = e4m3_to_float(uint8_t(s2)) * g, s1 = e4m3_to_float(uint8_t(s2 >> 8)) * g;
 #pragma unroll
   for (int w = 0; w < 4; ++w)
 #pragma unroll
     for (int j = 0; j < 8; ++j) out[8 * w + j] = e2m1_value((words[w] >> (4 * j)) & 15) * (w < 2 ? s0 : s1);
+#endif
 }
 
 }  // namespace attn

@@ -99,6 +99,25 @@ impl Text {
         bits
     }
 
+    /// Bitset of special / added token IDs `< vocab` (e.g. `</think>`, `<|im_end|>`, tool tokens) so speculative
+    /// candidate shortlists prioritize them above generic frequent tokens.
+    pub fn special_ids(&self, vocab: usize) -> Vec<u64> {
+        let mut bits = vec![0u64; vocab.div_ceil(64)];
+        for &id in self.tok.get_added_tokens_decoder().keys() {
+            let i = id as usize;
+            if i < vocab {
+                bits[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        for &id in &self.eos {
+            let i = id as usize;
+            if i < vocab {
+                bits[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        bits
+    }
+
     /// The raw bytes of token `id`: a byte-level BPE token may hold part of a UTF-8 character, which decoding it
     /// alone turns into U+FFFD.
     pub fn token_bytes(&self, id: u32) -> Vec<u8> {

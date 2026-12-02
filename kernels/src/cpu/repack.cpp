@@ -48,4 +48,54 @@ void pack_groups(const PackSource& src, int k_dim, int g0, int g1, uint8_t* matr
   }
 }
 
+void pack_codes_part(const uint8_t* codes, int k_dim, int groups, size_t code_stride, bool interleaved, int parity,
+                     uint8_t* matrix) {
+  const int blocks = k_dim / 16;
+  const int step = interleaved ? 2 : 1;
+  const int ri0 = interleaved ? (parity & 1) : 0;
+  for (int g = 0; g < groups; ++g) {
+    const uint8_t* row_lo[8];
+    const uint8_t* row_hi[8];
+    for (int ri = ri0; ri < 8; ri += step) {
+      const int d_lo = kRowGroup * g + ri;
+      const int d_hi = d_lo + 8;
+      const size_t r_lo = size_t(interleaved ? (d_lo >> 1) : d_lo);
+      const size_t r_hi = size_t(interleaved ? (d_hi >> 1) : d_hi);
+      row_lo[ri] = codes + r_lo * code_stride;
+      row_hi[ri] = codes + r_hi * code_stride;
+    }
+    uint8_t* u = matrix + unit_offset(g, 0, blocks);
+    for (int b = 0; b < blocks; ++b, u += kUnitBytes) {
+      for (int ri = ri0; ri < 8; ri += step) {
+        const __m128i v = _mm_or_si128(expand_codes(row_lo[ri] + 8 * b),
+                                       _mm_slli_epi16(expand_codes(row_hi[ri] + 8 * b), 4));
+        uint8_t* w = u + 4 * ri;
+        _mm_storeu_si32(w, v);
+        _mm_storeu_si32(w + 32, _mm_srli_si128(v, 4));
+        _mm_storeu_si32(w + 64, _mm_srli_si128(v, 8));
+        _mm_storeu_si32(w + 96, _mm_srli_si128(v, 12));
+      }
+    }
+  }
+}
+
+void pack_scales_part(const uint8_t* scales, int k_dim, int groups, size_t scale_stride, bool interleaved, int parity,
+                      uint8_t* matrix) {
+  const int blocks = k_dim / 16;
+  const int step = interleaved ? 2 : 1;
+  const int ri0 = interleaved ? (parity & 1) : 0;
+  for (int g = 0; g < groups; ++g) {
+    const uint8_t* row[kRowGroup];
+    for (int ri = ri0; ri < kRowGroup; ri += step) {
+      const int d = kRowGroup * g + ri;
+      const size_t r = size_t(interleaved ? (d >> 1) : d);
+      row[ri] = scales + r * scale_stride;
+    }
+    uint8_t* u = matrix + unit_offset(g, 0, blocks);
+    for (int b = 0; b < blocks; ++b, u += kUnitBytes) {
+      for (int ri = ri0; ri < kRowGroup; ri += step) u[kUnitCodeBytes + ri] = row[ri][b];
+    }
+  }
+}
+
 }  // namespace blaze::expert

@@ -60,6 +60,44 @@ int main() {
   check(cudaMalloc(&fills, out_rows * 12), "malloc");
   check(cudaMalloc(&fill_n, 4), "malloc");
   int bad = 0, filled_total = 0;
+  {
+    const std::vector<int64_t> loc{1, 1 + lines, -1, 3};
+    int64_t* dloc;
+    check(cudaMalloc(&dloc, loc.size() * sizeof(int64_t)), "malloc locations");
+    check(cudaMemcpy(dloc, loc.data(), loc.size() * sizeof(int64_t), cudaMemcpyHostToDevice), "copy locations");
+    auto seed = [&](uint8_t* buf, size_t width, int component) {
+      for (size_t r = 0; r < loc.size(); ++r)
+        check(cudaMemset(buf + r * width, component + int(r), width), "seed packed row");
+    };
+    seed(ok, data_row, 10);
+    seed(ov, data_row, 20);
+    seed(oks, scale_row, 30);
+    seed(ovs, scale_row, 40);
+    check(blz_kv_host_publish(out, pool, cache, dloc, int(loc.size()), 0), "publish");
+    check(cudaDeviceSynchronize(), "sync");
+    for (size_t r = 0; r < loc.size(); ++r) {
+      if (loc[r] < 0) continue;
+      const size_t slot = size_t(loc[r]);
+      int tag;
+      check(cudaMemcpy(&tag, cache.tag + slot % lines, sizeof(tag), cudaMemcpyDeviceToHost), "read published tag");
+      if (slot == 3 && tag != 3) ++bad;
+      if (slot % lines == 1 && tag != 1 && tag != 1 + lines) ++bad;
+      auto verify = [&](uint8_t* host, uint8_t* device, size_t width, int component) {
+        std::vector<uint8_t> expected(width, uint8_t(component + r));
+        if (std::memcmp(host + slot * width, expected.data(), width)) ++bad;
+        if (tag == int(slot)) {
+          std::vector<uint8_t> cached(width);
+          check(cudaMemcpy(cached.data(), device + slot % lines * width, width, cudaMemcpyDeviceToHost), "published row");
+          if (cached != expected) ++bad;
+        }
+      };
+      verify(hk, cache.k_data, data_row, 10);
+      verify(hv, cache.v_data, data_row, 20);
+      verify(hks, cache.k_scale, scale_row, 30);
+      verify(hvs, cache.v_scale, scale_row, 40);
+    }
+    cudaFree(dloc);
+  }
   std::vector<int> hot(400);
   for (auto& s : hot) s = std::uniform_int_distribution<int>(0, slots - 1)(rng);
   for (int round = 0; round < 12; ++round) {

@@ -67,6 +67,8 @@ cudaError_t blz_ple_fetch(blz_ple* p, uint16_t* out, int n, cudaStream_t stream)
 /// \brief Host: start reading these rows (host ids) into the page cache in the background.
 void blz_ple_warm(blz_ple* p, const int64_t* host_ids, int n);
 
+cudaError_t blz_ngram_commit(int64_t* hist, int64_t previous, int64_t last, int single, cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

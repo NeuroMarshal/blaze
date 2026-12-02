@@ -651,8 +651,15 @@ cudaError_t launch(dim3 grid, cudaStream_t stream, const void* q, int64_t sq_tok
   constexpr size_t smem = Pair ? pair_smem_bytes<MT>() : smem_bytes<MT>();
   static_assert(smem <= 99 * 1024, "the verify kernel's shared memory exceeds a CTA's 99 KB");
   constexpr auto kernel = Pair ? pair_kernel<MT, F16> : verify_kernel<MT, F16>;
-  const cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
-  if (err != cudaSuccess) return err;
+  static uint64_t configured = 0;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  const uint64_t bit = 1ull << ((MT * 4 + (Pair ? 2 : 0) + (F16 ? 1 : 0)) + (dev & 3) * 16);
+  if ((configured & bit) == 0) {
+    const cudaError_t err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+    if (err != cudaSuccess) return err;
+    configured |= bit;
+  }
   kernel<<<grid, (Pair ? 64 : 32) * MT, smem, stream>>>(static_cast<const __nv_bfloat16*>(q), sq_tok, sq_head, group,
                                                         per_tile, tiles, q_heads, pool, r2t, req_stride, req, lens,
                                                         q_len, splits, qscale, po, pml);

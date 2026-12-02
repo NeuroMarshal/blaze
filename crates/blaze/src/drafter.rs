@@ -92,19 +92,38 @@ pub fn capture_layers(dir: &Path) -> Result<Vec<usize>> {
 
 impl Drafter {
     /// `eagle_head`: the EAGLE-4 LM head table (shared by the ranks; None for DFlash, which uses the target's head).
-    pub fn load(dir: &Path, model: &Model, max_items: usize, stride: usize, eagle_head: Option<Arc<HostMapped>>) -> Result<Self> {
+    /// `slots`: capacity of the per-sequence KV ring (`max_items + cache_rows`).
+    pub fn load(dir: &Path, model: &Model, max_items: usize, slots: usize, stride: usize, eagle_head: Option<Arc<HostMapped>>) -> Result<Self> {
         Ok(match kind(dir)? {
             Kind::Eagle => {
                 let Some(head) = eagle_head else { bail!("EAGLE-4 drafter without its LM head table") };
-                Self::Eagle(Draft::load(dir, model, max_items, stride, head)?)
+                Self::Eagle(Draft::load(dir, model, max_items, slots, stride, head)?)
             }
-            Kind::DFlash => Self::DFlash(DFlash::load(dir, model, max_items, stride)?),
+            Kind::DFlash => Self::DFlash(DFlash::load(dir, model, max_items, slots, stride)?),
         })
     }
 
-    /// The target's own MTP head, with a KV ring of `window` positions.
-    pub fn load_mtp(dir: &Path, model: &Model, max_items: usize, stride: usize, window: usize) -> Result<Self> {
-        Ok(Self::Mtp(Mtp::load(dir, model, max_items, stride, window)?))
+    /// The target's own MTP head, with a KV ring of `window` positions over `slots` rows.
+    pub fn load_mtp(dir: &Path, model: &Model, max_items: usize, slots: usize, stride: usize, window: usize) -> Result<Self> {
+        Ok(Self::Mtp(Mtp::load(dir, model, max_items, slots, stride, window)?))
+    }
+
+    /// Copy the drafter's per-sequence KV ring state from `src` to `dst`.
+    pub fn copy_state(&self, src: usize, dst: usize, s: &crate::gpu::Stream) -> Result<()> {
+        match self {
+            Self::Eagle(d) => d.copy_state(src, dst, s),
+            Self::DFlash(d) => d.copy_state(src, dst, s),
+            Self::Mtp(d) => d.copy_state(src, dst, s),
+        }
+    }
+
+    /// Zero the drafter's per-sequence KV ring state for `slot`.
+    pub fn reset_state(&self, slot: usize, s: &crate::gpu::Stream) -> Result<()> {
+        match self {
+            Self::Eagle(d) => d.reset_state(slot, s),
+            Self::DFlash(d) => d.reset_state(slot, s),
+            Self::Mtp(d) => d.reset_state(slot, s),
+        }
     }
 
     pub fn run(&mut self, model: &Model, plan: &DraftPlan) -> Result<Vec<Vec<i64>>> {

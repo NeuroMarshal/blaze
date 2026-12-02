@@ -88,6 +88,16 @@ cudaError_t blz_nvfp4_qsa_sparse_prefill(const void* q, int64_t q_stride_row, in
                                          const int32_t* kv_lens, const int32_t* stage_cu, int batch, int total_q,
                                          float scale, blz_half_t dtype, void* out, int64_t out_stride_row,
                                          int64_t out_stride_head, cudaStream_t stream);
+/// \brief Variant taking explicit per-row selected slot counts `counts` ([total_q]); when `stage_cu == nullptr &&
+/// req_to_token == nullptr`, `indices` holds direct pool/compact slot IDs and `cu_q`/`kv_lens`/`req_indices` are unused.
+cudaError_t blz_nvfp4_qsa_sparse_prefill_counts(const void* q, int64_t q_stride_row, int64_t q_stride_head,
+                                                int q_heads, blz_nvfp4_pool pool, const int32_t* req_to_token,
+                                                int64_t req_stride, blz_index_ptr req_indices, const int32_t* indices,
+                                                int64_t idx_stride_row, int64_t idx_stride_group, int topk,
+                                                const int32_t* counts, const int32_t* cu_q, const int32_t* kv_lens,
+                                                const int32_t* stage_cu, int batch, int total_q, float scale,
+                                                blz_half_t dtype, void* out, int64_t out_stride_row,
+                                                int64_t out_stride_head, cudaStream_t stream);
 
 /// \brief Copy the raw NVFP4 rows (data and scales, K and V) of positions [0, cu_k[b+1] - cu_k[b]) of each request
 /// to rows cu_k[b] + t of `out` (same heads / dim, contiguous). Reads a pool kept in mapped host memory with

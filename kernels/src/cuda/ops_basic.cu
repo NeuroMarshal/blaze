@@ -401,6 +401,9 @@ __global__ void gdn_gate_kernel(const uint16_t* __restrict__ a, int64_t ld_a, co
 // One thread per (sequence, channel): walks the sequence with the last kernel - 1 inputs in registers.
 constexpr int kMaxKernel = 8;
 
+constexpr int kConvTile = 32;
+
+template <bool Tiled>
 __global__ void gdn_conv_kernel(const uint16_t* __restrict__ x, int64_t ldx, const int32_t* __restrict__ seq_start,
                                 const int32_t* __restrict__ slots, int channels, int kernel,
                                 const uint16_t* __restrict__ weight, uint16_t* __restrict__ state,
@@ -408,10 +411,14 @@ __global__ void gdn_conv_kernel(const uint16_t* __restrict__ x, int64_t ldx, con
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   const int s = blockIdx.y;
   if (c >= channels) return;
-  const int t0 = seq_start[s], t1 = seq_start[s + 1];
+  const int begin = seq_start[s], end = seq_start[s + 1];
+  const int t0 = begin + (Tiled ? int(blockIdx.z) * kConvTile : 0);
+  const int t1 = Tiled ? min(end, t0 + kConvTile) : end;
+  if (t0 >= end) return;
   uint16_t* st = state + (int64_t(slots[s]) * channels + c) * (kernel - 1);
   float hist[kMaxKernel], wt[kMaxKernel];
-  for (int j = 0; j < kernel - 1; ++j) hist[j] = bf(st[j]);
+  for (int j = 0; j < kernel - 1; ++j)
+    hist[j] = bf(Tiled && t0 > begin ? x[int64_t(t0 - (kernel - 1) + j) * ldx + c] : st[j]);
   for (int j = 0; j < kernel; ++j) wt[j] = bf(weight[int64_t(c) * kernel + j]);
   for (int t = t0; t < t1; ++t) {
     const uint16_t xb = x[int64_t(t) * ldx + c];
@@ -424,8 +431,36 @@ __global__ void gdn_conv_kernel(const uint16_t* __restrict__ x, int64_t ldx, con
     for (int j = 0; j < kernel - 2; ++j) hist[j] = hist[j + 1];
     hist[kernel - 2] = xt;
   }
-  if (write_state)
-    for (int j = 0; j < kernel - 1; ++j) st[j] = to_bf(hist[j]);
+  if (write_state && (!Tiled || t0 == begin)) {
+    for (int j = 0; j < kernel - 1; ++j)
+      st[j] = Tiled && t1 < end ? x[int64_t(end - (kernel - 1) + j) * ldx + c] : to_bf(hist[j]);
+  }
+}
+
+__global__ void gdn_conv_commit_batch_kernel(uint16_t* const* __restrict__ qkv_ptrs,
+                                             const uint16_t* const* __restrict__ weight_ptrs,
+                                             uint16_t* const* __restrict__ state_ptrs,
+                                             const int32_t* __restrict__ meta, int channels, int kernel) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels) return;
+  const int l = blockIdx.y;
+  const int begin = meta[0], end = meta[1], slot = meta[2];
+  if (begin >= end) return;
+  uint16_t* qkv = qkv_ptrs[l];
+  const uint16_t* weight = weight_ptrs[l];
+  uint16_t* st = state_ptrs[l] + (int64_t(slot) * channels + c) * (kernel - 1);
+  float hist[kMaxKernel], wt[kMaxKernel];
+  for (int j = 0; j < kernel - 1; ++j) hist[j] = bf(st[j]);
+  for (int j = 0; j < kernel; ++j) wt[j] = bf(weight[int64_t(c) * kernel + j]);
+  for (int t = begin; t < end; ++t) {
+    const float xt = bf(qkv[int64_t(t) * channels + c]);
+    float acc = wt[kernel - 1] * xt;
+    for (int j = 0; j < kernel - 1; ++j) acc += wt[j] * hist[j];
+    qkv[int64_t(t) * channels + c] = to_bf(siluf(bf(to_bf(acc))));
+    for (int j = 0; j < kernel - 2; ++j) hist[j] = hist[j + 1];
+    hist[kernel - 2] = xt;
+  }
+  for (int j = 0; j < kernel - 1; ++j) st[j] = to_bf(hist[j]);
 }
 
 __global__ void gather_rows_kernel(const uint16_t* __restrict__ src, int64_t ld_src, const int32_t* __restrict__ rows,
@@ -634,8 +669,18 @@ extern "C" cudaError_t blz_gdn_conv_rec(const uint16_t* x, int64_t ldx, const in
   if (seqs == 0) return cudaSuccess;
   if (kernel < 2 || kernel > kMaxKernel) return cudaErrorInvalidValue;
   const dim3 grid(unsigned((channels + 127) / 128), unsigned(seqs));
-  gdn_conv_kernel<<<grid, 128, 0, stream>>>(x, ldx, seq_start, slots, channels, kernel, weight, state, out, write_state,
+  gdn_conv_kernel<false><<<grid, 128, 0, stream>>>(x, ldx, seq_start, slots, channels, kernel, weight, state, out, write_state,
                                             record);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_gdn_conv_prefill(const uint16_t* x, int64_t ldx, const int32_t* seq_start, const int32_t* slots,
+                                 int tokens, int channels, int kernel, const uint16_t* weight, uint16_t* state,
+                                 uint16_t* out, cudaStream_t stream) {
+  if (tokens == 0) return cudaSuccess;
+  if (kernel < 2 || kernel > kMaxKernel) return cudaErrorInvalidValue;
+  const dim3 grid(unsigned((channels + 127) / 128), 1, unsigned((tokens + kConvTile - 1) / kConvTile));
+  gdn_conv_kernel<true><<<grid, 128, 0, stream>>>(x, ldx, seq_start, slots, channels, kernel, weight, state, out, 1, nullptr);
   return cudaGetLastError();
 }
 
@@ -644,6 +689,16 @@ extern "C" cudaError_t blz_gdn_conv_ex(const uint16_t* x, int64_t ldx, const int
                                        uint16_t* state, uint16_t* out, int write_state, cudaStream_t stream) {
   return blz_gdn_conv_rec(x, ldx, seq_start, slots, seqs, channels, kernel, weight, state, out, write_state, nullptr,
                           stream);
+}
+
+extern "C" cudaError_t blz_gdn_conv_commit_batch(uint16_t* const* qkv_ptrs, const uint16_t* const* weight_ptrs,
+                                                 uint16_t* const* state_ptrs, int layers, const int32_t* meta,
+                                                 int channels, int kernel, cudaStream_t stream) {
+  if (layers == 0 || channels == 0) return cudaSuccess;
+  if (kernel < 2 || kernel > kMaxKernel) return cudaErrorInvalidValue;
+  const dim3 grid(unsigned((channels + 127) / 128), unsigned(layers));
+  gdn_conv_commit_batch_kernel<<<grid, 128, 0, stream>>>(qkv_ptrs, weight_ptrs, state_ptrs, meta, channels, kernel);
+  return cudaGetLastError();
 }
 
 extern "C" cudaError_t blz_gather_rows(const uint16_t* src, int64_t ld_src, const int32_t* rows, int n, int dim,

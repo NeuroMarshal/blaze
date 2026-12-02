@@ -42,6 +42,8 @@ class SafetensorsDir {
   /// cache: the aligned span around the range is read), falling back to a buffered read where it is not supported.
   /// Thread-safe.
   const uint8_t* read_range(const Tensor& t, uint64_t off, size_t n, Bounce& b, bool direct) const;
+  /// \brief Bytes [off, off + n) of shard `file` into `b`; returns where they start inside b.data. Thread-safe.
+  const uint8_t* read_file_span(int file, uint64_t at, size_t n, Bounce& b, bool direct) const;
   size_t files() const { return fds_.size(); }
   /// \brief Every tensor, by name.
   const std::unordered_map<std::string, Tensor>& tensors() const { return map_; }

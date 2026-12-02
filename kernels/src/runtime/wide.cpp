@@ -69,26 +69,31 @@ struct HybridMoe::Wide {
     blz_wide_item* items = nullptr;
     int2* tiles = nullptr;
     int32_t* route_token = nullptr;
-    int32_t* route_of = nullptr;     // GPU0
+    int32_t* route_of = nullptr;     // GPU0 & GPU1
+    float* wts = nullptr;            // GPU1
     int32_t* route_counts = nullptr;
     uint16_t* h = nullptr;
     uint8_t* h_planes = nullptr;
     int32_t* h_emax = nullptr;
-    uint16_t* y = nullptr;           // GPU0: [routes_cap][H]; GPU1: [2][kBatchRoutes][H]
+    uint16_t* y = nullptr;           // GPU0: [routes_cap][H]; GPU1: [2][kBatchRoutes][H] (half 1 also holds FP32 partial acc)
     cudaEvent_t y_ready[2] = {};     // GPU1: a y half was written (compute) / exported (aux)
     cudaEvent_t y_exported[2] = {};
     cudaEvent_t y_imported[2] = {};  // GPU0 aux: a y half was copied from the host
+    cudaEvent_t host_consumed[2] = {};
+    cudaEvent_t x_consumed = nullptr;
     cudaEvent_t kernels_done = nullptr;
   } gpu[2];
   int tokens_cap = 0, routes_cap = 0, items_cap = 0, tiles_cap = 0;
-  // pinned host
+  int host_buf = 0;
+  // pinned host (double-buffered route tables so passes run async)
   int32_t* ids = nullptr;
   uint16_t* x_host = nullptr;
   uint16_t* y_host = nullptr;  // [2][kBatchRoutes][H]
-  blz_wide_item* items_host[2] = {};
-  int2* tiles_host[2] = {};
-  int32_t* route_token_host = nullptr;
-  int32_t* route_of_host = nullptr;
+  blz_wide_item* items_host[2][2] = {};
+  int2* tiles_host[2][2] = {};
+  int32_t* route_token_host[2] = {};
+  int32_t* route_of_host[2] = {};
+  float* wts_host[2] = {};
   std::vector<int32_t> route_offsets, route_cursors, grouped_routes;
   // SSD-tier read-ahead: pinned slots and, per GPU, an event per slot recorded after its record left for the device.
   std::vector<uint8_t*> ahead;
@@ -123,9 +128,12 @@ void HybridMoe::init_wide() {
     d.native_fp4 = cfg_.wide_fp4 && H % 64 == 0 && I % 64 == 0 && blz_nvfp4_gemm_w4a4_supported();
     for (cudaStream_t* s : {&d.copy, &d.aux}) check(cudaStreamCreateWithFlags(s, cudaStreamNonBlocking), "stream");
     if (g == 1) check(cudaStreamCreateWithFlags(&d.compute, cudaStreamNonBlocking), "stream");
-    for (int h = 0; h < 2; ++h)
+    for (int h = 0; h < 2; ++h) {
       for (cudaEvent_t* e : {&d.staged[h], &d.freed[h], &d.y_ready[h], &d.y_exported[h], &d.y_imported[h]})
         check(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
+      check(cudaEventCreateWithFlags(&d.host_consumed[h], cudaEventDisableTiming), "event");
+    }
+    if (g == 1) check(cudaEventCreateWithFlags(&d.x_consumed, cudaEventDisableTiming), "event");
     check(cudaEventCreateWithFlags(&d.kernels_done, cudaEventDisableTiming), "event");
     dev_alloc(&d.staging, 2 * size_t(slots) * stride_, "staging");
     if (g == 1) dev_alloc(&d.x, size_t(w->tokens_cap) * H, "x");
@@ -134,15 +142,18 @@ void HybridMoe::init_wide() {
     dev_alloc(&d.items, size_t(w->items_cap), "items");
     dev_alloc(&d.tiles, size_t(w->tiles_cap), "tiles");
     dev_alloc(&d.route_token, size_t(w->routes_cap), "route tokens");
-    if (g == 0) dev_alloc(&d.route_of, size_t(w->routes_cap), "route_of");
+    dev_alloc(&d.route_of, size_t(w->routes_cap), "route_of");
+    if (g == 1) dev_alloc(&d.wts, size_t(w->routes_cap), "wts");
     if (g == 0 && (d.native_fp4 || cfg_.device_routes) && resident_only())
       dev_alloc(&d.route_counts, E, "route counts");
     dev_alloc(&d.h, size_t(kBatchRoutes) * I, "h");
     dev_alloc(&d.h_planes, size_t(kBatchRoutes) * 3 * I, "h planes");
     dev_alloc(&d.h_emax, size_t(kBatchRoutes), "h emax");
     dev_alloc(&d.y, g == 0 ? size_t(w->routes_cap) * H : 2 * size_t(kBatchRoutes) * H, "y");
-    host_alloc(&w->items_host[g], size_t(w->items_cap), "items");
-    host_alloc(&w->tiles_host[g], size_t(w->tiles_cap), "tiles");
+    for (int b = 0; b < 2; ++b) {
+      host_alloc(&w->items_host[b][g], size_t(w->items_cap), "items");
+      host_alloc(&w->tiles_host[b][g], size_t(w->tiles_cap), "tiles");
+    }
     w->ahead_copied[g].resize(size_t(std::max(2, cfg_.ssd_io_threads)));
     for (cudaEvent_t& e : w->ahead_copied[g]) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
   }
@@ -151,8 +162,11 @@ void HybridMoe::init_wide() {
   check(cudaEventCreateWithFlags(&w->x_ready, cudaEventDisableTiming), "event");
   check(cudaEventCreateWithFlags(&w->imports_done, cudaEventDisableTiming), "event");
   host_alloc(&w->ids, size_t(w->routes_cap), "ids");
-  host_alloc(&w->route_token_host, size_t(w->routes_cap), "route tokens");
-  host_alloc(&w->route_of_host, size_t(w->routes_cap), "route_of");
+  for (int b = 0; b < 2; ++b) {
+    host_alloc(&w->route_token_host[b], size_t(w->routes_cap), "route tokens");
+    host_alloc(&w->route_of_host[b], size_t(w->routes_cap), "route_of");
+    if (cfg_.gpu1 >= 0) host_alloc(&w->wts_host[b], size_t(w->routes_cap), "wts");
+  }
   if (cfg_.gpu1 >= 0) {
     host_alloc(&w->x_host, size_t(w->tokens_cap) * H, "x");
     host_alloc(&w->y_host, 2 * size_t(kBatchRoutes) * H, "y");
@@ -172,27 +186,45 @@ void HybridMoe::free_wide() {
     cudaDeviceSynchronize();
     for (cudaStream_t s : {d.compute, d.copy, d.aux})
       if (s) cudaStreamDestroy(s);
-    for (int h = 0; h < 2; ++h)
+    for (int h = 0; h < 2; ++h) {
       for (cudaEvent_t e : {d.staged[h], d.freed[h], d.y_ready[h], d.y_exported[h], d.y_imported[h]}) cudaEventDestroy(e);
+      cudaEventDestroy(d.host_consumed[h]);
+    }
+    if (d.x_consumed) cudaEventDestroy(d.x_consumed);
     cudaEventDestroy(d.kernels_done);
     for (void* p : {(void*)d.staging, (void*)d.x, (void*)d.x_planes, (void*)d.x_emax, (void*)d.items,
-                    (void*)d.tiles, (void*)d.route_token, (void*)d.route_of, (void*)d.h, (void*)d.h_planes,
-                    (void*)d.h_emax, (void*)d.y, (void*)d.route_counts})
+                    (void*)d.tiles, (void*)d.route_token, (void*)d.route_of, (void*)d.wts, (void*)d.h,
+                    (void*)d.h_planes, (void*)d.h_emax, (void*)d.y, (void*)d.route_counts})
       if (p) cudaFree(p);
-    cudaFreeHost(w->items_host[g]);
-    cudaFreeHost(w->tiles_host[g]);
+    for (int b = 0; b < 2; ++b) {
+      cudaFreeHost(w->items_host[b][g]);
+      cudaFreeHost(w->tiles_host[b][g]);
+    }
     for (cudaEvent_t e : w->ahead_copied[g]) cudaEventDestroy(e);
   }
   cudaSetDevice(cfg_.gpu0);
   cudaEventDestroy(w->ids_ready);
   cudaEventDestroy(w->x_ready);
   cudaEventDestroy(w->imports_done);
-  for (void* p : {(void*)w->ids, (void*)w->x_host, (void*)w->y_host, (void*)w->route_token_host,
-                  (void*)w->route_of_host})
+  for (void* p : {(void*)w->ids, (void*)w->x_host, (void*)w->y_host,
+                  (void*)w->route_token_host[0], (void*)w->route_token_host[1],
+                  (void*)w->route_of_host[0], (void*)w->route_of_host[1],
+                  (void*)w->wts_host[0], (void*)w->wts_host[1]})
     if (p) cudaFreeHost(p);
   for (uint8_t* b : w->ahead) cudaFreeHost(b);
   delete w;
   wide_ = nullptr;
+}
+
+void HybridMoe::sync_wide_locked() {
+  if (!wide_) return;
+  for (int g = 0; g < 2; ++g) {
+    Wide::Gpu& d = wide_->gpu[g];
+    if (d.device < 0 || !d.kernels_done) continue;
+    check(cudaSetDevice(d.device), "set device");
+    check(cudaEventSynchronize(d.kernels_done), "sync wide");
+  }
+  check(cudaSetDevice(cfg_.gpu0), "set gpu0");
 }
 
 cudaError_t HybridMoe::forward_wide(int layer, const uint16_t* x, int tokens, const int32_t* ids, const float* w,
@@ -252,12 +284,21 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
       check(cudaEventRecord(local.kernels_done, stream), "wide pass done");
       return cudaSuccess;
     }
+    const int buf = W.host_buf;
+    for (int g = 0; g < 2; ++g) {
+      if (W.gpu[g].device < 0) continue;
+      check(cudaSetDevice(W.gpu[g].device), "set device");
+      check(cudaEventSynchronize(W.gpu[g].host_consumed[buf]), "host tables consumed");
+    }
+    check(cudaSetDevice(cfg_.gpu0), "set gpu0");
     check(cudaMemcpyAsync(W.ids, ids, size_t(R) * 4, cudaMemcpyDeviceToHost, stream), "ids");
     // The CPU only needs route IDs before grouping. Mark that transfer separately so grouping overlaps GPU0's
     // encoding and GPU1's x staging; all GPU work still remains ordered on the caller stream.
     check(cudaEventRecord(W.ids_ready, stream), "ids ready");
     if (has_gpu1) {
+      check(cudaStreamWaitEvent(stream, W.gpu[1].x_consumed, 0), "wait x consumed");
       check(cudaMemcpyAsync(W.x_host, x, size_t(T) * H * 2, cudaMemcpyDeviceToHost, stream), "x to host");
+      check(cudaMemcpyAsync(W.wts_host[buf], wts, size_t(R) * 4, cudaMemcpyDeviceToHost, stream), "wts to host");
       check(cudaEventRecord(W.x_ready, stream), "x ready");
     }
     encode(0, x, stream);
@@ -300,15 +341,25 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
       else ram.push_back({e, true, host_records_[i]});
       prefill_routes_[i] += uint32_t(count(e));
     }
-    // Split the RAM experts. Each GPU's time ~ max(its link's host -> device bytes, its compute); GPU1's y comes back
-    // over GPU0's host -> device direction (the same one GPU0 streams on), x goes to GPU1 over GPU1's.
+    // Split the RAM experts. Each GPU's time ~ max(its link's host -> device bytes, its compute); GPU1's partial y
+    // comes back over GPU0's host -> device direction as one [T][H] FP32 sum once T >= 256 (else BF16 per route).
     const double rec_us = double(stride_) / kLinkBytesPerUs, y_us = double(H) * 2 / kLinkBytesPerUs;
+    const bool partial_model = has_gpu1 && T >= 256 && 2 * T <= kBatchRoutes;
+    const double gpu1_return_us = double(T) * H * 4 / kLinkBytesPerUs;
+    bool gpu1_return_charged = false;
     double link[2] = {0, 0}, comp[2] = {0, 0};
     for (int g = 0; g < 2; ++g)
       for (const Item& it : res[g]) comp[g] += kUsPerRoute * count(it.e);
     if (has_gpu1) {
       link[1] += double(T) * H * 2 / kLinkBytesPerUs;
-      for (const Item& it : res[1]) link[0] += y_us * count(it.e);
+      if (partial_model) {
+        if (!res[1].empty()) {
+          link[0] += gpu1_return_us;
+          gpu1_return_charged = true;
+        }
+      } else {
+        for (const Item& it : res[1]) link[0] += y_us * count(it.e);
+      }
     }
     std::sort(ram.begin(), ram.end(), [&](const Item& a, const Item& b) { return count(a.e) > count(b.e); });
     std::vector<Item> streamed[2];
@@ -316,15 +367,18 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
       const double c = kUsPerRoute * count(it.e);
       int best = 0;
       if (has_gpu1) {
+        const double ret0 = partial_model ? (gpu1_return_charged ? 0.0 : gpu1_return_us) : y_us * count(it.e);
         const double t0 = std::max(link[0] + rec_us, comp[0] + c);
         const double t1 = std::max(link[1] + rec_us, comp[1] + c);
-        const double t0_if1 = std::max(link[0] + y_us * count(it.e), comp[0]);  // GPU0 also imports GPU1's y
+        const double t0_if1 = std::max(link[0] + ret0, comp[0]);  // GPU0 also imports GPU1's y
         best = std::max(t1, t0_if1) < std::max(t0, std::max(link[1], comp[1])) ? 1 : 0;
       }
       if (best == 0) {
         link[0] += rec_us, comp[0] += c;
       } else {
-        link[1] += rec_us, comp[1] += c, link[0] += y_us * count(it.e);
+        const double ret0 = partial_model ? (gpu1_return_charged ? 0.0 : gpu1_return_us) : y_us * count(it.e);
+        link[1] += rec_us, comp[1] += c, link[0] += ret0;
+        gpu1_return_charged = true;
       }
       streamed[best].push_back(it);
     }
@@ -337,6 +391,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
     };
     std::vector<Batch> batches[2];
     int next_route = 0;
+    int gpu_routes[2] = {0, 0};
     for (int g = 0; g < 2; ++g) {
       int n_items = 0, n_tiles = 0, half = 0;
       for (int pass = 0; pass < 2; ++pass) {
@@ -353,22 +408,26 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
           const uint8_t* rec = is_streamed
                                    ? W.gpu[g].staging + (size_t(b->half) * slots + size_t(b->items)) * stride_
                                    : it.src;
-          W.items_host[g][n_items] = {rec, it.e, next_route, c, 0};
+          W.items_host[buf][g][n_items] = {rec, it.e, next_route, c, 0};
           for (int col = 0; col < c; col += BLZ_WIDE_TILE_COLS) {
-            W.tiles_host[g][n_tiles++] = make_int2(b->items, col);
+            W.tiles_host[buf][g][n_tiles++] = make_int2(b->items, col);
             ++b->tiles;
           }
           for (int j = start[it.e]; j < start[it.e + 1]; ++j) {
             const int r = by_expert[j];
-            W.route_of_host[r] = next_route;
-            W.route_token_host[next_route] = r / K;
+            W.route_of_host[buf][r] = next_route;
+            W.route_token_host[buf][next_route] = r / K;
             ++next_route;
           }
           ++b->items, ++n_items;
           b->routes += c;
+          gpu_routes[g] += c;
         }
       }
     }
+    const int gpu0_routes = gpu_routes[0], gpu1_routes = gpu_routes[1];
+    const bool use_gpu1_partial = has_gpu1 && !batches[1].empty() && gpu1_routes > 2 * T && 2 * T <= kBatchRoutes &&
+                                  size_t(2) * T <= size_t(W.routes_cap - gpu0_routes);
 
     // Tables.
     for (int g = 0; g < 2; ++g) {
@@ -378,18 +437,32 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
       cudaStream_t cs = g == 0 ? stream : d.compute;
       const int n_items = batches[g].empty() ? 0 : batches[g].back().item0 + batches[g].back().items;
       const int n_tiles = batches[g].empty() ? 0 : batches[g].back().tile0 + batches[g].back().tiles;
-      check(cudaMemcpyAsync(d.items, W.items_host[g], size_t(n_items) * sizeof(blz_wide_item), cudaMemcpyHostToDevice,
-                            cs),
+      check(cudaMemcpyAsync(d.items, W.items_host[buf][g], size_t(n_items) * sizeof(blz_wide_item),
+                            cudaMemcpyHostToDevice, cs),
             "items");
-      check(cudaMemcpyAsync(d.tiles, W.tiles_host[g], size_t(n_tiles) * sizeof(int2), cudaMemcpyHostToDevice, cs),
+      check(cudaMemcpyAsync(d.tiles, W.tiles_host[buf][g], size_t(n_tiles) * sizeof(int2), cudaMemcpyHostToDevice, cs),
             "tiles");
-      check(cudaMemcpyAsync(d.route_token, W.route_token_host, size_t(R) * 4, cudaMemcpyHostToDevice, cs), "routes");
-      if (g == 0)
-        check(cudaMemcpyAsync(d.route_of, W.route_of_host, size_t(R) * 4, cudaMemcpyHostToDevice, cs), "route_of");
-      if (g == 1 && !batches[1].empty()) {
-        check(cudaStreamWaitEvent(cs, W.x_ready, 0), "wait x");
-        check(cudaMemcpyAsync(d.x, W.x_host, size_t(T) * H * 2, cudaMemcpyHostToDevice, cs), "x to gpu1");
-        encode(1, d.x, cs);
+      check(cudaMemcpyAsync(d.route_token, W.route_token_host[buf], size_t(R) * 4, cudaMemcpyHostToDevice, cs),
+            "routes");
+      if (g == 0) {
+        check(cudaMemcpyAsync(d.route_of, W.route_of_host[buf], size_t(R) * 4, cudaMemcpyHostToDevice, cs), "route_of");
+        check(cudaEventRecord(d.host_consumed[buf], cs), "host consumed0");
+      } else {
+        if (!batches[1].empty()) {
+          check(cudaStreamWaitEvent(cs, W.x_ready, 0), "wait x");
+          check(cudaMemcpyAsync(d.x, W.x_host, size_t(T) * H * 2, cudaMemcpyHostToDevice, cs), "x to gpu1");
+          check(cudaEventRecord(d.x_consumed, cs), "x consumed");
+          if (use_gpu1_partial) {
+            check(cudaMemcpyAsync(d.route_of, W.route_of_host[buf], size_t(R) * 4, cudaMemcpyHostToDevice, cs),
+                  "route_of1");
+            check(cudaMemcpyAsync(d.wts, W.wts_host[buf], size_t(R) * 4, cudaMemcpyHostToDevice, cs), "wts1");
+          }
+          check(cudaEventRecord(d.host_consumed[buf], cs), "host consumed1");
+          encode(1, d.x, cs);
+        } else {
+          check(cudaEventRecord(d.x_consumed, cs), "x consumed1");
+          check(cudaEventRecord(d.host_consumed[buf], cs), "host consumed1");
+        }
       }
     }
 
@@ -404,7 +477,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
           const Batch& b = batches[g][nx[g]++];
           if (!b.streamed) continue;
           for (int j = 0; j < b.items; ++j) {
-            const int e = W.items_host[g][b.item0 + j].expert;
+            const int e = W.items_host[buf][g][b.item0 + j].expert;
             if (!host_records_[size_t(layer) * E + e]) ssd.emplace_back(g, e);
           }
         }
@@ -431,7 +504,10 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
     const float* mult[2] = {mult0_ + size_t(layer) * E * 3, has_gpu1 ? mult1_ + size_t(layer) * E * 3 : nullptr};
     size_t next[2] = {0, 0};
     int y_half = 0;
+    int gpu1_bi = 0;
+    const int gpu1_nb = int(batches[1].size());
     bool any_import = false;
+    bool aux0_waited_kernels = false;
     while (next[0] < batches[0].size() || next[1] < batches[1].size()) {
       for (int g = 0; g < 2; ++g) {
         if (next[g] >= batches[g].size()) continue;
@@ -442,7 +518,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
         if (b.streamed) {
           check(cudaStreamWaitEvent(d.copy, d.freed[b.half], 0), "wait staging");
           for (int j = 0; j < b.items; ++j) {
-            const blz_wide_item& it = W.items_host[g][b.item0 + j];
+            const blz_wide_item& it = W.items_host[buf][g][b.item0 + j];
             const size_t i = size_t(layer) * E + it.expert;
             const uint8_t* src = host_records_[i];
             if (src) {
@@ -479,6 +555,9 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
         bt.up_cap = cfg_.up_cap;
         if (g == 0) {
           bt.y = d.y + size_t(b.route0) * H;
+        } else if (use_gpu1_partial) {
+          bt.y = d.y;
+          if (gpu1_bi == 0) check(cudaStreamWaitEvent(cs, d.y_exported[0], 0), "wait y0");
         } else {
           bt.y = d.y + size_t(y_half) * kBatchRoutes * H;
           check(cudaStreamWaitEvent(cs, d.y_exported[y_half], 0), "wait y half");
@@ -486,21 +565,53 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
         project_experts(bt, cs);
         if (b.streamed) check(cudaEventRecord(d.freed[b.half], cs), "freed");
         if (g == 1) {
-          // y half -> host -> GPU0's y at the batch's routes.
           Wide::Gpu& d0 = W.gpu[0];
-          uint16_t* yh = W.y_host + size_t(y_half) * kBatchRoutes * H;
-          const size_t bytes = size_t(b.routes) * H * 2;
-          check(cudaEventRecord(d.y_ready[y_half], cs), "y ready");
-          check(cudaStreamWaitEvent(d.aux, d.y_ready[y_half], 0), "wait y");
-          check(cudaStreamWaitEvent(d.aux, d0.y_imported[y_half], 0), "wait host half");
-          check(cudaMemcpyAsync(yh, bt.y, bytes, cudaMemcpyDeviceToHost, d.aux), "y to host");
-          check(cudaEventRecord(d.y_exported[y_half], d.aux), "y exported");
-          check(cudaSetDevice(cfg_.gpu0), "set gpu0");
-          check(cudaStreamWaitEvent(d0.aux, d.y_exported[y_half], 0), "wait export");
-          check(cudaMemcpyAsync(d0.y + size_t(b.route0) * H, yh, bytes, cudaMemcpyHostToDevice, d0.aux), "y to gpu0");
-          check(cudaEventRecord(d0.y_imported[y_half], d0.aux), "y imported");
-          y_half ^= 1;
-          any_import = true;
+          if (use_gpu1_partial) {
+            float* y1_acc = reinterpret_cast<float*>(d.y + size_t(kBatchRoutes) * H);
+            if (gpu1_bi == 0) check(cudaStreamWaitEvent(cs, d.y_exported[1], 0), "wait y1");
+            check(blz_wide_combine_accum_f32(d.route_of, d.wts, bt.y, b.route0, b.route0 + b.routes, T, K, H, y1_acc,
+                                             gpu1_bi == 0, cs),
+                  "combine accum");
+            ++gpu1_bi;
+            if (gpu1_bi == gpu1_nb) {
+              float* yh1 = reinterpret_cast<float*>(W.y_host + size_t(kBatchRoutes) * H);
+              float* y1_on_gpu0 = reinterpret_cast<float*>(d0.y + size_t(gpu0_routes) * H);
+              const size_t bytes = size_t(T) * H * sizeof(float);
+              check(cudaEventRecord(d.y_ready[1], cs), "y1 ready");
+              check(cudaStreamWaitEvent(d.aux, d.y_ready[1], 0), "wait y1 ready");
+              check(cudaStreamWaitEvent(d.aux, d0.y_imported[1], 0), "wait host half1");
+              check(cudaMemcpyAsync(yh1, y1_acc, bytes, cudaMemcpyDeviceToHost, d.aux), "y1 to host");
+              check(cudaEventRecord(d.y_exported[1], d.aux), "y1 exported");
+              check(cudaSetDevice(cfg_.gpu0), "set gpu0");
+              if (!aux0_waited_kernels) {
+                check(cudaStreamWaitEvent(d0.aux, d0.kernels_done, 0), "wait prev gpu0 y");
+                aux0_waited_kernels = true;
+              }
+              check(cudaStreamWaitEvent(d0.aux, d.y_exported[1], 0), "wait export1");
+              check(cudaMemcpyAsync(y1_on_gpu0, yh1, bytes, cudaMemcpyHostToDevice, d0.aux), "y1 to gpu0");
+              check(cudaEventRecord(d0.y_imported[1], d0.aux), "y1 imported");
+              any_import = true;
+            }
+          } else {
+            // y half -> host -> GPU0's y at the batch's routes.
+            uint16_t* yh = W.y_host + size_t(y_half) * kBatchRoutes * H;
+            const size_t bytes = size_t(b.routes) * H * 2;
+            check(cudaEventRecord(d.y_ready[y_half], cs), "y ready");
+            check(cudaStreamWaitEvent(d.aux, d.y_ready[y_half], 0), "wait y");
+            check(cudaStreamWaitEvent(d.aux, d0.y_imported[y_half], 0), "wait host half");
+            check(cudaMemcpyAsync(yh, bt.y, bytes, cudaMemcpyDeviceToHost, d.aux), "y to host");
+            check(cudaEventRecord(d.y_exported[y_half], d.aux), "y exported");
+            check(cudaSetDevice(cfg_.gpu0), "set gpu0");
+            if (!aux0_waited_kernels) {
+              check(cudaStreamWaitEvent(d0.aux, d0.kernels_done, 0), "wait prev gpu0 y");
+              aux0_waited_kernels = true;
+            }
+            check(cudaStreamWaitEvent(d0.aux, d.y_exported[y_half], 0), "wait export");
+            check(cudaMemcpyAsync(d0.y + size_t(b.route0) * H, yh, bytes, cudaMemcpyHostToDevice, d0.aux), "y to gpu0");
+            check(cudaEventRecord(d0.y_imported[y_half], d0.aux), "y imported");
+            y_half ^= 1;
+            any_import = true;
+          }
         }
       }
     }
@@ -509,10 +620,22 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
       check(cudaEventRecord(W.imports_done, W.gpu[0].aux), "imports");
       check(cudaStreamWaitEvent(stream, W.imports_done, 0), "wait imports");
     }
-    check(blz_wide_combine(W.gpu[0].route_of, wts, W.gpu[0].y, T, K, H, out, stream), "combine");
-    // ids_ready in the next pass also orders its host writes to the pinned route tables.
-    if (async) check(cudaEventRecord(W.gpu[0].kernels_done, stream), "wide pass done");
-    else check(cudaStreamSynchronize(stream), "wide pass");
+    if (use_gpu1_partial) {
+      const float* y1_on_gpu0 = reinterpret_cast<const float*>(W.gpu[0].y + size_t(gpu0_routes) * H);
+      check(blz_wide_combine_add_f32(W.gpu[0].route_of, wts, W.gpu[0].y, y1_on_gpu0, gpu0_routes, T, K, H, out,
+                                     stream),
+            "combine add");
+    } else {
+      check(blz_wide_combine(W.gpu[0].route_of, wts, W.gpu[0].y, T, K, H, out, stream), "combine");
+    }
+    if (has_gpu1) {
+      check(cudaSetDevice(cfg_.gpu1), "set gpu1");
+      check(cudaEventRecord(W.gpu[1].kernels_done, W.gpu[1].compute), "wide gpu1 done");
+      check(cudaSetDevice(cfg_.gpu0), "set gpu0");
+    }
+    check(cudaEventRecord(W.gpu[0].kernels_done, stream), "wide pass done");
+    W.host_buf ^= 1;
+    if (!ssd.empty()) check(cudaStreamSynchronize(stream), "wide pass");
     return cudaSuccess;
   } catch (const std::exception& e) {
     log("blaze: %s", e.what());

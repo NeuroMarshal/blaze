@@ -240,6 +240,7 @@ uint8_t* HybridMoe::gpu_slot(Tier tier, int slot) const {
 cudaError_t HybridMoe::reserve_extra_gpu(size_t bytes, cudaStream_t stream) {
   if (cfg_.gpu1 >= 0 || !ram_ || cfg_.defer_last >= 0) return cudaSuccess;
   std::lock_guard<std::mutex> lock(swap_mu_);
+  sync_wide_locked();
   const size_t old_count = extra_experts_.size(), requested = bytes / stride_;
   const size_t available = std::count(placement_.tier.begin(), placement_.tier.end(), Tier::kRam) + old_count;
   const size_t count = std::min(requested, available);
@@ -551,6 +552,7 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
   check(cudaMemcpyAsync(heat_host_, heat_dev_, n * 4, cudaMemcpyDeviceToHost, swap_stream_[0]), "heat snapshot");
   check(cudaStreamSynchronize(swap_stream_[0]), "heat snapshot");
   std::lock_guard<std::mutex> lock(swap_mu_);  // wide passes read placement and slots
+  sync_wide_locked();
   uint64_t routes = 0;
   const bool prefill = prefill_routes_.size() == n;
   for (size_t i = 0; i < n; ++i) {
@@ -569,9 +571,11 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
   const double decay = std::exp2(-tokens / std::max(1.0, cfg_.swap.halflife_tokens));
   const double decay_long = std::exp2(-tokens / std::max(1.0, cfg_.swap.halflife_ssd_tokens));
   uint64_t per_tier[4] = {0, 0, 0, 0};
+  const size_t main_experts = size_t(store_->main_layers()) * num_experts();
   for (size_t i = 0; i < n; ++i) {
-    score_[i] = score_[i] * decay + delta[i];
-    score_long_[i] = score_long_[i] * decay_long + delta[i];
+    const double w = i >= main_experts ? 3.0 * delta[i] : double(delta[i]);
+    score_[i] = score_[i] * decay + w;
+    score_long_[i] = score_long_[i] * decay_long + w;
     per_tier[int(placement_.tier[i])] += delta[i];
   }
   for (int t = 0; t < 4; ++t) stat_routes_[t].fetch_add(per_tier[t], std::memory_order_relaxed);

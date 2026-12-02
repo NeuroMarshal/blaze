@@ -949,12 +949,14 @@ impl Model {
                 prefill_chunk, graphs,
             )?;
             compute.wide_controller = true;
+            let elastic_experts = world == 1 && expert_cache_mib == 0 && !host_kv && draft.is_none()
+                && draft_path.is_none() && vision.is_none();
             let (threads, cores) = experts.stage_workers(stage, gpus)?;
             let all_resident = expert_bytes + secondary.map_or(0, |(_, reserved)| reserved) >= all_experts;
             let engine = MoeEngine::packed(&store, expert_range, id, expert_bytes, secondary, s.top_k,
                 &experts, threads, &cores, prefill_chunk, all_resident, true, (s.gate_cap, s.up_cap))?;
             prefill_wide_min = prefill_wide_min.max(engine.wide_min_tokens());
-            let capture_moe = engine.capture_rows() >= 1;
+            let capture_moe = !elastic_experts && engine.capture_rows() >= 1;
             compute.attach_expert_engine(engine);
             devices.push(Device {
                 id, rank, shape: shape.clone(), compute, scratch, capture_moe, parallel,

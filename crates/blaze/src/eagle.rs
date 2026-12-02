@@ -151,6 +151,7 @@ pub struct Draft {
     no_scales: DevBuf,
     r2t: DevBuf,
     stride: usize,
+    slots: usize,
     max_items: usize,
     // work [ROWS, ...]
     hcat: DevBuf,
@@ -223,9 +224,9 @@ pub fn load_lm_head(dir: &Path) -> Result<HostMapped> {
 }
 
 impl Draft {
-    /// Load this rank's part of the drafter of `dir` on the current GPU (that of `model`), for `max_items` sequence
-    /// rows and contexts of `stride` positions.
-    pub fn load(dir: &Path, model: &Model, max_items: usize, stride: usize, lm_head: Arc<HostMapped>) -> Result<Self> {
+    /// Load this rank's part of the drafter of `dir` on the current GPU (that of `model`), for `max_items` active
+    /// sequence rows, `slots` KV ring rows (`max_items + cache_rows`), and contexts of `stride` positions.
+    pub fn load(dir: &Path, model: &Model, max_items: usize, slots: usize, stride: usize, lm_head: Arc<HostMapped>) -> Result<Self> {
         let cfg = DraftConfig::load(dir)?;
         let s = &model.stream;
         let ckpt = Checkpoint::open(dir)?;
@@ -267,7 +268,8 @@ impl Draft {
         let freqs: Vec<f32> = (0..hd / 2).map(|i| cfg.theta.powf(-2.0 * i as f64 / hd as f64) as f32).collect();
         // ring slot of position p of row r: r * window + p % window
         let w = cfg.window;
-        let table: Vec<i32> = (0..max_items).flat_map(|r| (0..stride).map(move |p| (r * w + p % w) as i32)).collect();
+        anyhow::ensure!(slots >= max_items, "EAGLE-4 KV slot pool ({slots}) < max_items ({max_items})");
+        let table: Vec<i32> = (0..slots).flat_map(|r| (0..stride).map(move |p| (r * w + p % w) as i32)).collect();
         let kv_row = kv_heads * hd * 2;
         let b = |n: usize| DevBuf::zeroed(n, s);
         let (qd, kvd) = (heads * hd, kv_heads * hd);
@@ -284,7 +286,7 @@ impl Draft {
         let c = cfg.candidates;
         // head rows of one call: an item each, or a tree's frontier rows
         let head_rows = max_items * tk.max(1);
-        let ring_slots = max_items * w;
+        let ring_slots = slots * w;
         let tree_slots = max_items * td * tk;
         let tree = if tk > 0 {
             let cap = tk + (td - 1) * tk * tk;
@@ -358,6 +360,7 @@ impl Draft {
             no_scales: b(16)?,
             r2t: DevBuf::from_slice(&table)?,
             stride,
+            slots,
             max_items,
             hcat: b(ROWS * 3 * h * 2)?,
             hin: b(ROWS * h * 2)?,
@@ -415,6 +418,38 @@ impl Draft {
         )
     }
 
+    pub fn copy_state(&self, src: usize, dst: usize, s: &crate::gpu::Stream) -> Result<()> {
+        anyhow::ensure!(src < self.slots && dst < self.slots, "EAGLE-4 KV state row out of range");
+        let row_bytes = self.cfg.window * self.kv_heads * self.cfg.head_dim * 2;
+        for pool in [&self.k_pool, &self.v_pool] {
+            check(
+                unsafe {
+                    sys::cudaMemcpyAsync(
+                        pool.at::<u8>(dst * row_bytes).cast(),
+                        pool.at::<u8>(src * row_bytes).cast(),
+                        row_bytes,
+                        sys::MEMCPY_D2D,
+                        s.0,
+                    )
+                },
+                "EAGLE-4 copy_state",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_state(&self, slot: usize, s: &crate::gpu::Stream) -> Result<()> {
+        anyhow::ensure!(slot < self.slots, "EAGLE-4 KV state row out of range");
+        let row_bytes = self.cfg.window * self.kv_heads * self.cfg.head_dim * 2;
+        for pool in [&self.k_pool, &self.v_pool] {
+            check(
+                unsafe { sys::cudaMemsetAsync(pool.at::<u8>(slot * row_bytes).cast(), 0, row_bytes, s.0) },
+                "EAGLE-4 reset_state",
+            )?;
+        }
+        Ok(())
+    }
+
     fn put<T: Copy>(&mut self, offset: usize, values: &[T]) {
         let bytes = std::mem::size_of_val(values);
         let dst = &mut self.staging.host_slice_mut()[offset..offset + bytes];
@@ -428,6 +463,7 @@ impl Draft {
     /// reads them). Returns the forwards, how many of them the extend has, and each extend span's first row in its item.
     fn prepare(&mut self, model: &Model, plan: &DraftPlan) -> Result<(Vec<Fwd>, usize, Vec<Vec<usize>>)> {
         let n_items = plan.items.len();
+        anyhow::ensure!(plan.items.iter().all(|it| it.row < self.slots), "EAGLE-4 draft row outside KV pool");
         let w = self.cfg.window;
         let mut fwds: Vec<Fwd> = Vec::new();
         let mut off = 0usize;

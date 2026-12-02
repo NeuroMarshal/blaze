@@ -80,7 +80,7 @@ struct HybridConfig {
   // Wide route (prefill): calls with at least wide_min_tokens tokens run on tensor cores over every tier, RAM experts
   // streamed to both GPUs; buffers sized for wide_tokens tokens per pass (0: no wide route).
   int wide_tokens = 4096;
-  int wide_min_tokens = 256;
+  int wide_min_tokens = 64;
   int wide_slots = 8;             // streamed records per batch (double-buffered per GPU)
   blz_group_expert_routes group_routes = nullptr;
   blz_rank_experts rank_experts = nullptr;
@@ -141,12 +141,16 @@ class HybridMoe {
   /// CPU routes may be deferred to the next layer's call (approximate; see blz_moe_defer).
   cudaError_t forward(int layer, const uint16_t* x, int tokens, const int32_t* ids, const float* w, uint16_t* out,
                       cudaStream_t stream, bool allow_defer = false);
+  cudaError_t forward_begin(int layer, const uint16_t* x, int tokens, const int32_t* ids, const float* w,
+                            cudaStream_t stream, bool allow_defer = false);
+  cudaError_t forward_end(int layer, int tokens, const float* w, uint16_t* out, cudaStream_t stream,
+                          bool allow_defer = false);
 
   /// \brief Wide route of one layer for any number of tokens (prefill): same bits as forward(). Host-synchronous
   /// (not graph-capturable); runs on `stream` (GPU0) and GPU1, returns when `out` is complete.
   cudaError_t forward_wide(int layer, const uint16_t* x, int tokens, const int32_t* ids, const float* w,
                            uint16_t* out, cudaStream_t stream);
-  bool capture_ready() const { return resident_only(); }
+  bool capture_ready() const { return extra_pool_ == nullptr; }
   int wide_min_tokens() const { return wide_ ? cfg_.wide_min_tokens : 0x7fffffff; }
 
   /// \brief Current placement (changes while the swap engine runs; read it with the engine stopped or for logs).
@@ -172,6 +176,7 @@ class HybridMoe {
   struct Wide;
   void init_wide();
   void free_wide();
+  void sync_wide_locked();
   cudaError_t wide_pass(int layer, const uint16_t* x, int tokens, const int32_t* ids, const float* w, uint16_t* out,
                         cudaStream_t stream);
   // swap.cpp
@@ -212,6 +217,8 @@ class HybridMoe {
   float* mult1_ = nullptr;
   // host
   uint8_t* ram_ = nullptr;         // pinned arena
+  size_t ram_arena_bytes_ = 0;
+  bool ram_mmap_ = false;
   uint8_t* mail_ = nullptr;        // mapped pinned mailbox
   std::vector<const uint8_t*> host_records_;  // mirror of the CPU engine's record table
   std::vector<float> mult_host_;

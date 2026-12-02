@@ -295,6 +295,7 @@ int main() {
   };
   const Case cases[] = {
       {{256, 64}, 8, 16, 4, 2, 50, true},
+      {{256, 64}, 4, 16, 4, 12, 10, true},
       {expert::kFlashNext, 4, 12, 10, 1, 1, true},
       {expert::kFlashNext, 48, 16, 10, 1, 5, false},
   };

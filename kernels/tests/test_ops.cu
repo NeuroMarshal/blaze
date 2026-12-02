@@ -227,6 +227,17 @@ static void test_router() {
 
 // Reference GDN layer core: conv (with state) + gating + recurrent delta rule, per HF formulas.
 static void test_gdn() {
+  for (int k : {2, 4, 8}) {
+    constexpr int rows = 97, channels = 131, ld = 143;
+    auto initial = rand_bf(2 * channels * (k - 1), 1.0f);
+    Dev<uint16_t> x(rand_bf(rows * ld, 1.0f)), weights(rand_bf(channels * k, 0.5f));
+    Dev<uint16_t> serial(initial), tiled(initial), y(rows * channels), ref(rows * channels);
+    Dev<int32_t> starts(std::vector<int32_t>{0, rows}), slots(std::vector<int32_t>{1});
+    CHECK_CUDA(blz_gdn_conv(x.p, ld, starts.p, slots.p, 1, channels, k, weights.p, serial.p, ref.p, 0));
+    CHECK_CUDA(blz_gdn_conv_prefill(x.p, ld, starts.p, slots.p, rows, channels, k, weights.p, tiled.p, y.p, 0));
+    EXPECT(y.down() == ref.down() && tiled.down() == serial.down(), "tiled GDN conv, kernel %d", k);
+  }
+
   const int KH = 2, VH = 4, DK = 128, DV = 64, KER = 4;
   const int C = 2 * KH * DK + VH * DV;
   const std::vector<int32_t> starts = {0, 5, 6, 13};  // three sequences: 5, 1, 7 tokens
@@ -299,6 +310,59 @@ static void test_gdn() {
   for (size_t i = 0; i < st.size(); ++i) es = std::max(es, std::fabs(gstate[i] - st[i])), ms = std::max(ms, std::fabs(st[i]));
   EXPECT(econv < 1e-2 && eout < 2e-2 && es / ms < 1e-3, "gdn: conv %.2e, out %.2e, state %.2e", econv, eout, es / ms);
   std::printf("gdn conv + gate + recurrent (3 sequences, GQA 2): rel err conv %.2e, out %.2e, state %.2e\n", econv, eout, es / ms);
+
+  // Batched state-only GDN commit: bit-exact parity vs sequential blz_gdn_conv_ex + blz_gdn_recurrent_ex
+  {
+    const int L = 4, bKH = 2, bVH = 4, bDK = 128, bDV = 64, bKER = 4;
+    const int bC = 2 * bKH * bDK + bVH * bDV;
+    const int rows = 12, offset = 3, accepted = 5, slot = 2, nslots = 4;
+    std::vector<Dev<uint16_t>> ref_qkv, ref_w, ref_cs, bat_qkv, bat_w, bat_cs;
+    std::vector<Dev<float>> ref_g, ref_b, ref_st, bat_g, bat_b, bat_st;
+    ref_qkv.reserve(L); ref_w.reserve(L); ref_cs.reserve(L);
+    bat_qkv.reserve(L); bat_w.reserve(L); bat_cs.reserve(L);
+    ref_g.reserve(L); ref_b.reserve(L); ref_st.reserve(L);
+    bat_g.reserve(L); bat_b.reserve(L); bat_st.reserve(L);
+    std::vector<uint16_t*> p_qkv(L), p_cs(L);
+    std::vector<const uint16_t*> p_qkv_c(L), p_w(L);
+    std::vector<const float*> p_g(L), p_b(L);
+    std::vector<float*> p_st(L);
+    for (int l = 0; l < L; ++l) {
+      auto v_qkv = rand_bf(rows * bC, 1.0f), v_w = rand_bf(bC * bKER, 0.5f);
+      auto v_cs = rand_bf(nslots * bC * (bKER - 1), 1.0f);
+      std::vector<float> v_g(rows * bVH), v_b(rows * bVH), v_st(nslots * bVH * bDK * bDV);
+      for (auto& v : v_g) v = -0.05f - 0.1f * std::fabs(nd(rng));
+      for (auto& v : v_b) v = 0.2f + 0.5f * std::fabs(nd(rng));
+      for (auto& v : v_st) v = nd(rng);
+      ref_qkv.emplace_back(v_qkv); ref_w.emplace_back(v_w); ref_cs.emplace_back(v_cs);
+      bat_qkv.emplace_back(v_qkv); bat_w.emplace_back(v_w); bat_cs.emplace_back(v_cs);
+      ref_g.emplace_back(v_g); ref_b.emplace_back(v_b); ref_st.emplace_back(v_st);
+      bat_g.emplace_back(v_g); bat_b.emplace_back(v_b); bat_st.emplace_back(v_st);
+      p_qkv[l] = bat_qkv[l].p; p_qkv_c[l] = bat_qkv[l].p; p_w[l] = bat_w[l].p; p_cs[l] = bat_cs[l].p;
+      p_g[l] = bat_g[l].p; p_b[l] = bat_b[l].p; p_st[l] = bat_st[l].p;
+    }
+    Dev<int32_t> meta(std::vector<int32_t>{offset, offset + accepted, slot});
+    Dev<int32_t> ref_starts(std::vector<int32_t>{offset, offset + accepted}), ref_slots(std::vector<int32_t>{slot});
+    Dev<uint16_t> tmp_conv(rows * bC), tmp_out(rows * bVH * bDV);
+    for (int l = 0; l < L; ++l) {
+      CHECK_CUDA(blz_gdn_conv_ex(ref_qkv[l].p, bC, ref_starts.p, ref_slots.p, 1, bC, bKER, ref_w[l].p, ref_cs[l].p,
+                                 tmp_conv.p, 1, 0));
+      CHECK_CUDA(blz_gdn_recurrent_ex(tmp_conv.p, ref_g[l].p, ref_b[l].p, ref_starts.p, ref_slots.p, 1, 0, bKH, bVH,
+                                      bDK, bDV, ref_st[l].p, tmp_out.p, 1, 0));
+    }
+    Dev<uint16_t*> d_qkv(p_qkv), d_cs(p_cs);
+    Dev<const uint16_t*> d_qkv_c(p_qkv_c), d_w(p_w);
+    Dev<const float*> d_g(p_g), d_b(p_b);
+    Dev<float*> d_st(p_st);
+    CHECK_CUDA(blz_gdn_conv_commit_batch(d_qkv.p, d_w.p, d_cs.p, L, meta.p, bC, bKER, 0));
+    CHECK_CUDA(blz_gdn_recurrent_commit_batch(d_qkv_c.p, d_g.p, d_b.p, d_st.p, L, meta.p, bKH, bVH, bDK, bDV, 0));
+    int bad_layers = 0;
+    for (int l = 0; l < L; ++l) {
+      bad_layers += ref_cs[l].down() != bat_cs[l].down();
+      bad_layers += ref_st[l].down() != bat_st[l].down();
+    }
+    EXPECT(bad_layers == 0, "gdn commit batch: %d mismatched layers", bad_layers);
+    std::printf("gdn commit batch (4 layers, offset=3, accepted=5): bit-exact (%d mismatched layers)\n", bad_layers);
+  }
 }
 
 static void test_gemm() {

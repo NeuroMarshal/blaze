@@ -18,7 +18,9 @@
 extern "C" {
 #endif
 
-#define BLZ_MOE_MAX_TOKENS 8
+/// \brief One MoE layer for `tokens` (<= BLZ_MOE_MAX_TOKENS) columns: out[t] = ...
+
+#define BLZ_MOE_MAX_TOKENS 16
 #define BLZ_MOE_MAX_TOPK 16
 
 /// \brief One expert's routed columns in a forward.
@@ -27,6 +29,7 @@ typedef struct {
   int32_t slot;                         // VRAM slot (GPU items) or -1 (CPU items)
   int32_t ncols;
   int32_t cols[BLZ_MOE_MAX_TOKENS];     // token indices
+  int32_t route0;                       // starting flat route slot in this tier's workspace/output buffer
 } blz_moe_item;
 
 /// \brief Device-written plan of one layer forward (lives in device memory; CPU items are mirrored to the host).
@@ -40,10 +43,11 @@ typedef struct {
   blz_moe_item gpu[BLZ_MOE_MAX_TOKENS * BLZ_MOE_MAX_TOPK];
   blz_moe_item cpu[BLZ_MOE_MAX_TOKENS * BLZ_MOE_MAX_TOPK];
   blz_moe_item gpu1[BLZ_MOE_MAX_TOKENS * BLZ_MOE_MAX_TOPK];
-  // route (t, k) -> (source, item, column): source 0 = this GPU's item, 1 = CPU item, 2 = GPU1 item
+  // route (t, k) -> (source, item, column, flat route slot): source 0 = this GPU's item, 1 = CPU item, 2 = GPU1 item
   int16_t src[BLZ_MOE_MAX_TOKENS][BLZ_MOE_MAX_TOPK];
   int16_t item[BLZ_MOE_MAX_TOKENS][BLZ_MOE_MAX_TOPK];
   int16_t col[BLZ_MOE_MAX_TOKENS][BLZ_MOE_MAX_TOPK];
+  int16_t route[BLZ_MOE_MAX_TOKENS][BLZ_MOE_MAX_TOPK];
 } blz_moe_plan;
 
 /// \brief Static description of a layer's experts.

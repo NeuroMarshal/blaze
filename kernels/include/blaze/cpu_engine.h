@@ -81,7 +81,7 @@ class Engine {
   };
   void worker(int index);
   void io_worker();
-  bool poll_request(Job& job);
+  bool poll_request(Job& job, uint64_t next_gen);
   void run_tasks(Job& job, int index);
   void finalize_item(Job& job, int item);
   template <bool Capped> void finalize_item_impl(Job& job, int item);
@@ -102,7 +102,8 @@ class Engine {
   blz_mail_layout layout_;
   std::vector<const uint8_t*> records_;
   std::vector<float> mult_;
-  std::unique_ptr<Job> job_;
+  std::unique_ptr<Job> jobs_[2];
+  uint32_t last_seq_ = 0;
   std::vector<void*> staging_;  // record buffers for SSD-tier items of the current job
   std::vector<std::thread> threads_;
   std::vector<std::thread> io_threads_;

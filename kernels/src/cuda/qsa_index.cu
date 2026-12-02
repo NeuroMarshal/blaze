@@ -138,10 +138,7 @@ __global__ void __launch_bounds__(kScoreThreads) scores_kernel(const uint16_t* _
   int64_t vis_max = 0;
   for (int r = 0; r < n; ++r) vis_max = max(vis_max, (positions[row0 + g0 + r] + 1) / ratio);
   const float scale = rsqrtf(128.0f);
-  if (b >= vis_max) {
-    for (int r = 0; r < n; ++r) scores[int64_t(g0 + r) * ld + b] = -FLT_MAX;
-    return;
-  }
+  if (b >= vis_max) return;
   // key of block b (sequence `seq`; the rows of a group share it)
   float k[128];
   const uint4* kp = reinterpret_cast<const uint4*>(comp + int64_t(rt[int64_t(seq) * rt_stride + int64_t(b) * ratio] / ratio) * 128);
@@ -215,13 +212,7 @@ __global__ void __launch_bounds__(128) scores_tc_kernel(const uint16_t* __restri
   // the last row of the tile sees the most blocks (one sequence, ascending positions)
   const int64_t vis_last = (positions[row0 + r0 + nr - 1] + 1) / ratio;
   const float scale = rsqrtf(128.0f);
-  if (b0 >= vis_last) {
-    for (int i = threadIdx.x; i < nr * kTcBlocks; i += blockDim.x) {
-      const int r = i / kTcBlocks, b = b0 + i % kTcBlocks;
-      if (b < max_blocks) scores[int64_t(r0 + r) * ld + b] = -FLT_MAX;
-    }
-    return;
-  }
+  if (b0 >= vis_last) return;
   // Q rows (row, head) and K rows (block), 16 bytes per thread step
   for (int i = threadIdx.x; i < kTcRows * kTcHeads * 16; i += blockDim.x) {
     const int m = i / 16, c = i % 16;
@@ -599,7 +590,7 @@ extern "C" cudaError_t blz_qsa_scores(const uint16_t* q, int heads, int dim, con
                                       int max_blocks, float* scores, int64_t ld_scores, cudaStream_t stream) {
   if (rows == 0 || max_blocks == 0) return cudaSuccess;
   if (dim != 128 || heads > 8) return cudaErrorInvalidValue;
-  if (same_seq && heads == kTcHeads && rows >= 16) {
+  if (same_seq && heads == kTcHeads && rows >= 4) {
     const dim3 grid(unsigned((max_blocks + kTcBlocks - 1) / kTcBlocks), unsigned((rows + kTcRows - 1) / kTcRows));
     const size_t smem = size_t(kTcRows * kTcHeads + kTcBlocks) * kTcStride * 2;
     // per device: the opt-in to the large shared memory is a property of the kernel on each GPU
@@ -639,5 +630,32 @@ extern "C" cudaError_t blz_qsa_select(const float* scores, int64_t ld_scores, co
   select_kernel<<<rows, kSelThreads, kSelSmem, stream>>>(scores, ld_scores, positions, tok_row, row0, ratio, block_topk,
                                                   req_to_token, rt_stride, table + int64_t(row0) * table_stride,
                                                   table_stride, counts + row0);
+  return cudaGetLastError();
+}
+
+namespace {
+__global__ void commit_ring_kernel(uint16_t* const* buffers, int ratio, int dim, size_t row, size_t slot,
+                                   size_t start, size_t accepted, size_t offset, bool save) {
+  const size_t width = size_t(ratio) * dim;
+  uint16_t* ring = buffers[3 * blockIdx.y] + row * width;
+  uint16_t* snapshot = buffers[3 * blockIdx.y + 1] + slot * width;
+  const uint16_t* record = buffers[3 * blockIdx.y + 2];
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= width) return;
+  if (save) {
+    snapshot[i] = ring[i];
+  } else {
+    const size_t end = start + accepted, pos = end / ratio * ratio + i / dim;
+    ring[i] = pos >= start && pos < end ? record[(offset + pos - start) * dim + i % dim] : snapshot[i];
+  }
+}
+}  // namespace
+
+extern "C" cudaError_t blz_qsa_commit_ring(uint16_t* const* buffers, int layers, int ratio, int dim, size_t row,
+                                            size_t slot, size_t start, size_t accepted, size_t offset, int save,
+                                            cudaStream_t stream) {
+  if (layers == 0) return cudaSuccess;
+  const dim3 grid((ratio * dim + 255) / 256, layers);
+  commit_ring_kernel<<<grid, 256, 0, stream>>>(buffers, ratio, dim, row, slot, start, accepted, offset, save);
   return cudaGetLastError();
 }

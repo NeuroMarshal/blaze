@@ -49,9 +49,10 @@ __device__ __forceinline__ void load_share(const blz_nvfp4_pool& pool, const int
 __global__ void __launch_bounds__(kThreads) qsa_sparse_prefill_kernel(
     const __nv_bfloat16* __restrict__ q, int64_t sq_row, int64_t sq_head, int group, blz_nvfp4_pool pool,
     const int32_t* __restrict__ req_to_token, int64_t req_stride, blz_index_ptr req_indices,
-    const int32_t* __restrict__ indices, int64_t si_row, int64_t si_group, int topk, const int32_t* __restrict__ cu_q,
-    const int32_t* __restrict__ kv_lens, const int32_t* __restrict__ stage_cu, int batch, float scale,
-    __nv_bfloat16* __restrict__ out, int64_t so_row, int64_t so_head) {
+    const int32_t* __restrict__ indices, int64_t si_row, int64_t si_group, int topk,
+    const int32_t* __restrict__ counts, const int32_t* __restrict__ cu_q, const int32_t* __restrict__ kv_lens,
+    const int32_t* __restrict__ stage_cu, int batch, float scale, __nv_bfloat16* __restrict__ out, int64_t so_row,
+    int64_t so_head) {
   extern __shared__ __align__(16) unsigned char smem_raw[];
   Smem& sm = *reinterpret_cast<Smem*>(smem_raw);
   int32_t* rows = reinterpret_cast<int32_t*>(smem_raw + sizeof(Smem));
@@ -59,21 +60,34 @@ __global__ void __launch_bounds__(kThreads) qsa_sparse_prefill_kernel(
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int gr = lane / 4, gc = (lane % 4) * 2;  // MMA fragment row / column pair
 
-  int b = 0;
-  while (b + 1 < batch && __ldg(cu_q + b + 1) <= i) ++b;
-  const int q_rel = i - __ldg(cu_q + b), q_len = __ldg(cu_q + b + 1) - __ldg(cu_q + b);
-  const int kv_len = __ldg(kv_lens + b);
-  const int row_topk = max(0, min(topk, q_rel + kv_len - q_len + 1));
+  const bool direct_slots = counts && !stage_cu && !req_to_token;
+  int kv_len = 0, row_topk = 0;
+  int64_t req = 0;
+  int32_t stage_base = 0;
+  if (direct_slots) {
+    row_topk = max(0, min(topk, __ldg(counts + i)));
+  } else {
+    int b = 0;
+    while (b + 1 < batch && __ldg(cu_q + b + 1) <= i) ++b;
+    const int q_rel = i - __ldg(cu_q + b), q_len = __ldg(cu_q + b + 1) - __ldg(cu_q + b);
+    kv_len = __ldg(kv_lens + b);
+    row_topk = counts ? max(0, min(topk, __ldg(counts + i))) : max(0, min(topk, q_rel + kv_len - q_len + 1));
+    req = stage_cu ? 0 : qsa_load_index(req_indices, b);
+    stage_base = stage_cu ? __ldg(stage_cu + b) : 0;
+  }
   const int nblocks = (row_topk + kBlockN - 1) / kBlockN;
-  const int64_t req = stage_cu ? 0 : qsa_load_index(req_indices, b);
-  const int32_t stage_base = stage_cu ? __ldg(stage_cu + b) : 0;
   const int32_t* idx = indices + int64_t(i) * si_row + int64_t(g) * si_group;
   const float kg = __ldg(pool.k_g), vg = __ldg(pool.v_g);
 
   // Pool rows of every selected position (padding to whole blocks masked).
   for (int j = tid; j < nblocks * kBlockN; j += kThreads) {
     const int t = j < row_topk ? __ldg(idx + j) : -1;
-    const int32_t slot = (t < 0 || t >= kv_len) ? -1 : stage_cu ? stage_base + t : __ldg(req_to_token + req * req_stride + t);
+    int32_t slot = -1;
+    if (direct_slots) {
+      slot = t;
+    } else if (t >= 0 && t < kv_len) {
+      slot = stage_cu ? stage_base + t : __ldg(req_to_token + req * req_stride + t);
+    }
     rows[j] = slot < 0 ? -1 : slot * pool.heads + g;
   }
 
@@ -213,19 +227,16 @@ __global__ void __launch_bounds__(kThreads) qsa_sparse_prefill_kernel(
 }  // namespace
 }  // namespace blaze
 
-extern "C" cudaError_t blz_nvfp4_qsa_sparse_prefill(const void* q, int64_t q_stride_row, int64_t q_stride_head,
-                                                    int q_heads, blz_nvfp4_pool pool, const int32_t* req_to_token,
-                                                    int64_t req_stride, blz_index_ptr req_indices,
-                                                    const int32_t* indices, int64_t idx_stride_row,
-                                                    int64_t idx_stride_group, int topk, const int32_t* cu_q,
-                                                    const int32_t* kv_lens, const int32_t* stage_cu, int batch,
-                                                    int total_q, float scale, blz_half_t dtype, void* out,
-                                                    int64_t out_stride_row, int64_t out_stride_head,
-                                                    cudaStream_t stream) {
+extern "C" cudaError_t blz_nvfp4_qsa_sparse_prefill_counts(
+    const void* q, int64_t q_stride_row, int64_t q_stride_head, int q_heads, blz_nvfp4_pool pool,
+    const int32_t* req_to_token, int64_t req_stride, blz_index_ptr req_indices, const int32_t* indices,
+    int64_t idx_stride_row, int64_t idx_stride_group, int topk, const int32_t* counts, const int32_t* cu_q,
+    const int32_t* kv_lens, const int32_t* stage_cu, int batch, int total_q, float scale, blz_half_t dtype, void* out,
+    int64_t out_stride_row, int64_t out_stride_head, cudaStream_t stream) {
   if (dtype != BLZ_BF16 || pool.dim != blaze::kDim || pool.heads <= 0 || q_heads % pool.heads != 0 ||
       q_heads / pool.heads > 16 || topk < 0)
     return cudaErrorNotSupported;
-  if (total_q == 0 || batch == 0) return cudaSuccess;
+  if (total_q == 0 || (batch == 0 && !(counts && !stage_cu && !req_to_token))) return cudaSuccess;
   const size_t smem = blaze::smem_bytes(topk);
   // The opt-in above 48 KB is a per-device function attribute: raised when a launch needs more than set so far.
   static size_t configured[64] = {};
@@ -241,9 +252,24 @@ extern "C" cudaError_t blz_nvfp4_qsa_sparse_prefill(const void* q, int64_t q_str
   const dim3 grid(static_cast<unsigned>(total_q), static_cast<unsigned>(pool.heads));
   blaze::qsa_sparse_prefill_kernel<<<grid, blaze::kThreads, smem, stream>>>(
       static_cast<const __nv_bfloat16*>(q), q_stride_row, q_stride_head, q_heads / pool.heads, pool, req_to_token,
-      req_stride, req_indices, indices, idx_stride_row, idx_stride_group, topk, cu_q, kv_lens, stage_cu, batch, scale,
-      static_cast<__nv_bfloat16*>(out), out_stride_row, out_stride_head);
+      req_stride, req_indices, indices, idx_stride_row, idx_stride_group, topk, counts, cu_q, kv_lens, stage_cu,
+      batch, scale, static_cast<__nv_bfloat16*>(out), out_stride_row, out_stride_head);
   return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_nvfp4_qsa_sparse_prefill(const void* q, int64_t q_stride_row, int64_t q_stride_head,
+                                                    int q_heads, blz_nvfp4_pool pool, const int32_t* req_to_token,
+                                                    int64_t req_stride, blz_index_ptr req_indices,
+                                                    const int32_t* indices, int64_t idx_stride_row,
+                                                    int64_t idx_stride_group, int topk, const int32_t* cu_q,
+                                                    const int32_t* kv_lens, const int32_t* stage_cu, int batch,
+                                                    int total_q, float scale, blz_half_t dtype, void* out,
+                                                    int64_t out_stride_row, int64_t out_stride_head,
+                                                    cudaStream_t stream) {
+  return blz_nvfp4_qsa_sparse_prefill_counts(q, q_stride_row, q_stride_head, q_heads, pool, req_to_token, req_stride,
+                                             req_indices, indices, idx_stride_row, idx_stride_group, topk, nullptr,
+                                             cu_q, kv_lens, stage_cu, batch, total_q, scale, dtype, out,
+                                             out_stride_row, out_stride_head, stream);
 }
 
 namespace blaze {

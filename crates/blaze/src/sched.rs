@@ -245,16 +245,21 @@ pub struct SchedConfig {
     pub spec_label: &'static str,
     /// MTP candidate head: every request keeps the set of token ids it has seen, handed to the drafter with its items
     pub draft_cands: bool,
+    /// Max candidate IDs passed per sequence to the MTP candidate head (0: no cap beyond vocabulary).
+    pub draft_cand_cap: usize,
+    /// Bitset of special / added token IDs (EOS, </think>, <|im_end|>, tool tags) prioritized above `frequent`.
+    pub special: Vec<u64>,
     /// the ids every candidate set starts with (a bit per token id; empty: the lowest FREQUENT_IDS)
     pub frequent: Vec<u64>,
 }
 
 impl SchedConfig {
     pub(crate) fn for_launch(method: crate::launch::Method, draft_kind: Option<crate::drafter::Kind>,
-                             limits: crate::launch::DraftLimits, draft_cands: bool,
+                             limits: crate::launch::DraftLimits, draft_cand_cap: usize,
                              engine: &crate::engine::Info, text: &crate::text::Text, step_tokens: usize,
                              max_requests: usize, spec_adaptive: bool) -> Result<Self> {
         use crate::launch::Method;
+        let draft_cands = draft_cand_cap > 0;
         let spec_method = match (method, engine.draft_window > 0) {
             (Method::Ngram | Method::None, _) => SpecMethod::Ngram,
             (Method::Suffix, _) | (Method::Auto, false) => SpecMethod::Suffix,
@@ -269,8 +274,9 @@ impl SchedConfig {
             (SpecMethod::Eagle, _, _) => "EAGLE-4",
         };
         Ok(Self {
-            step_tokens, max_requests, spec_adaptive, spec_method, spec_label, draft_cands,
+            step_tokens, max_requests, spec_adaptive, spec_method, spec_label, draft_cands, draft_cand_cap,
             spec_tokens: limits.tokens, suffix_assist: limits.suffix_assist,
+            special: if draft_cands { text.special_ids(engine.vocab) } else { Vec::new() },
             frequent: if draft_cands { text.frequent_ids(engine.vocab, 12288, 6144, 6144, 3072) } else { Vec::new() },
         })
     }
@@ -1322,7 +1328,12 @@ impl Loop {
         } else {
             Vec::new()
         };
-        let seen = if self.cfg.draft_cands { seen_set(&req.tokens, &self.cfg.frequent, self.engine.info.vocab) } else { Vec::new() };
+        let seen = if self.cfg.draft_cands { seen_set(&req.tokens, &self.cfg.special, &req.stop_ids, self.engine.info.vocab) } else { Vec::new() };
+        let window = self.engine.info.draft_window;
+        let draft_history_start = match seq.draft_history_start {
+            Some(hs) if req.tokens.len().saturating_sub(window) <= fed => hs,
+            _ => fed.max(req.tokens.len().saturating_sub(window)),
+        };
         self.active.push(Active {
             id,
             cached: fed,
@@ -1333,7 +1344,7 @@ impl Loop {
             prefill_work: 0,
             prefill_secs: 0.0,
             orig_len: req.tokens.len(),
-            draft_history_start: fed.max(req.tokens.len().saturating_sub(self.engine.info.draft_window)),
+            draft_history_start,
             seen,
             prompt_set,
             req,
@@ -1466,12 +1477,20 @@ impl Loop {
             };
             return (pick, Some(reason));
         }
-        if a.generated.len() == 1 {
-            // the prompt has just been read: its state is a prefix of the next turn
-            let tokens = a.req.tokens.clone();
-            self.engine.cache_prefix(&a.seq, tokens, SnapKind::Prompt, false).unwrap_or_else(log_snapshot_error);
-        }
         (pick, None)
+    }
+
+    fn cache_prompt_snapshots(&mut self, order: &[usize], finished: &[(usize, Finish)]) {
+        for &i in order {
+            if finished.iter().any(|f| f.0 == i) {
+                continue;
+            }
+            let a = &self.active[i];
+            if a.generated.len() == 1 {
+                let tokens = a.req.tokens.clone();
+                self.engine.cache_prefix(&a.seq, tokens, SnapKind::Prompt, false, Some(a.draft_history_start)).unwrap_or_else(log_snapshot_error);
+            }
+        }
     }
 
     /// Speculative decoding of a lone decoding request from n-gram matches in its own context (vLLM's prompt-lookup
@@ -1539,12 +1558,25 @@ impl Loop {
             }
             return Ok(());
         }
-        let k = idx_k(&items, &self.active).min(self.cfg.spec_tokens).min(crate::eagle::MAX_CHAIN).max(1);
+        let all_prefill = items.iter().all(|(i, _)| self.active[*i].fed < self.active[*i].req.tokens.len());
+        let k = if all_prefill {
+            0
+        } else {
+            idx_k(&items, &self.active).min(self.cfg.spec_tokens).min(crate::eagle::MAX_CHAIN).max(1)
+        };
         let (idx, items): (Vec<usize>, Vec<_>) = items.into_iter().unzip();
-        let cands: Vec<Vec<i32>> = if self.cfg.draft_cands { idx.iter().map(|&i| seen_ids(&self.active[i].seen)).collect() } else { Vec::new() };
+        let cands: Vec<Vec<i32>> = if self.cfg.draft_cands && k > 0 {
+            idx.iter()
+                .map(|&i| seen_ids(&self.active[i].seen, &self.cfg.frequent, self.cfg.draft_cand_cap))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let drafts = self.engine.draft(crate::eagle::DraftPlan { items, k, tree: None, cands })?;
-        for (i, d) in idx.into_iter().zip(drafts) {
-            self.active[i].eagle = d;
+        if k > 0 {
+            for (i, d) in idx.into_iter().zip(drafts) {
+                self.active[i].eagle = d;
+            }
         }
         Ok(())
     }
@@ -1706,6 +1738,7 @@ impl Loop {
             }
             self.eagle_extend(items)?;
         }
+        self.cache_prompt_snapshots(&order, &finished);
         let total: usize = rows.iter().map(Vec::len).sum();
         self.spec_cost.note_verify(total, t0.elapsed().as_secs_f64());
         finished.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1858,6 +1891,7 @@ impl Loop {
         let cur = self.tree_depth.max(2);
         let td = Instant::now();
         self.eagle_extend(items)?;
+        self.cache_prompt_snapshots(&order, &finished);
         let t_draft = td.elapsed().as_secs_f64();
         let total: usize = rows.iter().map(|r| r.len()).sum();
         let kept: usize = paths.iter().map(Vec::len).sum();
@@ -1942,7 +1976,8 @@ impl Loop {
         if reason != Finish::Cancelled && keep {
             let mut tokens = a.req.tokens[..a.orig_len].to_vec();
             tokens.extend(a.generated[..a.generated.len().saturating_sub(1)].iter().map(|&t| t as i64));
-            self.engine.cache_prefix(&a.seq, tokens, SnapKind::Finish, false).unwrap_or_else(log_snapshot_error);
+            let hs = (tokens.len() >= a.draft_history_start).then_some(a.draft_history_start);
+            self.engine.cache_prefix(&a.seq, tokens, SnapKind::Finish, false, hs).unwrap_or_else(log_snapshot_error);
         }
         a.req.finish(&self.stats, reason);
         self.keep_output(&a);
@@ -1994,7 +2029,7 @@ impl Loop {
     fn preempt(&mut self, i: usize, need: usize) {
         let mut a = self.active.remove(i);
         let free = self.engine.free_page_count();
-        let seq = std::mem::replace(&mut a.seq, Seq { row: usize::MAX, slots: Vec::new(), mm: None });
+        let seq = std::mem::replace(&mut a.seq, Seq { row: usize::MAX, slots: Vec::new(), mm: None, draft_history_start: None });
         self.engine.close(seq);
         let orig = a.orig_len;
         a.req.tokens.truncate(orig);
@@ -2058,7 +2093,11 @@ impl Loop {
                 Ok(mut seq) => {
                     seq.mm = a.req.mm.clone();
                     a.fed = seq.len();
-                    a.draft_history_start = a.fed.max(a.req.tokens.len().saturating_sub(self.engine.info.draft_window));
+                    let window = self.engine.info.draft_window;
+                    a.draft_history_start = match seq.draft_history_start {
+                        Some(hs) if hs <= a.fed && a.req.tokens.len().saturating_sub(window) <= a.fed => hs,
+                        _ => a.fed.max(a.req.tokens.len().saturating_sub(window)),
+                    };
                     a.seq = seq;
                     let (fed, end) = (a.fed, (a.fed + self.engine.info.max_chunk).min(a.req.tokens.len()));
                     let _ = self.engine.ple_warm(&a.req.tokens[fed.saturating_sub(2)..fed], &a.req.tokens[fed..end]);
@@ -2246,6 +2285,7 @@ impl Loop {
         let eagle = self.eagle_on();
         let window = self.engine.info.draft_window;
         let mut items: Vec<(usize, crate::eagle::DraftItem)> = Vec::new();
+        let mut pending_snaps: Vec<(usize, Vec<i64>, SnapKind, bool)> = Vec::new();
         for (ri, ((&i, pick), lp)) in order.iter().zip(picks).zip(lps).enumerate() {
             let a = &mut self.active[i];
             let decoding = a.pending.is_some();
@@ -2270,7 +2310,7 @@ impl Loop {
                     a.points.pop_front();
                     let tokens = a.req.tokens[..a.fed].to_vec();
                     let uncached_branch = a.cached == 0;
-                    self.engine.cache_prefix(&a.seq, tokens, SnapKind::Point, uncached_branch).unwrap_or_else(log_snapshot_error);
+                    pending_snaps.push((i, tokens, SnapKind::Point, uncached_branch));
                 }
                 let a = &mut self.active[i];
                 if a.fed < a.req.tokens.len() {
@@ -2287,6 +2327,9 @@ impl Loop {
             let (tok, f) = self.emit(i, self.active[i].seq.len(), pick, lp);
             let a = &mut self.active[i];
             a.chain.note_decode(tok as i64);
+            if a.generated.len() == 1 && f.is_none() {
+                pending_snaps.push((i, a.req.tokens.clone(), SnapKind::Prompt, false));
+            }
             if eagle && f.is_none() {
                 if decoding {
                     items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row: ri, tokens: vec![tok as i64], pos0: a.seq.len() - 1 }));
@@ -2318,6 +2361,11 @@ impl Loop {
             }
             self.eagle_extend(items)?;
         }
+        for (i, tokens, kind, uncached_branch) in pending_snaps {
+            let a = &self.active[i];
+            let hs = (tokens.len() >= a.draft_history_start).then_some(a.draft_history_start);
+            self.engine.cache_prefix(&a.seq, tokens, kind, uncached_branch, hs).unwrap_or_else(log_snapshot_error);
+        }
         if chunk_len == 0 {
             // Verify timings include this synchronous extension too. Comparing the same complete
             // round avoids rejecting useful drafts because the plain baseline omitted their cost.
@@ -2332,17 +2380,18 @@ impl Loop {
     }
 }
 
-/// Token ids every request's candidate set starts with: the lowest ids, the frequent tokens of the BPE vocabulary.
+/// Fallback frequent ids when a tokenizer's frequent set isn't supplied.
 const FREQUENT_IDS: usize = 4096;
 
-/// The candidate set of a prompt: the frequent ids and the prompt's own (image rows are not tokens).
-fn seen_set(tokens: &[i64], frequent: &[u64], vocab: usize) -> Vec<u64> {
+/// The request-specific candidate set: special tokens, stop tokens, and prompt tokens (image keys excluded).
+fn seen_set(tokens: &[i64], special: &[u64], stop_ids: &[i32], vocab: usize) -> Vec<u64> {
     let mut seen = vec![0u64; vocab.div_ceil(64)];
-    if frequent.len() == seen.len() {
-        seen.copy_from_slice(frequent);
-    } else {
-        for id in 0..FREQUENT_IDS.min(vocab) {
-            seen[id / 64] |= 1 << (id % 64);
+    if special.len() == seen.len() {
+        seen.copy_from_slice(special);
+    }
+    for &t in stop_ids {
+        if t >= 0 && (t as usize) < vocab {
+            seen[t as usize / 64] |= 1 << (t as usize % 64);
         }
     }
     for &t in tokens {
@@ -2353,16 +2402,46 @@ fn seen_set(tokens: &[i64], frequent: &[u64], vocab: usize) -> Vec<u64> {
     seen
 }
 
-/// The ids of a candidate set, ascending.
-fn seen_ids(seen: &[u64]) -> Vec<i32> {
-    let mut ids = Vec::with_capacity(seen.iter().map(|w| w.count_ones() as usize).sum());
-    for (wi, &w) in seen.iter().enumerate() {
-        let mut w = w;
-        while w != 0 {
-            ids.push((wi * 64 + w.trailing_zeros() as usize) as i32);
+/// Collect bits from `bitset` into `out`, skipping any bits in `exclude`, stopping if `limit` is reached.
+fn push_bitset(bitset: &[u64], exclude: Option<&[u64]>, limit: usize, out: &mut Vec<i32>) {
+    for (wi, &w0) in bitset.iter().enumerate() {
+        if out.len() >= limit {
+            break;
+        }
+        let ex = exclude.and_then(|e| e.get(wi)).copied().unwrap_or(0);
+        let mut w = w0 & !ex;
+        while w != 0 && out.len() < limit {
+            out.push((wi * 64 + w.trailing_zeros() as usize) as i32);
             w &= w - 1;
         }
     }
+}
+
+/// Up to `cap` sorted candidate IDs: all request-context & special IDs first, then remaining capacity filled from
+/// `frequent` (or `0..FREQUENT_IDS` if empty). Sorted ascending for rank-shard `partition_point` lookup.
+fn seen_ids(context: &[u64], frequent: &[u64], cap: usize) -> Vec<i32> {
+    let limit = if cap == 0 { usize::MAX } else { cap };
+    let mut ids = Vec::new();
+    push_bitset(context, None, limit.saturating_add(1), &mut ids);
+    if ids.len() > limit {
+        return Vec::new();
+    }
+    if ids.len() < limit {
+        if frequent.len() == context.len() {
+            push_bitset(frequent, Some(context), limit, &mut ids);
+        } else {
+            let vocab_est = context.len() * 64;
+            for id in 0..FREQUENT_IDS.min(vocab_est) {
+                if ids.len() >= limit {
+                    break;
+                }
+                if (context[id / 64] & (1u64 << (id % 64))) == 0 {
+                    ids.push(id as i32);
+                }
+            }
+        }
+    }
+    ids.sort_unstable();
     ids
 }
 
@@ -2473,14 +2552,22 @@ mod tests {
 
     #[test]
     fn candidate_sets() {
-        let vocab = 248320;
-        let mut s = seen_set(&[5, 100_000, 248_319, 1 << 62, -3, 300_000], &[], vocab);
-        let ids = seen_ids(&s);
-        // the frequent ids, the prompt's own (image keys, negatives and out-of-range ids are not tokens)
-        assert_eq!(ids.len(), FREQUENT_IDS + 2);
+        let vocab = 248_320usize;
+        let mut special = vec![0u64; vocab.div_ceil(64)];
+        let eos = 248_310usize;
+        special[eos / 64] |= 1 << (eos % 64);
+        let mut freq = vec![0u64; vocab.div_ceil(64)];
+        for id in 0..8192 {
+            freq[id / 64] |= 1 << (id % 64);
+        }
+        let mut s = seen_set(&[5, 100_000, 248_319, 1 << 62, -3, 300_000], &special, &[248_315], vocab);
+        // Tight cap smaller than `frequent` still preserves high context, stop, and special IDs.
+        let ids = seen_ids(&s, &freq, 4096);
+        assert_eq!(ids.len(), 4096);
         assert!(ids.windows(2).all(|w| w[0] < w[1]));
-        assert!(ids.contains(&100_000) && ids.contains(&248_319) && !ids.contains(&300_000));
+        assert!(ids.contains(&100_000) && ids.contains(&248_310) && ids.contains(&248_315) && ids.contains(&248_319) && !ids.contains(&300_000));
         s[200_000 / 64] |= 1 << (200_000 % 64);
-        assert!(seen_ids(&s).contains(&200_000));
+        assert!(seen_ids(&s, &freq, 4096).contains(&200_000));
+        assert!(seen_ids(&s, &freq, 2).is_empty());
     }
 }

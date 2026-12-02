@@ -114,10 +114,9 @@ void SafetensorsDir::Bounce::reserve(size_t n) {
   if (!data) throw std::bad_alloc();
 }
 
-const uint8_t* SafetensorsDir::read_range(const Tensor& t, uint64_t off, size_t n, Bounce& b, bool direct) const {
-  if (off + n > t.bytes()) throw std::runtime_error("safetensors: range outside the tensor");
-  const uint64_t at = t.begin + off;
-  const int dfd = direct ? direct_fds_[size_t(t.file)] : -1;
+const uint8_t* SafetensorsDir::read_file_span(int file, uint64_t at, size_t n, Bounce& b, bool direct) const {
+  if (n == 0) return b.data;
+  const int dfd = direct ? direct_fds_[size_t(file)] : -1;
   if (dfd >= 0) {
     const uint64_t a0 = at / kDirectAlign * kDirectAlign;
     const uint64_t need = at + n - a0;
@@ -133,8 +132,13 @@ const uint8_t* SafetensorsDir::read_range(const Tensor& t, uint64_t off, size_t 
     return b.data + (at - a0);
   }
   b.reserve(n);
-  pread_all(fds_[size_t(t.file)], b.data, n, at);
+  pread_all(fds_[size_t(file)], b.data, n, at);
   return b.data;
+}
+
+const uint8_t* SafetensorsDir::read_range(const Tensor& t, uint64_t off, size_t n, Bounce& b, bool direct) const {
+  if (off + n > t.bytes()) throw std::runtime_error("safetensors: range outside the tensor");
+  return read_file_span(t.file, t.begin + off, n, b, direct);
 }
 
 SafetensorsDir::SafetensorsDir(const std::string& dir) {

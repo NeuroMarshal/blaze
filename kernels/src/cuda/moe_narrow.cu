@@ -26,11 +26,11 @@ struct Sizes {
     plan = sizeof(blz_moe_plan);
     x_planes = size_t(kMaxCols) * 3 * H;
     x_emax = kMaxCols * sizeof(int32_t);
-    gu_sums = size_t(kMaxItems) * kMaxCols * 2 * I * sizeof(int64_t);
-    h = size_t(kMaxItems) * kMaxCols * I * sizeof(uint16_t);
-    h_emax = size_t(kMaxItems) * kMaxCols * sizeof(int32_t);
-    y = size_t(kMaxItems) * kMaxCols * H * sizeof(uint16_t);
-    h_planes = size_t(kMaxItems) * kMaxCols * 3 * I;
+    gu_sums = size_t(kMaxItems) * 2 * I * sizeof(int64_t);
+    h = size_t(kMaxItems) * I * sizeof(uint16_t);
+    h_emax = size_t(kMaxItems) * sizeof(int32_t);
+    y = size_t(kMaxItems) * H * sizeof(uint16_t);
+    h_planes = size_t(kMaxItems) * 3 * I;
     defer = sizeof(blz_moe_defer);
     defer_acc = size_t(kMaxCols) * H * sizeof(float);
   }
@@ -270,7 +270,7 @@ __global__ void plan_kernel(blz_moe_layer layer, int layer_id, const uint16_t* _
   if (tid == 0) {
     // Deterministic item numbering in route order (routes <= 128: a short serial pass over shared memory).
     // Immediate CPU items are numbered before the deferred ones.
-    int n[3] = {0, 0, 0}, n_imm = 0;
+    int n[3] = {0, 0, 0}, r_off[3] = {0, 0, 0}, n_imm = 0;
     for (int pass = 0; pass < 2; ++pass) {
       for (int r = 0; r < routes; ++r) {
         if (s_leader[r] != r) continue;
@@ -281,6 +281,8 @@ __global__ void plan_kernel(blz_moe_layer layer, int layer_id, const uint16_t* _
         it->expert = s_expert[r];
         it->slot = s_slot[r];
         it->ncols = s_ncols[r];
+        it->route0 = r_off[tier];
+        r_off[tier] += s_ncols[r];
       }
       if (pass == 0) n_imm = n[1];
     }
@@ -302,6 +304,7 @@ __global__ void plan_kernel(blz_moe_layer layer, int layer_id, const uint16_t* _
     plan->col[t][k] = int16_t(col);
     plan->src[t][k] = int16_t(tier);
     plan->item[t][k] = int16_t(item);
+    plan->route[t][k] = int16_t(it->route0 + col);
   }
   if (ws.mail != nullptr) {
     __syncthreads();
@@ -349,9 +352,11 @@ __global__ void plan_resident_decode(blz_moe_layer layer, const uint16_t* x,
       item.slot = layer.slot_of[expert];
       item.ncols = 1;
       item.cols[0] = 0;
+      item.route0 = route;
       plan->src[0][route] = 0;
       plan->item[0][route] = int16_t(route);
       plan->col[0][route] = 0;
+      plan->route[0][route] = int16_t(route);
     }
   }
   encode_token(layer, x, 0, ws, emax, false);
@@ -370,11 +375,12 @@ __global__ void __launch_bounds__(128) finalize_kernel(blz_moe_layer layer, blz_
   const int I = layer.inter;
   const int tid = threadIdx.x;
   const int xe = ws.x_emax[it.cols[c]];
-  const longlong2* sums2 = reinterpret_cast<const longlong2*>(ws.gu_sums + (size_t(item_idx) * kMaxCols + c) * 2 * I);
+  const size_t rslot = size_t(it.route0) + c;
+  const longlong2* sums2 = reinterpret_cast<const longlong2*>(ws.gu_sums + rslot * 2 * I);
   constexpr int kMaxSharedInter = 4096;
   __shared__ uint16_t s_h[kMaxSharedInter];
   __shared__ int s_warp_emax[4];
-  uint16_t* h_buf = I <= kMaxSharedInter ? s_h : ws.h + (size_t(item_idx) * kMaxCols + c) * I;
+  uint16_t* h_buf = I <= kMaxSharedInter ? s_h : ws.h + rslot * I;
   int e = 1;
   bool nonfinite = false;
   for (int p = tid; p < I; p += blockDim.x) {
@@ -396,8 +402,8 @@ __global__ void __launch_bounds__(128) finalize_kernel(blz_moe_layer layer, blz_
   __syncthreads();
   const int raw_emax = max(max(s_warp_emax[0], s_warp_emax[1]), max(s_warp_emax[2], s_warp_emax[3]));
   const int emax = raw_emax == 0x7fffffff ? -1 : raw_emax;
-  if (tid == 0) ws.h_emax[size_t(item_idx) * kMaxCols + c] = emax;
-  uint8_t* planes = ws.h_planes + (size_t(item_idx) * kMaxCols + c) * 3 * I;
+  if (tid == 0) ws.h_emax[rslot] = emax;
+  uint8_t* planes = ws.h_planes + rslot * 3 * I;
   const int chunks = I >> 3;
   const uint4* h4 = reinterpret_cast<const uint4*>(h_buf);
   for (int ch = tid; ch < chunks; ch += blockDim.x) {
@@ -468,7 +474,7 @@ __global__ void defer_collect_kernel(int H, blz_moe_workspace ws, const uint16_t
   float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   for (int k = 0; k < BLZ_MOE_MAX_TOPK; ++k) {
     if (plan->src[t][k] != 1 || plan->item[t][k] < plan->n_imm) continue;
-    const size_t off = (size_t(plan->item[t][k]) * kMaxCols + plan->col[t][k]) * H + size_t(c) * 8;
+    const size_t off = size_t(plan->route[t][k]) * H + size_t(c) * 8;
     const uint4 v = ld_volatile_v4(y_cpu + off);
     const uint32_t yw[4] = {v.x, v.y, v.z, v.w};
     const float w = ws.defer->w[t][k];
@@ -530,8 +536,9 @@ __global__ void gpu1_export_kernel(int hidden, blz_moe_workspace ws, uint8_t* ma
   const int per_col = hidden * 2 / 16;  // uint4 per column
   for (int item = blockIdx.x; item < n; item += gridDim.x) {
     const int ncols = plan->gpu[item].ncols;
+    const int route0 = plan->gpu[item].route0;
     for (int c = 0; c < ncols; ++c) {
-      const size_t base = (size_t(item) * kMaxCols + c) * per_col;
+      const size_t base = (size_t(route0) + c) * per_col;
       for (int i = threadIdx.x; i < per_col; i += blockDim.x) y1[base + i] = y[base + i];
     }
   }
@@ -554,18 +561,17 @@ __global__ void gpu1_export_kernel(int hidden, blz_moe_workspace ws, uint8_t* ma
 __global__ void combine_kernel(blz_moe_layer layer, int tokens, const float* __restrict__ topk_w,
                                blz_moe_workspace ws, const uint16_t* y_cpu, const uint16_t* y_gpu1,
                                uint16_t* __restrict__ out) {
-  __shared__ int s_item[BLZ_MOE_MAX_TOPK], s_col[BLZ_MOE_MAX_TOPK], s_src[BLZ_MOE_MAX_TOPK];
+  __shared__ int s_route[BLZ_MOE_MAX_TOPK], s_src[BLZ_MOE_MAX_TOPK];
   __shared__ float s_w[BLZ_MOE_MAX_TOPK];
   const blz_moe_plan* plan = ws.plan;
   const int t = blockIdx.y;
   const int H = layer.hidden, K = layer.topk;
   const bool deferred = plan->n_cpu > plan->n_imm && ws.defer != nullptr;
   if (threadIdx.x < K) {
-    s_item[threadIdx.x] = plan->item[t][threadIdx.x];
-    s_col[threadIdx.x] = plan->col[t][threadIdx.x];
+    s_route[threadIdx.x] = plan->route[t][threadIdx.x];
     // Deferred CPU routes are left out here and added by the next call (blz_moe_defer_collect).
     const int src = plan->src[t][threadIdx.x];
-    s_src[threadIdx.x] = deferred && src == 1 && s_item[threadIdx.x] >= plan->n_imm ? 4 : src;
+    s_src[threadIdx.x] = deferred && src == 1 && plan->item[t][threadIdx.x] >= plan->n_imm ? 4 : src;
     s_w[threadIdx.x] = topk_w[t * K + threadIdx.x];
     if (deferred && blockIdx.x == 0) ws.defer->w[t][threadIdx.x] = s_w[threadIdx.x];
   }
@@ -577,7 +583,7 @@ __global__ void combine_kernel(blz_moe_layer layer, int tokens, const float* __r
 #pragma unroll
   for (int k = 0; k < BLZ_MOE_MAX_TOPK; ++k) {
     if (k >= K) break;
-    const size_t off = (size_t(s_item[k]) * kMaxCols + s_col[k]) * H + size_t(c) * 8;
+    const size_t off = size_t(s_route[k]) * H + size_t(c) * 8;
     const int src = s_src[k];
     yv[k] = src == 4   ? make_uint4(0, 0, 0, 0)
             : src == 0 ? *reinterpret_cast<const uint4*>(ws.y + off)
@@ -626,7 +632,7 @@ __device__ __forceinline__ void mma_s8s8(int32_t (&d)[4], uint32_t a0, uint32_t 
                : "r"(a0), "r"(a1), "r"(b), "r"(0));
 }
 
-template <bool kDown, bool kExtra = false, int kSplit = kKSplit>
+template <bool kDown, bool kExtra = false, int kSplit = kKSplit, bool kMultiTile = false>
 __global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(blz_moe_layer layer, blz_moe_workspace ws) {
   __shared__ int64_t red[kSplit - 1][32][4];
   const blz_moe_plan* plan = ws.plan;
@@ -644,81 +650,90 @@ __global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(blz_moe_layer lay
   const int slot = extra ? it.slot - layer.base_slots : it.slot;
   const uint8_t* group = pool + int64_t(slot) * layer.slot_stride + (kDown ? geo.gu_bytes() : 0) +
                          expert::unit_offset(g, 0, blocks);
-  const int col = min(lane >> 2, ncols - 1);  // padding columns repeat the last one (not stored)
-  const uint8_t* planes = kDown ? ws.h_planes + (size_t(item_idx) * kMaxCols + col) * 3 * layer.inter
-                                : ws.x_planes + size_t(it.cols[col]) * 3 * layer.hidden;
   const int word = (lane & 3) * 8 + (lane >> 2), r = lane >> 2, koff = (lane & 3) * 4;
   const int per = blocks / kSplit, b_begin = warp * per, b_end = warp == kSplit - 1 ? blocks : b_begin + per;
-  int64_t acc[4] = {0, 0, 0, 0};
-  constexpr int kU = 4;
-  int b0 = b_begin;
-  for (; b0 + kU <= b_end; b0 += kU) {
-    uint32_t w[kU], lo[kU], mid[kU], hi[kU];
-    uint8_t s0b[kU], s1b[kU];
+  const int tile_end = kMultiTile ? ncols : 1;
+  for (int cbase = 0; cbase < tile_end; cbase += 8) {
+    const int nsub = min(8, ncols - cbase);
+    const int col = cbase + min(lane >> 2, nsub - 1);  // padding columns repeat the last one (not stored)
+    const uint8_t* planes = kDown ? ws.h_planes + (size_t(it.route0) + col) * 3 * layer.inter
+                                  : ws.x_planes + size_t(it.cols[col]) * 3 * layer.hidden;
+    int64_t acc[4] = {0, 0, 0, 0};
+    constexpr int kU = 4;
+    int b0 = b_begin;
+    for (; b0 + kU <= b_end; b0 += kU) {
+      uint32_t w[kU], lo[kU], mid[kU], hi[kU];
+      uint8_t s0b[kU], s1b[kU];
 #pragma unroll
-    for (int u = 0; u < kU; ++u) {
-      const uint8_t* un = group + size_t(b0 + u) * expert::kUnitBytes;
-      w[u] = ld_cs_u32(un + 4 * word);
-      s0b[u] = ld_cs_u8(un + expert::kUnitCodeBytes + r);
-      s1b[u] = ld_cs_u8(un + expert::kUnitCodeBytes + r + 8);
-      const uint8_t* p = planes + 16 * (b0 + u) + koff;
-      lo[u] = ld_nc_u32(p), mid[u] = ld_nc_u32(p + k_dim), hi[u] = ld_nc_u32(p + 2 * k_dim);
+      for (int u = 0; u < kU; ++u) {
+        const uint8_t* un = group + size_t(b0 + u) * expert::kUnitBytes;
+        w[u] = ld_cs_u32(un + 4 * word);
+        s0b[u] = ld_cs_u8(un + expert::kUnitCodeBytes + r);
+        s1b[u] = ld_cs_u8(un + expert::kUnitCodeBytes + r + 8);
+        const uint8_t* p = planes + 16 * (b0 + u) + koff;
+        lo[u] = ld_nc_u32(p), mid[u] = ld_nc_u32(p + k_dim), hi[u] = ld_nc_u32(p + 2 * k_dim);
+      }
+#pragma unroll
+      for (int u = 0; u < kU; ++u) {
+        const uint32_t a0 = c2x4(w[u] & 0x0F0F0F0Fu), a1 = c2x4((w[u] >> 4) & 0x0F0F0F0Fu);
+        const int32_t s0 = canon::s_hat(s0b[u]), s1 = canon::s_hat(s1b[u]);
+        int32_t dl[4], dm[4], dh[4];
+        mma_s8u8(dl, a0, a1, lo[u]);
+        mma_s8u8(dm, a0, a1, mid[u]);
+        mma_s8s8(dh, a0, a1, hi[u]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int32_t pv = int32_t(uint32_t(dl[j]) + (uint32_t(dm[j]) << 8) + (uint32_t(dh[j]) << 16));
+          acc[j] += int64_t(pv) * (j < 2 ? s0 : s1);
+        }
+      }
     }
-#pragma unroll
-    for (int u = 0; u < kU; ++u) {
-      const uint32_t a0 = c2x4(w[u] & 0x0F0F0F0Fu), a1 = c2x4((w[u] >> 4) & 0x0F0F0F0Fu);
-      const int32_t s0 = canon::s_hat(s0b[u]), s1 = canon::s_hat(s1b[u]);
+    for (; b0 < b_end; ++b0) {
+      const uint8_t* un = group + size_t(b0) * expert::kUnitBytes;
+      const uint32_t w = ld_cs_u32(un + 4 * word);
+      const int32_t s0 = canon::s_hat(ld_cs_u8(un + expert::kUnitCodeBytes + r));
+      const int32_t s1 = canon::s_hat(ld_cs_u8(un + expert::kUnitCodeBytes + r + 8));
+      const uint8_t* p = planes + 16 * b0 + koff;
+      const uint32_t lo = ld_nc_u32(p), mid = ld_nc_u32(p + k_dim), hi = ld_nc_u32(p + 2 * k_dim);
+      const uint32_t a0 = c2x4(w & 0x0F0F0F0Fu), a1 = c2x4((w >> 4) & 0x0F0F0F0Fu);
       int32_t dl[4], dm[4], dh[4];
-      mma_s8u8(dl, a0, a1, lo[u]);
-      mma_s8u8(dm, a0, a1, mid[u]);
-      mma_s8s8(dh, a0, a1, hi[u]);
+      mma_s8u8(dl, a0, a1, lo);
+      mma_s8u8(dm, a0, a1, mid);
+      mma_s8s8(dh, a0, a1, hi);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int32_t pv = int32_t(uint32_t(dl[j]) + (uint32_t(dm[j]) << 8) + (uint32_t(dh[j]) << 16));
         acc[j] += int64_t(pv) * (j < 2 ? s0 : s1);
       }
     }
-  }
-  for (; b0 < b_end; ++b0) {
-    const uint8_t* un = group + size_t(b0) * expert::kUnitBytes;
-    const uint32_t w = ld_cs_u32(un + 4 * word);
-    const int32_t s0 = canon::s_hat(ld_cs_u8(un + expert::kUnitCodeBytes + r));
-    const int32_t s1 = canon::s_hat(ld_cs_u8(un + expert::kUnitCodeBytes + r + 8));
-    const uint8_t* p = planes + 16 * b0 + koff;
-    const uint32_t lo = ld_nc_u32(p), mid = ld_nc_u32(p + k_dim), hi = ld_nc_u32(p + 2 * k_dim);
-    const uint32_t a0 = c2x4(w & 0x0F0F0F0Fu), a1 = c2x4((w >> 4) & 0x0F0F0F0Fu);
-    int32_t dl[4], dm[4], dh[4];
-    mma_s8u8(dl, a0, a1, lo);
-    mma_s8u8(dm, a0, a1, mid);
-    mma_s8s8(dh, a0, a1, hi);
+    if (warp > 0) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int32_t pv = int32_t(uint32_t(dl[j]) + (uint32_t(dm[j]) << 8) + (uint32_t(dh[j]) << 16));
-      acc[j] += int64_t(pv) * (j < 2 ? s0 : s1);
+      for (int j = 0; j < 4; ++j) red[warp - 1][lane][j] = acc[j];
     }
-  }
-  if (warp > 0) {
+    __syncthreads();
+    if (warp == 0) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) red[warp - 1][lane][j] = acc[j];
-  }
-  __syncthreads();
-  if (warp != 0) return;
+      for (int v = 0; v < kSplit - 1; ++v)
 #pragma unroll
-  for (int v = 0; v < kSplit - 1; ++v)
+        for (int j = 0; j < 4; ++j) acc[j] += red[v][lane][j];
+      const float md = kDown ? layer.mult[size_t(it.expert) * 3 + 2] : 0.0f;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) acc[j] += red[v][lane][j];
-  const float md = kDown ? layer.mult[size_t(it.expert) * 3 + 2] : 0.0f;
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const int c = 2 * (lane & 3) + (j & 1);
-    if (c >= ncols) continue;
-    const int row = 16 * g + r + (j < 2 ? 0 : 8);
-    if constexpr (kDown) {
-      const int e = ws.h_emax[size_t(item_idx) * kMaxCols + c];
-      ws.y[(size_t(item_idx) * kMaxCols + c) * layer.hidden + row] =
-          e < 0 ? canon::kCanonicalNaN : canon::a16_row_output(acc[j], e, md);
-    } else {
-      ws.gu_sums[(size_t(item_idx) * kMaxCols + c) * geo.gu_rows() + row] = acc[j];
+      for (int j = 0; j < 4; ++j) {
+        const int c = cbase + 2 * (lane & 3) + (j & 1);
+        if (c >= ncols) continue;
+        const size_t rslot = size_t(it.route0) + c;
+        const int row = 16 * g + r + (j < 2 ? 0 : 8);
+        if constexpr (kDown) {
+          const int e = ws.h_emax[rslot];
+          ws.y[rslot * layer.hidden + row] =
+              e < 0 ? canon::kCanonicalNaN : canon::a16_row_output(acc[j], e, md);
+        } else {
+          ws.gu_sums[rslot * geo.gu_rows() + row] = acc[j];
+        }
+      }
+    }
+    if constexpr (kMultiTile) {
+      if (cbase + 8 < tile_end) __syncthreads();
     }
   }
 }
@@ -728,16 +743,21 @@ __global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(blz_moe_layer lay
 template <bool kDown>
 void launch_rows(int groups, int max_items, int tokens, const blz_moe_layer& layer, const blz_moe_workspace& ws,
                  cudaStream_t stream) {
-  if (tokens > 1) {
+  if (tokens > 8) {
     if (layer.extra_pool)
-      rows_mma_kernel<kDown, true, 2><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
+      rows_mma_kernel<kDown, true, 2, true><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
     else
-      rows_mma_kernel<kDown, false, 2><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
+      rows_mma_kernel<kDown, false, 2, true><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
+  } else if (tokens > 1) {
+    if (layer.extra_pool)
+      rows_mma_kernel<kDown, true, 2, false><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
+    else
+      rows_mma_kernel<kDown, false, 2, false><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
   } else {
     if (layer.extra_pool)
-      rows_mma_kernel<kDown, true, kKSplit><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(layer, ws);
+      rows_mma_kernel<kDown, true, kKSplit, false><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(layer, ws);
     else
-      rows_mma_kernel<kDown, false, kKSplit><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(layer, ws);
+      rows_mma_kernel<kDown, false, kKSplit, false><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(layer, ws);
   }
 }
 

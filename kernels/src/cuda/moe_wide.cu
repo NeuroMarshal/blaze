@@ -492,6 +492,66 @@ __global__ void combine_kernel(const int32_t* __restrict__ route_of, const float
   }
 }
 
+__global__ void combine_accum_f32_kernel(const int32_t* __restrict__ route_of, const float* __restrict__ w,
+                                         const uint16_t* __restrict__ y_batch, int route_begin, int route_end,
+                                         int topk, int H, float* __restrict__ acc, int first_batch) {
+  const int t = blockIdx.y;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= H / 8) return;
+  float s[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  if (!first_batch) {
+    const float4* src = reinterpret_cast<const float4*>(acc + size_t(t) * H + size_t(c) * 8);
+    const float4 v0 = src[0], v1 = src[1];
+    s[0] = v0.x, s[1] = v0.y, s[2] = v0.z, s[3] = v0.w;
+    s[4] = v1.x, s[5] = v1.y, s[6] = v1.z, s[7] = v1.w;
+  }
+  for (int k = 0; k < topk; ++k) {
+    const size_t index = size_t(t) * topk + k;
+    const int route = route_of[index];
+    if (route < route_begin || route >= route_end) continue;
+    const float wk = w[index];
+    const uint4 yv = *reinterpret_cast<const uint4*>(y_batch + size_t(route - route_begin) * H + size_t(c) * 8);
+    const uint32_t yw[4] = {yv.x, yv.y, yv.z, yv.w};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float value = canon::bf16_to_f32(uint16_t(yw[i / 2] >> (16 * (i % 2))));
+      s[i] = __fadd_rn(s[i], __fmul_rn(wk, value));
+    }
+  }
+  auto* dst = reinterpret_cast<float4*>(acc + size_t(t) * H + size_t(c) * 8);
+  dst[0] = make_float4(s[0], s[1], s[2], s[3]);
+  dst[1] = make_float4(s[4], s[5], s[6], s[7]);
+}
+
+__global__ void combine_add_f32_kernel(const int32_t* __restrict__ route_of, const float* __restrict__ w,
+                                       const uint16_t* __restrict__ y0, const float* __restrict__ y1_acc,
+                                       int gpu0_routes, int topk, int H, uint16_t* __restrict__ out) {
+  const int t = blockIdx.y;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= H / 8) return;
+  const float4* y1p = reinterpret_cast<const float4*>(y1_acc + size_t(t) * H + size_t(c) * 8);
+  const float4 a0 = y1p[0], a1 = y1p[1];
+  float s[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+  for (int k = 0; k < topk; ++k) {
+    const size_t index = size_t(t) * topk + k;
+    const int route = route_of[index];
+    if (route < 0 || route >= gpu0_routes) continue;
+    const float wk = w[index];
+    const uint4 yv = *reinterpret_cast<const uint4*>(y0 + size_t(route) * H + size_t(c) * 8);
+    const uint32_t yw[4] = {yv.x, yv.y, yv.z, yv.w};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float value = canon::bf16_to_f32(uint16_t(yw[i / 2] >> (16 * (i % 2))));
+      s[i] = __fadd_rn(s[i], __fmul_rn(wk, value));
+    }
+  }
+  uint32_t o[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    o[i] = uint32_t(canon::bf16_rn(s[2 * i])) | (uint32_t(canon::bf16_rn(s[2 * i + 1])) << 16);
+  *reinterpret_cast<uint4*>(out + size_t(t) * H + size_t(c) * 8) = make_uint4(o[0], o[1], o[2], o[3]);
+}
+
 }  // namespace
 }  // namespace blaze::wide
 
@@ -581,4 +641,28 @@ extern "C" cudaError_t blz_wide_combine(const int32_t* route_of, const float* w,
 extern "C" cudaError_t blz_wide_combine_f32(const int32_t* route_of, const float* w, const uint16_t* y, int tokens,
                                             int topk, int hidden, float* out, cudaStream_t stream) {
   return launch_combine(route_of, w, y, tokens, topk, hidden, out, stream);
+}
+
+extern "C" cudaError_t blz_wide_combine_accum_f32(const int32_t* route_of, const float* w, const uint16_t* y_batch,
+                                                  int route_begin, int route_end, int tokens, int topk, int hidden,
+                                                  float* acc, int first_batch, cudaStream_t stream) {
+  if (tokens <= 0) return cudaSuccess;
+  if (hidden % 8 != 0) return cudaErrorInvalidValue;
+  constexpr int kBlock = 64;
+  const dim3 grid{(unsigned)(hidden / 8 + kBlock - 1) / kBlock, (unsigned)tokens};
+  blaze::wide::combine_accum_f32_kernel<<<grid, kBlock, 0, stream>>>(route_of, w, y_batch, route_begin, route_end,
+                                                                     topk, hidden, acc, first_batch);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_wide_combine_add_f32(const int32_t* route_of, const float* w, const uint16_t* y0,
+                                                const float* y1_acc, int gpu0_routes, int tokens, int topk, int hidden,
+                                                uint16_t* out, cudaStream_t stream) {
+  if (tokens <= 0) return cudaSuccess;
+  if (hidden % 8 != 0) return cudaErrorInvalidValue;
+  constexpr int kBlock = 64;
+  const dim3 grid{(unsigned)(hidden / 8 + kBlock - 1) / kBlock, (unsigned)tokens};
+  blaze::wide::combine_add_f32_kernel<<<grid, kBlock, 0, stream>>>(route_of, w, y0, y1_acc, gpu0_routes, topk, hidden,
+                                                                   out);
+  return cudaGetLastError();
 }

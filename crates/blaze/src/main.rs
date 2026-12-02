@@ -324,7 +324,8 @@ impl EngineArgs {
             let b = blaze::drafter::vram_estimate(d, world, head_vram)?;
             later_vram.iter_mut().for_each(|x| *x += b);
         } else if self.mtp_window > 0 {
-            let b = blaze::mtp::vram_estimate(&self.model, self.mtp_model.as_deref(), world, self.mtp_window, self.max_seqs,
+            let b = blaze::mtp::vram_estimate(&self.model, self.mtp_model.as_deref(), world, self.mtp_window,
+                                              self.max_seqs.checked_add(self.cache_rows()).ok_or_else(|| anyhow::anyhow!("MTP KV slot count overflows"))?,
                                               self.mtp_head_vocab)?;
             later_vram.iter_mut().for_each(|x| *x += b);
         }

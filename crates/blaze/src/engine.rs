@@ -28,6 +28,8 @@ pub struct Seq {
     pub slots: Vec<u32>,
     /// the images of the prompt (set by the scheduler after the sequence is opened): positions and embeddings of their rows
     pub mm: Option<Arc<crate::mm::MmInput>>,
+    /// Restored drafter history start when opened from a prefix-cache snapshot.
+    pub draft_history_start: Option<usize>,
 }
 
 impl Seq {
@@ -342,6 +344,9 @@ impl Runner {
             }
             Cmd::CopyState(src, dst) => {
                 self.model.copy_state(src, dst)?;
+                if let Some(d) = &self.draft {
+                    d.copy_state(src, dst, &self.model.stream)?;
+                }
                 Reply::Done
             }
             Cmd::PleWarm(w) => {
@@ -375,6 +380,9 @@ impl Runner {
             }
             Cmd::Reset(row) => {
                 self.model.reset_state(row)?;
+                if let Some(d) = &self.draft {
+                    d.reset_state(row, &self.model.stream)?;
+                }
                 Reply::Done
             }
             Cmd::Logits(row) => Reply::Logits(self.model.last_logits(row)?),
@@ -458,6 +466,7 @@ impl Info {
 struct Snapshot {
     row: usize,
     slots: Vec<u32>,
+    draft_history_start: Option<usize>,
 }
 
 /// Logit edits of one sampled item: per token, logit' = (logit > 0 ? logit * a : logit * b) + c (repetition penalty,
@@ -673,18 +682,19 @@ fn worker_main(
         let slots = 1 + usize::from(model.opts.pp_stages > 1 && model.opts.pp_chunk > 0);
         let staging = (0..slots).map(|_| HostMapped::new(model.meta.bytes)).collect::<Result<Vec<_>>>()?;
         let stage = |what: String| if rank == 0 { crate::logging::stage(what) } else { crate::logging::Stage::none() };
+        let kv_slots = model.opts.max_seqs + model.opts.cache_rows;
         let draft = match draft_dir {
             Some(d) => {
                 let head = draft_head;
                 let st = stage(format!("draft model {}", d.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())));
-                let dr = crate::drafter::Drafter::load(&d, &model, model.opts.max_seqs, model.ctx_stride(), head)?;
+                let dr = crate::drafter::Drafter::load(&d, &model, model.opts.max_seqs, kv_slots, model.ctx_stride(), head)?;
                 st.done(dr.describe());
                 Some(dr)
             }
             None if model.opts.mtp_window > 0 => {
                 let mtp = model.opts.mtp_model.clone().unwrap_or_else(|| dir.clone());
                 let st = stage("MTP draft head".into());
-                let dr = crate::drafter::Drafter::load_mtp(&mtp, &model, model.opts.max_seqs, model.ctx_stride(), model.opts.mtp_window)?;
+                let dr = crate::drafter::Drafter::load_mtp(&mtp, &model, model.opts.max_seqs, kv_slots, model.ctx_stride(), model.opts.mtp_window)?;
                 st.done(dr.describe());
                 Some(dr)
             }
@@ -1112,10 +1122,11 @@ impl Engine {
             return Err(err);
         }
         let slots = prefix.map_or_else(Vec::new, |snap| self.pages.share(&snap.slots));
+        let draft_history_start = prefix.and_then(|snap| snap.draft_history_start);
         if prefix.is_some() && let Some(hit) = hit {
             self.prefixes.touch(hit, new_request);
         }
-        Ok(Seq { row, slots, mm: None })
+        Ok(Seq { row, slots, mm: None, draft_history_start })
     }
 
     pub fn close(&mut self, seq: Seq) {
@@ -1124,7 +1135,9 @@ impl Engine {
         self.free_rows.push(seq.row);
     }
 
-    pub(crate) fn cache_prefix(&mut self, seq: &Seq, tokens: Vec<i64>, kind: SnapKind, uncached_branch: bool) -> Result<()> {
+    pub(crate) fn cache_prefix(
+        &mut self, seq: &Seq, tokens: Vec<i64>, kind: SnapKind, uncached_branch: bool, draft_history_start: Option<usize>,
+    ) -> Result<()> {
         if tokens.len() != seq.len() || !seq.len().is_multiple_of(self.info.page)
             || self.last_verify.iter().any(|item| item.reservation.span().row == seq.row)
         {
@@ -1140,7 +1153,7 @@ impl Engine {
             return Err(err);
         }
         let slots = self.pages.share(&seq.slots);
-        self.prefixes.insert(insertion, tokens, Snapshot { row, slots }, kind);
+        self.prefixes.insert(insertion, tokens, Snapshot { row, slots, draft_history_start }, kind);
         Ok(())
     }
 
@@ -1792,8 +1805,8 @@ mod tests {
                     cache_rows: 0, page: 4, qsa_budget: usize::MAX, draft_window: 0, tree_levels: 1,
                     max_verify: 2, max_pen: 64, tree_width: 2 },
             };
-            let mut a = Seq { row: 0, slots: Vec::new(), mm: None };
-            let mut b = Seq { row: 1, slots: vec![4; 8], mm: None };
+            let mut a = Seq { row: 0, slots: Vec::new(), mm: None, draft_history_start: None };
+            let mut b = Seq { row: 1, slots: vec![4; 8], mm: None, draft_history_start: None };
             assert!(engine.step(&mut [&mut a, &mut b], &[&[1], &[2]]).is_err());
             assert!(a.slots.is_empty());
             assert_eq!(engine.free_page_count(), 4);

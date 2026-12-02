@@ -384,6 +384,25 @@ int main() {
   ok &= decode_case(127000, 135001);
   ok &= decode_case(63000, 63001);
   ok &= decode_case(127000, 127001);
+  {
+    constexpr int width = RATIO * D;
+    std::vector<uint16_t> ring(2 * width), record(12 * D);
+    std::iota(ring.begin(), ring.end(), 1);
+    std::iota(record.begin(), record.end(), 5000);
+    uint16_t *live = dev(ring), *saved = dev(ring), *rec = dev(record);
+    auto table = dev(std::vector<uint16_t*>{live, saved, rec});
+    check(blz_qsa_commit_ring(table, 1, RATIO, D, 1, 0, 0, 0, 0, 1, 0), "save ring");
+    for (int accepted : {0, 1, 2, 4, 7}) {
+      check(cudaMemset(live + width, 0, width * sizeof(uint16_t)), "overwrite ring");
+      check(blz_qsa_commit_ring(table, 1, RATIO, D, 1, 0, 3, accepted, 2, 0, 0), "commit ring");
+      auto expected = ring;
+      const int end = 3 + accepted;
+      for (int pos = std::max(3, end / RATIO * RATIO); pos < end; ++pos)
+        std::copy_n(record.begin() + (2 + pos - 3) * D, D, expected.begin() + width + pos % RATIO * D);
+      ok &= host(live, ring.size()) == expected;
+    }
+    cudaFree(table), cudaFree(live), cudaFree(saved), cudaFree(rec);
+  }
   std::printf("%s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }

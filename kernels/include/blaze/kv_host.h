@@ -19,6 +19,11 @@
 extern "C" {
 #endif
 
+// Publish consecutive packed device rows to distinct physical host slots and refresh their cache lines.
+// Negative slots are padding. Cache line collisions retain one of the published rows.
+cudaError_t blz_kv_host_publish(blz_nvfp4_pool packed, blz_nvfp4_pool host, blz_nvfp4_row_cache cache,
+                                const int64_t* slots, int rows, cudaStream_t stream);
+
 /// \brief Row r < rows reads the slots table[r * ldt + j], j < counts[r], of `pool` (host memory) into rows
 /// r * out_stride + j of `out` (device; same heads / dim / format, contiguous rows). Missing rows are appended to
 /// fills (int32 triples: line, slot, out row; at most fill_cap, the count in *fill_n, which the caller zeroes first).

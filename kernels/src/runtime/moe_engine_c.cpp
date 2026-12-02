@@ -88,3 +88,22 @@ extern "C" cudaError_t blz_moe_engine_forward(blz_moe_engine* e, int layer, cons
   }
   return cudaSuccess;
 }
+
+extern "C" int blz_moe_engine_can_split_narrow(const blz_moe_engine* e, int tokens, cudaStream_t stream) {
+  if (tokens < 1 || tokens > BLZ_MOE_MAX_TOKENS) return 0;
+  if (tokens < e->moe->wide_min_tokens()) return 1;
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  return cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture != cudaStreamCaptureStatusNone ? 1 : 0;
+}
+
+extern "C" cudaError_t blz_moe_engine_forward_begin(blz_moe_engine* e, int layer, const uint16_t* x, int tokens,
+                                                     const int32_t* ids, const float* w, cudaStream_t stream) {
+  if (tokens < 1 || tokens > BLZ_MOE_MAX_TOKENS) return cudaErrorInvalidValue;
+  return e->moe->forward_begin(layer, x, tokens, ids, w, stream, /*allow_defer=*/true);
+}
+
+extern "C" cudaError_t blz_moe_engine_forward_end(blz_moe_engine* e, int layer, int tokens, const float* w,
+                                                   uint16_t* out, cudaStream_t stream) {
+  if (tokens < 1 || tokens > BLZ_MOE_MAX_TOKENS) return cudaErrorInvalidValue;
+  return e->moe->forward_end(layer, tokens, w, out, stream, /*allow_defer=*/true);
+}

@@ -100,6 +100,10 @@ cudaError_t blz_gdn_conv(const uint16_t* x, int64_t ldx, const int32_t* seq_star
 cudaError_t blz_gdn_recurrent(const uint16_t* qkv, const float* g, const float* beta, const int32_t* seq_start,
                               const int32_t* slots, int seqs, int tokens, int k_heads, int v_heads, int dk, int dv,
                               float* state, uint16_t* out, cudaStream_t stream);
+cudaError_t blz_gdn_conv_prefill(const uint16_t* x, int64_t ldx, const int32_t* seq_start, const int32_t* slots,
+                                 int tokens, int channels, int kernel, const uint16_t* weight, uint16_t* state,
+                                 uint16_t* out, cudaStream_t stream);
+
 /// \brief blz_gdn_conv / blz_gdn_recurrent with the state update optional (write_state = 0: the state is read only,
 /// as a speculative verify does; the accepted rows are replayed into it afterwards).
 cudaError_t blz_gdn_conv_ex(const uint16_t* x, int64_t ldx, const int32_t* seq_start, const int32_t* slots, int seqs,
@@ -113,6 +117,16 @@ cudaError_t blz_gdn_conv_rec(const uint16_t* x, int64_t ldx, const int32_t* seq_
 cudaError_t blz_gdn_recurrent_ex(const uint16_t* qkv, const float* g, const float* beta, const int32_t* seq_start,
                                  const int32_t* slots, int seqs, int tokens, int k_heads, int v_heads, int dk, int dv,
                                  float* state, uint16_t* out, int write_state, cudaStream_t stream);
+
+/// \brief Batched state-only GDN commit over `layers` layers: meta = [begin, end, slot] on device.
+/// blz_gdn_conv_commit_batch updates each layer's state and transforms qkv[begin..end) in place.
+cudaError_t blz_gdn_conv_commit_batch(uint16_t* const* qkv_ptrs, const uint16_t* const* weight_ptrs,
+                                      uint16_t* const* state_ptrs, int layers, const int32_t* meta, int channels,
+                                      int kernel, cudaStream_t stream);
+cudaError_t blz_gdn_recurrent_commit_batch(const uint16_t* const* qkv_ptrs, const float* const* g_ptrs,
+                                           const float* const* beta_ptrs, float* const* state_ptrs, int layers,
+                                           const int32_t* meta, int k_heads, int v_heads, int dk, int dv,
+                                           cudaStream_t stream);
 
 // misc
 

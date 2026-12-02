@@ -300,6 +300,51 @@ int main() {
     fail += !matches;
     cudaFree(bank.dev), cudaFree(bank.dmult);
   }
+  {
+    // GPU1 partial FP32 combine across 3 batches + GPU0 add_f32 vs blz_wide_combine
+    constexpr int T = 70, K = 10, H = 2560, gpu0_routes = 220;
+    const int R = T * K;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> y(size_t(R) * H);
+    std::vector<float> w(R);
+    std::vector<int32_t> route_of(R);
+    std::iota(route_of.begin(), route_of.end(), 0);
+    std::shuffle(route_of.begin(), route_of.end(), rng);
+    for (auto& v : y) v = canon::bf16_rn(nd(rng));
+    for (auto& v : w) v = 0.05f + 0.25f * std::fabs(nd(rng));
+    uint16_t *dy, *dout_ref, *dout_part;
+    float *dw, *dacc;
+    int32_t* droute_of;
+    CHECK_CUDA(cudaMalloc(&dy, size_t(R) * H * 2));
+    CHECK_CUDA(cudaMalloc(&dw, size_t(R) * 4));
+    CHECK_CUDA(cudaMalloc(&droute_of, size_t(R) * 4));
+    CHECK_CUDA(cudaMalloc(&dacc, size_t(T) * H * 4));
+    CHECK_CUDA(cudaMalloc(&dout_ref, size_t(T) * H * 2));
+    CHECK_CUDA(cudaMalloc(&dout_part, size_t(T) * H * 2));
+    CHECK_CUDA(cudaMemcpy(dy, y.data(), size_t(R) * H * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(dw, w.data(), size_t(R) * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(droute_of, route_of.data(), size_t(R) * 4, cudaMemcpyHostToDevice));
+
+    CHECK_CUDA(blz_wide_combine(droute_of, dw, dy, T, K, H, dout_ref, nullptr));
+    const int bounds[4] = {gpu0_routes, gpu0_routes + 160, gpu0_routes + 320, R};
+    for (int bi = 0; bi < 3; ++bi) {
+      CHECK_CUDA(blz_wide_combine_accum_f32(droute_of, dw, dy + size_t(bounds[bi]) * H, bounds[bi], bounds[bi + 1],
+                                            T, K, H, dacc, bi == 0 ? 1 : 0, nullptr));
+    }
+    CHECK_CUDA(blz_wide_combine_add_f32(droute_of, dw, dy, dacc, gpu0_routes, T, K, H, dout_part, nullptr));
+    std::vector<uint16_t> href(size_t(T) * H), hpart(size_t(T) * H);
+    CHECK_CUDA(cudaMemcpy(href.data(), dout_ref, size_t(T) * H * 2, cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(hpart.data(), dout_part, size_t(T) * H * 2, cudaMemcpyDeviceToHost));
+    double se = 0, sr = 0;
+    for (size_t i = 0; i < href.size(); ++i) {
+      const double a = canon::bf16_to_f32(href[i]), d = canon::bf16_to_f32(hpart[i]) - a;
+      se += d * d, sr += a * a;
+    }
+    const double rel = std::sqrt(se / std::max(sr, 1e-30));
+    std::printf("partial combine 3 batches vs full combine: rel RMS error %.2e\n", rel);
+    fail += !(rel < 1e-4);
+    cudaFree(dy), cudaFree(dw), cudaFree(droute_of), cudaFree(dacc), cudaFree(dout_ref), cudaFree(dout_part);
+  }
   std::printf(fail ? "FAILED\n" : "PASSED\n");
   return fail ? 1 : 0;
 }

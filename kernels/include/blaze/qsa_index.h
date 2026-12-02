@@ -57,6 +57,9 @@ cudaError_t blz_qsa_select(const float* scores, int64_t ld_scores, const int64_t
                            int64_t rt_stride, int32_t* table, int64_t table_stride, int32_t* counts,
                            cudaStream_t stream);
 
+cudaError_t blz_qsa_commit_ring(uint16_t* const* buffers, int layers, int ratio, int dim, size_t row,
+                                size_t slot, size_t start, size_t accepted, size_t offset, int save, cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

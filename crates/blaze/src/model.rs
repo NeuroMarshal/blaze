@@ -642,18 +642,17 @@ pub use crate::execution::Span;
 /// --kv-host: what reads a KV pool kept in host memory. Decode and verify rows gather their selected slots through a
 /// device row cache per softmax layer into `compact` (row r * QSA_TABLE_STRIDE + j, GATHER_ROWS rows at a time, read
 /// with the `identity` table); a prefill span stages its sequence's whole prefix into `stage` (rows = positions) and its
-/// rows select through `stage_rt` (position -> itself).
+/// staged rows select through the identity table (position -> itself).
 struct HostKv {
     use_cache: bool,
     stage_all: bool,
+    scratch_rows: usize,
     caches: Vec<[DevBuf; 5]>,
     lines: usize,
-    compact: [DevBuf; 4],
+    scratch: [DevBuf; 4],
     identity: DevBuf,
     fills: DevBuf,
     fill_n: DevBuf,
-    stage: [DevBuf; 4],
-    stage_rt: DevBuf,
 }
 
 /// Rows of one gather into the compact pool.
@@ -726,6 +725,8 @@ struct Work {
     logits: DevBuf,
     next: DevBuf,
     meta: DevBuf,
+    /// Shared scratch backing disjoint per-phase slices (`ple`, `gdn`, `attn`, `mlp`, `sampling`).
+    arena: DevBuf,
 }
 
 impl Work {
@@ -782,6 +783,7 @@ impl Work {
             ("logits", self.logits.owned_bytes()),
             ("next", self.next.owned_bytes()),
             ("meta", self.meta.owned_bytes()),
+            ("arena", self.arena.owned_bytes()),
         ]
     }
 }
@@ -832,8 +834,8 @@ pub struct Model {
     // verify step): the ring rows before the verify [max_seqs, ratio, 128], the n-gram history before it
     ple_record: Option<DevBuf>,
     qsa_record: Vec<DevBuf>,
-    qsa_ring_save: Vec<DevBuf>,
-    hist_save: std::cell::RefCell<Vec<[i64; 2]>>,
+    _qsa_ring_save: Vec<DevBuf>,
+    qsa_commit_buffers: Option<DevBuf>,
     req_to_token: DevBuf,
     host_kv: Option<HostKv>,
     // GDN states: conv [seqs, channels, kernel - 1] bf16, recurrent [seqs, v_heads, dk, dv] f32
@@ -844,6 +846,7 @@ pub struct Model {
     /// commit metadata per verify slot ([0, accepted, row, pad] i32): the uploads are synchronous copies that do not
     /// wait for the model stream, so the commits of one step must not share it
     commit_meta: DevBuf,
+    commit_staging: RefCell<HostMapped>,
     /// Draft trees: the GDN tree verify's saved states, the row buffers a commit compacts (captured hidden states,
     /// GDN records: rows of the step) and the KV buffers (rows: slots), as blz_row_buf arrays with their counts, and
     /// the move pairs per verify slot ([rows: max_verify][slots: max_verify] pairs of i32)
@@ -853,6 +856,8 @@ pub struct Model {
     tree_pairs: DevBuf,
     /// CUDA graph of the GDN commit replay per verify slot
     commit_graphs: GraphCache<usize>,
+    /// Pre-packed [6 * n_gdn] pointer table for batched state-only GDN commit replay
+    gdn_commit_ptrs: Option<(DevBuf, usize)>,
     /// Captured hidden states [max_tokens, capture_layers, hidden] bf16.
     pub aux: Option<DevBuf>,
     work: Work,
@@ -860,9 +865,9 @@ pub struct Model {
     score_logits: Option<DevBuf>,
     pub stream: Stream,
     pf_bytes: usize,
-    pf_stream: Stream,
-    pf_fork: Event,
-    pf_join: Event,
+    pub(crate) pf_stream: Stream,
+    pub(crate) pf_fork: Event,
+    pub(crate) pf_join: Event,
     pf_active: Cell<bool>,
     pub opts: Options,
     num_sms: usize,
@@ -1505,6 +1510,14 @@ impl Model {
                 }
             }
         }
+        let qsa_commit_buffers = if qsa_ring_save.is_empty() {
+            None
+        } else {
+            let buffers: Vec<_> = qsa_ring.iter().zip(&qsa_ring_save).zip(&qsa_record)
+                .map(|((ring, save), rec)| [ring.ptr::<u16>() as usize, save.ptr::<u16>() as usize, rec.ptr::<u16>() as usize])
+                .collect();
+            Some(DevBuf::from_slice(&buffers)?)
+        };
         mark("KV pools + QSA keys", s)?;
         let ple_record = match (&cfg.ple, &cfg.hc, opts.max_verify > 0) {
             (Some(_), Some(hc), true) => Some(DevBuf::zeroed(opts.verify_rows() * hc.count * cfg.hidden * 2, s)?),
@@ -1531,7 +1544,29 @@ impl Model {
                 ]);
             }
         }
-        let commit_meta = DevBuf::zeroed(opts.max_seqs.max(1) * 16, s)?;
+        let commit_meta = DevBuf::zeroed(opts.max_seqs.max(1) * 32, s)?;
+        let commit_staging = RefCell::new(HostMapped::new(opts.max_seqs.max(1) * 32)?);
+        let gdn_commit_ptrs = if cfg.gdn.is_some() && !records.is_empty() {
+            let gdn_visits: Vec<_> = visits.iter().filter(|v| matches!(layers[v.weight].mixer, Mixer::Gdn(_))).collect();
+            if gdn_visits.is_empty() {
+                None
+            } else {
+                let count = gdn_visits.len();
+                let mut ptrs: Vec<usize> = Vec::with_capacity(count * 6);
+                for v in &gdn_visits { ptrs.push(records[v.slot][0].ptr::<u8>() as usize); }
+                for v in &gdn_visits {
+                    let Mixer::Gdn(g) = &layers[v.weight].mixer else { unreachable!() };
+                    ptrs.push(g.conv_w.ptr::<u8>() as usize);
+                }
+                for v in &gdn_visits { ptrs.push(conv_state[v.slot].ptr::<u8>() as usize); }
+                for v in &gdn_visits { ptrs.push(records[v.slot][1].ptr::<u8>() as usize); }
+                for v in &gdn_visits { ptrs.push(records[v.slot][2].ptr::<u8>() as usize); }
+                for v in &gdn_visits { ptrs.push(rec_state[v.slot].ptr::<u8>() as usize); }
+                Some((DevBuf::from_slice(&ptrs)?, count))
+            }
+        } else {
+            None
+        };
         mark("KV table, GDN states, verify records", s)?;
         // PLE: the n-gram table stays in its safetensors file, rows read on demand by CPU threads.
         let (mut ple_table, mut ple_state) = (None, None);
@@ -1720,19 +1755,21 @@ impl Model {
             qsa_ring,
             ple_record,
             qsa_record,
-            qsa_ring_save,
-            hist_save: std::cell::RefCell::new(vec![[0, 0]; opts.max_seqs]),
+            _qsa_ring_save: qsa_ring_save,
+            qsa_commit_buffers,
             req_to_token,
             host_kv: None,
             conv_state,
             rec_state,
             records,
             commit_meta,
+            commit_staging,
             tree_scratch,
             tree_row_bufs,
             tree_kv_bufs,
             tree_pairs,
             commit_graphs: GraphCache::new(if opts.draft_graphs { opts.max_seqs } else { 0 }),
+            gdn_commit_ptrs,
             aux,
             work,
             meta,
@@ -1854,36 +1891,32 @@ impl Model {
             caches.push([tag, DevBuf::new(lines * row_codes)?, DevBuf::new(lines * row_codes)?, DevBuf::new(lines * row_scales.max(4))?,
                          DevBuf::new(lines * row_scales.max(4))?]);
         }
+        let stage_all = std::env::var_os("BLAZE_KV_HOST_STAGE_ALL").is_some();
         let crow = GATHER_ROWS * QSA_TABLE_STRIDE;
-        let compact = [DevBuf::new(crow * row_codes)?, DevBuf::new(crow * row_codes)?, DevBuf::new(crow * row_scales.max(4))?,
-                       DevBuf::new(crow * row_scales.max(4))?];
-        let identity: Vec<i32> = (0..crow as i32).collect();
-        let ctx = self.ctx_stride();
-        let stage = [DevBuf::new(ctx * row_codes)?, DevBuf::new(ctx * row_codes)?, DevBuf::new(ctx * row_scales.max(4))?,
-                     DevBuf::new(ctx * row_scales.max(4))?];
-        let stage_rt: Vec<i32> = (0..ctx as i32).collect();
+        let scratch_rows = if stage_all { crow.max(self.ctx_stride()) } else { crow };
+        let scratch = [DevBuf::new(scratch_rows * row_codes)?, DevBuf::new(scratch_rows * row_codes)?,
+                       DevBuf::new(scratch_rows * row_scales.max(4))?, DevBuf::new(scratch_rows * row_scales.max(4))?];
+        let identity: Vec<i32> = (0..scratch_rows as i32).collect();
         self.host_kv = Some(HostKv {
             use_cache: std::env::var_os("BLAZE_KV_HOST_NOCACHE").is_none(),
-            stage_all: std::env::var_os("BLAZE_KV_HOST_STAGE_ALL").is_some(),
+            stage_all,
+            scratch_rows,
             caches,
             lines,
-            compact,
+            scratch,
             identity: DevBuf::from_slice(&identity)?,
             fills: DevBuf::new(crow * 12)?,
             fill_n: DevBuf::zeroed(4, s)?,
-            stage,
-            stage_rt: DevBuf::from_slice(&stage_rt)?,
         });
         s.sync()?;
         if self.tp.rank == 0 {
             let gib = (1u64 << 30) as f64;
             let pool: usize = self.kv.iter().flatten().map(DevBuf::bytes).sum();
             eprintln!(
-                "blaze: KV in host memory: {:.2} GiB pinned; VRAM {:.2} GiB of row caches ({lines} rows a layer), {:.2} GiB staging, {:.2} GiB compact",
+                "blaze: KV in host memory: {:.2} GiB pinned; VRAM {:.2} GiB of row caches ({lines} rows a layer), {:.2} GiB shared staging and gather pool",
                 pool as f64 / gib,
                 (self.kv.len() * lines * (2 * row_codes + 2 * row_scales + 4)) as f64 / gib,
-                (ctx * 2 * (row_codes + row_scales)) as f64 / gib,
-                (crow * 2 * (row_codes + row_scales)) as f64 / gib
+                (scratch_rows * 2 * (row_codes + row_scales.max(4))) as f64 / gib
             );
         }
         Ok(())
@@ -1976,8 +2009,11 @@ impl Model {
         self.qsa_comp = qsa_comp;
         let ctx = self.ctx_stride();
         self.req_to_token = DevBuf::zeroed(self.opts.max_seqs * ctx * 4, s)?;
-        if let (Some(q), Some(_)) = (&self.cfg.qsa, &self.work.qsa_scores) {
-            self.work.qsa_scores = Some(DevBuf::zeroed(QSA_SCORE_ROWS * (ctx / q.compress_ratio + 1) * 4, s)?);
+        if let (Some(q), Some(cur)) = (&self.cfg.qsa, &self.work.qsa_scores) {
+            let need = QSA_SCORE_ROWS * (ctx / q.compress_ratio + 1) * 4;
+            if need > cur.bytes() {
+                self.work.qsa_scores = Some(DevBuf::zeroed(need, s)?);
+            }
         }
         if self.tree_kv_bufs.is_some() {
             let kvb = kv_row_bufs(&self.kv, kv_row);
@@ -2101,33 +2137,83 @@ impl Model {
         let ple_c = cfg.ple.as_ref().and(hcw);
         let b = |n: usize| DevBuf::zeroed(n, s);
         let proj = b(t.max(opts.max_seqs) * proj_cols * 2)?;
-        let conv = b(t * conv_ch * 2)?;
-        // PLE runs at the start of its layer, when proj and conv hold nothing live: its key lives in proj, the gate in
-        // conv, and the normed gate (written after the key's last read) in the key's memory again
+        // PLE runs at the start of its layer, when proj holds nothing live: key -> proj -> gatedn.
         let ple_key = ple_c.map(|c| proj.view(t * c * 2).map_or_else(|| b(t * c * 2), Ok)).transpose()?;
-        let ple_gated = ple_c.map(|c| conv.view(t * c * 2).map_or_else(|| b(t * c * 2), Ok)).transpose()?;
         let ple_gatedn = ple_key.as_ref().and_then(|k| k.view(k.bytes()));
+
+        // Pack scratch buffers whose lifetimes are strictly disjoint (`ple`, `gdn`, `attn`, `mlp`, `sampling`) into
+        // one arena so GDN, Attention, MoE-MLP, and Sampling share the same VRAM (`conv` stays at offset 0).
+        let alloc = |off: &mut usize, bytes: usize| -> (usize, usize) {
+            if bytes == 0 {
+                return (0, 0);
+            }
+            *off = (*off).next_multiple_of(256);
+            let start = *off;
+            *off += bytes;
+            (start, bytes)
+        };
+        let mut off_ple = 0usize;
+        let r_ple_gated = ple_c.map(|c| alloc(&mut off_ple, t * c * 2));
+        let r_ple_emb = cfg.ple.as_ref().map(|p| alloc(&mut off_ple, t * p.embed_dim * 2));
+        let r_ple_value = cfg.ple.as_ref().map(|_| alloc(&mut off_ple, t * h * 2));
+
+        let mut off_gdn = 0usize;
+        let r_conv = alloc(&mut off_gdn, t * conv_ch * 2);
+        let r_g = alloc(&mut off_gdn, t * vh * 4);
+        let r_beta = alloc(&mut off_gdn, t * vh * 4);
+        let r_core = alloc(&mut off_gdn, t * vh * vd * 2);
+        let r_core_normed = alloc(&mut off_gdn, t * vh * vd * 2);
+
+        let mut off_attn = 0usize;
+        let r_q = alloc(&mut off_attn, t * heads * hd * 2);
+        let r_gate = alloc(&mut off_attn, t * heads * hd * 2);
+        let r_attn = alloc(&mut off_attn, t * heads * hd * 2);
+        let r_partial_o = alloc(&mut off_attn, partial_rows * heads * hd * 4);
+        let r_partial_ml = alloc(&mut off_attn, partial_rows * heads * 2 * 4);
+        let r_qsa_q = cfg.qsa.as_ref().map(|q| alloc(&mut off_attn, t.max(head_rows) * q.heads * q.head_dim * 2));
+        let r_qsa_scores = cfg.qsa.as_ref().map(|q| alloc(&mut off_attn, QSA_SCORE_ROWS * (ctx / q.compress_ratio + 1) * 4));
+        let r_qsa_table = cfg.qsa.as_ref().map(|_| alloc(&mut off_attn, t.max(head_rows) * QSA_TABLE_STRIDE * 4));
+
+        let mut off_mlp = 0usize;
+        let r_ids = alloc(&mut off_mlp, t * topk * 4);
+        let r_weights = alloc(&mut off_mlp, t * topk * 4);
+        let r_moe_out = alloc(&mut off_mlp, shared_output);
+        let r_shared = alloc(&mut off_mlp, shared_output);
+        let r_shared_act = alloc(&mut off_mlp, t * inter * 2);
+        let r_gu = alloc(&mut off_mlp, t * 2 * shared_width * 2);
+
+        let mut off_samp = 0usize;
+        let r_sampling_logits = alloc(&mut off_samp, (head_rows * d.vocab * world * 4).next_multiple_of(16));
+        let samp_ws_bytes = unsafe { sys::blz_sampling_workspace_bytes(head_rows as c_int, (d.vocab * world) as c_int) };
+        let r_sampling_work = alloc(&mut off_samp, samp_ws_bytes);
+
+        let arena_bytes = off_ple.max(off_gdn).max(off_attn).max(off_mlp).max(off_samp).max(16);
+        let arena = b(arena_bytes)?;
+        let take = |(start, bytes): (usize, usize)| -> Result<DevBuf> {
+            arena.slice(start, bytes).context("scratch arena slice out of bounds")
+        };
+
         Ok(Work {
             residual: b(t * h * 2)?,
             normed: b(t * h * 2)?,
             x: b(t * h * 2)?,
             proj,
-            conv,
-            g: b(t * vh * 4)?,
-            beta: b(t * vh * 4)?,
-            core: b(t * vh * vd * 2)?,
-            core_normed: b(t * vh * vd * 2)?,
-            q: b(t * heads * hd * 2)?,
-            gate: b(t * heads * hd * 2)?,
-            attn: b(t * heads * hd * 2)?,
-            ids: b(t * topk * 4)?,
-            weights: b(t * topk * 4)?,
-            moe_out: b(shared_output)?,
-            shared: b(shared_output)?,
-            shared_act: b(t * inter * 2)?,
-            gu: b(t * 2 * shared_width * 2)?,
-            partial_o: b(partial_rows * heads * hd * 4)?,
-            partial_ml: b(partial_rows * heads * 2 * 4)?,
+            conv: take(r_conv)?,
+            g: take(r_g)?,
+            beta: take(r_beta)?,
+            core: take(r_core)?,
+            core_normed: take(r_core_normed)?,
+            q: take(r_q)?,
+            gate: take(r_gate)?,
+            attn: take(r_attn)?,
+            ids: take(r_ids)?,
+            weights: take(r_weights)?,
+            moe_out: take(r_moe_out)?,
+            shared: take(r_shared)?,
+            shared_act: take(r_shared_act)?,
+            gu: take(r_gu)?,
+            partial_o: take(r_partial_o)?,
+            partial_ml: take(r_partial_ml)?,
             gx: b(head_rows * h * 2)?,
             gres: b(head_rows * h * 2)?,
             gnormed: b(head_rows * h * 2)?,
@@ -2147,21 +2233,21 @@ impl Model {
             hc_partial: hcw.map(|c| b(16usize.max(head_rows) * c.div_ceil(1024) * 8 * 4)).transpose()?,
             ghnorm: hcw.map(|c| b(head_rows * c * 2)).transpose()?,
             ple_ids: cfg.ple.as_ref().map(|p| b(t * 2 * p.heads_per_ngram * 8)).transpose()?,
-            ple_emb: cfg.ple.as_ref().map(|p| b(t * p.embed_dim * 2)).transpose()?,
+            ple_emb: r_ple_emb.map(&take).transpose()?,
             ple_key,
-            ple_value: cfg.ple.as_ref().map(|_| b(t * h * 2)).transpose()?,
-            ple_gated,
+            ple_value: r_ple_value.map(&take).transpose()?,
+            ple_gated: r_ple_gated.map(&take).transpose()?,
             ple_gatedn,
             pairs: b((head_rows * 8 * 8).next_multiple_of(16))?,
             sampling_valid_ids: DevBuf::from_slice(valid_ids)?,
             sampling_mask_rows: DevBuf::zeroed(head_rows * 4, s)?,
-            sampling_logits: b((head_rows * d.vocab * world * 4).next_multiple_of(16))?,
-            sampling_work: b(unsafe { sys::blz_sampling_workspace_bytes(head_rows as c_int, (d.vocab * world) as c_int) })?,
+            sampling_logits: take(r_sampling_logits)?,
+            sampling_work: take(r_sampling_work)?,
             cand_pairs: b((head_rows * (sys::BLZ_TOPK_MAX + 2) * 8).next_multiple_of(16))?,
             head_readback: HostMapped::new(head_rows * (sys::BLZ_TOPK_MAX + 2) * 8)?,
-            qsa_q: cfg.qsa.as_ref().map(|q| b(t.max(head_rows) * q.heads * q.head_dim * 2)).transpose()?,
-            qsa_scores: cfg.qsa.as_ref().map(|q| b(QSA_SCORE_ROWS * (ctx / q.compress_ratio + 1) * 4)).transpose()?,
-            qsa_table: cfg.qsa.as_ref().map(|_| b(t.max(head_rows) * QSA_TABLE_STRIDE * 4)).transpose()?,
+            qsa_q: r_qsa_q.map(&take).transpose()?,
+            qsa_scores: r_qsa_scores.map(&take).transpose()?,
+            qsa_table: r_qsa_table.map(&take).transpose()?,
             qsa_counts: cfg.qsa.as_ref().map(|_| b(t.max(head_rows) * 4)).transpose()?,
             qsa_rows: cfg
                 .qsa
@@ -2171,6 +2257,7 @@ impl Model {
             logits: b(head_rows * logits_width(cfg.vocab, d.vocab, world, opts.full_logits) * 2)?,
             next: b(head_rows * 4)?,
             meta: b(meta.bytes)?,
+            arena,
         })
     }
 
@@ -2221,6 +2308,20 @@ impl Model {
     pub fn moe_forward(&self, layer: usize, x: *const u16, t: usize, ids: *const i32, weights: *const f32, out: *mut u16) -> Result<()> {
         let moe = self.moe.as_ref().ok_or_else(|| anyhow!("MoE engine not started"))?;
         unsafe { moe.forward(layer, x, t, ids, weights, out, &self.stream) }
+    }
+
+    pub fn moe_can_split_narrow(&self, t: usize) -> bool {
+        self.moe.as_ref().is_some_and(|moe| moe.can_split_narrow(t, &self.stream))
+    }
+
+    pub fn moe_forward_begin(&self, layer: usize, x: *const u16, t: usize, ids: *const i32, weights: *const f32) -> Result<()> {
+        let moe = self.moe.as_ref().ok_or_else(|| anyhow!("MoE engine not started"))?;
+        unsafe { moe.forward_begin(layer, x, t, ids, weights, &self.stream) }
+    }
+
+    pub fn moe_forward_end(&self, layer: usize, t: usize, weights: *const f32, out: *mut u16) -> Result<()> {
+        let moe = self.moe.as_ref().ok_or_else(|| anyhow!("MoE engine not started"))?;
+        unsafe { moe.forward_end(layer, t, weights, out, &self.stream) }
     }
 
     pub fn rope_tables(&self) -> (*const f32, f32) {
@@ -2654,7 +2755,7 @@ impl Model {
         check(unsafe { sys::blz_sampling_run(w.sampling_logits.ptr(), rows as c_int, vocab as c_int, self.cfg.vocab as c_int, w.sampling_valid_ids.ptr(),
             self.meta_ptr(m.sampling_rows), self.meta_ptr(m.pen_ids), self.meta_ptr(m.sampling_coef), self.meta_ptr(m.pen_off),
             self.meta_ptr(m.mask), self.meta_ptr(m.mask_row), m.mask_words as c_int, execution, need_lse,
-            w.sampling_work.ptr(), w.sampling_work.owned_bytes(), w.cand_pairs.ptr(), s.0) }, "sampling pipeline")
+            w.sampling_work.ptr(), w.sampling_work.bytes(), w.cand_pairs.ptr(), s.0) }, "sampling pipeline")
     }
 
     pub fn candidates(&self, rows: usize) -> Result<Vec<f32>> {
@@ -2755,7 +2856,7 @@ impl Model {
 
     /// QSA of a softmax layer: index queries and compressed keys of the step (always, so later steps can select), then
     /// with `sparse` the KV slots every row attends to, in the selection table (rows 0..t, counts per row).
-    fn qsa_index(&self, a: &Attn, slot: usize, t: usize, spans: &[Span], sparse: bool, verify: bool) -> Result<()> {
+    fn qsa_index(&self, a: &Attn, slot: usize, t: usize, spans: &[Span], select: bool, needs_scores: bool, verify: bool) -> Result<()> {
         let q = self.cfg.qsa.as_ref().unwrap();
         let (qn, kn) = a.index.as_ref().unwrap();
         let (cfg, w, s, m) = (&self.cfg, &self.work, &self.stream, &self.meta);
@@ -2763,14 +2864,16 @@ impl Model {
         let ld = a.qkv.n;
         let col = heads * 2 * hd + 2 * kvh * hd;
         let qbuf = w.qsa_q.as_ref().unwrap();
-        check(
-            unsafe {
-                sys::blz_qsa_index_q(w.proj.ptr(), ld as i64, col as c_int, self.meta_ptr(m.positions), qn.ptr(), cfg.rms_eps, t as c_int,
-                                     q.heads as c_int, q.head_dim as c_int, cfg.rope.rotary_dim as c_int, self.inv_freq.ptr(),
-                                     self.rope_scale, qbuf.ptr(), s.0)
-            },
-            "qsa index q",
-        )?;
+        if needs_scores {
+            check(
+                unsafe {
+                    sys::blz_qsa_index_q(w.proj.ptr(), ld as i64, col as c_int, self.meta_ptr(m.positions), qn.ptr(), cfg.rms_eps, t as c_int,
+                                         q.heads as c_int, q.head_dim as c_int, cfg.rope.rotary_dim as c_int, self.inv_freq.ptr(),
+                                         self.rope_scale, qbuf.ptr(), s.0)
+                },
+                "qsa index q",
+            )?;
+        }
         let (comp, ring) = (&self.qsa_comp[slot], &self.qsa_ring[slot]);
         if verify && let Some(rec) = self.qsa_record.get(slot) {
             // raw index keys of the verify rows, for the commit to rebuild the ring
@@ -2793,44 +2896,51 @@ impl Model {
             },
             "qsa compress",
         )?;
-        if !sparse {
+        if !select {
             return Ok(());
         }
-        let max_blocks = self.ctx_stride() / q.compress_ratio + 1;
+        let max_blocks = if !verify && spans.iter().any(|sp| sp.len > 1) {
+            spans.iter().map(|sp| sp.kv_len / q.compress_ratio).max().unwrap_or(0)
+        } else {
+            self.ctx_stride() / q.compress_ratio + 1
+        };
         let (scores, table, counts) = (w.qsa_scores.as_ref().unwrap(), w.qsa_table.as_ref().unwrap(), w.qsa_counts.as_ref().unwrap());
         let block_topk = q.budget / q.compress_ratio;
         // decode rows one sequence each, prefill spans in passes of QSA_SCORE_ROWS rows of one sequence
-        let mut passes: Vec<(usize, usize, bool)> = Vec::new();
+        let mut passes: Vec<(usize, usize, bool, usize)> = Vec::new();
         for sp in spans {
             if sp.len == 1 {
                 match passes.last_mut() {
-                    Some((r0, n, false)) if *r0 + *n == sp.offset && *n < QSA_SCORE_ROWS => *n += 1,
-                    _ => passes.push((sp.offset, 1, false)),
+                    Some((r0, n, false, kvl)) if *r0 + *n == sp.offset && *n < QSA_SCORE_ROWS => {
+                        *n += 1;
+                        *kvl = (*kvl).max(sp.kv_len);
+                    }
+                    _ => passes.push((sp.offset, 1, false, sp.kv_len)),
                 }
             } else {
                 let mut r = sp.offset;
                 while r < sp.offset + sp.len {
                     let n = QSA_SCORE_ROWS.min(sp.offset + sp.len - r);
-                    passes.push((r, n, true));
+                    passes.push((r, n, true, sp.kv_len));
                     r += n;
                 }
             }
         }
-        // KV in host memory: a prefill span's rows read its staged prefix, rows = positions (stage_rt)
-        let host_rt = self.host_kv.as_ref().filter(|_| !verify).map(|h| h.stage_rt.ptr::<i32>());
-        for (r0, n, same) in passes {
-            let (rt, rt_stride) = match host_rt {
-                Some(p) if same => (p, 0i64),
+        for (r0, n, same, kv_len) in passes {
+            let (rt, rt_stride) = match &self.host_kv {
+                Some(h) if h.stage_all || (same && !verify && kv_len <= h.scratch_rows) => (h.identity.ptr::<i32>(), 0i64),
                 _ => (self.req_to_token.ptr::<i32>(), self.ctx_stride() as i64),
             };
-            check(
-                unsafe {
-                    sys::blz_qsa_scores(qbuf.ptr(), q.heads as c_int, q.head_dim as c_int, self.meta_ptr(m.positions), self.meta_ptr(m.tok_row),
-                                        r0 as c_int, n as c_int, same as c_int, q.compress_ratio as c_int, self.req_to_token.ptr(),
-                                        self.ctx_stride() as i64, comp.ptr(), max_blocks as c_int, scores.ptr(), max_blocks as i64, s.0)
-                },
-                "qsa scores",
-            )?;
+            if needs_scores {
+                check(
+                    unsafe {
+                        sys::blz_qsa_scores(qbuf.ptr(), q.heads as c_int, q.head_dim as c_int, self.meta_ptr(m.positions), self.meta_ptr(m.tok_row),
+                                            r0 as c_int, n as c_int, same as c_int, q.compress_ratio as c_int, self.req_to_token.ptr(),
+                                            self.ctx_stride() as i64, comp.ptr(), max_blocks as c_int, scores.ptr(), max_blocks as i64, s.0)
+                    },
+                    "qsa scores",
+                )?;
+            }
             check(
                 unsafe {
                     sys::blz_qsa_select(scores.ptr(), max_blocks as i64, self.meta_ptr(m.positions), self.meta_ptr(m.tok_row), r0 as c_int,
@@ -2890,24 +3000,27 @@ impl Model {
         }
         let pool = &self.kv[slot];
         let kvd = self.opts.kv_dtype;
-        unsafe {
-            kv::store(
-                kvd, [k, v], ld,
-                sys::blz_index_ptr { ptr: self.meta_ptr::<i64>(m.locs).cast(), kind: sys::BLZ_I64 },
-                t, kvh, hd, pool.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), s,
-            )?;
-        }
-        if let Some(h) = &self.host_kv {
-            // the rewritten slots' cached rows are stale
-            check(
-                unsafe {
-                    sys::blz_nvfp4_row_cache_invalidate(h.cache(slot), sys::blz_index_ptr { ptr: self.meta_ptr::<i64>(m.locs).cast(), kind: sys::BLZ_I64 },
-                                                        t as i64, s.0)
-                },
-                "row cache invalidate",
-            )?;
-        }
+        let locs = self.meta_ptr::<i64>(m.locs);
         let view = kv::pool_view(pool.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), kvh, hd, kvd.format());
+        let publish = self.host_kv.as_ref().filter(|h| h.use_cache && !h.stage_all &&
+            view.format == sys::BLZ_KV_NVFP4 && kvh * hd % 64 == 0 && t <= GATHER_ROWS * QSA_TABLE_STRIDE);
+        let slots = sys::blz_index_ptr { ptr: locs.cast(), kind: sys::BLZ_I64 };
+        if let Some(h) = publish {
+            let compact = h.scratch.each_ref().map(DevBuf::ptr);
+            let identity = sys::blz_index_ptr { ptr: h.identity.ptr(), kind: sys::BLZ_I32 };
+            unsafe {
+                kv::store(kvd, [k, v], ld, identity, t, kvh, hd, compact, self.kv_global.ptr(), s)?;
+                let packed = kv::pool_view(compact, self.kv_global.ptr(), kvh, hd, view.format);
+                check(sys::blz_kv_host_publish(packed, view, h.cache(slot), locs, t as c_int, s.0), "publish host KV")?;
+            }
+        } else {
+            unsafe {
+                kv::store(kvd, [k, v], ld, slots, t, kvh, hd, pool.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), s)?;
+                if let Some(h) = &self.host_kv {
+                    check(sys::blz_nvfp4_row_cache_invalidate(h.cache(slot), slots, t as i64, s.0), "row cache invalidate")?;
+                }
+            }
+        }
         let attention = PagedAttention {
             stream: s, query: w.q.ptr(), output: w.attn.ptr(), heads, dim: hd,
             partial_output: w.partial_o.ptr(), partial_stats: w.partial_ml.ptr(),
@@ -2916,9 +3029,9 @@ impl Model {
         // BLAZE_QSA_SPARSE_ALWAYS (check): 1 every step, decode / prefill only steps without / with a prefill span
         let sparse = if self.cfg.qsa.is_some() {
             let has_prefill = !verify && spans.iter().any(|sp| sp.len > 1);
-            let sparse = sparse || self.host_kv.is_some() || self.qsa_options.force(has_prefill);
-            self.qsa_index(a, slot, t, spans, sparse, verify)?;
-            sparse
+            let select = sparse || self.host_kv.is_some() || self.qsa_options.force(has_prefill);
+            self.qsa_index(a, slot, t, spans, select, sparse, verify)?;
+            select
         } else {
             false
         };
@@ -2949,24 +3062,57 @@ impl Model {
                 }
                 Some(h) => {
                     let format = view.format;
-                    let compact = kv::pool_view(h.compact.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), kvh, hd, format);
-                    let stage = kv::pool_view(h.stage.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), kvh, hd, format);
+                    let compact = kv::pool_view(h.scratch.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), kvh, hd, format);
                     let no_cache = sys::blz_nvfp4_row_cache { tag: null_mut(), k_data: null_mut(), v_data: null_mut(), k_scale: null_mut(), v_scale: null_mut(), lines: 0 };
                     // BLAZE_KV_HOST_NOCACHE / BLAZE_KV_HOST_STAGE_ALL (checks): gathers without the row cache, every span staged
                     let cache = if h.use_cache { h.cache(slot) } else { no_cache };
                     for (i, sp) in spans.iter().enumerate() {
-                        if (sp.len > 1 && !verify) || h.stage_all {
+                        if (sp.len > 1 && !verify && sp.kv_len <= h.scratch_rows) || h.stage_all {
                             // a prefill span: its sequence's prefix (this chunk included) staged with sequential reads
                             check(
                                 unsafe {
                                     sys::blz_kv_host_gather(view, no_cache, self.req_to_token.at::<i32>(sp.row * self.ctx_stride()), 0,
-                                                            self.meta_ptr::<i32>(m.kv_lens + i * 4), 1, sp.kv_len as c_int, stage, 0,
+                                                            self.meta_ptr::<i32>(m.kv_lens + i * 4), 1, sp.kv_len as c_int, compact, 0,
                                                             null_mut(), null_mut(), 0, s.0)
                                 },
                                 "kv host stage",
                             )?;
-                            for r0 in (sp.offset..sp.offset + sp.len).step_by(SPARSE_ROWS) {
-                                mha(r0, (sp.offset + sp.len - r0).min(SPARSE_ROWS), stage, table.at::<i32>(r0 * QSA_TABLE_STRIDE))?;
+                            if hd == 256 && heads % kvh == 0 && heads / kvh <= 16 && format == sys::BLZ_KV_NVFP4 && sp.len >= 16 && !verify {
+                                check(
+                                    unsafe {
+                                        sys::blz_nvfp4_qsa_sparse_prefill_counts(
+                                            w.q.at::<u16>(sp.offset * heads * hd).cast(),
+                                            (heads * hd) as i64,
+                                            hd as i64,
+                                            heads as c_int,
+                                            compact,
+                                            null_mut(),
+                                            0,
+                                            sys::blz_index_ptr { ptr: null_mut(), kind: sys::BLZ_I32 },
+                                            table.at::<i32>(sp.offset * QSA_TABLE_STRIDE),
+                                            QSA_TABLE_STRIDE as i64,
+                                            0,
+                                            QSA_TABLE_STRIDE as c_int,
+                                            counts.at::<i32>(sp.offset),
+                                            null_mut(),
+                                            null_mut(),
+                                            null_mut(),
+                                            1,
+                                            sp.len as c_int,
+                                            1.0 / (hd as f32).sqrt(),
+                                            sys::BLZ_BF16,
+                                            w.attn.at::<u16>(sp.offset * heads * hd).cast(),
+                                            (heads * hd) as i64,
+                                            hd as i64,
+                                            s.0,
+                                        )
+                                    },
+                                    "qsa sparse prefill",
+                                )?;
+                            } else {
+                                for r0 in (sp.offset..sp.offset + sp.len).step_by(SPARSE_ROWS) {
+                                    mha(r0, (sp.offset + sp.len - r0).min(SPARSE_ROWS), compact, table.at::<i32>(r0 * QSA_TABLE_STRIDE))?;
+                                }
                             }
                             continue;
                         }
@@ -3163,23 +3309,13 @@ impl Model {
     }
 
     /// Before a verify of row `row` (verify slot `k`: the sequence's index among the step's verifying sequences): keep
-    /// what the verify overwrites and the commit restores (QSA rings, the n-gram history).
+    /// the QSA rings that verification overwrites.
     pub fn pre_verify(&self, row: usize, k: usize) -> Result<()> {
-        let s = &self.stream;
-        if let Some(q) = &self.cfg.qsa {
-            let bytes = q.compress_ratio * q.head_dim * 2;
-            for (ring, save) in self.qsa_ring.iter().zip(&self.qsa_ring_save) {
-                check(
-                    unsafe { sys::cudaMemcpyAsync(save.at::<u8>(k * bytes).cast(), ring.at::<u8>(row * bytes).cast(), bytes, sys::MEMCPY_D2D, s.0) },
-                    "ring save",
-                )?;
-            }
-        }
-        if let Some((_, hist)) = &self.ple_state {
-            s.sync()?;
-            let mut h = [0i64; 2];
-            check(unsafe { sys::cudaMemcpy(h.as_mut_ptr().cast(), hist.at::<u8>(row * 16).cast(), 16, sys::MEMCPY_D2H) }, "hist")?;
-            self.hist_save.borrow_mut()[k] = h;
+        if let (Some(q), Some(buf)) = (&self.cfg.qsa, &self.qsa_commit_buffers) {
+            check(unsafe {
+                sys::blz_qsa_commit_ring(buf.ptr(), self.qsa_record.len() as c_int, q.compress_ratio as c_int,
+                    q.head_dim as c_int, row, k, 0, 0, 0, 1, self.stream.0)
+            }, "save QSA rings")?;
         }
         Ok(())
     }
@@ -3218,55 +3354,76 @@ impl Model {
     /// decoded one by one.
     pub fn commit(&self, row: usize, accepted: usize, start: usize, tokens: &[i64], k: usize, offset: usize) -> Result<()> {
         let s = &self.stream;
-        if let Some(q) = &self.cfg.qsa {
-            // ring = the saved one, plus the accepted rows of the trailing block
-            let (dim, ratio) = (q.head_dim, q.compress_ratio);
-            let bytes = ratio * dim * 2;
-            let end = start + accepted;
-            for ((ring, save), rec) in self.qsa_ring.iter().zip(&self.qsa_ring_save).zip(&self.qsa_record) {
-                let r: *mut u8 = ring.at::<u8>(row * bytes);
-                check(unsafe { sys::cudaMemcpyAsync(r.cast(), save.at::<u8>(k * bytes).cast(), bytes, sys::MEMCPY_D2D, s.0) }, "ring restore")?;
-                for p in (end / ratio * ratio).max(start)..end {
-                    check(
-                        unsafe {
-                            sys::cudaMemcpyAsync(r.add((p % ratio) * dim * 2).cast(), rec.at::<u16>((offset + p - start) * dim).cast(),
-                                                 dim * 2, sys::MEMCPY_D2D, s.0)
-                        },
-                        "ring fix",
-                    )?;
-                }
-            }
+        if let (Some(q), Some(buf)) = (&self.cfg.qsa, &self.qsa_commit_buffers) {
+            check(unsafe {
+                sys::blz_qsa_commit_ring(buf.ptr(), self.qsa_record.len() as c_int, q.compress_ratio as c_int,
+                    q.head_dim as c_int, row, k, start, accepted, offset, 0, s.0)
+            }, "restore QSA rings")?;
         }
         if accepted == 0 {
-            if let Some((_, hist)) = &self.ple_state {
-                s.sync()?;
-                hist.upload_at(row * 16, &self.hist_save.borrow()[k])?;
-            }
             return Ok(());
         }
         if let (Some((conv, hist)), Some(rec), Some(pc), Some(hc)) = (&self.ple_state, &self.ple_record, &self.cfg.ple, &self.cfg.hc) {
             let ple = self.layers[pc.layers[0] - self.layer0].ple.as_ref().unwrap();
             let ch = hc.count * self.cfg.hidden;
-            self.commit_meta.upload_at(k * 16, &[0i32, accepted as i32, row as i32])?;
+            let ple_off = k * 32;
+            {
+                let mut staging = self.commit_staging.borrow_mut();
+                let vals = [0i32, accepted as i32, row as i32];
+                let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), 12) };
+                staging.host_slice_mut()[ple_off..ple_off + 12].copy_from_slice(bytes);
+                unsafe { staging.upload_regions(&self.commit_meta, [(ple_off, 12)], s) }?;
+            }
             let dummy = self.work.ple_key.as_ref().unwrap();
             check(
                 unsafe {
-                    sys::blz_ple_conv(rec.at::<u16>(offset * ch), rec.at::<u16>(offset * ch), self.commit_meta.at(k * 4), self.commit_meta.at(k * 4 + 2), 1, ch as c_int,
+                    sys::blz_ple_conv(rec.at::<u16>(offset * ch), rec.at::<u16>(offset * ch), self.commit_meta.at(k * 8), self.commit_meta.at(k * 8 + 2), 1, ch as c_int,
                                       pc.conv_kernel as c_int, pc.ngram_size as c_int, ple.conv_w.ptr(), conv.ptr(), 1, dummy.ptr(), s.0)
                 },
                 "commit ple conv",
             )?;
-            let mut all: Vec<i64> = self.hist_save.borrow()[k].to_vec();
-            all.extend_from_slice(&tokens[..accepted]);
-            s.sync()?;
-            hist.upload_at(row * 16, &all[all.len() - 2..])?;
+            let previous = tokens[accepted.saturating_sub(2)];
+            check(unsafe {
+                sys::blz_ngram_commit(hist.at::<i64>(row * 2), previous, tokens[accepted - 1], (accepted == 1) as c_int, s.0)
+            }, "commit PLE history")?;
         }
         if self.cfg.gdn.is_none() {
             return Ok(());
         }
         // the replay reads rows [offset, offset + accepted) of the records and writes state row `row`, all through the
         // slot's commit metadata: the kernels' arguments are the same every round, so one CUDA graph per verify slot
-        self.commit_meta.upload_at(k * 16, &[offset as i32, (offset + accepted) as i32, row as i32])?;
+        let gdn_off = k * 32 + 16;
+        {
+            let mut staging = self.commit_staging.borrow_mut();
+            let vals = [offset as i32, (offset + accepted) as i32, row as i32];
+            let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), 12) };
+            staging.host_slice_mut()[gdn_off..gdn_off + 12].copy_from_slice(bytes);
+            unsafe { staging.upload_regions(&self.commit_meta, [(gdn_off, 12)], s) }?;
+        }
+        if accepted <= 16
+            && let Some((ptrs, n_layers)) = &self.gdn_commit_ptrs
+        {
+            let gc = self.cfg.gdn.as_ref().unwrap();
+            let (kh, vh) = (self.dims.k_heads, self.dims.v_heads);
+            let channels = 2 * kh * gc.k_dim + vh * gc.v_dim;
+            let meta: *const i32 = self.commit_meta.at(k * 8 + 4);
+            let n = *n_layers;
+            check(
+                unsafe {
+                    sys::blz_gdn_conv_commit_batch(ptrs.at(0), ptrs.at(n), ptrs.at(2 * n), n as c_int, meta,
+                                                   channels as c_int, gc.conv_kernel as c_int, s.0)
+                },
+                "commit conv batch",
+            )?;
+            return check(
+                unsafe {
+                    sys::blz_gdn_recurrent_commit_batch(ptrs.at(0), ptrs.at(3 * n), ptrs.at(4 * n), ptrs.at(5 * n),
+                                                        n as c_int, meta, kh as c_int, vh as c_int,
+                                                        gc.k_dim as c_int, gc.v_dim as c_int, s.0)
+                },
+                "commit recurrent batch",
+            );
+        }
         self.commit_graphs.launch_required(k, s, || self.commit_replay(k))
     }
 
@@ -3276,8 +3433,8 @@ impl Model {
         let (w, s) = (&self.work, &self.stream);
         let (kh, vh) = (self.dims.k_heads, self.dims.v_heads);
         let channels = 2 * kh * gc.k_dim + vh * gc.v_dim;
-        let seq_start: *const i32 = self.commit_meta.at(k * 4);
-        let slots: *const i32 = self.commit_meta.at(k * 4 + 2);
+        let seq_start: *const i32 = self.commit_meta.at(k * 8 + 4);
+        let slots: *const i32 = self.commit_meta.at(k * 8 + 6);
         for visit in &self.visits {
             let Mixer::Gdn(g) = &self.layers[visit.weight].mixer else { continue };
             let slot = visit.slot;
@@ -3332,6 +3489,12 @@ impl Model {
                 },
                 "gdn_conv tree",
             )?;
+        } else if !verify && seqs == 1 && (64..=32 * 65535).contains(&t) {
+            check(unsafe {
+                sys::blz_gdn_conv_prefill(w.proj.ptr(), ld as i64, self.meta_ptr(m.seq_start), self.meta_ptr(m.seq_slots),
+                                          t as c_int, channels as c_int, gc.conv_kernel as c_int, g.conv_w.ptr(),
+                                          self.conv_state[slot].ptr(), w.conv.ptr(), s.0)
+            }, "gdn_conv prefill")?;
         } else {
             check(
                 unsafe {
@@ -3398,9 +3561,16 @@ impl Model {
                 let Some(shared) = shared else {
                     return self.moe_forward(*expert_slot, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.x.ptr());
                 };
-                self.moe_forward(*expert_slot, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.moe_out.ptr())?;
+                // On narrow calls (`forward_begin`/`forward_end`), launch routed MoE first so CPU/GPU1 mailboxes wake
+                // immediately, then run `shared_expert` directly on `s` while waiting for CPU/GPU1 before combining.
                 let shared_intermediate = shared.down.k;
                 let gu_ld = shared.gu.n;
+                let split = self.moe_can_split_narrow(t);
+                if split {
+                    self.moe_forward_begin(*expert_slot, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr())?;
+                } else {
+                    self.moe_forward(*expert_slot, w.normed.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.moe_out.ptr())?;
+                }
                 shared.gu.run(&self.lin, w.normed.ptr(), h, t, w.gu.ptr(), gu_ld, s)?;
                 let up: *const u16 = w.gu.at(shared_intermediate);
                 check(
@@ -3411,6 +3581,9 @@ impl Model {
                     "silu_mul",
                 )?;
                 shared.down.run(&self.lin, w.shared_act.ptr(), shared_intermediate, t, w.shared.ptr(), h, s)?;
+                if split {
+                    self.moe_forward_end(*expert_slot, t, w.weights.ptr(), w.moe_out.ptr())?;
+                }
                 if shared.gated {
                     let logit: *const u16 = w.proj.at(experts);
                     check(

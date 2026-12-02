@@ -83,7 +83,7 @@ static Run run_layer(const Bank& bank, const std::vector<int32_t>& slot_of, int 
   CHECK_CUDA(cudaMemcpy(dw, w.data(), w.size() * 4, cudaMemcpyHostToDevice));
   const int H = bank.geo.hidden;
   CHECK_CUDA(cudaMalloc(&dout, size_t(T) * H * 2));
-  const size_t ycpu_elems = size_t(BLZ_MOE_MAX_TOKENS * BLZ_MOE_MAX_TOPK) * BLZ_MOE_MAX_TOKENS * H;
+  const size_t ycpu_elems = size_t(BLZ_MOE_MAX_TOKENS * BLZ_MOE_MAX_TOPK) * H;
   CHECK_CUDA(cudaMalloc(&dycpu, ycpu_elems * 2));
   CHECK_CUDA(cudaMalloc(&wsmem, blz_moe_workspace_bytes(H, bank.geo.inter)));
   blz_moe_workspace ws;
@@ -100,7 +100,7 @@ static Run run_layer(const Bank& bank, const std::vector<int32_t>& slot_of, int 
     const float* m = &bank.mult[size_t(item.expert) * 3];
     for (int c = 0; c < item.ncols; ++c)
       expert::forward_ref(bank.geo, bank.host.data() + bank.stride * item.expert, {m[0], m[1], m[2]},
-                          &x[size_t(item.cols[c]) * H], &ycpu[(size_t(it) * BLZ_MOE_MAX_TOKENS + c) * H]);
+                          &x[size_t(item.cols[c]) * H], &ycpu[size_t(item.route0 + c) * H]);
   }
   CHECK_CUDA(cudaMemcpy(dycpu, ycpu.data(), ycpu.size() * 2, cudaMemcpyHostToDevice));
   CHECK_CUDA(blz_moe_combine(&layer, T, dw, &ws, dycpu, dout, nullptr));
@@ -151,7 +151,7 @@ static void make_routes(int T, int K, int E, std::mt19937& rng, std::vector<int3
 
 static void test_correctness(const Bank& bank, std::mt19937& rng) {
   const int K = 10, E = bank.n, H = bank.geo.hidden;
-  for (int T : {1, 3, 8}) {
+  for (int T : {1, 3, 8, 9, 12, 16}) {
     std::vector<uint16_t> x(size_t(T) * H);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (auto& v : x) v = canon::bf16_rn(nd(rng));

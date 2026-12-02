@@ -3,13 +3,13 @@
 
 use crate::eagle::MAX_CHAIN;
 use crate::graph::WarmGraphCache;
-use crate::gpu::{DevBuf, HostMapped, check};
+use crate::gpu::{DevBuf, HostMapped, Stream, check};
 use crate::linear::{Cut, Linear};
 use crate::model::{HcBlock, Model, load_hc};
 use crate::quant::QuantConfig;
-use crate::speculation::DraftPlan;
+use crate::speculation::{DraftPlan, DraftReadback};
 use crate::weights::{Checkpoint, Dtype};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use blaze_sys as sys;
 use std::ffi::c_int;
 use std::path::Path;
@@ -107,6 +107,7 @@ struct Hyper {
     block: DevBuf,
     hc_t: DevBuf,
     hc_ws: DevBuf,
+    hc_partial: DevBuf,
     router: DevBuf,
     ids: DevBuf,
     weights: DevBuf,
@@ -124,7 +125,8 @@ pub struct Mtp {
     body: Body,
     q_norm: DevBuf,
     k_norm: DevBuf,
-    qkv: Linear,
+    q_proj: Linear,
+    kv_proj: Linear,
     o: Linear,
     /// the head over the first `head_rows` rows of this rank's vocabulary shard (None: the target's own head over the
     /// whole shard) and the pairs a rank without rows contributes
@@ -149,6 +151,8 @@ pub struct Mtp {
     v_pool: DevBuf,
     r2t: DevBuf,
     stride: usize,
+    ring_len: usize,
+    slots: usize,
     max_items: usize,
     // work [ROWS, ...]: the hidden inputs (width()), the attention's, the head's inputs
     hid: DevBuf,
@@ -167,6 +171,7 @@ pub struct Mtp {
     pick: DevBuf,
     tok: DevBuf,
     record: DevBuf,
+    readback: DraftReadback,
     staging: HostMapped,
     meta: DevBuf,
     graphs: WarmGraphCache<(usize, usize, bool)>,
@@ -178,7 +183,7 @@ unsafe impl Send for Mtp {}
 
 /// VRAM of the MTP head on each rank beyond the target (weights, KV ring, work buffers), for `--kv-tokens auto`. `mtp`:
 /// the MTP checkpoint (None: the target's); routed experts go to the expert engine's tiers, not counted here.
-pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize, max_items: usize, head_vocab: usize) -> Result<usize> {
+pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize, slots: usize, head_vocab: usize) -> Result<usize> {
     let ckpt = Checkpoint::open(mtp.unwrap_or(dir))?;
     let world = world.max(1);
     let cfg = crate::config::ModelConfig::load(dir)?;
@@ -204,7 +209,9 @@ pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize
     // five of the streams' width with hyper-connections)
     let streams = cfg.hc.as_ref().map_or(0, |hc| 5 * hc.count * h);
     let work = ROWS * (14 * h + streams + 3 * cfg.attn.heads * cfg.attn.head_dim + 4 * 17408usize.min(h * 4)) * 2 / world.max(1);
-    Ok(bytes + 2 * max_items * window * kv + work + (96 << 20))
+    let pool_bytes = window.checked_add(MAX_CHAIN).and_then(|n| n.checked_mul(slots))
+        .and_then(|n| n.checked_mul(2 * kv)).context("MTP KV pool size overflows")?;
+    Ok(bytes + pool_bytes + work + (96 << 20))
 }
 
 /// Does the checkpoint in `dir` carry an MTP head (`mtp.*` tensors)?
@@ -214,8 +221,9 @@ pub fn has_head(dir: &Path) -> Result<bool> {
 
 impl Mtp {
     /// Load this rank's part of the MTP head in `dir` (the target's checkpoint or an MTP one) on the current GPU, for
-    /// `max_items` sequence rows and contexts of `stride` positions, with a KV ring of `window` positions per row.
-    pub fn load(dir: &Path, model: &Model, max_items: usize, stride: usize, window: usize) -> Result<Self> {
+    /// `max_items` active sequence rows, `slots` KV ring rows (`max_items + cache_rows`), contexts of `stride`
+    /// positions, and a KV ring of `window` positions per row.
+    pub fn load(dir: &Path, model: &Model, max_items: usize, slots: usize, stride: usize, window: usize) -> Result<Self> {
         let ckpt = Checkpoint::open(dir)?;
         let tc = &model.cfg;
         let (h, hd) = (tc.hidden, tc.attn.head_dim);
@@ -278,8 +286,12 @@ impl Mtp {
         let ldq = 2 * qd + 2 * kvd;
         let b = |n: usize| DevBuf::zeroed(n, s);
         let kv_row = kv_heads * hd * 2;
-        let ring = max_items * window;
-        let table: Vec<i32> = (0..max_items).flat_map(|row| (0..stride).map(move |p| (row * window + p % window) as i32)).collect();
+        anyhow::ensure!(slots >= max_items, "MTP KV slot pool ({slots}) < max_items ({max_items})");
+        let ring_len = window.checked_add(MAX_CHAIN).context("MTP KV window overflows")?;
+        let ring = slots.checked_mul(ring_len).context("MTP KV pool size overflows")?;
+        anyhow::ensure!(ring <= i32::MAX as usize, "MTP KV pool exceeds slot index range");
+        let stride = stride.checked_add(MAX_CHAIN).context("MTP position table overflows")?;
+        let table: Vec<i32> = (0..max_items).flat_map(|row| (0..stride).map(move |p| (row * ring_len + p % ring_len) as i32)).collect();
         let parts_decode = unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, kv_heads as c_int, 1, 64) } as usize;
         let partial_rows = (ROWS * heads).max(max_items * heads * parts_decode);
         let shard = model.dims.vocab;
@@ -303,7 +315,7 @@ impl Mtp {
         // chunk and every item's chain plus one) in forwards of ROWS rows, the chain steps
         let cand_cap = if head_table.is_some() { model.opts.mtp_head_cands } else { 0 };
         let fwd_meta = 3 * ROWS * 8 + 2 * ((max_items + 1) * 4).next_multiple_of(64);
-        let ext_fwds = (model.opts.max_chunk + max_items * (MAX_CHAIN + 1)).div_ceil(ROWS) + 1;
+        let ext_fwds = (model.opts.max_chunk + max_items * (MAX_CHAIN + 1)).div_ceil(ROWS) + 2;
         let meta_bytes = (max_items * cand_cap * 4).next_multiple_of(64) + (ext_fwds + MAX_CHAIN) * fwd_meta + 4096;
         let body = if let Some(hc) = &tc.hc {
             let crate::config::MlpConfig::Moe { experts, top_k, norm_topk, .. } = tc.mlp else { unreachable!() };
@@ -346,6 +358,7 @@ impl Mtp {
                 block: b(ROWS * h * 2)?,
                 hc_t: b(ROWS * lowrank * 2)?,
                 hc_ws: b(ws.max(16))?,
+                hc_partial: b(16usize.max(ROWS) * hw.div_ceil(1024) * count.max(8) * 4)?,
                 ids: b(ROWS * top_k * 4)?,
                 weights: b(ROWS * top_k * 4)?,
                 moe_out: b(ROWS * h * 2)?,
@@ -389,8 +402,8 @@ impl Mtp {
             body,
             q_norm: vec("mtp.layers.0.self_attn.q_norm.weight", hd)?,
             k_norm: vec("mtp.layers.0.self_attn.k_norm.weight", hd)?,
-            qkv: lin(vec![
-                ("mtp.layers.0.self_attn.q_proj", rows(tensor_channels(&query, 2 * hd))),
+            q_proj: lin(vec![("mtp.layers.0.self_attn.q_proj", rows(tensor_channels(&query, 2 * hd)))])?,
+            kv_proj: lin(vec![
                 ("mtp.layers.0.self_attn.k_proj", rows(kv_channels.clone())),
                 ("mtp.layers.0.self_attn.v_proj", rows(kv_channels)),
             ])?,
@@ -404,6 +417,8 @@ impl Mtp {
             v_pool: b(ring * kv_row)?,
             r2t: DevBuf::from_slice(&table)?,
             stride,
+            ring_len,
+            slots,
             max_items,
             hid: b(ROWS * width * 2)?,
             qkv_out: b(ROWS * ldq * 2)?,
@@ -420,6 +435,7 @@ impl Mtp {
             pick: b(max_items * 4)?,
             tok: b(max_items * 8)?,
             record: b(MAX_CHAIN * max_items * 8)?,
+            readback: DraftReadback::new(MAX_CHAIN * max_items)?,
             staging: HostMapped::new(meta_bytes)?,
             meta: b(meta_bytes)?,
             graphs: WarmGraphCache::new(if model.opts.draft_graphs { MAX_GRAPHS } else { 0 }),
@@ -436,7 +452,7 @@ impl Mtp {
 
     /// The layer's projections (the head's aside).
     fn linears(&self) -> Vec<&Linear> {
-        let mut v = vec![&self.qkv, &self.o];
+        let mut v = vec![&self.q_proj, &self.kv_proj, &self.o];
         match &self.body {
             Body::Dense(d) => v.extend([&d.fc, &d.gu, &d.down]),
             Body::Hyper(y) => v.extend([&y.fc_emb, &y.fc_hid, &y.gate, &y.shared_gu, &y.shared_down]),
@@ -466,6 +482,38 @@ impl Mtp {
         )
     }
 
+    pub fn copy_state(&self, src: usize, dst: usize, s: &Stream) -> Result<()> {
+        anyhow::ensure!(src < self.slots && dst < self.slots, "MTP KV state row out of range");
+        let row_bytes = self.ring_len * self.kv_heads * self.cfg.head_dim * 2;
+        for pool in [&self.k_pool, &self.v_pool] {
+            check(
+                unsafe {
+                    sys::cudaMemcpyAsync(
+                        pool.at::<u8>(dst * row_bytes).cast(),
+                        pool.at::<u8>(src * row_bytes).cast(),
+                        row_bytes,
+                        sys::MEMCPY_D2D,
+                        s.0,
+                    )
+                },
+                "MTP copy_state",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn reset_state(&self, slot: usize, s: &Stream) -> Result<()> {
+        anyhow::ensure!(slot < self.slots, "MTP KV state row out of range");
+        let row_bytes = self.ring_len * self.kv_heads * self.cfg.head_dim * 2;
+        for pool in [&self.k_pool, &self.v_pool] {
+            check(
+                unsafe { sys::cudaMemsetAsync(pool.at::<u8>(slot * row_bytes).cast(), 0, row_bytes, s.0) },
+                "MTP reset_state",
+            )?;
+        }
+        Ok(())
+    }
+
     fn put<T: Copy>(&mut self, offset: usize, values: &[T]) {
         let bytes = std::mem::size_of_val(values);
         let dst = &mut self.staging.host_slice_mut()[offset..offset + bytes];
@@ -473,12 +521,16 @@ impl Mtp {
         dst.copy_from_slice(unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), bytes) });
     }
 
-    /// The metadata of a call in the staging buffer, copied to the device: the chain steps first (at offsets that depend
-    /// only on the shape, so that a captured call replays), then the extend in chunks of ROWS rows (an item's rows before
-    /// its last `window` are skipped: no draft position reads them). Returns the forwards, how many are the extend's and
-    /// each extend span's first row within its item.
+    /// The metadata of a call in the staging buffer, copied to the device: when drafting (`plan.k > 0`), the final
+    /// extend row per item (`last_fwd`) and all chain steps sit first at shape-invariant offsets so a single CUDA graph
+    /// captures them together, followed by earlier `kv_only` context rows; when `plan.k == 0`, all context rows run as
+    /// `kv_only`. Rows before an item's last `window` are skipped: no draft position reads them.
     fn prepare(&mut self, model: &Model, plan: &DraftPlan) -> Result<(Vec<Fwd>, usize, Vec<Vec<usize>>)> {
         let n_items = plan.items.len();
+        anyhow::ensure!(plan.items.iter().all(|it| it.row < self.max_items), "MTP draft row outside KV pool");
+        if plan.k > 0 {
+            anyhow::ensure!(plan.items.iter().all(|it| !it.tokens.is_empty()), "MTP draft requires non-empty item tokens");
+        }
         let w = self.cfg.window;
         let mut fwds: Vec<Fwd> = Vec::new();
         let mut off = 0usize;
@@ -495,32 +547,37 @@ impl Mtp {
         // the candidate ids of every item at the start of the metadata: their address depends on the shape only
         self.use_cands = self.cand_cap > 0 && plan.k > 0 && plan.cands.len() == n_items && plan.cands.iter().all(|c| !c.is_empty());
         let cand_at = if self.use_cands { alloc(n_items * self.cand_cap, 4) } else { 0 };
-        let steps: Vec<Fwd> = (1..plan.k).map(|_| layout((0..n_items).map(|i| (i, 1)).collect(), &mut alloc)).collect();
+        let n_chain = plan.k;
+        if plan.k > 0 {
+            fwds.push(layout((0..n_items).map(|i| (i, 1)).collect(), &mut alloc));
+            for _ in 1..plan.k {
+                fwds.push(layout((0..n_items).map(|i| (i, 1)).collect(), &mut alloc));
+            }
+        }
         let mut cur: Vec<(usize, usize)> = Vec::new();
         let mut cur_rows = 0;
-        let mut ext_start: Vec<Vec<usize>> = Vec::new();
+        let mut kv_start: Vec<Vec<usize>> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
         for (i, it) in plan.items.iter().enumerate() {
-            let mut r = it.tokens.len().saturating_sub(w);
-            while r < it.tokens.len() {
-                let take = (it.tokens.len() - r).min(ROWS - cur_rows);
+            let end_kv = if plan.k > 0 { it.tokens.len().saturating_sub(1) } else { it.tokens.len() };
+            let mut r = it.tokens.len().saturating_sub(w).min(end_kv);
+            while r < end_kv {
+                let take = (end_kv - r).min(ROWS - cur_rows);
                 cur.push((i, take));
                 starts.push(r);
                 cur_rows += take;
                 r += take;
                 if cur_rows == ROWS {
                     fwds.push(layout(std::mem::take(&mut cur), &mut alloc));
-                    ext_start.push(std::mem::take(&mut starts));
+                    kv_start.push(std::mem::take(&mut starts));
                     cur_rows = 0;
                 }
             }
         }
         if cur_rows > 0 {
             fwds.push(layout(std::mem::take(&mut cur), &mut alloc));
-            ext_start.push(std::mem::take(&mut starts));
+            kv_start.push(std::mem::take(&mut starts));
         }
-        let n_ext = fwds.len();
-        fwds.extend(steps);
         if off > self.meta.bytes() {
             bail!("MTP metadata of {off} bytes exceeds the staging buffer");
         }
@@ -542,18 +599,24 @@ impl Mtp {
                 let it = &plan.items[i];
                 let history = it.history_offset()?;
                 let end = it.pos0 + it.tokens.len();
-                let first = if f < n_ext {
-                    let r0 = ext_start[f][si];
+                let first = if f < n_chain {
+                    if f == 0 {
+                        let r0 = it.tokens.len() - 1;
+                        tok.push(it.tokens[r0]);
+                        it.pos0 + r0
+                    } else {
+                        // chain step j = f: the row at the position after the extend's last, plus j - 1
+                        end + (f - 1)
+                    }
+                } else {
+                    let r0 = kv_start[f - n_chain][si];
                     tok.extend_from_slice(&it.tokens[r0..r0 + len]);
                     it.pos0 + r0
-                } else {
-                    // chain step j = f - n_ext + 1: the row at the position after the extend's last, plus j - 1
-                    end + (f - n_ext)
                 };
                 let offset = history + (first - it.pos0);
                 for j in 0..len {
                     pos.push((first + j) as i64);
-                    loc.push((it.row * w + (offset + j) % w) as i64);
+                    loc.push((it.row * self.ring_len + (offset + j) % self.ring_len) as i64);
                 }
                 req.push(it.row as i32);
                 kvl.push((offset + len) as i32);
@@ -565,7 +628,7 @@ impl Mtp {
             self.put(fwd.kvl, &kvl);
         }
         unsafe { self.staging.upload_regions(&self.meta, [(0, off)], &model.stream) }?;
-        Ok((fwds, n_ext, ext_start))
+        Ok((fwds, n_chain, kv_start))
     }
 
     /// Extend over `plan.items` (the last target step's rows, their final hidden states captured by `model`), then draft
@@ -578,10 +641,10 @@ impl Mtp {
         if n_items > self.max_items || plan.k > MAX_CHAIN || plan.tree.is_some() {
             bail!("MTP draft of {n_items} items x {} tokens (max {} x {MAX_CHAIN}, chains only)", plan.k, self.max_items);
         }
-        let (fwds, n_ext, ext_start) = self.prepare(model, plan)?;
+        let (fwds, n_chain, kv_start) = self.prepare(model, plan)?;
         let s = &model.stream;
-        // the extend eagerly (its shape changes every call), the chain through one CUDA graph per (length, items)
-        if let Err(error) = self.extend(model, plan, &fwds[..n_ext], &ext_start) {
+        // Fill KV ring entries for non-final extend rows with KV-only projection (skipping Q, attention, o_proj, MoE, mixer).
+        if let Err(error) = self.extend_kv_only(model, plan, &fwds[n_chain..], &kv_start) {
             let _ = s.sync();
             return Err(error);
         }
@@ -589,19 +652,43 @@ impl Mtp {
             s.sync()?;
             return Ok(vec![Vec::new(); n_items]);
         }
+        let copy_last_hid = || -> Result<()> {
+            let wd = self.width();
+            let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without captured hidden states"))?;
+            for (i, it) in plan.items.iter().enumerate() {
+                let a: *const u16 = aux.at((it.aux_row + it.tokens.len() - 1) * wd);
+                check(unsafe { sys::cudaMemcpyAsync(self.hid.at::<u16>(i * wd).cast(), a.cast(), wd * 2, sys::MEMCPY_D2D, s.0) }, "MTP last hidden")?;
+            }
+            Ok(())
+        };
+        if let Err(error) = copy_last_hid() {
+            let _ = s.sync();
+            return Err(error);
+        }
         let dump = std::env::var_os("BLAZE_MTP_DUMP").filter(|_| !self.dumped && model.tp.rank == 0 && matches!(self.body, Body::Dense(_)));
         if let Some(dir) = dump {
             self.dumped = true;
-            return self.run_dump(model, plan, &fwds[n_ext..], Path::new(&dir));
+            let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
+            self.layer(model, &fwds[0], last_tok)?;
+            for i in 0..n_items {
+                self.keep_last(i, i, s)?;
+            }
+            return self.run_dump(model, plan, &fwds[1..n_chain], Path::new(&dir));
         }
         let key = (plan.k, n_items, self.use_cands);
-        let enqueue = self.graphs.launch(key, &model.stream, || self.chain(model, n_items, &fwds[n_ext..]));
+        let enqueue = self.graphs.launch(key, &model.stream, || {
+            let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
+            self.layer(model, &fwds[0], last_tok)?;
+            for i in 0..n_items {
+                self.keep_last(i, i, s)?;
+            }
+            self.chain(model, n_items, &fwds[1..n_chain])
+        });
         if let Err(error) = enqueue {
             let _ = s.sync();
             return Err(error);
         }
-        s.sync()?;
-        let rec: Vec<i64> = self.record.download(plan.k * n_items)?;
+        let rec = self.readback.read(&self.record, plan.k * n_items, s)?;
         Ok((0..n_items).map(|i| (0..plan.k).map(|j| rec[j * n_items + i]).collect()).collect())
     }
 
@@ -641,27 +728,70 @@ impl Mtp {
         Ok(drafts)
     }
 
-    /// The extend forwards: the target's final hidden states of the items' rows and their next tokens through the layer;
-    /// the last row of every item feeds the head and the chain.
-    fn extend(&self, model: &Model, plan: &DraftPlan, fwds: &[Fwd], ext_start: &[Vec<usize>]) -> Result<()> {
-        let (wd, s) = (self.width(), &model.stream);
+    /// Populate KV cache slots for context rows that are never read by the current step's query row(s),
+    /// skipping Q/attention/o_proj/MoE/shared/mixer completely.
+    fn extend_kv_only(&self, model: &Model, plan: &DraftPlan, fwds: &[Fwd], kv_start: &[Vec<usize>]) -> Result<()> {
+        if fwds.is_empty() {
+            return Ok(());
+        }
+        let (c, wd, s, lin) = (&self.cfg, self.width(), &model.stream, model.lin_ctx());
+        let (h, hd) = (c.hidden, c.head_dim);
         let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without captured hidden states"))?;
         for (f, fwd) in fwds.iter().enumerate() {
             let mut row = 0;
             for (si, &(i, len)) in fwd.spans.iter().enumerate() {
-                let a: *const u16 = aux.at((plan.items[i].aux_row + ext_start[f][si]) * wd);
+                let a: *const u16 = aux.at((plan.items[i].aux_row + kv_start[f][si]) * wd);
                 check(unsafe { sys::cudaMemcpyAsync(self.hid.at::<u16>(row * wd).cast(), a.cast(), len * wd * 2, sys::MEMCPY_D2D, s.0) }, "MTP extend hidden")?;
                 row += len;
             }
             let tok: *const i64 = self.meta.at::<u8>(fwd.tok).cast();
-            self.layer(model, fwd, tok)?;
-            let mut r = 0;
-            for (si, &(i, len)) in fwd.spans.iter().enumerate() {
-                r += len;
-                if ext_start[f][si] + len == plan.items[i].tokens.len() {
-                    self.keep_last(i, r - 1, s)?;
+            let pos: *const i64 = self.meta.at::<u8>(fwd.pos).cast();
+            let loc: *const i64 = self.meta.at::<u8>(fwd.loc).cast();
+            let n: usize = fwd.spans.iter().map(|s| s.1).sum();
+            let x_in: *const u16 = match &self.body {
+                Body::Hyper(y) => {
+                    let hw = y.count * h;
+                    check(unsafe { sys::blz_embed_gather(tok, n as i64, model.embed_table().dev_ptr(), c.vocab as i64, (h * 2) as i64, y.emb.ptr(), s.0) }, "MTP embed")?;
+                    check(unsafe { sys::blz_rmsnorm_ld_zc(y.emb.ptr(), h as i64, y.pre_emb.ptr(), c.eps, n as c_int, h as c_int, y.block.ptr(), h as i64, s.0) }, "MTP embedding norm")?;
+                    y.fc_emb.run(lin, y.block.ptr(), h, n, y.eproj.ptr(), h, s)?;
+                    check(unsafe { sys::blz_rmsnorm_ld_zc(self.hid.ptr(), hw as i64, y.pre_hid.ptr(), c.eps, n as c_int, hw as c_int, y.hnorm.ptr(), hw as i64, s.0) }, "MTP hidden norm")?;
+                    y.fc_hid.run(lin, y.hnorm.ptr(), h, n * y.count, y.hproj.ptr(), h, s)?;
+                    check(unsafe { sys::blz_hc_widen(y.eproj.ptr(), n as c_int, y.count as c_int, h as c_int, y.streams.ptr(), s.0) }, "MTP widen")?;
+                    check(unsafe { sys::blz_add(y.streams.ptr(), y.hproj.ptr(), (n * hw) as i64, y.streams.ptr(), s.0) }, "MTP fusion")?;
+                    self.hc_mix(y, &y.attn_hc, n, y.block.ptr(), s)?;
+                    y.block.ptr()
                 }
-            }
+                Body::Dense(d) => {
+                    check(unsafe { sys::blz_embed_gather(tok, n as i64, model.embed_table().dev_ptr(), c.vocab as i64, (h * 2) as i64, d.emb.ptr(), s.0) }, "MTP embed")?;
+                    check(unsafe { sys::blz_rmsnorm_ld_zc(d.emb.ptr(), h as i64, d.pre_emb.ptr(), c.eps, n as c_int, h as c_int, d.cat.ptr(), (2 * h) as i64, s.0) }, "MTP embedding norm")?;
+                    check(unsafe { sys::blz_rmsnorm_ld_zc(self.hid.ptr(), h as i64, d.pre_hid.ptr(), c.eps, n as c_int, h as c_int, d.cat.at::<u16>(h), (2 * h) as i64, s.0) }, "MTP hidden norm")?;
+                    d.fc.run(lin, d.cat.ptr(), 2 * h, n, d.hin.ptr(), h, s)?;
+                    check(unsafe { sys::blz_rmsnorm(d.hin.ptr(), std::ptr::null_mut(), d.input_ln.ptr(), c.eps, n as c_int, h as c_int, 1, d.normed1.ptr(), s.0) }, "MTP input norm")?;
+                    d.normed1.ptr()
+                }
+            };
+            let kvd = self.kv_heads * hd;
+            let ld = 2 * kvd;
+            let (inv_freq, rope_scale) = model.rope_tables();
+            self.kv_proj.run(lin, x_in, h, n, self.qkv_out.ptr(), ld, s)?;
+            let k: *mut u16 = self.qkv_out.ptr();
+            let v: *const u16 = self.qkv_out.at(kvd);
+            check(
+                unsafe {
+                    sys::blz_attn_prep(k, ld as i64, k, ld as i64, pos, std::ptr::null(), self.k_norm.ptr(), c.eps, 1, n as c_int,
+                                       0, self.kv_heads as c_int, hd as c_int, c.rotary_dim as c_int, inv_freq, rope_scale,
+                                       std::ptr::null_mut(), std::ptr::null_mut(), s.0)
+                },
+                "MTP kv prep",
+            )?;
+            check(
+                unsafe {
+                    sys::blz_kv_store_dense(k.cast(), v.cast(), ld as i64, ld as i64, loc.cast(), sys::BLZ_I64, n as i64,
+                                            self.kv_heads as c_int, hd as c_int, sys::BLZ_KV_BF16, self.k_pool.ptr(), self.v_pool.ptr(),
+                                            self.one.ptr(), self.one.ptr(), s.0)
+                },
+                "MTP kv store only",
+            )?;
         }
         Ok(())
     }
@@ -776,7 +906,12 @@ impl Mtp {
         let inject = hc.inject.as_ref().ok_or_else(|| anyhow!("MTP: a hyper-connection block without block_inject_weight"))?;
         check(
             unsafe {
-                sys::blz_hc_combine(y.streams.ptr(), y.hnorm.ptr(), inject.ptr(), out, h as i64, n as c_int, y.count as c_int, h as c_int, s.0)
+                if n <= 16 {
+                    sys::blz_hc_combine_split(y.streams.ptr(), y.hnorm.ptr(), inject.ptr(), out, h as i64, n as c_int, y.count as c_int,
+                                              h as c_int, y.hc_partial.ptr(), s.0)
+                } else {
+                    sys::blz_hc_combine(y.streams.ptr(), y.hnorm.ptr(), inject.ptr(), out, h as i64, n as c_int, y.count as c_int, h as c_int, s.0)
+                }
             },
             "MTP hc combine",
         )
@@ -819,14 +954,22 @@ impl Mtp {
             },
             "MTP router",
         )?;
-        model.moe_forward(y.moe_layer, y.block.ptr(), n, y.ids.ptr(), y.weights.ptr(), y.moe_out.ptr())?;
         let si = y.shared_inter;
+        let split = model.moe_can_split_narrow(n);
+        if split {
+            model.moe_forward_begin(y.moe_layer, y.block.ptr(), n, y.ids.ptr(), y.weights.ptr())?;
+        } else {
+            model.moe_forward(y.moe_layer, y.block.ptr(), n, y.ids.ptr(), y.weights.ptr(), y.moe_out.ptr())?;
+        }
         y.shared_gu.run(lin, y.block.ptr(), h, n, y.sgu.ptr(), 2 * si, s)?;
         check(
             unsafe { sys::blz_silu_mul(y.sgu.ptr(), (2 * si) as i64, y.sgu.at(si), (2 * si) as i64, n as c_int, si as c_int, y.sact.ptr(), s.0) },
             "MTP shared silu",
         )?;
         y.shared_down.run(lin, y.sact.ptr(), si, n, y.shared.ptr(), h, s)?;
+        if split {
+            model.moe_forward_end(y.moe_layer, n, y.weights.ptr(), y.moe_out.ptr())?;
+        }
         if y.has_shared_gate {
             check(
                 unsafe {
@@ -856,7 +999,8 @@ impl Mtp {
         let loc: *const i64 = self.meta.at::<u8>(fwd.loc).cast();
         let (inv_freq, rope_scale) = model.rope_tables();
         // attention: gated query, q / k norms, partial rotary, KV into the ring
-        self.qkv.run(lin, x, h, n, self.qkv_out.ptr(), ldq, s)?;
+        self.q_proj.run(lin, x, h, n, self.qkv_out.ptr(), ldq, s)?;
+        self.kv_proj.run(lin, x, h, n, self.qkv_out.at(2 * qd), ldq, s)?;
         let k: *mut u16 = self.qkv_out.at(2 * qd);
         let v: *const u16 = self.qkv_out.at(2 * qd + kvd);
         check(

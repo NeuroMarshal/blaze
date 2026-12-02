@@ -47,8 +47,8 @@ static inline int blz_req_gpu1(uint64_t req) { return (int)((req >> 16) & 0xFFFF
 typedef struct {
   size_t planes;   // [T][3][H] bytes: lo, mid, hi (two's complement byte) limbs of each token's x
   size_t hi_sum;   // [T][H / 16] int32
-  size_t y;        // [BLZ_MAIL_ITEMS][BLZ_MOE_MAX_TOKENS][H] BF16 bits of the CPU items
-  size_t y1;       // [BLZ_MAIL_ITEMS][BLZ_MOE_MAX_TOKENS][H] BF16 bits of the GPU1 items
+  size_t y;        // [BLZ_MAIL_ITEMS][H] BF16 bits of the CPU items (compact route slots)
+  size_t y1;       // [BLZ_MAIL_ITEMS][H] BF16 bits of the GPU1 items (compact route slots)
   size_t total;
 } blz_mail_layout;
 
@@ -65,7 +65,7 @@ static inline BLZ_MAIL_HD blz_mail_layout blz_mail_layout_for(int hidden) {
   l.planes = blz_mail_align(sizeof(blz_mail_header));
   l.hi_sum = l.planes + blz_mail_align((size_t)BLZ_MOE_MAX_TOKENS * 3 * hidden);
   l.y = l.hi_sum + blz_mail_align((size_t)BLZ_MOE_MAX_TOKENS * (hidden / 16) * 4);
-  l.y1 = l.y + blz_mail_align((size_t)BLZ_MAIL_ITEMS * BLZ_MOE_MAX_TOKENS * hidden * 2);
-  l.total = l.y1 + blz_mail_align((size_t)BLZ_MAIL_ITEMS * BLZ_MOE_MAX_TOKENS * hidden * 2);
+  l.y1 = l.y + blz_mail_align((size_t)BLZ_MAIL_ITEMS * hidden * 2);
+  l.total = l.y1 + blz_mail_align((size_t)BLZ_MAIL_ITEMS * hidden * 2);
   return l;
 }

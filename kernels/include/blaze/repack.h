@@ -23,4 +23,14 @@ struct PackSource {
 /// Writes exactly the units of those groups.
 void pack_groups(const PackSource& src, int k_dim, int g0, int g1, uint8_t* matrix);
 
+/// \brief Pack only the code bytes of one source tensor into `matrix` (all groups [0, groups)).
+/// When `interleaved` is true, `parity` (0 = gate, 1 = up) writes only the matching row parity dwords.
+void pack_codes_part(const uint8_t* codes, int k_dim, int groups, size_t code_stride, bool interleaved, int parity,
+                     uint8_t* matrix);
+
+/// \brief Pack only the E4M3 scale bytes of one source tensor into `matrix` (all groups [0, groups)).
+/// When `interleaved` is true, `parity` (0 = gate, 1 = up) writes only the matching scale byte lanes.
+void pack_scales_part(const uint8_t* scales, int k_dim, int groups, size_t scale_stride, bool interleaved, int parity,
+                      uint8_t* matrix);
+
 }  // namespace blaze::expert

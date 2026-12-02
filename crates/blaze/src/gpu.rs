@@ -389,7 +389,18 @@ impl DevBuf {
     /// The first `bytes` of this buffer as a buffer that does not own them (scratch reuse between buffers that are
     /// never live at once); the caller keeps this buffer alive longer than the view.
     pub fn view(&self, bytes: usize) -> Option<Self> {
-        (bytes <= self.bytes).then_some(Self { ptr: self.ptr, bytes, owned: false, host: null_mut() })
+        self.slice(0, bytes)
+    }
+
+    /// `bytes` starting at `offset` in this device buffer as a non-owning view (disjoint lifetime scratch);
+    /// the caller keeps the backing buffer alive longer than the view.
+    pub fn slice(&self, offset: usize, bytes: usize) -> Option<Self> {
+        (self.host.is_null() && offset.checked_add(bytes).is_some_and(|end| end <= self.bytes)).then(|| Self {
+            ptr: unsafe { self.ptr.cast::<u8>().add(offset).cast() },
+            bytes,
+            owned: false,
+            host: null_mut(),
+        })
     }
 
     /// Device bytes this buffer owns (0 for a view or host memory).

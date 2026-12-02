@@ -72,6 +72,15 @@ cudaError_t blz_wide_combine(const int32_t* route_of, const float* w, const uint
                              int hidden, uint16_t* out, cudaStream_t stream);
 cudaError_t blz_wide_combine_f32(const int32_t* route_of, const float* w, const uint16_t* y, int tokens, int topk,
                                  int hidden, float* out, cudaStream_t stream);
+/// \brief Accumulate partial FP32 output on GPU1 for routes in [route_begin, route_end).
+/// y_batch holds [route_end - route_begin][hidden] BF16 rows; sets acc = 0 first when first_batch != 0.
+cudaError_t blz_wide_combine_accum_f32(const int32_t* route_of, const float* w, const uint16_t* y_batch,
+                                       int route_begin, int route_end, int tokens, int topk, int hidden, float* acc,
+                                       int first_batch, cudaStream_t stream);
+/// \brief Final combine on GPU0 adding GPU0 BF16 routes (< gpu0_routes) to imported GPU1 FP32 partial acc.
+cudaError_t blz_wide_combine_add_f32(const int32_t* route_of, const float* w, const uint16_t* y0, const float* y1_acc,
+                                     int gpu0_routes, int tokens, int topk, int hidden, uint16_t* out,
+                                     cudaStream_t stream);
 
 #ifdef __cplusplus
 }

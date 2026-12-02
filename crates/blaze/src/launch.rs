@@ -301,7 +301,7 @@ impl LaunchPlan {
             ExecutionBackend::Standard => {
                 let e = load_standard(self.checkpoint, self.runtime)?;
                 let context = e.info.ctx_stride;
-                let cfg = SchedConfig::for_launch(self.speculation, self.draft_kind, self.draft_limits, self.mtp_head_cands > 0,
+                let cfg = SchedConfig::for_launch(self.speculation, self.draft_kind, self.draft_limits, self.mtp_head_cands,
                     &e.info, &text, step_tokens.unwrap_or(e.info.max_chunk), queue, adaptive)?;
                 Ok((Scheduler::start(e, cfg), context))
             }

@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "blaze/expert.h"
+#include "blaze/moe.h"
 
 namespace blaze::cpu {
 
@@ -31,7 +32,7 @@ struct ColumnBuffer {
 void encode_column(const uint16_t* v, int n, ColumnBuffer& buf);
 
 /// \brief Exact row sums of row groups [g0, g1): out[(16 * g + r) * ncols + c], int64. `blocks` = K / 16.
-/// ncols <= 8. Requires AVX2.
+/// ncols <= BLZ_MOE_MAX_TOKENS. Requires AVX2.
 void row_sums_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const Column* cols, int ncols, int64_t* out);
 
 /// \brief Block-floating-point view of a column for the approximate CPU path: per 16-value block the A16 integer is
@@ -46,14 +47,14 @@ struct QColumn {
 void quantize_column_q8(const Column& col, int n, int8_t* q, uint8_t* shift);
 
 /// \brief Approximate row sums from block-floating-point columns: half the AVX2 work of row_sums_avx2 (one byte
-/// product per weight instead of three). Same output layout. ncols <= 8.
+/// product per weight instead of three). Same output layout. ncols <= BLZ_MOE_MAX_TOKENS.
 void row_sums_q8_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const QColumn* cols, int ncols, int64_t* out);
 
 /// \brief Portable reference of row_sums_avx2 (same output).
 void row_sums_scalar(const uint8_t* matrix, int blocks, int g0, int g1, const Column* cols, int ncols,
                      int64_t* out);
 
-/// \brief Per-thread scratch for expert_forward (sized for one geometry and up to 8 columns).
+/// \brief Per-thread scratch for expert_forward (sized for one geometry and up to BLZ_MOE_MAX_TOKENS columns).
 class Scratch {
  public:
   explicit Scratch(const expert::Geometry& geo);
@@ -62,9 +63,9 @@ class Scratch {
   Scratch& operator=(const Scratch&) = delete;
 
   expert::Geometry geo;
-  ColumnBuffer x[8], h[8];
-  uint16_t* h_bits;  // [8][I]
-  int64_t* sums;     // [max(2I, H)][8]
+  ColumnBuffer x[BLZ_MOE_MAX_TOKENS], h[BLZ_MOE_MAX_TOKENS];
+  uint16_t* h_bits;  // [BLZ_MOE_MAX_TOKENS][I]
+  int64_t* sums;     // [max(2I, H)][BLZ_MOE_MAX_TOKENS]
 
  private:
   void* mem_;

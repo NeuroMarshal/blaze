@@ -16,6 +16,7 @@
 #include <new>
 
 #include "blaze/cpu_expert.h"
+#include "blaze/moe.h"
 
 namespace blaze::cpu {
 
@@ -89,14 +90,16 @@ __attribute__((target("avx2,fma"))) inline void store_rows(__m256i even, __m256i
 // One row group, all columns in one pass over its units: each unit's codes are decoded once (c2 and the biased
 // c2 + 12 for both row halves) and every column's int64 accumulators live in a small L1 array, so a unit is read
 // once whatever the column count.
-__attribute__((target("avx2,fma"))) void group_sums(const uint8_t* unit0, int blocks, const Column* cols, int ncols,
+template <int FixedCols>
+__attribute__((target("avx2,fma"))) void group_sums(const uint8_t* unit0, int blocks, const Column* cols, int count,
                                                     int64_t* out, int row0) {
+  const int ncols = FixedCols ? FixedCols : count;
   const __m256i lut = _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,  //
                                        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
   const __m256i nib = _mm256_set1_epi8(0x0F);
   const __m256i twelve = _mm256_set1_epi8(12);
   const __m256i ones16 = _mm256_set1_epi16(1);
-  alignas(32) __m256i acc[8][4];
+  alignas(32) __m256i acc[FixedCols ? FixedCols : BLZ_MOE_MAX_TOKENS][4];
   for (int c = 0; c < ncols; ++c)
     for (auto& a : acc[c]) a = _mm256_setzero_si256();
 
@@ -151,9 +154,10 @@ __attribute__((target("avx2,fma"))) void group_sums(const uint8_t* unit0, int bl
 }  // namespace
 
 void row_sums_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const Column* cols, int ncols, int64_t* out) {
-  for (int g = g0; g < g1; ++g) {
-    group_sums(matrix + expert::unit_offset(g, 0, blocks), blocks, cols, ncols, out, 16 * g);
-  }
+  const auto group = ncols == 1 ? group_sums<1> : ncols == 2 ? group_sums<2> :
+                     ncols == 3 ? group_sums<3> : ncols == 4 ? group_sums<4> : group_sums<0>;
+  for (int g = g0; g < g1; ++g)
+    group(matrix + expert::unit_offset(g, 0, blocks), blocks, cols, ncols, out, 16 * g);
 }
 
 // approximate (Q8)
@@ -185,7 +189,7 @@ __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int
                                        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
   const __m256i nib = _mm256_set1_epi8(0x0F);
   const __m256i ones16 = _mm256_set1_epi16(1);
-  alignas(32) __m256i acc[8][4];
+  alignas(32) __m256i acc[BLZ_MOE_MAX_TOKENS][4];
   for (int c = 0; c < ncols; ++c)
     for (auto& a : acc[c]) a = _mm256_setzero_si256();
   const uint8_t* unit = unit0;
@@ -238,7 +242,7 @@ Scratch::Scratch(const expert::Geometry& g) : geo(g) {
   const int H = g.hidden, I = g.inter;
   const size_t per_x = 3 * size_t(H) + 4 * size_t(H / 16) + 64, per_h = 3 * size_t(I) + 4 * size_t(I / 16) + 64;
   const size_t rows = size_t(std::max(2 * I, H));
-  const size_t bytes = 8 * per_x + 8 * per_h + 8 * size_t(I) * 2 + rows * 8 * 8 + 4096;
+  const size_t bytes = BLZ_MOE_MAX_TOKENS * per_x + BLZ_MOE_MAX_TOKENS * per_h + BLZ_MOE_MAX_TOKENS * size_t(I) * 2 + rows * BLZ_MOE_MAX_TOKENS * 8 + 4096;
   mem_ = std::aligned_alloc(64, (bytes + 63) / 64 * 64);
   if (!mem_) throw std::bad_alloc();
   auto* p = static_cast<uint8_t*>(mem_);
@@ -247,9 +251,9 @@ Scratch::Scratch(const expert::Geometry& g) : geo(g) {
     p += (n + 63) / 64 * 64;
     return r;
   };
-  sums = reinterpret_cast<int64_t*>(take(rows * 8 * 8));
-  h_bits = reinterpret_cast<uint16_t*>(take(8 * size_t(I) * 2));
-  for (int c = 0; c < 8; ++c) {
+  sums = reinterpret_cast<int64_t*>(take(rows * BLZ_MOE_MAX_TOKENS * 8));
+  h_bits = reinterpret_cast<uint16_t*>(take(BLZ_MOE_MAX_TOKENS * size_t(I) * 2));
+  for (int c = 0; c < BLZ_MOE_MAX_TOKENS; ++c) {
     x[c].lo = take(H), x[c].mid = take(H), x[c].hi = reinterpret_cast<int8_t*>(take(H));
     x[c].hi_sum = reinterpret_cast<int32_t*>(take(4 * size_t(H / 16)));
     h[c].lo = take(I), h[c].mid = take(I), h[c].hi = reinterpret_cast<int8_t*>(take(I));
@@ -264,7 +268,7 @@ void expert_forward(const uint8_t* record, const expert::Multipliers& m, const u
   const expert::Geometry& geo = s.geo;
   const int H = geo.hidden, I = geo.inter;
   auto sums_fn = use_avx2 ? row_sums_avx2 : row_sums_scalar;
-  Column cols[8] = {};
+  Column cols[BLZ_MOE_MAX_TOKENS] = {};
   for (int c = 0; c < ncols; ++c) {
     encode_column(x[c], H, s.x[c]);
     cols[c] = s.x[c].view();

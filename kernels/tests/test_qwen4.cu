@@ -200,6 +200,14 @@ int main() {
           "conv 2");
     ok &= report("ple conv (2 chunks)", max_err(host(dsm, streams.size()), sref), 8e-3);
   }
+  {
+    auto hist = dev(std::vector<int64_t>{4, 5, 6, 7});
+    check(blz_ngram_commit(hist + 2, 0, 8, 1, 0), "commit one token");
+    ok &= host(hist, 4) == std::vector<int64_t>{4, 5, 7, 8};
+    check(blz_ngram_commit(hist + 2, 11, 12, 0, 0), "commit multiple tokens");
+    ok &= host(hist, 4) == std::vector<int64_t>{4, 5, 11, 12};
+    cudaFree(hist);
+  }
   std::printf("%s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }

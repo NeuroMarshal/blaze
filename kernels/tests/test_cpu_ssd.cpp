@@ -105,6 +105,11 @@ int main() {
           it->cols[it->ncols++] = t;
         }
       }
+      int next_route = 0;
+      for (int i = 0; i < int(items.size()); ++i) {
+        items[i].route0 = next_route;
+        next_route += items[i].ncols;
+      }
       const int n = int(items.size());
       hdr->tokens = T, hdr->layer = layer, hdr->n_cpu = n, hdr->n_gpu1 = 0;
       hdr->n_imm = int(rng() % (n + 1));
@@ -118,7 +123,7 @@ int main() {
         const expert::Multipliers m{mult[id * 3], mult[id * 3 + 1], mult[id * 3 + 2]};
         for (int c = 0; c < items[i].ncols; ++c) {
           expert::forward_ref(geo, recs[id].data(), m, x[items[i].cols[c]].data(), ref.data());
-          const auto* y = reinterpret_cast<const uint16_t*>(mail + lay.y) + (size_t(i) * BLZ_MOE_MAX_TOKENS + c) * H;
+          const auto* y = reinterpret_cast<const uint16_t*>(mail + lay.y) + (size_t(items[i].route0) + c) * H;
           for (int k = 0; k < H; ++k) bad += y[k] != ref[k];
           outputs += H;
         }

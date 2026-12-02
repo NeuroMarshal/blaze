@@ -61,7 +61,7 @@ pub(crate) fn sequence_bytes(cfg: &DFlashConfig, context: usize, kv_heads: usize
     let overflow = || anyhow!("DFlash sequence storage size overflows");
     let table = context.checked_add(cfg.block)
         .and_then(|n| n.checked_mul(size_of::<i32>())).ok_or_else(overflow)?;
-    let kv = [cfg.layers, cfg.window, kv_heads, cfg.head_dim, 2 * size_of::<u16>()]
+    let kv = [cfg.layers, cfg.window.checked_add(cfg.block).ok_or_else(overflow)?, kv_heads, cfg.head_dim, 2 * size_of::<u16>()]
         .into_iter().try_fold(1usize, usize::checked_mul).ok_or_else(overflow)?;
     table.checked_add(kv).ok_or_else(overflow)
 }
@@ -148,7 +148,7 @@ struct Conv {
 struct Layer {
     input_ln: DevBuf,
     post_ln: DevBuf,
-    qkv: Linear,
+    q: Linear,
     kv: Linear,
     q_norm: DevBuf,
     k_norm: DevBuf,
@@ -174,7 +174,7 @@ struct BlockMeta {
 }
 
 pub struct DFlash {
-    graphs: GraphCache<(usize, usize)>,
+    graphs: GraphCache<(usize, usize, usize, usize)>,
     pub cfg: DFlashConfig,
     fc: Linear,
     hidden_norm: DevBuf,
@@ -236,15 +236,16 @@ pub struct DFlash {
 unsafe impl Send for DFlash {}
 
 impl DFlash {
-    /// Window splits of the block attention: about four CTAs per SM over the call's query tiles and KV heads, within
-    /// the partial workspace (one CTA per tile walked the whole 2048-position window).
-    fn attn_splits(&self, sms: usize, items: usize, q_len: usize) -> usize {
+    /// Window splits of the block attention: about four CTAs per SM over the call's query tiles and KV heads, bounded
+    /// by actual history length and partial workspace.
+    fn attn_splits(&self, sms: usize, items: usize, q_len: usize, max_kvl: usize) -> usize {
         let (heads, kvh, hd) = (self.heads, self.kv_heads, self.cfg.head_dim);
         let group = heads / kvh;
         let mt = (q_len * group).div_ceil(16).min(3);
         let tiles = q_len.div_ceil((16 * mt / group).max(1));
         let cap = self.partial_o.bytes() / (heads * hd * 4);
-        let mut splits = (4 * sms / (items * tiles * kvh)).clamp(1, 16);
+        let max_by_len = max_kvl.div_ceil(128).clamp(1, 16);
+        let mut splits = (4 * sms / (items * tiles * kvh)).clamp(1, max_by_len);
         while splits > 1
             && items * q_len * unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, kvh as c_int, q_len as c_int, splits as c_int) } as usize > cap
         {
@@ -253,8 +254,8 @@ impl DFlash {
         splits
     }
 
-    pub fn load(dir: &Path, model: &Model, max_items: usize, stride: usize) -> Result<Self> {
-        Self::load_target(dir, &model.dflash_target(&|_, _, _| unreachable!()), max_items, max_items, stride,
+    pub fn load(dir: &Path, model: &Model, max_items: usize, slots: usize, stride: usize) -> Result<Self> {
+        Self::load_target(dir, &model.dflash_target(&|_, _, _| unreachable!()), max_items, slots, stride,
             DFlashConfig::load(dir)?, model.opts.draft_graphs)
     }
 
@@ -288,7 +289,7 @@ impl DFlash {
         let kv_channels = tensor_channels(&kv, hd);
         let rows = |range: &std::ops::Range<usize>| Cut::Rows(vec![range.clone()]);
         let (qr, kr) = (heads * hd, kv_heads * hd);
-        let w = cfg.window;
+        let w = cfg.window.checked_add(cfg.block).ok_or_else(|| anyhow!("DFlash ring size overflows"))?;
         anyhow::ensure!(max_items > 0 && max_items <= slots, "DFlash batch exceeds its sequence pool");
         anyhow::ensure!(slots.checked_mul(w).is_some_and(|rows| i32::try_from(rows).is_ok()),
             "DFlash sequence pool exceeds the row index range");
@@ -303,8 +304,7 @@ impl DFlash {
             layers.push(Layer {
                 input_ln: vec(&format!("{p}input_layernorm.weight"))?,
                 post_ln: vec(&format!("{p}post_attention_layernorm.weight"))?,
-                qkv: lin(&[(format!("{a}q_proj"), rows(&query_channels)), (format!("{a}k_proj"), rows(&kv_channels)),
-                           (format!("{a}v_proj"), rows(&kv_channels))])?,
+                q: lin(&[(format!("{a}q_proj"), rows(&query_channels))])?,
                 kv: lin(&[(format!("{a}k_proj"), rows(&kv_channels)), (format!("{a}v_proj"), rows(&kv_channels))])?,
                 q_norm: vec(&format!("{a}q_norm.weight"))?,
                 k_norm: vec(&format!("{a}k_norm.weight"))?,
@@ -334,7 +334,7 @@ impl DFlash {
         let block_meta_start = (max_items * (w * 16 + 128)).next_multiple_of(64);
         let meta_bytes = (block_meta_start + nq * 24 + max_items * 16 + 64 * 6).next_multiple_of(4096);
         Ok(Self {
-            graphs: GraphCache::new(if graphs && world == 1 { 16 } else { 0 }),
+            graphs: GraphCache::new(if graphs && world == 1 { 32 } else { 0 }),
             fc: lin(&[("fc".to_string(), Cut::All)])?,
             hidden_norm: vec("hidden_norm.weight")?,
             norm: vec("norm.weight")?,
@@ -395,6 +395,42 @@ impl DFlash {
         )
     }
 
+    pub fn copy_state(&self, src: usize, dst: usize, s: &Stream) -> Result<()> {
+        anyhow::ensure!(src < self.slots && dst < self.slots, "DFlash KV state row out of range");
+        let row_bytes = (self.cfg.window + self.cfg.block) * self.kv_heads * self.cfg.head_dim * 2;
+        for l in &self.layers {
+            for pool in [&l.k_pool, &l.v_pool] {
+                check(
+                    unsafe {
+                        sys::cudaMemcpyAsync(
+                            pool.at::<u8>(dst * row_bytes).cast(),
+                            pool.at::<u8>(src * row_bytes).cast(),
+                            row_bytes,
+                            sys::MEMCPY_D2D,
+                            s.0,
+                        )
+                    },
+                    "DFlash copy_state",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reset_state(&self, slot: usize, s: &Stream) -> Result<()> {
+        anyhow::ensure!(slot < self.slots, "DFlash KV state row out of range");
+        let row_bytes = (self.cfg.window + self.cfg.block) * self.kv_heads * self.cfg.head_dim * 2;
+        for l in &self.layers {
+            for pool in [&l.k_pool, &l.v_pool] {
+                check(
+                    unsafe { sys::cudaMemsetAsync(pool.at::<u8>(slot * row_bytes).cast(), 0, row_bytes, s.0) },
+                    "DFlash reset_state",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Copy `data` into the call's metadata (pinned staging, an async copy on the stream); its device pointer.
     fn stage_host<T: Copy>(&mut self, data: &[T], limit: usize) -> Result<*const T> {
         let bytes = std::mem::size_of_val(data);
@@ -452,7 +488,30 @@ impl DFlash {
         // the previous call ended with a synchronization: its staging is free
         self.staged = 0;
         let count = n * steps;
+        let mut max_kvl = 1usize;
+        for it in &plan.items {
+            max_kvl = max_kvl.max(it.history_offset()? + it.tokens.len() + self.cfg.block);
+        }
+        let kvl_bucket = max_kvl.next_power_of_two().max(128).min(self.cfg.window);
         let enqueue = (|| -> Result<()> {
+            let captured_ctx = target.features.is_some()
+                && n == 1
+                && steps > 0
+                && plan.items[0].aux_row == 0
+                && plan.items[0].tokens.len() <= 8
+                && self.cfg.window >= plan.items[0].tokens.len();
+            if captured_ctx {
+                let it = &plan.items[0];
+                let m = it.tokens.len();
+                let (posp, locp) = self.stage_context(target.stream, it.row, it.pos0, it.history_offset()?, 0, m)?;
+                let meta = self.prepare_block(target.stream, &plan.items)?;
+                self.graphs.launch((n, steps, m, kvl_bucket), target.stream, || {
+                    self.context_forward(target, 0, m, posp, locp)?;
+                    self.block(target, n, &meta, steps, kvl_bucket)?;
+                    self.candidates(target, n, steps, meta.anchors)
+                })?;
+                return Ok(());
+            }
             if target.features.is_some() {
                 for it in &plan.items {
                     self.context(target, it.row, it.aux_row, it.pos0, it.history_offset()?, it.tokens.len())?;
@@ -461,10 +520,10 @@ impl DFlash {
             if steps > 0 {
                 let meta = self.prepare_block(target.stream, &plan.items)?;
                 let forward = || {
-                    self.block(target, n, &meta, steps)?;
+                    self.block(target, n, &meta, steps, kvl_bucket)?;
                     self.candidates(target, n, steps, meta.anchors)
                 };
-                self.graphs.launch((n, steps), target.stream, forward)?;
+                self.graphs.launch((n, steps, 0, kvl_bucket), target.stream, forward)?;
             }
             Ok(())
         })();
@@ -480,60 +539,72 @@ impl DFlash {
         Ok(drafts.chunks_exact(steps).map(<[i64]>::to_vec).collect())
     }
 
-    /// K/V of one item's context rows (its last `window` ones: no query reads further back) into every layer's ring.
-    fn context(&mut self, target: &Target<'_>, row: usize, aux_row: usize, pos0: usize, history_offset: usize, rows: usize) -> Result<()> {
-        anyhow::ensure!(row < self.slots, "DFlash context row is outside the sequence pool");
+    fn stage_context(
+        &mut self, s: &Stream, row: usize, pos0: usize, history_offset: usize, r0: usize, m: usize,
+    ) -> Result<(*const i64, *const i64)> {
+        let w = self.cfg.window + self.cfg.block;
+        let mut positions = [0i64; ROWS];
+        let mut slots = [0i64; ROWS];
+        for (j, (position, slot)) in positions[..m].iter_mut().zip(&mut slots[..m]).enumerate() {
+            let p = pos0 + r0 + j;
+            *position = p as i64;
+            *slot = (row * w + (history_offset + r0 + j) % w) as i64;
+        }
+        let at = self.staged;
+        let posp = self.stage_host(&positions[..m], self.block_meta_start)?;
+        let locp = self.stage_host(&slots[..m], self.block_meta_start)?;
+        self.copy_meta(s, at, self.staged - at)?;
+        Ok((posp, locp))
+    }
+
+    fn context_forward(&self, target: &Target<'_>, aux_start: usize, m: usize, posp: *const i64, locp: *const i64) -> Result<()> {
         let (s, lin) = (target.stream, target.linear);
-        let (h, hd, w, eps) = (self.cfg.hidden, self.cfg.head_dim, self.cfg.window, self.cfg.eps);
+        let (h, hd, eps) = (self.cfg.hidden, self.cfg.head_dim, self.cfg.eps);
         let kr = self.kv_heads * hd;
         let feats = self.cfg.target_layers.len() * h;
         let aux = target.features.ok_or_else(|| anyhow!("DFlash without captured hidden states"))?;
-        let first = rows.saturating_sub(w);
-        let mut positions = [0i64; ROWS];
-        let mut slots = [0i64; ROWS];
+        let fc_chunk = if self.fc.scratch_elems() <= lin.scratch_elems { m } else { sys::BLZ_NVFP4_MMA_MAX_ROWS };
+        for j in (0..m).step_by(fc_chunk) {
+            let mj = (m - j).min(fc_chunk);
+            self.fc.run(lin, aux.at::<u16>((aux_start + j) * feats), feats, mj, self.ctx_h.at::<u16>(j * h), h, s)?;
+        }
+        check(
+            unsafe { sys::blz_rmsnorm(self.ctx_h.ptr(), std::ptr::null_mut(), self.hidden_norm.ptr(), eps, m as c_int, h as c_int, 0, self.ctx_n.ptr(), s.0) },
+            "DFlash hidden norm",
+        )?;
+        for l in &self.layers {
+            l.kv.run(lin, self.ctx_n.ptr(), h, m, self.ctx_kv.ptr(), 2 * kr, s)?;
+            let k: *mut u16 = self.ctx_kv.ptr();
+            let v: *const u16 = self.ctx_kv.at(kr);
+            check(unsafe { sys::blz_head_rmsnorm(k, (2 * kr) as i64, m as c_int, self.kv_heads as c_int, hd as c_int, l.k_norm.ptr(), eps, s.0) }, "DFlash k norm")?;
+            check(unsafe { sys::blz_rope_neox(k, (2 * kr) as i64, m as c_int, self.kv_heads as c_int, hd as c_int, posp, self.inv_freq.ptr(), s.0) }, "DFlash rope k")?;
+            check(
+                unsafe {
+                    sys::blz_kv_store_dense(k.cast(), v.cast(), (2 * kr) as i64, (2 * kr) as i64, locp.cast(), sys::BLZ_I64, m as i64,
+                                            self.kv_heads as c_int, hd as c_int, sys::BLZ_KV_BF16, l.k_pool.ptr(), l.v_pool.ptr(),
+                                            self.one.ptr(), self.one.ptr(), s.0)
+                },
+                "DFlash context kv",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// K/V of one item's context rows (its last `window` ones: no query reads further back) into every layer's ring.
+    fn context(&mut self, target: &Target<'_>, row: usize, aux_row: usize, pos0: usize, history_offset: usize, rows: usize) -> Result<()> {
+        anyhow::ensure!(row < self.slots, "DFlash context row is outside the sequence pool");
+        let first = rows.saturating_sub(self.cfg.window);
         for r0 in (first..rows).step_by(ROWS) {
             let m = (rows - r0).min(ROWS);
-            for (j, (position, slot)) in positions[..m].iter_mut().zip(&mut slots[..m]).enumerate() {
-                let p = pos0 + r0 + j;
-                *position = p as i64;
-                *slot = (row * w + (history_offset + r0 + j) % w) as i64;
-            }
-            let at = self.staged;
-            let posp = self.stage_host(&positions[..m], self.block_meta_start)?;
-            let locp = self.stage_host(&slots[..m], self.block_meta_start)?;
-            self.copy_meta(s, at, self.staged - at)?;
-            // fc in pieces the NVFP4 GEMV takes directly (its BF16 widening would need more scratch than the
-            // target's layers provide)
-            for j in (0..m).step_by(sys::BLZ_NVFP4_MMA_MAX_ROWS) {
-                let mj = (m - j).min(sys::BLZ_NVFP4_MMA_MAX_ROWS);
-                self.fc.run(lin, aux.at::<u16>((aux_row + r0 + j) * feats), feats, mj, self.ctx_h.at::<u16>(j * h), h, s)?;
-            }
-            check(
-                unsafe { sys::blz_rmsnorm(self.ctx_h.ptr(), std::ptr::null_mut(), self.hidden_norm.ptr(), eps, m as c_int, h as c_int, 0, self.ctx_n.ptr(), s.0) },
-                "DFlash hidden norm",
-            )?;
-            for l in &self.layers {
-                l.kv.run(lin, self.ctx_n.ptr(), h, m, self.ctx_kv.ptr(), 2 * kr, s)?;
-                let k: *mut u16 = self.ctx_kv.ptr();
-                let v: *const u16 = self.ctx_kv.at(kr);
-                check(unsafe { sys::blz_head_rmsnorm(k, (2 * kr) as i64, m as c_int, self.kv_heads as c_int, hd as c_int, l.k_norm.ptr(), eps, s.0) }, "DFlash k norm")?;
-                check(unsafe { sys::blz_rope_neox(k, (2 * kr) as i64, m as c_int, self.kv_heads as c_int, hd as c_int, posp, self.inv_freq.ptr(), s.0) }, "DFlash rope k")?;
-                check(
-                    unsafe {
-                        sys::blz_kv_store_dense(k.cast(), v.cast(), (2 * kr) as i64, (2 * kr) as i64, locp.cast(), sys::BLZ_I64, m as i64,
-                                                self.kv_heads as c_int, hd as c_int, sys::BLZ_KV_BF16, l.k_pool.ptr(), l.v_pool.ptr(),
-                                                self.one.ptr(), self.one.ptr(), s.0)
-                    },
-                    "DFlash context kv",
-                )?;
-            }
+            let (posp, locp) = self.stage_context(target.stream, row, pos0, history_offset, r0, m)?;
+            self.context_forward(target, aux_row + r0, m, posp, locp)?;
         }
         Ok(())
     }
 
     fn prepare_block(&mut self, stream: &Stream, items: &[DraftItem]) -> Result<BlockMeta> {
         let bl = self.cfg.block;
-        let w = self.cfg.window;
+        let w = self.cfg.window + self.cfg.block;
         let mask_token = self.cfg.mask_token;
         let n = items.len();
         let nq = n * bl;
@@ -571,7 +642,7 @@ impl DFlash {
     }
 
     /// Runs the anchor and mask rows through every layer, then gathers the requested rows for the head.
-    fn block(&self, target: &Target<'_>, n: usize, meta: &BlockMeta, steps: usize) -> Result<()> {
+    fn block(&self, target: &Target<'_>, n: usize, meta: &BlockMeta, steps: usize, kvl_bucket: usize) -> Result<()> {
         let (c, s, lin) = (&self.cfg, target.stream, target.linear);
         let (h, hd, bl) = (c.hidden, c.head_dim, c.block);
         let nq = n * bl;
@@ -582,9 +653,9 @@ impl DFlash {
             unsafe { sys::blz_embed_gather(meta.tokens, nq as i64, target.embedding.cast(), c.vocab as i64, (h * 2) as i64, self.h.ptr(), s.0) },
             "DFlash embed",
         )?;
+        let pre_normed = target.embedding_norm.is_some();
         if let Some(norm) = target.embedding_norm {
-            check(unsafe { sys::blz_rmsnorm(self.h.ptr(), std::ptr::null_mut(), norm.ptr(), c.eps, nq as c_int, h as c_int, 0, self.x.ptr(), s.0) }, "DFlash target embedding norm")?;
-            check(unsafe { sys::cudaMemcpyAsync(self.h.ptr(), self.x.ptr(), nq * h * 2, sys::MEMCPY_D2D, s.0) }, "DFlash normalized embedding")?;
+            check(unsafe { sys::blz_rmsnorm(self.h.ptr(), std::ptr::null_mut(), norm.ptr(), c.eps, nq as c_int, h as c_int, 0, self.residual.ptr(), s.0) }, "DFlash target embedding norm")?;
         }
         if c.embed_scale != 1.0 {
             bail!("DFlash: input_embedding_scale {} is not supported yet", c.embed_scale);
@@ -603,7 +674,9 @@ impl DFlash {
         let all_reduce = |p: *mut u16| self.collective.sum_bf16(p, nq * h, s);
         for (li, l) in self.layers.iter().enumerate() {
             // x = input_norm(h (+ residual)); residual = the sum
-            if li == 0 {
+            if li == 0 && pre_normed {
+                check(unsafe { sys::blz_rmsnorm(self.residual.ptr(), std::ptr::null_mut(), l.input_ln.ptr(), c.eps, nq as c_int, h as c_int, 0, self.x.ptr(), s.0) }, "DFlash norm")?;
+            } else if li == 0 {
                 check(unsafe { sys::cudaMemcpyAsync(self.residual.ptr(), self.h.ptr::<u8>().cast(), nq * h * 2, sys::MEMCPY_D2D, s.0) }, "DFlash residual")?;
                 check(unsafe { sys::blz_rmsnorm(self.h.ptr(), std::ptr::null_mut(), l.input_ln.ptr(), c.eps, nq as c_int, h as c_int, 0, self.x.ptr(), s.0) }, "DFlash norm")?;
             } else {
@@ -612,7 +685,8 @@ impl DFlash {
             // attention conv (prepare), attention, conv (finish)
             l.att_conv.proj.run(lin, self.x.ptr(), h, nq, self.coef.ptr(), 2 * c.taps * groups, s)?;
             conv(&l.att_conv, 0, self.x.ptr(), self.xc.ptr())?;
-            l.qkv.run(lin, self.xc.ptr(), h, nq, self.qkv_out.ptr(), ldq, s)?;
+            l.q.run(lin, self.xc.ptr(), h, nq, self.qkv_out.ptr(), ldq, s)?;
+            l.kv.run(lin, self.xc.ptr(), h, nq, self.qkv_out.at(qr), ldq, s)?;
             let q: *mut u16 = self.qkv_out.ptr();
             let k: *mut u16 = self.qkv_out.at(qr);
             let v: *const u16 = self.qkv_out.at(qr + kr);
@@ -652,7 +726,7 @@ impl DFlash {
                         sys::blz_index_ptr { ptr: meta.lengths.cast(), kind: sys::BLZ_I32 },
                         n as c_int,
                         bl as c_int,
-                        self.attn_splits(target.sms, n, bl) as c_int,
+                        self.attn_splits(target.sms, n, bl, kvl_bucket) as c_int,
                         1.0 / (hd as f32).sqrt(),
                         c.window as c_int,
                         c.causal as c_int,

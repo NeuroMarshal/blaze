@@ -3,10 +3,16 @@
 #include "blaze/repack.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 
 namespace blaze {
 
@@ -113,6 +119,15 @@ ExpertStore::ExpertStore(const std::string& model_dir, const std::string& prefix
   mats_.resize(n * 3);
   mult_.resize(n * 3);
   const char* proj[3] = {"gate", "up", "down"};
+  struct ScaleRead {
+    const SafetensorsDir* dir;
+    int file;
+    uint64_t begin;
+    size_t idx;
+    bool reciprocal;
+  };
+  std::vector<ScaleRead> scales;
+  scales.reserve(n * 3);
   for (int l = 0; l < layers_; ++l)
     for (int e = 0; e < experts_; ++e)
       for (int m = 0; m < 3; ++m) {
@@ -129,11 +144,34 @@ ExpertStore::ExpertStore(const std::string& model_dir, const std::string& prefix
         if (mt.codes->bytes() != rows * k / 2 || mt.scales->bytes() != rows * k / 16 || mt.scales->dtype != "F8_E4M3")
           throw std::runtime_error("blaze: unexpected NVFP4 layout at " + nm(""));
         const auto& gs = dir->at(nm(f->global));
-        float g = 0;
-        dir->read(gs, &g, 4);
-        if (!(g > 0)) throw std::runtime_error("blaze: bad global scale at " + nm(f->global));
-        mult_[i] = f->reciprocal ? 1.0f / g : g;
+        if (gs.bytes() != 4) throw std::runtime_error("blaze: unexpected global scale size at " + nm(f->global));
+        scales.push_back({dir, gs.file, gs.begin, i, f->reciprocal});
       }
+  std::sort(scales.begin(), scales.end(), [](const ScaleRead& a, const ScaleRead& b) {
+    if (a.dir != b.dir) return a.dir < b.dir;
+    if (a.file != b.file) return a.file < b.file;
+    return a.begin < b.begin;
+  });
+  SafetensorsDir::Bounce bounce;
+  for (size_t s0 = 0; s0 < scales.size();) {
+    size_t s1 = s0 + 1;
+    uint64_t end = scales[s0].begin + 4;
+    while (s1 < scales.size() && scales[s1].dir == scales[s0].dir && scales[s1].file == scales[s0].file &&
+           scales[s1].begin >= end && scales[s1].begin - end <= (64ull << 10) &&
+           scales[s1].begin + 4 - scales[s0].begin <= (4ull << 20)) {
+      end = scales[s1].begin + 4;
+      ++s1;
+    }
+    const uint8_t* buf =
+        scales[s0].dir->read_file_span(scales[s0].file, scales[s0].begin, size_t(end - scales[s0].begin), bounce, false);
+    for (size_t s = s0; s < s1; ++s) {
+      float g = 0;
+      std::memcpy(&g, buf + (scales[s].begin - scales[s0].begin), 4);
+      if (!(g > 0)) throw std::runtime_error("blaze: bad global scale in checkpoint");
+      mult_[scales[s].idx] = scales[s].reciprocal ? 1.0f / g : g;
+    }
+    s0 = s1;
+  }
 }
 
 void ExpertStore::init_geometry(size_t chunk_bytes) {
@@ -153,7 +191,267 @@ void ExpertStore::read(int layer, int expert, void* dst, bool direct) const {
     return;
   }
   std::memset(out + geo_.record_bytes(), 0, stride_ - geo_.record_bytes());
-  for (int c = 0; c < num_chunks(); ++c) read_chunk(layer, expert, c, out, direct);
+  const Mat* m = &mats_[(size_t(layer) * experts_ + expert) * 3];
+  const int H = geo_.hidden, I = geo_.inter;
+  thread_local SafetensorsDir::Bounce bounce[4];
+  expert::PackSource gu_src{};
+  gu_src.code_stride = size_t(H) / 2, gu_src.scale_stride = size_t(H) / 16;
+  for (int k = 0; k < 2; ++k) {
+    gu_src.codes[k] = m[k].dir->read_range(*m[k].codes, 0, m[k].codes->bytes(), bounce[2 * k], direct);
+    gu_src.scales[k] = m[k].dir->read_range(*m[k].scales, 0, m[k].scales->bytes(), bounce[2 * k + 1], direct);
+  }
+  gu_src.row0 = 0, gu_src.interleaved = true;
+  expert::pack_groups(gu_src, H, 0, geo_.gu_groups(), out);
+
+  expert::PackSource d_src{};
+  d_src.code_stride = size_t(I) / 2, d_src.scale_stride = size_t(I) / 16;
+  d_src.codes[0] = d_src.codes[1] = m[2].dir->read_range(*m[2].codes, 0, m[2].codes->bytes(), bounce[0], direct);
+  d_src.scales[0] = d_src.scales[1] = m[2].dir->read_range(*m[2].scales, 0, m[2].scales->bytes(), bounce[1], direct);
+  d_src.row0 = 0, d_src.interleaved = false;
+  expert::pack_groups(d_src, I, 0, geo_.d_groups(), out + geo_.gu_bytes());
+}
+
+void ExpertStore::stream_load(const std::function<bool(int layer, int expert)>& want,
+                              const std::function<uint8_t*(int layer, int expert)>& acquire_dst,
+                              const std::function<void(int layer, int expert, uint8_t* dst)>& on_complete,
+                              int pack_threads, std::atomic<size_t>& done_bytes, size_t first, size_t end,
+                              const std::function<bool(int layer, int expert)>& defer_scales) const {
+  const size_t total_experts = size_t(layers_) * experts_;
+  if (end > total_experts || first > end) throw std::invalid_argument("invalid expert load range");
+  if (packed_) {
+    constexpr size_t kWindowBytes = 32ull << 20;
+    const size_t per_window = std::max<size_t>(1, kWindowBytes / stride_);
+    SafetensorsDir::Bounce bounce;
+    for (size_t i0 = first; i0 < end; i0 += per_window) {
+      const size_t i1 = std::min(end, i0 + per_window);
+      bool any = false;
+      for (size_t i = i0; i < i1 && !any; ++i) any = want(int(i / experts_), int(i % experts_));
+      if (!any) continue;
+      const uint8_t* buf = st_->read_range(*packed_, i0 * stride_, (i1 - i0) * stride_, bounce, true);
+      for (size_t i = i0; i < i1; ++i) {
+        const int l = int(i / experts_), e = int(i % experts_);
+        if (!want(l, e)) continue;
+        uint8_t* dst = acquire_dst(l, e);
+        std::memcpy(dst, buf + (i - i0) * stride_, stride_);
+        on_complete(l, e, dst);
+        done_bytes.fetch_add(stride_, std::memory_order_relaxed);
+      }
+    }
+    return;
+  }
+
+  struct Part {
+    const SafetensorsDir* dir;
+    int file;
+    uint64_t begin, end;
+    int layer, expert;
+    uint8_t matrix;  // 0=gate, 1=up, 2=down
+    bool is_scale;
+  };
+  std::vector<Part> all_parts;
+  std::vector<std::atomic<int>> pending(end - first);
+  std::vector<std::atomic<uint8_t*>> slots(end - first);
+  std::vector<std::array<std::vector<uint8_t>, 3>> stashed_scales(end - first);
+  for (size_t i = first; i < end; ++i) {
+    const int l = int(i / experts_), e = int(i % experts_);
+    if (!want(l, e)) continue;
+    pending[i - first].store(6, std::memory_order_relaxed);
+    slots[i - first].store(nullptr, std::memory_order_relaxed);
+    const Mat* m = &mats_[i * 3];
+    for (uint8_t k = 0; k < 3; ++k) {
+      all_parts.push_back({m[k].dir, m[k].codes->file, m[k].codes->begin, m[k].codes->end, l, e, k, false});
+      all_parts.push_back({m[k].dir, m[k].scales->file, m[k].scales->begin, m[k].scales->end, l, e, k, true});
+    }
+  }
+  if (all_parts.empty()) return;
+
+  std::sort(all_parts.begin(), all_parts.end(), [](const Part& a, const Part& b) {
+    if (a.dir != b.dir) return a.dir < b.dir;
+    if (a.file != b.file) return a.file < b.file;
+    return a.begin < b.begin;
+  });
+  std::vector<std::pair<size_t, size_t>> file_ranges;
+  for (size_t i = 0; i < all_parts.size();) {
+    size_t j = i + 1;
+    while (j < all_parts.size() && all_parts[j].dir == all_parts[i].dir && all_parts[j].file == all_parts[i].file) ++j;
+    file_ranges.emplace_back(i, j);
+    i = j;
+  }
+
+  constexpr size_t kWindowBytes = 32ull << 20;
+  constexpr uint64_t kMaxGapBytes = 2ull << 20;
+  const int n_readers = std::min<int>(2, int(file_ranges.size()));
+  const int n_packers = std::max(2, std::min(12, pack_threads));
+  const int n_bufs = std::max(4, n_readers * 2);
+
+  struct Window {
+    SafetensorsDir::Bounce bounce;
+    const uint8_t* data = nullptr;
+    uint64_t base = 0;
+    size_t p0 = 0, p1 = 0;
+  };
+  std::vector<Window> windows(n_bufs);
+  std::mutex free_mu, work_mu;
+  std::condition_variable free_cv, work_cv;
+  std::vector<int> free_list(n_bufs);
+  std::iota(free_list.begin(), free_list.end(), 0);
+  struct Task {
+    int win;
+    size_t t0, t1;
+  };
+  std::deque<Task> tasks;
+  std::vector<std::atomic<int>> win_pending(n_bufs);
+  for (auto& wp : win_pending) wp.store(0, std::memory_order_relaxed);
+  std::atomic<size_t> next_file{0};
+  int active_readers = n_readers;
+  std::atomic<bool> failed{false};
+  std::string err_msg;
+  auto record_error = [&](const char* msg) {
+    {
+      std::scoped_lock lk(work_mu, free_mu);
+      if (!failed.exchange(true)) err_msg = msg;
+    }
+    work_cv.notify_all();
+    free_cv.notify_all();
+  };
+
+  const int H = geo_.hidden, I = geo_.inter;
+  const int gu_groups = geo_.gu_groups(), d_groups = geo_.d_groups();
+  const size_t gu_bytes = geo_.gu_bytes(), rec_bytes = geo_.record_bytes();
+  std::mutex slot_mu[64];
+
+  auto reader_fn = [&] {
+    try {
+      for (size_t fi; !failed && (fi = next_file++) < file_ranges.size();) {
+        const auto [f0, f1] = file_ranges[fi];
+        for (size_t p = f0; p < f1 && !failed;) {
+          const uint64_t w_begin = all_parts[p].begin;
+          uint64_t w_end = all_parts[p].end;
+          size_t q = p + 1;
+          while (q < f1) {
+            const uint64_t n_begin = all_parts[q].begin, n_end = all_parts[q].end;
+            const uint64_t gap = n_begin > w_end ? n_begin - w_end : 0;
+            const uint64_t next_end = std::max(w_end, n_end);
+            if (gap > kMaxGapBytes || next_end - w_begin > kWindowBytes) break;
+            w_end = next_end;
+            ++q;
+          }
+          if (failed) break;
+          int wi = -1;
+          {
+            std::unique_lock<std::mutex> lk(free_mu);
+            free_cv.wait(lk, [&] { return failed || !free_list.empty(); });
+            if (failed) break;
+            wi = free_list.back();
+            free_list.pop_back();
+          }
+          Window& win = windows[wi];
+          win.base = w_begin;
+          win.p0 = p;
+          win.p1 = q;
+          win.data = all_parts[p].dir->read_file_span(all_parts[p].file, w_begin, size_t(w_end - w_begin), win.bounce, true);
+          constexpr size_t kPartsPerTask = 48;
+          const size_t n_tasks = (q - p + kPartsPerTask - 1) / kPartsPerTask;
+          win_pending[wi].store(int(n_tasks), std::memory_order_release);
+          {
+            std::lock_guard<std::mutex> lk(work_mu);
+            for (size_t tp = p; tp < q; tp += kPartsPerTask) {
+              tasks.push_back({wi, tp, std::min(q, tp + kPartsPerTask)});
+            }
+          }
+          work_cv.notify_all();
+          p = q;
+        }
+      }
+    } catch (const std::exception& ex) {
+      record_error(ex.what());
+    }
+    {
+      std::lock_guard<std::mutex> lk(work_mu);
+      --active_readers;
+    }
+    work_cv.notify_all();
+  };
+
+  auto packer_fn = [&] {
+    try {
+      for (;;) {
+        Task tk{};
+        {
+          std::unique_lock<std::mutex> lk(work_mu);
+          work_cv.wait(lk, [&] { return failed || !tasks.empty() || active_readers == 0; });
+          if (failed || (tasks.empty() && active_readers == 0)) break;
+          tk = tasks.front();
+          tasks.pop_front();
+        }
+        const Window& win = windows[tk.win];
+        for (size_t pi = tk.t0; pi < tk.t1; ++pi) {
+          const Part& pt = all_parts[pi];
+          const size_t idx = size_t(pt.layer) * experts_ + pt.expert - first;
+          const uint8_t* src = win.data + (pt.begin - win.base);
+          uint8_t* dst = slots[idx].load(std::memory_order_acquire);
+          bool stashed = false;
+          if (!dst) {
+            std::lock_guard<std::mutex> lk(slot_mu[idx & 63]);
+            dst = slots[idx].load(std::memory_order_relaxed);
+            if (!dst) {
+              if (pt.is_scale && defer_scales && defer_scales(pt.layer, pt.expert)) {
+                const size_t nbytes = size_t(pt.end - pt.begin);
+                stashed_scales[idx][pt.matrix].assign(src, src + nbytes);
+                stashed = true;
+              } else {
+                dst = acquire_dst(pt.layer, pt.expert);
+                std::memset(dst + rec_bytes, 0, stride_ - rec_bytes);
+                for (int m = 0; m < 3; ++m) {
+                  auto& sb = stashed_scales[idx][m];
+                  if (sb.empty()) continue;
+                  const bool mdown = m == 2;
+                  const int mk = mdown ? I : H;
+                  const int mg = mdown ? d_groups : gu_groups;
+                  uint8_t* m_out = dst + (mdown ? gu_bytes : 0);
+                  expert::pack_scales_part(sb.data(), mk, mg, size_t(mk) / 16, !mdown, m, m_out);
+                  std::vector<uint8_t>().swap(sb);
+                }
+                slots[idx].store(dst, std::memory_order_release);
+              }
+            }
+          }
+          if (!stashed) {
+            const bool down = pt.matrix == 2;
+            const int k_dim = down ? I : H;
+            const int groups = down ? d_groups : gu_groups;
+            uint8_t* out_mat = dst + (down ? gu_bytes : 0);
+            if (!pt.is_scale) {
+              expert::pack_codes_part(src, k_dim, groups, size_t(k_dim) / 2, !down, int(pt.matrix), out_mat);
+            } else {
+              expert::pack_scales_part(src, k_dim, groups, size_t(k_dim) / 16, !down, int(pt.matrix), out_mat);
+            }
+          }
+          if (pending[idx].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            uint8_t* fin = slots[idx].load(std::memory_order_acquire);
+            on_complete(pt.layer, pt.expert, fin);
+            done_bytes.fetch_add(stride_, std::memory_order_relaxed);
+          }
+        }
+        if (win_pending[tk.win].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          {
+            std::lock_guard<std::mutex> lk(free_mu);
+            free_list.push_back(tk.win);
+          }
+          free_cv.notify_all();
+        }
+      }
+    } catch (const std::exception& ex) {
+      record_error(ex.what());
+    }
+  };
+
+  std::vector<std::thread> readers, packers;
+  for (int i = 0; i < n_packers; ++i) packers.emplace_back(packer_fn);
+  for (int i = 0; i < n_readers; ++i) readers.emplace_back(reader_fn);
+  for (auto& t : readers) t.join();
+  for (auto& t : packers) t.join();
+  if (failed) throw std::runtime_error(err_msg);
 }
 
 ExpertStore::Chunk ExpertStore::chunk(int c) const {

@@ -2,8 +2,10 @@
 // initial placement of experts over the tiers (GPU0 / GPU1 / RAM).
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -42,6 +44,15 @@ class ExpertStore {
 
   /// \brief One expert as an rg16 record in `dst` (record_stride bytes). Thread-safe. direct: O_DIRECT reads.
   void read(int layer, int expert, void* dst, bool direct = false) const;
+
+  /// \brief Sequentially stream all wanted experts from safetensors shards using large O_DIRECT windows and parallel
+  /// CPU packing. `want(l, e)` selects experts to load; `acquire_dst(l, e)` supplies the record buffer (called once per
+  /// wanted expert); `on_complete(l, e, dst)` runs after all tensors of `(l, e)` are packed.
+  void stream_load(const std::function<bool(int layer, int expert)>& want,
+                   const std::function<uint8_t*(int layer, int expert)>& acquire_dst,
+                   const std::function<void(int layer, int expert, uint8_t* dst)>& on_complete, int pack_threads,
+                   std::atomic<size_t>& done_bytes, size_t first, size_t end,
+                   const std::function<bool(int layer, int expert)>& defer_scales = {}) const;
 
   /// \brief A record read in pieces (the SSD tier): chunk c covers record row groups [g0, g1) of the gate/up matrix,
   /// or of the down matrix. Gate/up chunks come first. Each is ~chunk_bytes of checkpoint bytes in 2-4 reads.

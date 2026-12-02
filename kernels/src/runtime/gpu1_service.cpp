@@ -19,7 +19,7 @@ void check(cudaError_t e, const char* what) {
 }
 
 // Token buckets match the rows kernels' column specializations.
-int bucket(int tokens) { return tokens <= 1 ? 1 : tokens <= 2 ? 2 : tokens <= 4 ? 4 : 8; }
+int bucket(int tokens) { return tokens <= 1 ? 1 : tokens <= 2 ? 2 : tokens <= 4 ? 4 : tokens <= 8 ? 8 : 16; }
 
 }  // namespace
 
@@ -37,7 +37,7 @@ Gpu1Service::Gpu1Service(int device, const blz_moe_layer& layer, uint8_t* mail_h
   check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream");
   // Build every bucket's graph now: capturing later, while GPU0's wait kernel spins for this service, would make the
   // first launch load modules lazily, and module loading waits for the device to idle (a deadlock).
-  for (int b : {1, 2, 4, 8}) graph_for(b);
+  for (int b : {1, 2, 4, 8, 16}) graph_for(b);
   check(cudaStreamSynchronize(stream_), "warm-up");
   thread_ = std::thread([this] { run(); });
 }

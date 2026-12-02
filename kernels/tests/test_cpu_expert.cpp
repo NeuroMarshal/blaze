@@ -46,7 +46,7 @@ static void test_exact(const expert::Geometry& geo) {
   const expert::Multipliers m{0.011f, 0.017f, 0.0093f};
   cpu::Scratch scratch(geo);
   int bad_avx = 0, bad_scalar = 0, total = 0;
-  for (int ncols = 1; ncols <= 8; ++ncols) {
+  for (int ncols : {1, 2, 3, 4, 5, 8, 9, 12, 16}) {
     std::vector<std::vector<uint16_t>> xs, ya(ncols, std::vector<uint16_t>(geo.hidden)), ys = ya;
     for (int c = 0; c < ncols; ++c) xs.push_back(random_column(geo.hidden, rng));
     std::vector<const uint16_t*> xp;
