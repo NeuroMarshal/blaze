@@ -105,13 +105,17 @@ struct EngineArgs {
     /// `serve --spec-method mtp` takes 8192 when this is 0)
     #[arg(long, default_value_t = 0)]
     mtp_window: usize,
+    /// MTP drafter LM head scoring mode: full (exact full vocabulary, default), cands (ContextHotCands shortlist via
+    /// --mtp-head-cands), or binary (1-bit FWHT full-vocabulary screening + exact BF16 rerank, ~62 MiB VRAM reserved
+    /// ahead of KV/experts)
+    #[arg(long, value_enum)]
+    mtp_head: Option<blaze::model::MtpHead>,
     /// MTP drafter: score only the first N token ids of the vocabulary in its head (frequent tokens; 0: the whole
     /// vocabulary). Cuts the draft's head bandwidth; drafts of tokens beyond N are never proposed
     #[arg(long, default_value_t = 0)]
     mtp_head_vocab: usize,
-    /// MTP drafter: its head scores the tokens a request has seen plus the lowest ids of each script (ASCII, Cyrillic, CJK,
-    /// other), at most this many ids per rank (0: the whole vocabulary; default 32768 with `--spec-method mtp`). A draft
-    /// step then reads those rows of the LM head instead of all of it; proposals are only guesses, the verify decides
+    /// MTP drafter: candidate shortlist cap per rank for `--mtp-head cands` (0: off; default 8192 when `--mtp-head cands`
+    /// is selected). Passing a positive value without `--mtp-head` selects `--mtp-head cands`.
     #[arg(long)]
     mtp_head_cands: Option<usize>,
     /// MTP drafter: the checkpoint of its `mtp.*` tensors (default: the target's own). A routed MTP layer needs its
@@ -238,6 +242,7 @@ impl EngineArgs {
             kv_layout: self.kv_layout,
             kv_dtype: self.kv_cache_dtype,
             attention: self.prefill_attention,
+            mtp_head: self.mtp_head,
         }
     }
 
@@ -283,6 +288,7 @@ impl EngineArgs {
             self.draft_model = None;
         }
         self.mtp_window = plan.mtp_window;
+        self.mtp_head = Some(plan.runtime.mtp_head);
         self.mtp_head_cands = Some(plan.mtp_head_cands);
         Ok(plan)
     }
@@ -326,7 +332,7 @@ impl EngineArgs {
         } else if self.mtp_window > 0 {
             let b = blaze::mtp::vram_estimate(&self.model, self.mtp_model.as_deref(), world, self.mtp_window,
                                               self.max_seqs.checked_add(self.cache_rows()).ok_or_else(|| anyhow::anyhow!("MTP KV slot count overflows"))?,
-                                              self.mtp_head_vocab)?;
+                                              self.mtp_head_vocab, runtime.mtp_head)?;
             later_vram.iter_mut().for_each(|x| *x += b);
         }
         let blaze::launch::DraftLimits { verify: max_verify, tree_width, .. } = limits;
@@ -375,6 +381,7 @@ impl EngineArgs {
                     .collect::<Result<Vec<_>>>()?,
                 draft: self.draft_model.clone(),
                 mtp_window: self.mtp_window,
+                mtp_head: runtime.mtp_head,
                 mtp_head_vocab: self.mtp_head_vocab,
                 mtp_head_cands: self.mtp_head_cands.unwrap_or(0),
                 mtp_model: self.mtp_model.clone(),

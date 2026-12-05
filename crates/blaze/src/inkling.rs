@@ -46,6 +46,8 @@ impl Options {
             "--l2-prefetch-mib: recurrent Linear has no side-stream weight prefetch binding");
         ensure!(launch.mtp_head_cands.unwrap_or(0) == 0,
             "--mtp-head-cands {}: the recurrent draft head scores contiguous vocabulary rows and cannot gather candidate IDs", launch.mtp_head_cands.unwrap_or(0));
+        ensure!(runtime.mtp_head == crate::model::MtpHead::Full,
+            "--mtp-head {}: the recurrent draft head only supports the full vocabulary head", runtime.mtp_head.name());
         ensure!(matches!(runtime.prefill_a16, crate::model::PrefillA16::None),
             "--prefill-a16 {:?}: relative Attention binds BF16 projections and has no NVFP4 input precision override", runtime.prefill_a16);
         ensure!(matches!(runtime.kv_rotate, crate::model::KvRotate::Auto | crate::model::KvRotate::Off),

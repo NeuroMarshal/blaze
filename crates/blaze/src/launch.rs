@@ -35,6 +35,7 @@ pub struct RuntimeDefaults {
     pub kv_layout: KvLayout,
     pub kv_dtype: KvDtype,
     pub attention: PrefillAttention,
+    pub mtp_head: crate::model::MtpHead,
 }
 
 impl Default for RuntimeDefaults {
@@ -46,6 +47,7 @@ impl Default for RuntimeDefaults {
             kv_rotate: Default::default(), gemm: Default::default(), prefill_a16: Default::default(),
             verify_attention: Default::default(), attn_f16_acc: Default::default(),
             kv_layout: Default::default(), kv_dtype: Default::default(), attention: Default::default(),
+            mtp_head: Default::default(),
         }
     }
 }
@@ -66,6 +68,7 @@ pub struct RuntimeOverrides {
     pub kv_layout: Option<KvLayout>,
     pub kv_dtype: Option<KvDtype>,
     pub attention: Option<PrefillAttention>,
+    pub mtp_head: Option<crate::model::MtpHead>,
 }
 
 impl RuntimeOverrides {
@@ -97,6 +100,7 @@ impl RuntimeOverrides {
             kv_layout,
             kv_dtype: self.kv_dtype.unwrap_or(defaults.kv_dtype),
             attention: self.attention.unwrap_or(defaults.attention),
+            mtp_head: self.mtp_head.unwrap_or(defaults.mtp_head),
         })
     }
 
@@ -120,6 +124,7 @@ impl RuntimeOverrides {
             "prefill-a16": src(self.prefill_a16.is_some(), arch.prefill_a16 != base.prefill_a16),
             "verify-attention": src(self.verify_attention.is_some(), arch.verify_attention != base.verify_attention),
             "attn-f16-acc": src(self.attn_f16_acc.is_some(), arch.attn_f16_acc != base.attn_f16_acc),
+            "mtp-head": src(self.mtp_head.is_some(), arch.mtp_head != base.mtp_head),
         })
     }
 }
@@ -211,7 +216,6 @@ impl LaunchOptions<'_> {
         let relative = model.uses_relative_attention();
         let runtime = self.runtime.resolve(model)?;
         let runtime_sources = self.runtime.sources(model);
-        let explicit_mtp = self.speculation == Method::Mtp;
         if self.speculation == Method::Auto && self.mtp_window > 0 && self.draft.is_none() {
             self.speculation = Method::Mtp;
         }
@@ -256,12 +260,40 @@ impl LaunchOptions<'_> {
                 ExecutionBackend::Relative(options)
             }
         };
+        let mut runtime = runtime;
         let (mtp_window, mtp_head_cands) = if !relative && self.speculation == Method::Mtp {
             let window = if self.mtp_window == 0 { 8192 } else { self.mtp_window };
-            let cands = self.mtp_head_cands.unwrap_or(if explicit_mtp && self.mtp_head_vocab == 0 { 32768 } else { 0 });
+            // If the user passed --mtp-head-cands > 0 without setting --mtp-head (and arch default is Full), select Cands.
+            if self.runtime.mtp_head.is_none()
+                && runtime.mtp_head == crate::model::MtpHead::Full
+                && self.mtp_head_cands.is_some_and(|n| n > 0)
+            {
+                runtime.mtp_head = crate::model::MtpHead::Cands;
+            }
+            if self.mtp_head_vocab > 0 {
+                ensure!(
+                    runtime.mtp_head == crate::model::MtpHead::Full,
+                    "--mtp-head {} cannot be combined with --mtp-head-vocab {}",
+                    runtime.mtp_head.name(),
+                    self.mtp_head_vocab
+                );
+            }
+            let cands = match runtime.mtp_head {
+                crate::model::MtpHead::Cands => {
+                    let n = self.mtp_head_cands.unwrap_or(8192);
+                    ensure!(n > 0, "--mtp-head cands requires a positive --mtp-head-cands count");
+                    n
+                }
+                crate::model::MtpHead::Full | crate::model::MtpHead::Binary => 0,
+            };
             (window, cands)
-        } else if self.speculation == Method::Mtp { (self.mtp_window, 0) } else { (0, 0) };
+        } else if self.speculation == Method::Mtp {
+            (self.mtp_window, 0)
+        } else {
+            (0, 0)
+        };
         effective["mtp_window"] = json!(mtp_window);
+        effective["mtp_head"] = json!(runtime.mtp_head.name());
         effective["mtp_head_cands"] = json!(mtp_head_cands);
         Ok(LaunchPlan { checkpoint, backend, draft_kind: kind, effective, runtime, draft_limits, speculation: self.speculation, mtp_window, mtp_head_cands })
     }
@@ -691,6 +723,51 @@ mod tests {
         let mut non_looped = standard_loop;
         non_looped.as_object_mut().unwrap().remove("loop_config");
         assert!(CheckpointMetadata::from_json(non_looped).is_err());
+
+        // Explicit --mtp-head mode resolution: boring runtime default Full, explicit Binary / Cands, and validation.
+        let std_cfg = || CheckpointMetadata::from_json(json!({
+            "model_type": "qwen3_5",
+            "text_config": {
+                "hidden_size": 256, "num_hidden_layers": 2, "vocab_size": 1024,
+                "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 64,
+                "max_position_embeddings": 16384, "intermediate_size": 128
+            }
+        }));
+        let def_mtp = LaunchOptions {
+            tp: 1, pp: 1, draft: None, speculation: Method::Mtp, ..options()
+        }.bind(std_cfg()?, None)?;
+        assert_eq!(def_mtp.runtime.mtp_head, crate::model::MtpHead::Full);
+        assert_eq!(def_mtp.mtp_head_cands, 0);
+        assert_eq!(def_mtp.effective["runtime_sources"]["mtp-head"], "blaze");
+
+        let bin_mtp = LaunchOptions {
+            tp: 1, pp: 1, draft: None, speculation: Method::Mtp,
+            runtime: RuntimeOverrides { mtp_head: Some(crate::model::MtpHead::Binary), ..Default::default() },
+            ..options()
+        }.bind(std_cfg()?, None)?;
+        assert_eq!(bin_mtp.runtime.mtp_head, crate::model::MtpHead::Binary);
+        assert_eq!(bin_mtp.mtp_head_cands, 0);
+        assert_eq!(bin_mtp.effective["runtime_sources"]["mtp-head"], "override");
+
+        let cands_mtp = LaunchOptions {
+            tp: 1, pp: 1, draft: None, speculation: Method::Mtp,
+            runtime: RuntimeOverrides { mtp_head: Some(crate::model::MtpHead::Cands), ..Default::default() },
+            ..options()
+        }.bind(std_cfg()?, None)?;
+        assert_eq!(cands_mtp.runtime.mtp_head, crate::model::MtpHead::Cands);
+        assert_eq!(cands_mtp.mtp_head_cands, 8192);
+
+        let implicit_cands = LaunchOptions {
+            tp: 1, pp: 1, draft: None, speculation: Method::Mtp, mtp_head_cands: Some(4096), ..options()
+        }.bind(std_cfg()?, None)?;
+        assert_eq!(implicit_cands.runtime.mtp_head, crate::model::MtpHead::Cands);
+        assert_eq!(implicit_cands.mtp_head_cands, 4096);
+
+        assert!(LaunchOptions {
+            tp: 1, pp: 1, draft: None, speculation: Method::Mtp, mtp_head_vocab: 512,
+            runtime: RuntimeOverrides { mtp_head: Some(crate::model::MtpHead::Binary), ..Default::default() },
+            ..options()
+        }.bind(std_cfg()?, None).is_err());
         Ok(())
     }
 }

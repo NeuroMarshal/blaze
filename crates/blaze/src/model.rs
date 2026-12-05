@@ -394,12 +394,37 @@ pub struct Options {
     /// of them, the target's own head). The drafts are only proposals, the verify decides, so the loss is acceptance on
     /// text whose tokens lie beyond (non-Latin scripts), the gain the share of the head's bandwidth.
     pub mtp_head_vocab: usize,
+    /// MTP drafter: LM head scoring strategy (`--mtp-head`: full, cands, or binary).
+    pub mtp_head: MtpHead,
     /// MTP drafter: per sequence the draft head scores only the token ids the request has seen (prompt and output) and the
-    /// most frequent ones, at most this many per rank (0: the whole vocabulary). Needs the target's LM head in BF16.
+    /// most frequent ones, at most this many per rank (0: disabled; used with `--mtp-head cands`). Needs the target's LM head in BF16.
     pub mtp_head_cands: usize,
     /// The checkpoint of the MTP head (its `mtp.*` tensors; None: the target's own). A routed MTP layer's experts join the
     /// expert engine after the decoder layers (NVFP4, as the target's).
     pub mtp_model: Option<PathBuf>,
+}
+
+/// MTP draft LM-head scoring strategy (`--mtp-head`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum MtpHead {
+    /// Exact full LM head over the whole vocabulary (runtime default: zero extra VRAM, no approximations).
+    #[default]
+    Full,
+    /// Context-aware candidate shortlist (`ContextHotCands`, sized by `--mtp-head-cands`, zero extra VRAM).
+    Cands,
+    /// 1-bit FWHT full-vocabulary screening sketch (~62 MiB VRAM reserved ahead of KV/experts via later_vram)
+    /// followed by exact BF16 top-2240 rerank.
+    Binary,
+}
+
+impl MtpHead {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Cands => "cands",
+            Self::Binary => "binary",
+        }
+    }
 }
 
 /// The rotation of the cached K and V (--kv-rotate).

@@ -191,9 +191,11 @@ pub struct Mtp {
 // The all-reduce handle is used only by the rank's own thread.
 unsafe impl Send for Mtp {}
 
-/// VRAM of the MTP head on each rank beyond the target (weights, KV ring, work buffers), for `--kv-tokens auto`. `mtp`:
-/// the MTP checkpoint (None: the target's); routed experts go to the expert engine's tiers, not counted here.
-pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize, slots: usize, head_vocab: usize) -> Result<usize> {
+/// VRAM of the MTP head on each rank beyond the target (weights, KV ring, work buffers, and optional 1-bit head sketch),
+/// for `--kv-tokens auto` and expert-slot sizing (`later_vram`). `mtp`: the MTP checkpoint (None: the target's); routed
+/// experts go to the expert engine's tiers, not counted here.
+pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize, slots: usize, head_vocab: usize,
+                     head: crate::model::MtpHead) -> Result<usize> {
     let ckpt = Checkpoint::open(mtp.unwrap_or(dir))?;
     let world = world.max(1);
     let cfg = crate::config::ModelConfig::load(dir)?;
@@ -213,8 +215,17 @@ pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize
     {
         bytes += lm.bytes() / lm.shape[0].max(1) * head_vocab.div_ceil(world);
     }
-    let kv = cfg.attn.kv_heads.div_ceil(world) * cfg.attn.head_dim * 2;
     let h = cfg.hidden;
+    if head == crate::model::MtpHead::Binary && head_vocab == 0 && h % 32 == 0 && h <= 2048 {
+        // Reserve the 1-bit FWHT binary screening sketch ahead of KV cache and expert slots.
+        let shard = cfg.vocab.div_ceil(world);
+        let n_tiles = shard.div_ceil(32);
+        let bits_bytes = n_tiles * (h / 32) * 32 * 4;
+        let scales_bytes = n_tiles * 32 * 4;
+        let cands_bytes = slots.max(1) * 2240 * 4;
+        bytes += bits_bytes + scales_bytes + cands_bytes;
+    }
+    let kv = cfg.attn.kv_heads.div_ceil(world) * cfg.attn.head_dim * 2;
     // two BF16 pools, the metadata and the work buffers of ROWS rows (about 14 hidden-wide buffers, the qkv and MLP ones;
     // five of the streams' width with hyper-connections)
     let streams = cfg.hc.as_ref().map_or(0, |hc| 5 * hc.count * h);
@@ -328,52 +339,43 @@ impl Mtp {
             None
         };
         let lm_bf16 = model.lm_head().bf16_rows().filter(|_| head_vocab == 0);
-        let head_table = lm_bf16.filter(|_| model.opts.mtp_head_cands > 0);
-        if model.opts.mtp_head_cands > 0 && head_table.is_none() && model.tp.rank == 0 {
-            eprintln!("blaze: MTP candidate head: the target's LM head is not plain BF16 (or --mtp-head-vocab is set): the whole vocabulary");
-        }
-        // Build the 1-bit full-vocabulary binary screening sketch whenever the LM head is BF16, dim <= 2048, and GPU
-        // has VRAM headroom (disable with BLAZE_MTP_BIN_HEAD=0; force with BLAZE_MTP_BIN_HEAD=1).
-        let bin_env = std::env::var("BLAZE_MTP_BIN_HEAD").ok();
-        let want_bin = match bin_env.as_deref() {
-            Some("0") => false,
-            Some("1") => true,
-            _ => true,
-        };
-        let bin_head = if want_bin && h % 32 == 0 && h <= 2048 {
-            if let Some(tbl) = lm_bf16 {
+        let (bin_head, head_table, cand_cap) = match model.opts.mtp_head {
+            crate::model::MtpHead::Full => (None, None, 0),
+            crate::model::MtpHead::Cands => {
+                let tbl = lm_bf16.ok_or_else(|| anyhow!(
+                    "--mtp-head cands: requires a plain BF16 target LM head and --mtp-head-vocab 0"
+                ))?;
+                anyhow::ensure!(model.opts.mtp_head_cands > 0, "--mtp-head cands: requires --mtp-head-cands > 0");
+                (None, Some(tbl), model.opts.mtp_head_cands)
+            }
+            crate::model::MtpHead::Binary => {
+                let tbl = lm_bf16.ok_or_else(|| anyhow!(
+                    "--mtp-head binary: requires a plain BF16 target LM head and --mtp-head-vocab 0"
+                ))?;
+                anyhow::ensure!(
+                    h % 32 == 0 && h <= 2048,
+                    "--mtp-head binary: requires hidden_size divisible by 32 and <= 2048 (got {h})"
+                );
                 let c_stride = unsafe { sys::blz_binary_lm_head_cand_stride(shard as c_int) } as usize;
+                anyhow::ensure!(c_stride > 0, "--mtp-head binary: invalid vocabulary shard {shard}");
                 let n_tiles = shard.div_ceil(32);
                 let bits_bytes = n_tiles * (h / 32) * 32 * 4;
                 let scales_bytes = n_tiles * 32 * 4;
                 let cands_bytes = max_items * c_stride * 4;
-                let need = bits_bytes + scales_bytes + cands_bytes;
-                let force = bin_env.as_deref() == Some("1");
-                let has_room = force || crate::gpu::mem_info().map_or(false, |(free, _)| free >= need + (192 << 20));
-                if has_room && c_stride > 0 {
-                    let bits = DevBuf::new(bits_bytes)?;
-                    let scales = DevBuf::new(scales_bytes)?;
-                    let cands = b(cands_bytes)?;
-                    check(
-                        unsafe { sys::blz_binary_lm_head_pack(tbl, shard as c_int, h as c_int, bits.ptr(), scales.ptr(), s.0) },
-                        "MTP binary LM head pack",
-                    )?;
-                    s.sync()?;
-                    Some(BinHead { bits, scales, cands, cand_stride: c_stride })
-                } else {
-                    None
-                }
-            } else {
-                None
+                let bits = DevBuf::new(bits_bytes)?;
+                let scales = DevBuf::new(scales_bytes)?;
+                let cands = b(cands_bytes)?;
+                check(
+                    unsafe { sys::blz_binary_lm_head_pack(tbl, shard as c_int, h as c_int, bits.ptr(), scales.ptr(), s.0) },
+                    "MTP binary LM head pack",
+                )?;
+                s.sync()?;
+                (Some(BinHead { bits, scales, cands, cand_stride: c_stride }), Some(tbl), 0)
             }
-        } else {
-            None
         };
-        let head_table = if bin_head.is_some() { lm_bf16 } else { head_table };
         let no_pairs: Vec<f32> = (0..max_items).flat_map(|_| [-3.0e38f32, 0.0]).collect();
         // metadata of one call (prepare): every item's candidate ids, the extend over at most one step's rows (a prefill
         // chunk and every item's chain plus one) in forwards of ROWS rows, the chain steps
-        let cand_cap = if head_table.is_some() { model.opts.mtp_head_cands } else { 0 };
         let fwd_meta = 3 * ROWS * 8 + 2 * ((max_items + 1) * 4).next_multiple_of(64);
         let ext_fwds = (model.opts.max_chunk + max_items * (MAX_CHAIN + 1)).div_ceil(ROWS) + 2;
         let meta_bytes = (max_items * cand_cap * 4).next_multiple_of(64) + (ext_fwds + MAX_CHAIN) * fwd_meta + 4096;
