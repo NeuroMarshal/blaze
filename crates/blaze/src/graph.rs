@@ -19,7 +19,12 @@ impl Capture {
         let recorded = enqueue();
         let mut capture = Self(null_mut());
         let ended = unsafe { sys::cudaStreamEndCapture(stream.0, &mut capture.0) };
-        recorded?;
+        if let Err(err) = recorded {
+            if ended != sys::CUDA_SUCCESS {
+                unsafe { sys::cudaGetLastError() };
+            }
+            return Err(err);
+        }
         check(ended, "cudaStreamEndCapture")?;
         ensure!(!capture.0.is_null(), "CUDA capture produced no graph");
         Ok(capture)
@@ -114,32 +119,26 @@ impl<K: Eq + Hash> GraphCache<K> {
     }
 }
 
-/// One eager run per key, then capture and replay. New shapes run eagerly once the cache is full.
+const MIN_VRAM_FLOOR: usize = 64 << 20;
+const MAX_VRAM_FLOOR: usize = 256 << 20;
+
+fn vram_floor(initial_free: usize) -> usize {
+    (initial_free / 4).clamp((initial_free / 2).min(MIN_VRAM_FLOOR), MAX_VRAM_FLOOR)
+}
+
+/// One eager run per key, then capture and replay under a VRAM budget with LRU eviction and
+/// OOM-safe eager fallback. New shapes run eagerly once `limit` is reached.
 pub(crate) struct WarmGraphCache<K> {
-    graphs: RefCell<HashMap<K, CudaGraph>>,
-    warmed: RefCell<HashSet<K>>,
-    limit: usize,
+    inner: RefCell<StageGraphs<K>>,
 }
 
 impl<K: Eq + Hash + Clone> WarmGraphCache<K> {
     pub(crate) fn new(limit: usize) -> Self {
-        Self { graphs: RefCell::new(HashMap::new()), warmed: RefCell::new(HashSet::new()), limit }
+        Self { inner: RefCell::new(StageGraphs::with_limit(limit, 4)) }
     }
 
     pub(crate) fn launch(&self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>) -> Result<()> {
-        if self.limit == 0 { return enqueue(); }
-        let mut graphs = self.graphs.borrow_mut();
-        if let Some(graph) = graphs.get(&key) {
-            return graph.launch(stream);
-        }
-        if graphs.len() >= self.limit || self.warmed.borrow_mut().insert(key.clone()) {
-            return enqueue();
-        }
-        stream.sync()?;
-        let graph = Capture::record(stream, enqueue)?.instantiate()?;
-        graph.launch(stream)?;
-        graphs.insert(key, graph);
-        Ok(())
+        self.inner.borrow_mut().launch(key, stream, enqueue)
     }
 }
 
@@ -149,22 +148,80 @@ pub(crate) struct StageGraphs<K> {
     no_graph: HashSet<K>,
     bytes: HashMap<K, (usize, u64)>,
     budget: Option<usize>,
+    floor: Option<usize>,
+    budget_div: usize,
+    limit: Option<usize>,
     tick: u64,
+    logged_oom: bool,
 }
 
 impl<K> Default for StageGraphs<K> {
     fn default() -> Self {
-        Self { graphs: HashMap::new(), warmed: HashSet::new(), no_graph: HashSet::new(),
-            bytes: HashMap::new(), budget: None, tick: 0 }
+        Self {
+            graphs: HashMap::new(),
+            warmed: HashSet::new(),
+            no_graph: HashSet::new(),
+            bytes: HashMap::new(),
+            budget: None,
+            floor: None,
+            budget_div: 2,
+            limit: None,
+            tick: 0,
+            logged_oom: false,
+        }
     }
 }
 
 impl<K: Eq + Hash + Clone> StageGraphs<K> {
+    pub(crate) fn with_limit(limit: usize, budget_div: usize) -> Self {
+        Self { budget_div: budget_div.max(1), limit: Some(limit), ..Self::default() }
+    }
+
     pub(crate) fn contains(&self, key: &K) -> bool { self.graphs.contains_key(key) }
     pub(crate) fn warmed(&self, key: &K) -> bool { self.warmed.contains(key) }
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> { self.graphs.keys() }
 
+    fn evict_lru(&mut self, keep: Option<&K>) -> Option<usize> {
+        let old = self.bytes.iter()
+            .filter(|(k, _)| keep.is_none_or(|kept| *k != kept))
+            .min_by_key(|(_, b)| b.1)
+            .map(|(k, _)| k.clone())?;
+        let bytes = self.bytes.remove(&old).map_or(0, |b| b.0);
+        self.graphs.remove(&old);
+        self.warmed.remove(&old);
+        Some(bytes)
+    }
+
+    fn evict_for_headroom(&mut self, floor: usize, keep: Option<&K>) -> Result<()> {
+        let mut stale_evictions = 0usize;
+        loop {
+            let free = crate::gpu::mem_info()?.0;
+            if free >= floor {
+                break;
+            }
+            if self.evict_lru(keep).is_none() {
+                break;
+            }
+            let free_after = crate::gpu::mem_info()?.0;
+            if free_after <= free {
+                stale_evictions += 1;
+                // CUDA may hold destroyed graph execs in its driver pool before returning slabs to
+                // cudaMemGetInfo; stop after releasing a couple of cold entries so the hot working
+                // set is not wiped out while pooled slabs are already reusable.
+                if stale_evictions >= 2 {
+                    break;
+                }
+            } else {
+                stale_evictions = 0;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn launch(&mut self, key: K, stream: &Stream, enqueue: impl Fn() -> Result<()>) -> Result<()> {
+        if self.limit == Some(0) {
+            return enqueue();
+        }
         self.tick += 1;
         if let Some(g) = self.graphs.get(&key) {
             if let Some(b) = self.bytes.get_mut(&key) {
@@ -172,33 +229,49 @@ impl<K: Eq + Hash + Clone> StageGraphs<K> {
             }
             return g.launch(stream);
         }
-        if self.no_graph.contains(&key) || self.warmed.insert(key.clone()) {
+        if self.no_graph.contains(&key)
+            || self.limit.is_some_and(|limit| self.graphs.len() >= limit)
+            || self.warmed.insert(key.clone())
+        {
             return enqueue();
         }
         // The step's own metadata copy is already enqueued; capture after it completes (and earlier replays: graphs
         // may go below).
         stream.sync()?;
-        let free0 = crate::gpu::mem_info()?.0;
-        let budget = *self.budget.get_or_insert(free0 / 2);
+        let mut free0 = crate::gpu::mem_info()?.0;
+        let budget = *self.budget.get_or_insert(free0 / self.budget_div.max(1));
+        let floor = *self.floor.get_or_insert_with(|| vram_floor(free0));
+        // Reclaim cold LRU graphs before instantiating if GPU free memory has already dipped below the headroom floor.
+        self.evict_for_headroom(floor, None)?;
+        free0 = crate::gpu::mem_info()?.0;
         let capture = Capture::record(stream, &enqueue)?;
         let Ok(graph) = capture.instantiate() else {
-            // This shape falls back to eager execution when its graph cannot be instantiated.
-            if self.no_graph.is_empty() {
-                eprintln!("blaze: a CUDA graph did not instantiate ({:.0} MiB free): its step shape runs eagerly", free0 as f64 / 1048576.0);
+            // Reclaim cold graphs to restore device headroom, remember this shape as eager-only, and run eagerly.
+            let _ = self.evict_for_headroom(floor, None);
+            if !self.logged_oom {
+                self.logged_oom = true;
+                eprintln!(
+                    "blaze: a CUDA graph did not instantiate ({:.0} MiB free): its step shape runs eagerly",
+                    free0 as f64 / 1048576.0
+                );
             }
             self.no_graph.insert(key);
             return enqueue();
         };
-        let used = free0.saturating_sub(crate::gpu::mem_info()?.0);
+        let free1 = crate::gpu::mem_info()?.0;
+        let used = free0.saturating_sub(free1);
         graph.launch(stream)?;
         self.graphs.insert(key.clone(), graph);
         self.bytes.insert(key.clone(), (used, self.tick));
-        // past the budget: the least recently replayed graphs go (all of them finished: the stream was synchronized)
+        // Past the budget or below the headroom floor: evict the least recently replayed graphs
+        // (every earlier graph has finished because the stream was synchronized above; keep `key` which is in flight).
         let mut total: usize = self.bytes.values().map(|b| b.0).sum();
         while total > budget {
-            let Some(old) = self.bytes.iter().filter(|(k, _)| **k != key).min_by_key(|(_, b)| b.1).map(|(k, _)| k.clone()) else { break };
-            total -= self.bytes.remove(&old).map_or(0, |b| b.0);
-            self.graphs.remove(&old);
+            let Some(evicted) = self.evict_lru(Some(&key)) else { break };
+            total -= evicted;
+        }
+        if free1 < floor {
+            self.evict_for_headroom(floor, Some(&key))?;
         }
         Ok(())
     }
@@ -209,6 +282,16 @@ mod tests {
     use super::*;
     use crate::gpu::{DevBuf, set_device};
     use std::cell::Cell;
+
+    #[test]
+    fn vram_floor_bounds_stay_monotonic_and_safe() {
+        assert_eq!(vram_floor(32 << 20), 16 << 20);
+        assert_eq!(vram_floor(128 << 20), 64 << 20);
+        assert_eq!(vram_floor(256 << 20), 64 << 20);
+        assert_eq!(vram_floor(512 << 20), 128 << 20);
+        assert_eq!(vram_floor(820 << 20), 205 << 20);
+        assert_eq!(vram_floor(4096 << 20), 256 << 20);
+    }
 
     #[test]
     #[ignore = "requires CUDA"]
@@ -242,6 +325,59 @@ mod tests {
         draft.launch(1, &stream, enqueue)?;
         stream.sync()?;
         assert_eq!(enqueues.get(), 6);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn check_clears_recoverable_cuda_last_error_for_later_kernels() -> Result<()> {
+        set_device(0)?;
+        // Force a recoverable cudaErrorMemoryAllocation via an impossibly large cudaMalloc.
+        let mut ptr = null_mut();
+        let err = unsafe { sys::cudaMalloc(&mut ptr, usize::MAX / 2) };
+        assert_ne!(err, sys::CUDA_SUCCESS);
+        assert!(check(err, "oversized malloc").is_err());
+        // The error must already be consumed so a following kernel's cudaGetLastError() stays clean.
+        assert_eq!(unsafe { sys::cudaGetLastError() }, sys::CUDA_SUCCESS);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn warm_graph_cache_falls_back_cleanly_on_instantiate_oom() -> Result<()> {
+        set_device(0)?;
+        let stream = Stream::new()?;
+        let input = DevBuf::from_slice(&[42u32])?;
+        let output = DevBuf::from_slice(&[0u32])?;
+        let draft = WarmGraphCache::new(8);
+        let enqueue = || {
+            check(
+                unsafe { sys::cudaMemcpyAsync(output.ptr(), input.ptr(), size_of::<u32>(), sys::MEMCPY_D2D, stream.0) },
+                "test graph device copy",
+            )
+        };
+        // First run warms key 0 eagerly.
+        draft.launch(0, &stream, enqueue)?;
+        stream.sync()?;
+        assert_eq!(output.download::<u32>(1)?, [42]);
+
+        // Exhaust almost all remaining VRAM so cudaGraphInstantiate fails with OOM if attempted.
+        let mut ballast = Vec::new();
+        let mut chunk = 256usize << 20;
+        while chunk >= (1 << 20) {
+            match DevBuf::new(chunk) {
+                Ok(buf) => ballast.push(buf),
+                Err(_) => chunk /= 2,
+            }
+        }
+        // Regardless of whether CUDA can still fit a tiny 1-node graph in driver slabs or hits OOM,
+        // WarmGraphCache must succeed without error and leave cudaGetLastError() clean.
+        input.upload(&[99u32])?;
+        draft.launch(0, &stream, enqueue)?;
+        stream.sync()?;
+        assert_eq!(unsafe { sys::cudaGetLastError() }, sys::CUDA_SUCCESS);
+        assert_eq!(output.download::<u32>(1)?, [99]);
+        drop(ballast);
         Ok(())
     }
 }

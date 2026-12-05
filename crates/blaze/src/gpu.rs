@@ -10,6 +10,11 @@ pub fn check(err: sys::cudaError_t, what: &str) -> Result<()> {
     if err == sys::CUDA_SUCCESS {
         return Ok(());
     }
+    // Consume any non-sticky error recorded in CUDA's per-thread last-error slot (e.g.
+    // cudaErrorMemoryAllocation from cudaGraphInstantiate) so a later kernel launch's
+    // cudaGetLastError() does not spuriously fail with this already-reported error.
+    // Sticky context errors remain sticky across cudaGetLastError().
+    unsafe { sys::cudaGetLastError() };
     // SAFETY: cudaGetErrorString returns a static string.
     let msg = unsafe { CStr::from_ptr(sys::cudaGetErrorString(err)) }.to_string_lossy();
     bail!("{what}: {msg} ({err})")
