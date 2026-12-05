@@ -411,6 +411,16 @@ unsafe extern "C" {
                          inv_freq: *const f32, s: cudaStream_t) -> cudaError_t;
     pub fn blz_candidate_logits(hidden: *const bf16, ld_hidden: i64, rows: c_int, dim: c_int, table: *const bf16,
                                 ids: *const i32, c: c_int, out: *mut f32, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_candidate_argmax(hidden: *const bf16, ld_hidden: i64, rows: c_int, dim: c_int, table: *const bf16,
+                                ids: *const i32, c: c_int, col0: c_int, scratch: *mut f32, pairs: *mut f32,
+                                tok_out: *mut i64, record_out: *mut i64, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_binary_lm_head_pack(table: *const bf16, vocab: c_int, dim: c_int, bits_out: *mut u32,
+                                   scales_out: *mut f32, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_binary_lm_head_cand_stride(vocab: c_int) -> c_int;
+    pub fn blz_binary_lm_head_argmax(hidden: *const bf16, ld_hidden: i64, rows: c_int, vocab: c_int, dim: c_int,
+                                     bits: *const u32, scales: *const f32, table: *const bf16, col0: c_int,
+                                     cand_buf: *mut i32, scratch: *mut f32, pairs: *mut f32, tok_out: *mut i64,
+                                     record_out: *mut i64, s: cudaStream_t) -> cudaError_t;
     pub fn blz_cand_merge(pairs: *const f32, world: c_int, rows: c_int, k: c_int, ids: *mut i32, vals: *mut f32,
                           s: cudaStream_t) -> cudaError_t;
     pub fn blz_head_rmsnorm(x: *mut bf16, ld: i64, tokens: c_int, heads: c_int, head_dim: c_int, w: *const bf16, eps: f32,
@@ -600,6 +610,9 @@ unsafe extern "C" {
                           -> cudaError_t;
     pub fn blz_ple_gate(key_n: *const bf16, query_n: *const bf16, value: *const bf16, rows: c_int, hc: c_int, dim: c_int,
                         gated: *mut bf16, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_ple_gate_norm(key_n: *const bf16, query_n: *const bf16, value: *const bf16, norm_conv: *const bf16,
+                             eps: f32, rows: c_int, hc: c_int, dim: c_int, gated: *mut bf16, gated_n: *mut bf16,
+                             s: cudaStream_t) -> cudaError_t;
     pub fn blz_ngram_commit(hist: *mut i64, previous: i64, last: i64, single: c_int, stream: cudaStream_t) -> cudaError_t;
     pub fn blz_qsa_commit_ring(buffers: *const *mut u16, layers: c_int, ratio: c_int, dim: c_int, row: usize, slot: usize,
                                start: usize, accepted: usize, offset: usize, save: c_int, stream: cudaStream_t) -> cudaError_t;

@@ -248,7 +248,7 @@ impl Draft {
             if t.dtype != Dtype::Bf16 {
                 bail!("{name}: bf16 expected");
             }
-            let b = DevBuf::zeroed(t.bytes(), s)?;
+            let b = DevBuf::new(t.bytes())?;
             b.upload(ckpt.bytes(name)?)?;
             Ok(b)
         };

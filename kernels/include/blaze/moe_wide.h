@@ -77,10 +77,19 @@ cudaError_t blz_wide_combine_f32(const int32_t* route_of, const float* w, const 
 cudaError_t blz_wide_combine_accum_f32(const int32_t* route_of, const float* w, const uint16_t* y_batch,
                                        int route_begin, int route_end, int tokens, int topk, int hidden, float* acc,
                                        int first_batch, cudaStream_t stream);
+/// \brief Final GPU1 partial accumulate in FP32 and cast directly to compact BF16 [tokens][hidden] for 2x less PCIe.
+cudaError_t blz_wide_combine_accum_bf16_final(const int32_t* route_of, const float* w, const uint16_t* y_batch,
+                                              int route_begin, int route_end, int tokens, int topk, int hidden,
+                                              const float* acc, int first_batch, uint16_t* out_bf16,
+                                              cudaStream_t stream);
 /// \brief Final combine on GPU0 adding GPU0 BF16 routes (< gpu0_routes) to imported GPU1 FP32 partial acc.
 cudaError_t blz_wide_combine_add_f32(const int32_t* route_of, const float* w, const uint16_t* y0, const float* y1_acc,
                                      int gpu0_routes, int tokens, int topk, int hidden, uint16_t* out,
                                      cudaStream_t stream);
+/// \brief Final combine on GPU0 adding GPU0 BF16 routes (< gpu0_routes) to imported GPU1 BF16 partial sum.
+cudaError_t blz_wide_combine_add_bf16(const int32_t* route_of, const float* w, const uint16_t* y0,
+                                      const uint16_t* y1_bf16, int gpu0_routes, int tokens, int topk, int hidden,
+                                      uint16_t* out, cudaStream_t stream);
 
 #ifdef __cplusplus
 }

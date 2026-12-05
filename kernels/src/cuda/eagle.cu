@@ -72,6 +72,371 @@ __global__ void rope_neox_kernel(uint16_t* __restrict__ x, int64_t ld, int token
   p[j + half] = to_bf(b * c + a * s);
 }
 
+__device__ __forceinline__ uint4 ld_cs_v4(const uint4* p) {
+  uint4 v;
+  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+constexpr int kCandMaxBlocks = 140;
+
+// Stage 1 of fused streaming candidate argmax: caches hidden[r] in shared memory, streams table rows with ld.cs
+// (zero L2 pollution), reduces 8 warps per block to one (best_val, best_id) pair in scratch.
+__global__ void __launch_bounds__(256) candidate_argmax_part_kernel(
+    const uint16_t* __restrict__ hidden, int64_t ld_hidden, int dim, const uint16_t* __restrict__ table,
+    const int32_t* __restrict__ ids, int c, float* __restrict__ scratch) {
+  __shared__ uint4 sh[512];  // up to dim = 4096 (dim / 8 <= 512)
+  const int r = blockIdx.y;
+  const int bx = blockIdx.x;
+  const int g = gridDim.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int vecs = dim >> 3;
+  const bool use_smem = vecs <= 512;
+  const uint4* h = reinterpret_cast<const uint4*>(hidden + int64_t(r) * ld_hidden);
+  if (use_smem) {
+    for (int i = tid; i < vecs; i += 256) sh[i] = h[i];
+    __syncthreads();
+  }
+  const int32_t* row_ids = ids + int64_t(r) * c;
+  float best = -FLT_MAX;
+  int best_id = 0x7fffffff;
+  const int step = g * 8;
+  for (int j = bx * 8 + warp; j < c; j += step) {
+    const int id = __ldg(row_ids + j);
+    if (id < 0) continue;
+    const uint4* t = reinterpret_cast<const uint4*>(table + int64_t(id) * dim);
+    float acc = 0.0f;
+    for (int i = lane; i < vecs; i += 32) {
+      const uint4 a = ld_cs_v4(t + i);
+      const uint4 b = use_smem ? sh[i] : h[i];
+      const uint32_t aw[4] = {a.x, a.y, a.z, a.w}, bw[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        acc += bf(uint16_t(aw[k])) * bf(uint16_t(bw[k]));
+        acc += bf(uint16_t(aw[k] >> 16)) * bf(uint16_t(bw[k] >> 16));
+      }
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0 && (acc > best || (acc == best && id < best_id))) {
+      best = acc;
+      best_id = id;
+    }
+  }
+  __shared__ float sv[8];
+  __shared__ int si[8];
+  if (lane == 0) {
+    sv[warp] = best;
+    si[warp] = best_id;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float b = sv[0];
+    int bi = si[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+      if (sv[w] > b || (sv[w] == b && si[w] < bi)) {
+        b = sv[w];
+        bi = si[w];
+      }
+    }
+    const size_t at = (size_t(r) * g + bx) * 2;
+    scratch[at] = b;
+    scratch[at + 1] = __int_as_float(bi);
+  }
+}
+
+// Stage 2: reduce `g <= kCandMaxBlocks` per-block winners into `pairs` (and directly `tok_out`/`record_out` if world==1).
+__global__ void __launch_bounds__(256) candidate_argmax_reduce_kernel(
+    const float* __restrict__ scratch, int g, int col0, float* __restrict__ pairs,
+    int64_t* __restrict__ tok_out, int64_t* __restrict__ record_out) {
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x;
+  float best = -FLT_MAX;
+  int best_id = 0x7fffffff;
+  for (int i = tid; i < g; i += 256) {
+    const size_t at = (size_t(r) * g + i) * 2;
+    const float v = scratch[at];
+    const int id = __float_as_int(scratch[at + 1]);
+    if (id != 0x7fffffff && (v > best || (v == best && id < best_id))) {
+      best = v;
+      best_id = id;
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+    const int oi = __shfl_xor_sync(0xffffffffu, best_id, o);
+    if (ov > best || (ov == best && oi < best_id)) {
+      best = ov;
+      best_id = oi;
+    }
+  }
+  __shared__ float sv[8];
+  __shared__ int si[8];
+  if ((tid & 31) == 0) {
+    sv[tid >> 5] = best;
+    si[tid >> 5] = best_id;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float b = sv[0];
+    int bi = si[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+      if (sv[w] > b || (sv[w] == b && si[w] < bi)) {
+        b = sv[w];
+        bi = si[w];
+      }
+    }
+    if (pairs) {
+      pairs[r * 2] = bi == 0x7fffffff ? -3.0e38f : b;
+      pairs[r * 2 + 1] = bi == 0x7fffffff ? 0.0f : float(bi + col0);
+    }
+    if (tok_out) {
+      const int64_t chosen = bi == 0x7fffffff ? 0 : int64_t(bi + col0);
+      tok_out[r] = chosen;
+      if (record_out) record_out[r] = chosen;
+    }
+  }
+}
+
+// 1-bit sign-bit full-vocab LM-head packing & 2-stage screening (Stage 1: 4-bit FP32 LUT over all V rows; Stage 2:
+// exact BF16 rerank of top-2 per warp via blz_candidate_argmax).
+constexpr int kBinMaxBlocks = 140;
+constexpr int kBinWarps = 8;
+constexpr int kBinPerWarp = 2;
+
+__device__ __forceinline__ uint32_t ld_cs_u32(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+  return v;
+}
+
+// 4 warps per block (1 warp per vocab row v): optional orthonormal FWHT (when dim is a power of two <= 2048) to
+// eliminate hidden-state outlier channels, then packs sign bits into strided warp-coalesced SoA layout
+// bits_out[(tile * words + w) * 32 + t_lane] and scales_out[tile * 32 + t_lane] using bijection:
+//   tile = v % n_tiles, t_lane = v / n_tiles  <==>  v = t_lane * n_tiles + tile
+// Striding consecutive vocab IDs across distinct warps prevents BPE-adjacent tokens (e.g. digits 0..9 in 15..24 or
+// Cyrillic blocks) from colliding inside the same warp's top-2 selection.
+__global__ void __launch_bounds__(128) binary_lm_head_pack_kernel(
+    const uint16_t* __restrict__ table, int vocab, int dim, uint32_t* __restrict__ bits_out,
+    float* __restrict__ scales_out) {
+  extern __shared__ float sm_pack[];  // 4 * dim floats when using FWHT
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int v = int(blockIdx.x) * 4 + warp;
+  const int n_tiles = (vocab + 31) >> 5;
+  const int words = dim >> 5;
+  if (v >= n_tiles * 32) return;
+  const int tile = v % n_tiles;
+  const int t_lane = v / n_tiles;
+  if (v >= vocab) {
+    if (lane == 0) {
+      for (int w = 0; w < words; ++w) bits_out[(size_t(tile) * words + w) * 32 + t_lane] = 0u;
+      scales_out[size_t(tile) * 32 + t_lane] = 0.0f;
+    }
+    return;
+  }
+  const uint16_t* row = table + size_t(v) * dim;
+  const bool use_fwht = (dim > 0) && ((dim & (dim - 1)) == 0) && (dim <= 2048);
+  float sum_abs = 0.0f;
+  if (use_fwht) {
+    float* sr = sm_pack + warp * dim;
+    for (int d = lane; d < dim; d += 32) sr[d] = bf(__ldg(row + d));
+    __syncwarp();
+    const int half = dim >> 1;
+    for (int h = 1; h < dim; h <<= 1) {
+      const int mask = h - 1;
+      for (int p = lane; p < half; p += 32) {
+        const int i0 = ((p & ~mask) << 1) | (p & mask);
+        const int i1 = i0 + h;
+        const float a = sr[i0], b = sr[i1];
+        sr[i0] = a + b;
+        sr[i1] = a - b;
+      }
+      __syncwarp();
+    }
+    const float inv_sq = rsqrtf(float(dim));
+    for (int w = 0; w < words; ++w) {
+      const float val = sr[w * 32 + lane] * inv_sq;
+      sum_abs += fabsf(val);
+      const uint32_t mask = __ballot_sync(0xffffffffu, val >= 0.0f);
+      if (lane == 0) bits_out[(size_t(tile) * words + w) * 32 + t_lane] = mask;
+    }
+  } else {
+    for (int w = 0; w < words; ++w) {
+      const float val = bf(__ldg(row + w * 32 + lane));
+      sum_abs += fabsf(val);
+      const uint32_t mask = __ballot_sync(0xffffffffu, val >= 0.0f);
+      if (lane == 0) bits_out[(size_t(tile) * words + w) * 32 + t_lane] = mask;
+    }
+  }
+  for (int o = 16; o > 0; o >>= 1) sum_abs += __shfl_xor_sync(0xffffffffu, sum_abs, o);
+  if (lane == 0) scales_out[size_t(tile) * 32 + t_lane] = sum_abs / float(dim);
+}
+
+// Stage 1: Grid (g_blocks, rows), Block 256 (8 warps). Applies matching orthonormal FWHT to hidden[r] (when dim is a
+// power of two <= 2048), builds a 4-bit sign-combination FP32 LUT [dim/4][16] in SMEM, streams all strided 1-bit tiles
+// coalesced across warps, and emits exact top-2 per warp into cand_out[r][0..out_c).
+__global__ void __launch_bounds__(256) binary_lm_head_screen_kernel(
+    const uint16_t* __restrict__ hidden, int64_t ld_hidden, int vocab, int dim,
+    const uint32_t* __restrict__ bits, const float* __restrict__ scales, int32_t* __restrict__ cand_out) {
+  extern __shared__ float lut[];  // (dim / 4) * 16 floats (32 KiB for dim = 2048)
+  const int r = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int n_groups = dim >> 2;
+  const uint16_t* hrow = hidden + size_t(r) * ld_hidden;
+  const bool use_fwht = (dim > 0) && ((dim & (dim - 1)) == 0) && (dim <= 2048);
+
+  if (use_fwht) {
+    // Stage hidden[r] into lut[0..dim-1], apply 11-stage FWHT in place (~1.5 us), cache each thread's groups in regs,
+    // then expand into the 4-bit LUT across lut[0..dim*4-1] with zero extra SMEM.
+    for (int d = tid; d < dim; d += 256) lut[d] = bf(hrow[d]);
+    __syncthreads();
+    const int half = dim >> 1;
+    for (int h = 1; h < dim; h <<= 1) {
+      const int mask = h - 1;
+      for (int p = tid; p < half; p += 256) {
+        const int i0 = ((p & ~mask) << 1) | (p & mask);
+        const int i1 = i0 + h;
+        const float a = lut[i0], b = lut[i1];
+        lut[i0] = a + b;
+        lut[i1] = a - b;
+      }
+      __syncthreads();
+    }
+    // For dim <= 2048, n_groups <= 512 => at most 2 groups per thread (256 threads).
+    float g_h[2][4];
+    const float inv_sq = rsqrtf(float(dim));
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int g = tid + k * 256;
+      if (g < n_groups) {
+        g_h[k][0] = lut[g * 4 + 0] * inv_sq;
+        g_h[k][1] = lut[g * 4 + 1] * inv_sq;
+        g_h[k][2] = lut[g * 4 + 2] * inv_sq;
+        g_h[k][3] = lut[g * 4 + 3] * inv_sq;
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      const int g = tid + k * 256;
+      if (g < n_groups) {
+        const float h0 = g_h[k][0], h1 = g_h[k][1], h2 = g_h[k][2], h3 = g_h[k][3];
+        const float p01 = h0 + h1, m01 = h0 - h1;
+        const float p23 = h2 + h3, m23 = h2 - h3;
+        float* dst = lut + g * 16;
+        dst[0] = -p01 - p23;  dst[1] =  m01 - p23;  dst[2] = -m01 - p23;  dst[3] =  p01 - p23;
+        dst[4] = -p01 + m23;  dst[5] =  m01 + m23;  dst[6] = -m01 + m23;  dst[7] =  p01 + m23;
+        dst[8] = -p01 - m23;  dst[9] =  m01 - m23;  dst[10] = -m01 - m23; dst[11] =  p01 - m23;
+        dst[12] = -p01 + p23; dst[13] =  m01 + p23; dst[14] = -m01 + p23; dst[15] =  p01 + p23;
+      }
+    }
+    __syncthreads();
+  } else {
+    for (int g = tid; g < n_groups; g += 256) {
+      const uint2 pack = *reinterpret_cast<const uint2*>(hrow + g * 4);
+      const float h0 = bf(uint16_t(pack.x));
+      const float h1 = bf(uint16_t(pack.x >> 16));
+      const float h2 = bf(uint16_t(pack.y));
+      const float h3 = bf(uint16_t(pack.y >> 16));
+      const float p01 = h0 + h1, m01 = h0 - h1;
+      const float p23 = h2 + h3, m23 = h2 - h3;
+      float* dst = lut + g * 16;
+      dst[0] = -p01 - p23;  dst[1] =  m01 - p23;  dst[2] = -m01 - p23;  dst[3] =  p01 - p23;
+      dst[4] = -p01 + m23;  dst[5] =  m01 + m23;  dst[6] = -m01 + m23;  dst[7] =  p01 + m23;
+      dst[8] = -p01 - m23;  dst[9] =  m01 - m23;  dst[10] = -m01 - m23; dst[11] =  p01 - m23;
+      dst[12] = -p01 + p23; dst[13] =  m01 + p23; dst[14] = -m01 + p23; dst[15] =  p01 + p23;
+    }
+    __syncthreads();
+  }
+
+  const int n_tiles = (vocab + 31) >> 5;
+  const int words = dim >> 5;
+  const int total_warps = int(gridDim.x) * kBinWarps;
+  const int g_warp = int(blockIdx.x) * kBinWarps + warp;
+
+  float b1 = -FLT_MAX, b2 = -FLT_MAX;
+  int i1 = 0x7fffffff, i2 = 0x7fffffff;
+
+  for (int tile = g_warp; tile < n_tiles; tile += total_warps) {
+    const int v = lane * n_tiles + tile;
+    const uint32_t* bp = bits + size_t(tile) * words * 32 + lane;
+    float acc = 0.0f;
+    for (int w = 0; w < words; w += 2) {
+      const uint32_t m0 = ld_cs_u32(bp + w * 32);
+      const uint32_t m1 = (w + 1 < words) ? ld_cs_u32(bp + (w + 1) * 32) : 0u;
+      const float* l0 = lut + (w * 8) * 16;
+      acc += l0[0 * 16 + (m0 & 0xFu)];
+      acc += l0[1 * 16 + ((m0 >> 4) & 0xFu)];
+      acc += l0[2 * 16 + ((m0 >> 8) & 0xFu)];
+      acc += l0[3 * 16 + ((m0 >> 12) & 0xFu)];
+      acc += l0[4 * 16 + ((m0 >> 16) & 0xFu)];
+      acc += l0[5 * 16 + ((m0 >> 20) & 0xFu)];
+      acc += l0[6 * 16 + ((m0 >> 24) & 0xFu)];
+      acc += l0[7 * 16 + ((m0 >> 28) & 0xFu)];
+      if (w + 1 < words) {
+        const float* l1 = l0 + 8 * 16;
+        acc += l1[0 * 16 + (m1 & 0xFu)];
+        acc += l1[1 * 16 + ((m1 >> 4) & 0xFu)];
+        acc += l1[2 * 16 + ((m1 >> 8) & 0xFu)];
+        acc += l1[3 * 16 + ((m1 >> 12) & 0xFu)];
+        acc += l1[4 * 16 + ((m1 >> 16) & 0xFu)];
+        acc += l1[5 * 16 + ((m1 >> 20) & 0xFu)];
+        acc += l1[6 * 16 + ((m1 >> 24) & 0xFu)];
+        acc += l1[7 * 16 + ((m1 >> 28) & 0xFu)];
+      }
+    }
+    if (v < vocab) {
+      const float sc = acc * __ldg(scales + size_t(tile) * 32 + lane);
+      if (sc > b1 || (sc == b1 && v < i1)) {
+        b2 = b1;
+        i2 = i1;
+        b1 = sc;
+        i1 = v;
+      } else if (sc > b2 || (sc == b2 && v < i2)) {
+        b2 = sc;
+        i2 = v;
+      }
+    }
+  }
+
+  // Exact warp top-2 extraction (10 instructions, zero SMEM).
+  float w1v = b1;
+  int w1i = i1;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, w1v, o);
+    const int oi = __shfl_xor_sync(0xffffffffu, w1i, o);
+    if (ov > w1v || (ov == w1v && oi < w1i)) {
+      w1v = ov;
+      w1i = oi;
+    }
+  }
+  float w2v = (i1 == w1i) ? b2 : b1;
+  int w2i = (i1 == w1i) ? i2 : i1;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, w2v, o);
+    const int oi = __shfl_xor_sync(0xffffffffu, w2i, o);
+    if (ov > w2v || (ov == w2v && oi < w2i)) {
+      w2v = ov;
+      w2i = oi;
+    }
+  }
+  if (lane == 0) {
+    const int out_c = total_warps * kBinPerWarp;
+    cand_out[size_t(r) * out_c + g_warp * 2 + 0] = (w1i < vocab) ? w1i : -1;
+    cand_out[size_t(r) * out_c + g_warp * 2 + 1] = (w2i < vocab) ? w2i : -1;
+  }
+}
+
 // one warp per (row, candidate): 16-byte loads of the table row
 __global__ void candidate_logits_kernel(const uint16_t* __restrict__ hidden, int64_t ld_hidden, int rows, int dim,
                                         const uint16_t* __restrict__ table, const int32_t* __restrict__ ids, int c,
@@ -359,6 +724,58 @@ extern "C" cudaError_t blz_candidate_logits(const uint16_t* hidden, int64_t ld_h
   candidate_logits_kernel<<<unsigned((warps * 32 + 255) / 256), 256, 0, stream>>>(hidden, ld_hidden, rows, dim, table,
                                                                                    ids, c, out);
   return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_candidate_argmax(const uint16_t* hidden, int64_t ld_hidden, int rows, int dim,
+                                            const uint16_t* table, const int32_t* ids, int c, int col0, float* scratch,
+                                            float* pairs, int64_t* tok_out, int64_t* record_out, cudaStream_t stream) {
+  if (rows == 0 || c <= 0) return cudaSuccess;
+  if (dim % 8 || ld_hidden % 8 || !scratch) return cudaErrorInvalidValue;
+  const int g = (c + 7) / 8 < kCandMaxBlocks ? ((c + 7) / 8 > 0 ? (c + 7) / 8 : 1) : kCandMaxBlocks;
+  candidate_argmax_part_kernel<<<dim3(unsigned(g), unsigned(rows)), 256, 0, stream>>>(hidden, ld_hidden, dim, table,
+                                                                                      ids, c, scratch);
+  candidate_argmax_reduce_kernel<<<unsigned(rows), 256, 0, stream>>>(scratch, g, col0, pairs, tok_out, record_out);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_binary_lm_head_pack(const uint16_t* table, int vocab, int dim, uint32_t* bits_out,
+                                               float* scales_out, cudaStream_t stream) {
+  if (vocab <= 0 || dim <= 0 || (dim % 32) != 0) return cudaErrorInvalidValue;
+  const int n_tiles = (vocab + 31) >> 5;
+  const int padded_rows = n_tiles * 32;
+  const unsigned blocks = unsigned((padded_rows + 3) / 4);
+  const bool use_fwht = ((dim & (dim - 1)) == 0) && (dim <= 2048);
+  const size_t smem = use_fwht ? size_t(4) * dim * sizeof(float) : 0;
+  binary_lm_head_pack_kernel<<<blocks, 128, smem, stream>>>(table, vocab, dim, bits_out, scales_out);
+  return cudaGetLastError();
+}
+
+extern "C" int blz_binary_lm_head_cand_stride(int vocab) {
+  if (vocab <= 0) return 0;
+  const int n_tiles = (vocab + 31) >> 5;
+  const int g = (n_tiles + kBinWarps - 1) / kBinWarps;
+  const int g_blocks = g < kBinMaxBlocks ? (g > 0 ? g : 1) : kBinMaxBlocks;
+  return g_blocks * kBinWarps * kBinPerWarp;
+}
+
+extern "C" cudaError_t blz_binary_lm_head_argmax(const uint16_t* hidden, int64_t ld_hidden, int rows, int vocab,
+                                                 int dim, const uint32_t* bits, const float* scales,
+                                                 const uint16_t* table, int col0, int32_t* cand_buf, float* scratch,
+                                                 float* pairs, int64_t* tok_out, int64_t* record_out,
+                                                 cudaStream_t stream) {
+  if (rows <= 0 || vocab <= 0) return cudaSuccess;
+  if ((dim % 32) != 0 || (ld_hidden % 8) != 0 || dim > 2048 || !bits || !scales || !table || !cand_buf || !scratch) {
+    return cudaErrorInvalidValue;
+  }
+  const int n_tiles = (vocab + 31) >> 5;
+  const int g = (n_tiles + kBinWarps - 1) / kBinWarps;
+  const int g_blocks = g < kBinMaxBlocks ? (g > 0 ? g : 1) : kBinMaxBlocks;
+  const int out_c = g_blocks * kBinWarps * kBinPerWarp;
+  const size_t smem = size_t(dim >> 2) * 16 * sizeof(float);
+  binary_lm_head_screen_kernel<<<dim3(unsigned(g_blocks), unsigned(rows)), 256, smem, stream>>>(
+      hidden, ld_hidden, vocab, dim, bits, scales, cand_buf);
+  return blz_candidate_argmax(hidden, ld_hidden, rows, dim, table, cand_buf, out_c, col0, scratch, pairs, tok_out,
+                              record_out, stream);
 }
 
 extern "C" cudaError_t blz_candidate_pick(const float* logits, const int32_t* ids, int rows, int c, int64_t* token,

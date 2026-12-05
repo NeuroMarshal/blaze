@@ -39,8 +39,8 @@ pub(crate) fn layer_types(t: &Value, n: usize, softmax: LayerKind) -> Result<Vec
         Some(kinds) => kinds
             .iter()
             .map(|k| match k.as_str() {
-                // Qwen4-Exp names its softmax layers by their sparse indexer (QsaConfig)
-                Some("full_attention" | "attention" | "qwen_sparse_attention") => Ok(softmax),
+                // Qwen4 / Qwen4-Exp names its softmax layers by their sparse indexer (QsaConfig)
+                Some("full_attention" | "attention" | "qwen_sparse_attention" | "indexed_attention") => Ok(softmax),
                 Some("linear_attention") => Ok(LayerKind::Linear),
                 other => Err(anyhow!("config: unknown layer type {other:?}")),
             })
@@ -116,6 +116,20 @@ const QWEN4_EXP: Architecture = Architecture {
     ..QWEN35
 };
 
+pub(crate) const QWEN4: Architecture = Architecture {
+    identifiers: &[
+        "qwen4",
+        "qwen4_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+        "Qwen4ForConditionalGeneration",
+        "Qwen4ForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4MoeForCausalLM",
+    ],
+    ..QWEN35
+};
+
 const STANDARD_LOOP: Architecture = Architecture {
     compose: qwen::looped_decoder,
     identifiers: &[
@@ -154,7 +168,7 @@ const RELATIVE_DECODER: Architecture = Architecture {
     ..INKLING
 };
 
-const REGISTERED: &[&Architecture] = &[&QWEN35, &QWEN4_EXP, &STANDARD_LOOP, &INKLING, &RELATIVE_DECODER];
+const REGISTERED: &[&Architecture] = &[&QWEN35, &QWEN4_EXP, &QWEN4, &STANDARD_LOOP, &INKLING, &RELATIVE_DECODER];
 
 impl Architecture {
     pub(crate) fn resolve(root: &Value) -> Result<(&'static Self, &str)> {

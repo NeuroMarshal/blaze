@@ -17,10 +17,10 @@ pub fn requested_effort(request: &Value) -> Option<&Value> {
 }
 
 /// The thinking toggle the request implies: an effort turns it off only when it
-/// is `"none"`; without one, a truthy `reasoning.enabled` turns it on.
+/// is `"none"` or `"off"`; without one, a truthy `reasoning.enabled` turns it on.
 pub fn requested_thinking(request: &Value) -> Option<bool> {
     if let Some(effort) = requested_effort(request) {
-        return Some(effort != "none");
+        return Some(effort != "none" && effort != "off");
     }
     let reasoning = &request["reasoning"];
     let enabled = match reasoning

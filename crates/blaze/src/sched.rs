@@ -95,8 +95,8 @@ struct Active {
     /// read again when it resumes)
     orig_len: usize,
     draft_history_start: usize,
-    /// bit per token id: the ids of the prompt and the output so far, and the most frequent ones (MTP candidate head)
-    seen: Vec<u64>,
+    /// dynamically maintained context + live target top-64 hot candidate set (MTP candidate head, zero language presets)
+    cand_cache: ContextHotCands,
     /// prompt tokens fed so far
     fed: usize,
     generated: Vec<i32>,
@@ -247,10 +247,10 @@ pub struct SchedConfig {
     pub draft_cands: bool,
     /// Max candidate IDs passed per sequence to the MTP candidate head (0: no cap beyond vocabulary).
     pub draft_cand_cap: usize,
-    /// Bitset of special / added token IDs (EOS, </think>, <|im_end|>, tool tags) prioritized above `frequent`.
+    /// Bitset of special / added token IDs (EOS, </think>, <|im_end|>, tool tags) always pinned in the shortlist.
     pub special: Vec<u64>,
-    /// the ids every candidate set starts with (a bit per token id; empty: the lowest FREQUENT_IDS)
-    pub frequent: Vec<u64>,
+    /// Natural Unicode-block token clusters in BPE frequency order (no hardcoded language presets or ratios).
+    pub clusters: crate::text::VocabClusters,
 }
 
 impl SchedConfig {
@@ -259,7 +259,7 @@ impl SchedConfig {
                              engine: &crate::engine::Info, text: &crate::text::Text, step_tokens: usize,
                              max_requests: usize, spec_adaptive: bool) -> Result<Self> {
         use crate::launch::Method;
-        let draft_cands = draft_cand_cap > 0;
+        let draft_cands = draft_cand_cap > 0 && !engine.draft_binary_head;
         let spec_method = match (method, engine.draft_window > 0) {
             (Method::Ngram | Method::None, _) => SpecMethod::Ngram,
             (Method::Suffix, _) | (Method::Auto, false) => SpecMethod::Suffix,
@@ -277,7 +277,7 @@ impl SchedConfig {
             step_tokens, max_requests, spec_adaptive, spec_method, spec_label, draft_cands, draft_cand_cap,
             spec_tokens: limits.tokens, suffix_assist: limits.suffix_assist,
             special: if draft_cands { text.special_ids(engine.vocab) } else { Vec::new() },
-            frequent: if draft_cands { text.frequent_ids(engine.vocab, 12288, 6144, 6144, 3072) } else { Vec::new() },
+            clusters: if draft_cands { text.vocab_clusters(engine.vocab, draft_cand_cap.max(4096)) } else { crate::text::VocabClusters::default() },
         })
     }
 }
@@ -741,7 +741,8 @@ impl Drop for SchedulerLifecycle {
 impl Scheduler {
     pub fn start(engine: Engine, cfg: SchedConfig) -> Self {
         Self::start_worker(cfg.max_requests, "blaze-sched", move |rx, loop_stop, loop_stats| {
-                let mut s = Loop {
+                    let hot_vocab = HotVocab::new(if cfg.draft_cands { engine.info.vocab } else { 0 });
+                    let mut s = Loop {
                     engine,
                     cfg,
                     active: Vec::new(),
@@ -755,6 +756,7 @@ impl Scheduler {
                     tree_calib: TreeCalib::default(),
                     spec_cost: SpecCost::default(),
                     suffix: SuffixCorpus::default(),
+                    hot_vocab,
                     stats: loop_stats,
                     health: crate::health::Health::from_env(),
                     preempted: VecDeque::new(),
@@ -1124,6 +1126,8 @@ struct Loop {
     spec_cost: SpecCost,
     /// suffix decoding: outputs of finished requests
     suffix: SuffixCorpus,
+    /// live decaying server-wide hot token table (like MoE expert heat, zero language presets)
+    hot_vocab: HotVocab,
     stats: Arc<SchedStats>,
     health: crate::health::Health,
     /// requests that gave their KV pages up (the pool was full): they resume before new requests are admitted
@@ -1328,7 +1332,21 @@ impl Loop {
         } else {
             Vec::new()
         };
-        let seen = if self.cfg.draft_cands { seen_set(&req.tokens, &self.cfg.special, &req.stop_ids, self.engine.info.vocab) } else { Vec::new() };
+        let cand_cache = if self.cfg.draft_cands {
+            let vocab = self.engine.info.vocab;
+            let mut cc = ContextHotCands::new(vocab, &self.cfg.special, &req.stop_ids, &req.tokens, &self.cfg.clusters);
+            // Seed server-wide live hot table with recent prompt tokens (capped so huge prompts stay O(1)).
+            let start = req.tokens.len().saturating_sub(2048);
+            for &t in &req.tokens[start..] {
+                if (0..vocab as i64).contains(&t) {
+                    self.hot_vocab.bump(t as i32, 0.5);
+                }
+            }
+            cc.cap = self.cfg.draft_cand_cap;
+            cc
+        } else {
+            ContextHotCands::default()
+        };
         let window = self.engine.info.draft_window;
         let draft_history_start = match seq.draft_history_start {
             Some(hs) if req.tokens.len().saturating_sub(window) <= fed => hs,
@@ -1345,7 +1363,7 @@ impl Loop {
             prefill_secs: 0.0,
             orig_len: req.tokens.len(),
             draft_history_start,
-            seen,
+            cand_cache,
             prompt_set,
             req,
             seq,
@@ -1426,8 +1444,9 @@ impl Loop {
         });
         a.pending = Some(pick);
         a.generated.push(pick);
-        if let Some(w) = a.seen.get_mut(pick as usize / 64) {
-            *w |= 1 << (pick as usize % 64);
+        if self.cfg.draft_cands && pick >= 0 {
+            a.cand_cache.observe(pick, 3.0, &self.cfg.clusters);
+            self.hot_vocab.bump(pick, 1.5);
         }
         if let Some(ix) = a.suffix.as_mut() {
             ix.push(pick);
@@ -1566,8 +1585,15 @@ impl Loop {
         };
         let (idx, items): (Vec<usize>, Vec<_>) = items.into_iter().unzip();
         let cands: Vec<Vec<i32>> = if self.cfg.draft_cands && k > 0 {
+            let cap = self.cfg.draft_cand_cap;
+            self.hot_vocab.maybe_refresh(cap);
+            let clusters = &self.cfg.clusters;
+            let server_hot = &self.hot_vocab.ranked;
             idx.iter()
-                .map(|&i| seen_ids(&self.active[i].seen, &self.cfg.frequent, self.cfg.draft_cand_cap))
+                .map(|&i| {
+                    let a = &mut self.active[i];
+                    a.cand_cache.get(clusters, server_hot, cap).to_vec()
+                })
                 .collect()
         } else {
             Vec::new()
@@ -1695,6 +1721,12 @@ impl Loop {
             let mut row = 0;
             let emitted = crate::speculation::visit_verified_chain(draft, || {
                 let (pick, logprob) = predictions.pick(batch_row, row, &mut self.active[i])?;
+                if self.cfg.draft_cands
+                    && let VerifyPredictions::Sampled(cands_all) = &predictions
+                    && let Some(cand) = cands_all[batch_row].get(row)
+                {
+                    harvest_target_top(&mut self.active[i].cand_cache, &mut self.hot_vocab, &self.cfg.clusters, &cand.top);
+                }
                 row += 1;
                 let (token, stop) = self.emit(i, reservation.position_after(row), pick, logprob);
                 finish = stop;
@@ -2267,6 +2299,9 @@ impl Loop {
                     let a = &mut self.active[i];
                     // Intermediate prefill chunks produce no output: never consume this request's RNG there.
                     let real_output = a.pending.is_some() || a.fed + chunk_len >= a.req.tokens.len();
+                    if self.cfg.draft_cands && real_output {
+                        harvest_target_top(&mut a.cand_cache, &mut self.hot_vocab, &self.cfg.clusters, &c.top);
+                    }
                     let x = if real_output { sample(&c, &a.req.params, &mut a.rng) } else { c.top.first().map_or(0, |c|c.1) };
                     if glog && a.req.constraint.is_some() {
                         let top: Vec<String> = c.top.iter().take(4).map(|(v, t)| format!("{t}:{v:.2}")).collect();
@@ -2380,69 +2415,414 @@ impl Loop {
     }
 }
 
-/// Fallback frequent ids when a tokenizer's frequent set isn't supplied.
-const FREQUENT_IDS: usize = 4096;
-
-/// The request-specific candidate set: special tokens, stop tokens, and prompt tokens (image keys excluded).
-fn seen_set(tokens: &[i64], special: &[u64], stop_ids: &[i32], vocab: usize) -> Vec<u64> {
-    let mut seen = vec![0u64; vocab.div_ceil(64)];
-    if special.len() == seen.len() {
-        seen.copy_from_slice(special);
-    }
-    for &t in stop_ids {
-        if t >= 0 && (t as usize) < vocab {
-            seen[t as usize / 64] |= 1 << (t as usize % 64);
-        }
-    }
-    for &t in tokens {
-        if (0..vocab as i64).contains(&t) {
-            seen[t as usize / 64] |= 1 << (t as usize % 64);
-        }
-    }
-    seen
+/// Server-wide decaying hot token table (analogous to MoE expert heat, zero hardcoded language presets).
+/// Automatically tracks whichever tokens/languages/code domains the server is actively generating.
+#[derive(Default)]
+struct HotVocab {
+    scores: Vec<f32>,
+    touched: Vec<i32>,
+    ranked: Vec<i32>,
+    steps: usize,
 }
 
-/// Collect bits from `bitset` into `out`, skipping any bits in `exclude`, stopping if `limit` is reached.
-fn push_bitset(bitset: &[u64], exclude: Option<&[u64]>, limit: usize, out: &mut Vec<i32>) {
-    for (wi, &w0) in bitset.iter().enumerate() {
-        if out.len() >= limit {
+impl HotVocab {
+    fn new(vocab: usize) -> Self {
+        Self { scores: vec![0.0; vocab], touched: Vec::new(), ranked: Vec::new(), steps: 0 }
+    }
+
+    #[inline]
+    fn bump(&mut self, id: i32, delta: f32) {
+        if id < 0 || delta <= 0.0 {
+            return;
+        }
+        let u = id as usize;
+        if u >= self.scores.len() {
+            return;
+        }
+        if self.scores[u] == 0.0 {
+            self.touched.push(id);
+        }
+        self.scores[u] += delta;
+    }
+
+    fn maybe_refresh(&mut self, cap: usize) {
+        if self.scores.is_empty() || cap == 0 {
+            return;
+        }
+        self.steps += 1;
+        // Refresh quickly at startup (steps 1, 8, 24) then every 64 verify rounds.
+        if self.steps != 1 && self.steps != 8 && self.steps != 24 && !self.steps.is_multiple_of(64) {
+            return;
+        }
+        let scores = &mut self.scores;
+        self.touched.retain(|&id| {
+            let s = &mut scores[id as usize];
+            *s *= 0.985;
+            if *s < 0.05 {
+                *s = 0.0;
+                false
+            } else {
+                true
+            }
+        });
+        self.ranked.clear();
+        self.ranked.extend_from_slice(&self.touched);
+        let keep = cap.min(self.ranked.len());
+        if keep < self.ranked.len() {
+            let scores = &self.scores;
+            self.ranked.select_nth_unstable_by(keep, |&a, &b| {
+                scores[b as usize].total_cmp(&scores[a as usize]).then_with(|| a.cmp(&b))
+            });
+            self.ranked.truncate(keep);
+        }
+        let scores = &self.scores;
+        self.ranked.sort_unstable_by(|&a, &b| {
+            scores[b as usize].total_cmp(&scores[a as usize]).then_with(|| a.cmp(&b))
+        });
+    }
+}
+
+/// Harvest probable next tokens directly from the target model's free `top-64` distribution into both the request's
+/// live context shortlist and the server-wide decaying hot vocabulary.
+fn harvest_target_top(
+    cc: &mut ContextHotCands,
+    hot: &mut HotVocab,
+    clusters: &crate::text::VocabClusters,
+    top: &[(f32, i32)],
+) {
+    let Some(&(max_logit, _)) = top.first() else { return };
+    if !max_logit.is_finite() {
+        return;
+    }
+    for &(logit, tid) in top.iter().take(24) {
+        if tid < 0 || !logit.is_finite() {
+            continue;
+        }
+        let diff = logit - max_logit;
+        if diff < -5.5 {
             break;
         }
-        let ex = exclude.and_then(|e| e.get(wi)).copied().unwrap_or(0);
-        let mut w = w0 & !ex;
-        while w != 0 && out.len() < limit {
-            out.push((wi * 64 + w.trailing_zeros() as usize) as i32);
-            w &= w - 1;
-        }
+        let w = diff.exp().max(0.05);
+        cc.observe(tid, w, clusters);
+        hot.bump(tid, w * 0.5);
     }
 }
 
-/// Up to `cap` sorted candidate IDs: all request-context & special IDs first, then remaining capacity filled from
-/// `frequent` (or `0..FREQUENT_IDS` if empty). Sorted ascending for rank-shard `partition_point` lookup.
-fn seen_ids(context: &[u64], frequent: &[u64], cap: usize) -> Vec<i32> {
-    let limit = if cap == 0 { usize::MAX } else { cap };
-    let mut ids = Vec::new();
-    push_bitset(context, None, limit.saturating_add(1), &mut ids);
-    if ids.len() > limit {
-        return Vec::new();
-    }
-    if ids.len() < limit {
-        if frequent.len() == context.len() {
-            push_bitset(frequent, Some(context), limit, &mut ids);
-        } else {
-            let vocab_est = context.len() * 64;
-            for id in 0..FREQUENT_IDS.min(vocab_est) {
-                if ids.len() >= limit {
-                    break;
+/// Preset-free, context-driven MTP candidate shortlist maintained incrementally in O(log N) per step:
+/// 1. Pinned special & stop tokens (always present).
+/// 2. Live request context tokens (prompt + generated + target top-64 harvest), ranked by heat/recency on 100K+ prompts
+///    so long contexts never collapse to the full 248K vocabulary.
+/// 3. Remaining slots filled proportionally to the natural Unicode-block distribution ACTUALLY observed in this
+///    request's context/harvest (plus a small share of decaying server-wide `HotVocab`), with zero hardcoded language presets.
+#[derive(Default)]
+struct ContextHotCands {
+    vocab: usize,
+    cap: usize,
+    initialized: bool,
+    dirty_rebuild: bool,
+    overflow_bumps: usize,
+    pinned: Vec<i32>,
+    ctx_scores: HashMap<i32, f32>,
+    cluster_weights: HashMap<u16, f32>,
+    cluster_next_thresh: HashMap<u16, f32>,
+    ids: Vec<i32>,
+    in_ids: Vec<u64>,
+    filler_stack: Vec<i32>,
+}
+
+impl ContextHotCands {
+    fn new(
+        vocab: usize,
+        special: &[u64],
+        stop_ids: &[i32],
+        prompt: &[i64],
+        clusters: &crate::text::VocabClusters,
+    ) -> Self {
+        let mut pinned = Vec::new();
+        let mut pin_seen = HashMap::new();
+        for (wi, &w0) in special.iter().enumerate() {
+            let mut w = w0;
+            while w != 0 {
+                let id = (wi * 64 + w.trailing_zeros() as usize) as i32;
+                if (id as usize) < vocab && pin_seen.insert(id, ()).is_none() {
+                    pinned.push(id);
                 }
-                if (context[id / 64] & (1u64 << (id % 64))) == 0 {
-                    ids.push(id as i32);
+                w &= w - 1;
+            }
+        }
+        for &t in stop_ids {
+            if t >= 0 && (t as usize) < vocab && pin_seen.insert(t, ()).is_none() {
+                pinned.push(t);
+            }
+        }
+        let mut cc = Self {
+            vocab,
+            cap: 0,
+            initialized: false,
+            dirty_rebuild: true,
+            overflow_bumps: 0,
+            pinned,
+            ctx_scores: HashMap::new(),
+            cluster_weights: HashMap::new(),
+            cluster_next_thresh: HashMap::new(),
+            ids: Vec::new(),
+            in_ids: vec![0u64; vocab.div_ceil(64)],
+            filler_stack: Vec::new(),
+        };
+        let n = prompt.len();
+        let recent_start = n.saturating_sub(2048);
+        for (idx, &tok) in prompt.iter().enumerate() {
+            if (0..vocab as i64).contains(&tok) {
+                let id = tok as i32;
+                let w = if idx >= recent_start { 2.0 } else { 0.5 };
+                *cc.ctx_scores.entry(id).or_insert(0.0) += w;
+                let cl = clusters.cluster_of(id);
+                *cc.cluster_weights.entry(cl).or_insert(0.0) += w;
+            }
+        }
+        for (&cl, &w) in &cc.cluster_weights {
+            let mut th = 2.0f32;
+            while th <= w {
+                th *= 4.0;
+            }
+            cc.cluster_next_thresh.insert(cl, th);
+        }
+        cc
+    }
+
+    #[inline]
+    fn has_id(&self, id: i32) -> bool {
+        let u = id as usize;
+        let wi = u / 64;
+        wi < self.in_ids.len() && ((self.in_ids[wi] >> (u % 64)) & 1) != 0
+    }
+
+    #[inline]
+    fn mark_id(&mut self, id: i32) {
+        let u = id as usize;
+        self.in_ids[u / 64] |= 1u64 << (u % 64);
+    }
+
+    #[inline]
+    fn unmark_id(&mut self, id: i32) {
+        let u = id as usize;
+        self.in_ids[u / 64] &= !(1u64 << (u % 64));
+    }
+
+    fn observe(&mut self, id: i32, weight: f32, clusters: &crate::text::VocabClusters) {
+        if id < 0 || (id as usize) >= self.vocab || weight <= 0.0 {
+            return;
+        }
+        *self.ctx_scores.entry(id).or_insert(0.0) += weight;
+        let cl = clusters.cluster_of(id);
+        let cw = self.cluster_weights.entry(cl).or_insert(0.0);
+        *cw += weight;
+        let th = self.cluster_next_thresh.entry(cl).or_insert(2.0);
+        if *cw >= *th {
+            while *th <= *cw {
+                *th *= 4.0;
+            }
+            self.dirty_rebuild = true;
+        }
+        if !self.initialized || self.dirty_rebuild || self.cap == 0 {
+            return;
+        }
+        if self.has_id(id) {
+            return;
+        }
+        if self.ids.len() < self.cap {
+            if let Err(pos) = self.ids.binary_search(&id) {
+                self.ids.insert(pos, id);
+                self.mark_id(id);
+            }
+            return;
+        }
+        // Evict one lowest-priority filler that has not become a context/pinned token.
+        while let Some(ev) = self.filler_stack.pop() {
+            if !self.ctx_scores.contains_key(&ev) && self.has_id(ev) {
+                if let Ok(rm) = self.ids.binary_search(&ev) {
+                    self.ids.remove(rm);
+                    self.unmark_id(ev);
+                    if let Err(ins) = self.ids.binary_search(&id) {
+                        self.ids.insert(ins, id);
+                        self.mark_id(id);
+                    }
+                    return;
                 }
             }
         }
+        // Long context (> cap unique context tokens): periodically compact to top-cap hottest tokens.
+        self.overflow_bumps += 1;
+        if self.overflow_bumps >= 32 {
+            self.overflow_bumps = 0;
+            self.dirty_rebuild = true;
+        }
     }
-    ids.sort_unstable();
-    ids
+
+    fn rebuild(&mut self, clusters: &crate::text::VocabClusters, server_hot: &[i32], cap: usize) {
+        self.cap = cap;
+        self.initialized = true;
+        self.dirty_rebuild = false;
+        self.overflow_bumps = 0;
+        self.ids.clear();
+        self.filler_stack.clear();
+        self.in_ids.fill(0);
+        let limit = if cap == 0 { self.vocab } else { cap.min(self.vocab) };
+        if limit == 0 {
+            return;
+        }
+
+        let in_ids = &mut self.in_ids;
+        let ids = &mut self.ids;
+        let filler_stack = &mut self.filler_stack;
+        let try_push = |in_ids: &mut [u64], ids: &mut Vec<i32>, id: i32| -> bool {
+            let u = id as usize;
+            let wi = u / 64;
+            let bit = 1u64 << (u % 64);
+            if wi < in_ids.len() && (in_ids[wi] & bit) == 0 {
+                in_ids[wi] |= bit;
+                ids.push(id);
+                true
+            } else {
+                false
+            }
+        };
+
+        // 1. Pinned special & stop tokens (always present).
+        for &id in &self.pinned {
+            if ids.len() >= limit {
+                break;
+            }
+            try_push(in_ids, ids, id);
+        }
+
+        // 2. Request context + generated + live target top-64 harvested tokens.
+        let ctx_room = limit.saturating_sub(ids.len());
+        if ctx_room > 0 && !self.ctx_scores.is_empty() {
+            if self.ctx_scores.len() <= ctx_room {
+                for &id in self.ctx_scores.keys() {
+                    try_push(in_ids, ids, id);
+                }
+            } else {
+                let mut scored: Vec<(f32, i32)> = self
+                    .ctx_scores
+                    .iter()
+                    .filter(|&(&id, _)| {
+                        let u = id as usize;
+                        (in_ids[u / 64] & (1u64 << (u % 64))) == 0
+                    })
+                    .map(|(&id, &sc)| (sc, id))
+                    .collect();
+                let take = ctx_room.min(scored.len());
+                if take < scored.len() {
+                    scored.select_nth_unstable_by(take, |a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    scored.truncate(take);
+                }
+                for (_, id) in scored {
+                    try_push(in_ids, ids, id);
+                }
+            }
+        }
+
+        // 3. Fill remaining slots: up to 12.5% from live decaying server HotVocab, then strictly proportional to the
+        //    natural Unicode-block distribution observed in this request's context (zero hardcoded language presets).
+        if ids.len() < limit {
+            let rem_total = limit - ids.len();
+            let hot_quota = (rem_total / 8).min(server_hot.len());
+            let mut hot_added = 0usize;
+            for &id in server_hot {
+                if hot_added >= hot_quota || ids.len() >= limit {
+                    break;
+                }
+                if id >= 0 && (id as usize) < self.vocab && try_push(in_ids, ids, id) {
+                    filler_stack.push(id);
+                    hot_added += 1;
+                }
+            }
+
+            if ids.len() < limit {
+                // Collect active clusters sorted descending by observed context weight (keep tiny 1.0 baseline on cluster 0
+                // so ASCII syntax/markdown/thinking tags stay reachable even on 100% non-ASCII prompts).
+                let mut active: Vec<(u16, f32)> = self.cluster_weights.iter().map(|(&c, &w)| (c, w)).collect();
+                if let Some(e) = active.iter_mut().find(|(c, _)| *c == 0) {
+                    e.1 += 1.0;
+                } else {
+                    active.push((0, 1.0));
+                }
+                active.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let total_w: f32 = active.iter().map(|(_, w)| *w).sum::<f32>().max(1e-6);
+                let rem_cluster = limit - ids.len();
+                let mut cursors: Vec<usize> = vec![0; active.len()];
+                // Proportional pass
+                for (ci, &(cl, w)) in active.iter().enumerate() {
+                    if ids.len() >= limit {
+                        break;
+                    }
+                    let quota = ((rem_cluster as f64) * (w as f64 / total_w as f64)).round() as usize;
+                    if quota == 0 {
+                        continue;
+                    }
+                    if let Some(list) = clusters.ranked.get(&cl) {
+                        let mut added = 0usize;
+                        let mut p = cursors[ci];
+                        while p < list.len() && added < quota && ids.len() < limit {
+                            let id = list[p];
+                            p += 1;
+                            if id >= 0 && (id as usize) < self.vocab && try_push(in_ids, ids, id) {
+                                filler_stack.push(id);
+                                added += 1;
+                            }
+                        }
+                        cursors[ci] = p;
+                    }
+                }
+                // Spillover pass: if any small cluster ran out, give leftover slots to the remaining active clusters
+                if ids.len() < limit {
+                    for (ci, &(cl, _)) in active.iter().enumerate() {
+                        if ids.len() >= limit {
+                            break;
+                        }
+                        if let Some(list) = clusters.ranked.get(&cl) {
+                            let mut p = cursors[ci];
+                            while p < list.len() && ids.len() < limit {
+                                let id = list[p];
+                                p += 1;
+                                if id >= 0 && (id as usize) < self.vocab && try_push(in_ids, ids, id) {
+                                    filler_stack.push(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Final fallback: remaining server hot tokens, then raw BPE frequency order (0..vocab).
+            for &id in server_hot {
+                if ids.len() >= limit {
+                    break;
+                }
+                if id >= 0 && (id as usize) < self.vocab && try_push(in_ids, ids, id) {
+                    filler_stack.push(id);
+                }
+            }
+            for id in 0..self.vocab as i32 {
+                if ids.len() >= limit {
+                    break;
+                }
+                if try_push(in_ids, ids, id) {
+                    filler_stack.push(id);
+                }
+            }
+        }
+        ids.sort_unstable();
+    }
+
+    fn get(&mut self, clusters: &crate::text::VocabClusters, server_hot: &[i32], cap: usize) -> &[i32] {
+        if !self.initialized || self.dirty_rebuild || self.cap != cap {
+            self.rebuild(clusters, server_hot, cap);
+        }
+        &self.ids
+    }
 }
 
 /// Chain length of an EAGLE-4 call: the longest any of its requests wants.
@@ -2556,18 +2936,46 @@ mod tests {
         let mut special = vec![0u64; vocab.div_ceil(64)];
         let eos = 248_310usize;
         special[eos / 64] |= 1 << (eos % 64);
-        let mut freq = vec![0u64; vocab.div_ceil(64)];
-        for id in 0..8192 {
-            freq[id / 64] |= 1 << (id % 64);
+
+        // Synthetic natural clusters: cluster 0 (low IDs 0..5000), cluster 4 (high IDs 160_000..165_000)
+        let mut token_cluster = vec![0u16; vocab];
+        let mut ranked: HashMap<u16, Vec<i32>> = HashMap::new();
+        for id in 0..5000i32 {
+            token_cluster[id as usize] = 0;
+            ranked.entry(0).or_default().push(id);
         }
-        let mut s = seen_set(&[5, 100_000, 248_319, 1 << 62, -3, 300_000], &special, &[248_315], vocab);
-        // Tight cap smaller than `frequent` still preserves high context, stop, and special IDs.
-        let ids = seen_ids(&s, &freq, 4096);
-        assert_eq!(ids.len(), 4096);
+        for id in 160_000..165_000i32 {
+            token_cluster[id as usize] = 4;
+            ranked.entry(4).or_default().push(id);
+        }
+        let clusters = crate::text::VocabClusters { token_cluster, ranked };
+
+        // Prompt dominated by cluster-4 tokens automatically allocates majority of shortlist to cluster 4 (high IDs!)
+        // without any hardcoded language presets, while keeping pinned special/stop tokens and sorted ascending order.
+        let prompt: Vec<i64> = (160_000..160_030).chain([5, 100_000, 248_319, 1 << 62, -3, 300_000]).collect();
+        let mut cc = ContextHotCands::new(vocab, &special, &[248_315], &prompt, &clusters);
+        let mut hot = HotVocab::new(vocab);
+        let ids = cc.get(&clusters, &hot.ranked, 1024).to_vec();
+        assert_eq!(ids.len(), 1024);
         assert!(ids.windows(2).all(|w| w[0] < w[1]));
         assert!(ids.contains(&100_000) && ids.contains(&248_310) && ids.contains(&248_315) && ids.contains(&248_319) && !ids.contains(&300_000));
-        s[200_000 / 64] |= 1 << (200_000 % 64);
-        assert!(seen_ids(&s, &freq, 4096).contains(&200_000));
-        assert!(seen_ids(&s, &freq, 2).is_empty());
+        let cl4_count = ids.iter().filter(|&&id| (160_000..165_000).contains(&id)).count();
+        assert!(cl4_count > 700, "expected majority cluster-4 tokens from context, got {cl4_count}");
+
+        // Live target top-64 harvesting pulls probable tokens directly into the shortlist & HotVocab.
+        harvest_target_top(&mut cc, &mut hot, &clusters, &[(10.0, 200_123), (8.5, 200_456), (1.0, 200_999)]);
+        let ids2 = cc.get(&clusters, &hot.ranked, 1024);
+        assert_eq!(ids2.len(), 1024);
+        assert!(ids2.windows(2).all(|w| w[0] < w[1]));
+        assert!(ids2.contains(&200_123) && ids2.contains(&200_456) && !ids2.contains(&200_999));
+
+        // Long context (> cap unique tokens) keeps pinned + top-cap hottest tokens instead of collapsing to empty!
+        for tok in 50_000..52_000i32 {
+            cc.observe(tok, 1.0, &clusters);
+        }
+        let ids3 = cc.get(&clusters, &hot.ranked, 1024);
+        assert_eq!(ids3.len(), 1024);
+        assert!(ids3.windows(2).all(|w| w[0] < w[1]));
+        assert!(ids3.contains(&248_310) && ids3.contains(&248_315));
     }
 }

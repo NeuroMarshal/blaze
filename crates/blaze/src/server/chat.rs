@@ -351,6 +351,22 @@ async fn run(st: Arc<AppState>, body: &mut Value) -> Checked<Response> {
     #[allow(deprecated)]
     let max_tokens = p.request.max_completion_tokens.or(p.request.max_tokens).map(|x| x as usize).unwrap_or(st.cfg.default_max_tokens);
     let mut spec = Spec::of(&st, body, max_tokens, think_budget(&st, body, p.starts_in_reasoning), p.instruct)?;
+    // SGLang's separate_reasoning=false leaves the reasoning in the content
+    let separate = body.get("separate_reasoning").and_then(Value::as_bool).unwrap_or(true);
+    // Keep parser-owned structural markers (e.g. Qwen4's `<think>`/`</think>` and `<tool_call>`/`</tool_call>`)
+    // when the checkpoint's tokenizer flags them `special: true`, so reasoning/tool parsers can see them.
+    // EOS/stop tokens are already filtered by `Gen::next` before detokenization.
+    if body.get("skip_special_tokens").is_none() {
+        let needs_think_markers = separate
+            && st.cfg.reasoning_parser.is_some()
+            && (st.text.is_special_token("</think>") || st.text.is_special_token("<think>"));
+        let needs_tool_markers = p.tools_enabled
+            && st.cfg.tool_parser.is_some()
+            && (st.text.is_special_token("<tool_call>") || st.text.is_special_token("</tool_call>"));
+        if needs_think_markers || needs_tool_markers {
+            spec.skip_special = false;
+        }
+    }
     // images: encoded now (the prompt fits the context), their rows in the token list become prefix-cache keys
     let mut tokens = p.tokens;
     if !images.is_empty() {
@@ -363,8 +379,6 @@ async fn run(st: Arc<AppState>, body: &mut Value) -> Checked<Response> {
     let gens = submit_n(&st, &tokens, &spec, n, 0, &|| constraint_of(&st, body, after, p.forced_call.as_deref()))?;
     let tools = blaze_chat::chat_tool_definitions(p.request.tools.as_deref(), &p.request.messages)
         .map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
-    // SGLang's separate_reasoning=false leaves the reasoning in the content
-    let separate = body.get("separate_reasoning").and_then(Value::as_bool).unwrap_or(true);
     let processor = ChatResponseProcessor::new(
         p.tools_enabled.then(|| st.cfg.tool_parser.clone()).flatten(),
         st.cfg.reasoning_parser.clone().filter(|_| separate),

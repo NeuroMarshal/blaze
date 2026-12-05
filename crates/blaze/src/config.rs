@@ -69,7 +69,7 @@ pub struct HcConfig {
     pub lowrank: usize,
 }
 
-/// Per-layer n-gram embedding (Qwen4-Exp PLE).
+/// Per-layer n-gram embedding (Qwen4 / Qwen4-Exp PLE).
 #[derive(Debug, Clone)]
 pub struct PleConfig {
     /// Decoder layers that add a PLE embedding to their streams.
@@ -78,6 +78,8 @@ pub struct PleConfig {
     pub heads_per_ngram: usize,
     pub embed_dim: usize,
     pub conv_kernel: usize,
+    pub vocab_size_base: usize,
+    pub seed: u64,
 }
 
 /// Slots of one row of the QSA selection table (the selected keys of one query row).
@@ -257,7 +259,9 @@ impl ModelConfig {
             !has_relative || layers.iter().all(|&kind| kind == LayerKind::Relative),
             "checkpoint mixes relative Attention with standard/linear Attention layers"
         );
-        let eos = t.get("eos_token_id").or_else(|| root.get("eos_token_id")).and_then(Value::as_i64);
+        let eos = t.get("eos_token_id").or_else(|| root.get("eos_token_id")).and_then(|v| {
+            v.as_i64().or_else(|| v.as_array().and_then(|a| a.first()).and_then(Value::as_i64))
+        });
         Ok(Self {
             architecture: architecture.to_owned(),
             checkpoint_layout: layout,
@@ -310,6 +314,11 @@ mod tests {
             "text_config": {"model_type": "qwen3_5_moe_text"},
             "architectures": ["UnknownOuterClass", "Qwen3_5MoeForConditionalGeneration"],
         })).unwrap(), (&crate::architecture::QWEN35, "Qwen3_5MoeForConditionalGeneration"));
+        assert_eq!(Architecture::resolve(&json!({
+            "model_type": "qwen4_moe",
+            "text_config": {"model_type": "qwen4_moe_text"},
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+        })).unwrap(), (&crate::architecture::QWEN4, "Qwen4MoeForConditionalGeneration"));
         assert_eq!(Architecture::resolve(&json!({
             "architectures": ["UnknownOuterClass", "Inkling2LoopForCausalLM"],
         })).unwrap(), (&crate::architecture::INKLING, "Inkling2LoopForCausalLM"));

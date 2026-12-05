@@ -352,6 +352,79 @@ int main() {
     std::printf("candidate merge invalid: %s\n", ok ? "ok" : "FAIL");
     fails += !ok;
   }
+  // 1-bit binary LM-head pack + 2-stage full-vocab argmax (exact top-1 match & latency benchmark at Qwen4 248320x2048).
+  {
+    const int vocab = 248320, dim = 2048, rows = 2;
+    std::vector<uint16_t> tbl(size_t(vocab) * dim);
+    for (size_t i = 0; i < tbl.size(); ++i) tbl[i] = bf(n01(rng) * 0.02f);
+    // Construct queries pointing near two arbitrary vocab rows (one low ASCII, one high Cyrillic 220K+)
+    const int targets[2] = {17, 223456};
+    std::vector<uint16_t> h(size_t(rows) * dim);
+    for (int r = 0; r < rows; ++r) {
+      for (int d = 0; d < dim; ++d) {
+        const float w = fb(tbl[size_t(targets[r]) * dim + d]);
+        h[size_t(r) * dim + d] = bf(w * 20.0f + n01(rng) * 0.10f);
+      }
+    }
+    uint16_t *dtbl = up(tbl), *dh = up(h);
+    const int n_tiles = (vocab + 31) / 32;
+    uint32_t* dbits = nullptr;
+    float *dscales = nullptr, *dscratch = nullptr, *dpairs = nullptr;
+    int32_t* dcands = nullptr;
+    int64_t *dtok = nullptr, *drec = nullptr;
+    const int c_stride = blz_binary_lm_head_cand_stride(vocab);
+    check(cudaMalloc(&dbits, size_t(n_tiles) * (dim / 32) * 32 * sizeof(uint32_t)), "malloc bits");
+    check(cudaMalloc(&dscales, size_t(n_tiles) * 32 * sizeof(float)), "malloc scales");
+    check(cudaMalloc(&dcands, size_t(rows) * c_stride * sizeof(int32_t)), "malloc cands");
+    check(cudaMalloc(&dscratch, size_t(rows) * 280 * sizeof(float)), "malloc scratch");
+    check(cudaMalloc(&dpairs, size_t(rows) * 2 * sizeof(float)), "malloc pairs");
+    check(cudaMalloc(&dtok, size_t(rows) * sizeof(int64_t)), "malloc tok");
+    check(cudaMalloc(&drec, size_t(rows) * sizeof(int64_t)), "malloc rec");
+
+    check(blz_binary_lm_head_pack(dtbl, vocab, dim, dbits, dscales, 0), "binary pack");
+    check(blz_binary_lm_head_argmax(dh, dim, rows, vocab, dim, dbits, dscales, dtbl, 0, dcands, dscratch, dpairs, dtok,
+                                    drec, 0),
+          "binary argmax");
+    check(cudaDeviceSynchronize(), "sync");
+    const auto gtok = down(dtok, rows);
+    const auto grec = down(drec, rows);
+    const auto gpairs = down(dpairs, rows * 2);
+    // Exact CPU reference for rows
+    int bad = 0;
+    for (int r = 0; r < rows; ++r) {
+      double best = -1e300;
+      int bid = -1;
+      for (int v = 0; v < vocab; ++v) {
+        double acc = 0.0;
+        for (int d = 0; d < dim; ++d) acc += double(fb(h[size_t(r) * dim + d])) * fb(tbl[size_t(v) * dim + d]);
+        if (acc > best) best = acc, bid = v;
+      }
+      bad += (gtok[r] != bid) || (grec[r] != bid) || (int(gpairs[r * 2 + 1]) != bid);
+    }
+    // Benchmark single-row latency (typical decode draft step!)
+    cudaEvent_t e0, e1;
+    check(cudaEventCreate(&e0), "e0");
+    check(cudaEventCreate(&e1), "e1");
+    for (int i = 0; i < 10; ++i)
+      check(blz_binary_lm_head_argmax(dh, dim, 1, vocab, dim, dbits, dscales, dtbl, 0, dcands, dscratch, nullptr, dtok,
+                                      drec, 0),
+            "warm");
+    check(cudaEventRecord(e0), "rec0");
+    for (int i = 0; i < 100; ++i)
+      check(blz_binary_lm_head_argmax(dh, dim, 1, vocab, dim, dbits, dscales, dtbl, 0, dcands, dscratch, nullptr, dtok,
+                                      drec, 0),
+            "bench");
+    check(cudaEventRecord(e1), "rec1");
+    check(cudaEventSynchronize(e1), "sync1");
+    float ms = 0.0f;
+    check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+    std::printf("binary_lm_head (248320x2048, cands=%d): %d mismatches, %.1f us/row %s\n", c_stride, bad, ms * 10.0f,
+                bad ? "FAIL" : "ok");
+    fails += bad;
+    cudaEventDestroy(e0), cudaEventDestroy(e1);
+    cudaFree(dtbl), cudaFree(dh), cudaFree(dbits), cudaFree(dscales), cudaFree(dcands), cudaFree(dscratch);
+    cudaFree(dpairs), cudaFree(dtok), cudaFree(drec);
+  }
   std::printf("%s\n", fails ? "FAILED" : "PASS");
   return fails ? 1 : 0;
 }

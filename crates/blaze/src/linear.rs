@@ -126,6 +126,23 @@ mod bf16_tests {
         std::fs::remove_dir_all(&dir)?;
         test
     }
+
+    #[test]
+    fn fp8_e4m3fn_encoding_bounds_and_accuracy() {
+        assert_eq!(f32_to_e4m3fn(0.0), 0x00);
+        assert_eq!(f32_to_e4m3fn(-0.0), 0x80);
+        assert_eq!(f32_to_e4m3fn(1.0), 0x38);
+        assert_eq!(f32_to_e4m3fn(-1.0), 0xB8);
+        assert_eq!(f32_to_e4m3fn(448.0), 0x7E);
+        assert_eq!(f32_to_e4m3fn(1000.0), 0x7E);
+        assert_eq!(f32_to_e4m3fn(-1000.0), 0xFE);
+        assert_eq!(f32_to_e4m3fn(f32::NAN), 0x00);
+        // Never emit NaN codes 0x7F / 0xFF
+        for i in -5000..=5000 {
+            let c = f32_to_e4m3fn(i as f32 * 0.12345);
+            assert_ne!(c & 0x7F, 0x7F);
+        }
+    }
 }
 
 enum Store {
@@ -336,10 +353,117 @@ pub(crate) fn nvfp4_mma(ctx: &LinCtx, w: &Nvfp4Ref, x: *const u16, ldx: usize, m
     unsafe { product.nvfp4(w.codes, w.scales, w.alpha, split, tiles, s) }
 }
 
+/// Round-to-nearest-even finite float to IEEE FP8 E4M3FN (max 448.0, never emits NaN 0x7F/0xFF).
+fn f32_to_e4m3fn(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let sign = if v.is_sign_negative() { 0x80u8 } else { 0u8 };
+    let a = v.abs().min(448.0f32);
+    if a == 0.0 {
+        return sign;
+    }
+    let bits = a.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mant = bits & 0x7F_FFFF;
+    if exp < -9 {
+        return sign;
+    }
+    if exp < -6 {
+        // Subnormal in E4M3FN: value = m * 2^-9, m in 0..8
+        let shift = -6 - exp; // 1..=3
+        let sig = (1u32 << 23) | mant; // 1.mant * 2^23
+        let total_shift = 20 + shift; // 21..=23
+        let half_lsb = 1u32 << (total_shift - 1);
+        let q = sig >> total_shift;
+        let rem = sig & ((1u32 << total_shift) - 1);
+        let rounded = if rem > half_lsb || (rem == half_lsb && (q & 1) != 0) { q + 1 } else { q };
+        return sign | (rounded as u8);
+    }
+    // Normal in E4M3FN: unbiased exp in -6..=8, biased e in 1..=15
+    let mut e = (exp + 7) as u32;
+    let q = mant >> 20;
+    let rem = mant & 0xF_FFFF;
+    let mut m = if rem > 0x8_0000 || (rem == 0x8_0000 && (q & 1) != 0) { q + 1 } else { q };
+    if m == 8 {
+        m = 0;
+        e += 1;
+    }
+    if e > 15 || (e == 15 && m >= 7) {
+        return sign | 0x7Eu8; // max finite = 448.0
+    }
+    sign | ((e as u8) << 3) | (m as u8)
+}
+
 impl Linear {
     /// A layer with no weights (`run` writes nothing): a part of the model another pipeline stage computes.
     pub fn empty(n: usize, k: usize) -> Self {
         Self { parts: Vec::new(), n, k, a16: false }
+    }
+
+    /// Load BF16 `modules` quantized on-the-fly to per-row FP8 E4M3FN (halves VRAM & GEMV bandwidth for drafters).
+    /// Falls back to standard `Linear::load` if any module is not BF16 or `k` is not a multiple of 128.
+    pub fn load_bf16_as_fp8(ckpt: &Checkpoint, quant: &QuantConfig, modules: &[(String, Cut)], s: &Stream) -> Result<Self> {
+        ensure!(!modules.is_empty(), "a linear projection needs at least one tensor");
+        let mut specs = Vec::with_capacity(modules.len());
+        let mut k_local = None;
+        let mut total_n = 0usize;
+        for (name, cut) in modules {
+            let wname = format!("{name}.weight");
+            let Ok(info) = ckpt.info(&wname) else {
+                return Self::load(ckpt, quant, modules, s);
+            };
+            if info.dtype != Dtype::Bf16 || info.shape.len() < 2 {
+                return Self::load(ckpt, quant, modules, s);
+            }
+            let full_n = info.shape[0];
+            let full_k: usize = info.shape[1..].iter().product();
+            let (rows, cols) = cut.regions(name, full_n, full_k)?;
+            let k = cols.len();
+            if !k.is_multiple_of(128) || *k_local.get_or_insert(k) != k {
+                return Self::load(ckpt, quant, modules, s);
+            }
+            let n: usize = rows.iter().map(|r| r.len()).sum();
+            total_n += n;
+            specs.push((wname, full_k, rows, cols, n));
+        }
+        let k = k_local.unwrap();
+        let mut codes_host = vec![0u8; total_n * k];
+        let mut alpha_host = vec![0f32; total_n];
+        let mut out_row = 0usize;
+        for (wname, full_k, rows, cols, _n) in specs {
+            let raw = ckpt.bytes(&wname)?;
+            for rr in rows {
+                for r in rr {
+                    let row_off = (r * full_k + cols.start) * 2;
+                    let slice = &raw[row_off..row_off + k * 2];
+                    let mut amax = 0.0f32;
+                    for c in slice.chunks_exact(2) {
+                        let v = half::bf16::from_le_bytes([c[0], c[1]]).to_f32().abs();
+                        if v > amax {
+                            amax = v;
+                        }
+                    }
+                    let scale = if amax > 0.0 { amax / 448.0f32 } else { 1.0f32 };
+                    let inv = 1.0f32 / scale;
+                    alpha_host[out_row] = scale;
+                    let dst = &mut codes_host[out_row * k..(out_row + 1) * k];
+                    for (d, c) in dst.iter_mut().zip(slice.chunks_exact(2)) {
+                        let v = half::bf16::from_le_bytes([c[0], c[1]]).to_f32();
+                        *d = f32_to_e4m3fn(v * inv);
+                    }
+                    out_row += 1;
+                }
+            }
+        }
+        let codes = DevBuf::from_slice(&codes_host)?;
+        let alpha = DevBuf::from_slice(&alpha_host)?;
+        let part = Part {
+            store: Store::Fp8 { codes, block_scale: None, block_n: 1, alpha },
+            col: 0,
+            n: total_n,
+        };
+        Ok(Self { parts: vec![part], n: total_n, k, a16: false })
     }
 
     /// Load `modules` (name without `.weight`, cut) stacked in order.

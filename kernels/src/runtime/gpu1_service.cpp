@@ -18,8 +18,8 @@ void check(cudaError_t e, const char* what) {
   }
 }
 
-// Token buckets match the rows kernels' column specializations.
-int bucket(int tokens) { return tokens <= 1 ? 1 : tokens <= 2 ? 2 : tokens <= 4 ? 4 : tokens <= 8 ? 8 : 16; }
+// Token buckets match decode/verify step widths exactly up to 5 tokens (ngram 0..4), avoiding extra PCIe stalls.
+int bucket(int tokens) { return tokens <= 5 ? (tokens < 1 ? 1 : tokens) : tokens <= 8 ? 8 : 16; }
 
 }  // namespace
 
@@ -37,7 +37,7 @@ Gpu1Service::Gpu1Service(int device, const blz_moe_layer& layer, uint8_t* mail_h
   check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream");
   // Build every bucket's graph now: capturing later, while GPU0's wait kernel spins for this service, would make the
   // first launch load modules lazily, and module loading waits for the device to idle (a deadlock).
-  for (int b : {1, 2, 4, 8, 16}) graph_for(b);
+  for (int b : {1, 2, 3, 4, 5, 8, 16}) graph_for(b);
   check(cudaStreamSynchronize(stream_), "warm-up");
   thread_ = std::thread([this] { run(); });
 }
@@ -75,18 +75,21 @@ void Gpu1Service::run() {
   auto* hdr = reinterpret_cast<blz_mail_header*>(mail_host_);
   uint32_t last = initial_seq_;
   auto last_work = std::chrono::steady_clock::now();
+  unsigned spins = 0;
   while (!stop_.load(std::memory_order_acquire)) {
     const uint64_t req = __atomic_load_n(&hdr->req, __ATOMIC_ACQUIRE);
     const uint32_t seq = blz_req_seq(req);
     if (seq != last) {
       last = seq;
       if (blz_req_gpu1(req) > 0) {
-        // The graph imports the items (and seq) from the mailbox itself; the bucket only bounds the columns.
+        // The graph imports the items (and seq) from the mailbox itself; the bucket bounds the columns.
         check(cudaGraphLaunch(graph_for(hdr->tokens), stream_), "launch");
         served_.fetch_add(1, std::memory_order_relaxed);
       }
+      spins = 0;
       last_work = std::chrono::steady_clock::now();
-    } else if (std::chrono::steady_clock::now() - last_work < std::chrono::milliseconds(50)) {
+    } else if ((++spins & 255u) != 0 ||
+               std::chrono::steady_clock::now() - last_work < std::chrono::milliseconds(50)) {
       _mm_pause();
     } else {
       std::this_thread::sleep_for(std::chrono::microseconds(100));

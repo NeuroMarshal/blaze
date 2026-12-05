@@ -46,6 +46,12 @@ cudaError_t blz_ngram_hash(const int64_t* tokens, const int32_t* seq_start, cons
 cudaError_t blz_ple_gate(const uint16_t* key_n, const uint16_t* query_n, const uint16_t* value, int rows, int hc,
                          int dim, uint16_t* gated, cudaStream_t stream);
 
+/// \brief Fused PLE gate + conv grouped RMSNorm: writes both `gated` and `gated_n = grouped_rmsnorm(gated, norm_conv)`
+/// in a single kernel launch keeping `gated` in on-chip shared memory (eliminates DRAM re-read of [rows, hc * dim]).
+cudaError_t blz_ple_gate_norm(const uint16_t* key_n, const uint16_t* query_n, const uint16_t* value,
+                              const uint16_t* norm_conv, float eps, int rows, int hc, int dim, uint16_t* gated,
+                              uint16_t* gated_n, cudaStream_t stream);
+
 /// \brief PLE short convolution and residual add: per channel c of gated_n ([rows, channels]), a depthwise conv of
 /// `kernel` taps `dilation` rows apart over the sequence (state [slots, channels, (kernel - 1) * dilation] bf16 holds the
 /// previous inputs), streams[m, c] = bf16(streams + bf16(gated + bf16(silu(conv)))). With `write_state` the state

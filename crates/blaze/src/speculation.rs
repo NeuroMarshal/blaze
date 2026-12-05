@@ -455,13 +455,17 @@ impl<T: Copy + Eq> ChainTracker<T> {
 pub(crate) struct SpecCost {
     /// seconds of a plain decode step including the next draft, by batch size
     decode: Vec<f64>,
+    /// sample counts per decode batch size (sample #1 may include CUDA graph capture; sample #2 resets the EMA)
+    decode_n: Vec<u32>,
     /// seconds of a verify round (verify + commit + next draft), by rows in the step
     verify: Vec<f64>,
+    /// sample counts per verify row count (sample #1 may include CUDA graph capture; sample #2 resets the EMA)
+    verify_n: Vec<u32>,
 }
 
 impl SpecCost {
     pub(crate) fn choose_after_baseline(&self, max: &[usize], acc: &[&Acceptance]) -> Vec<usize> {
-        if self.decode.is_empty() { return vec![0; max.len()]; }
+        if !self.decode.iter().any(|&t| t > 0.0) { return vec![0; max.len()]; }
         self.choose(max, acc)
     }
 
@@ -470,19 +474,33 @@ impl SpecCost {
     }
 
     pub(crate) fn note_decode(&mut self, sequences: usize, seconds: f64) {
-        Self::note(&mut self.decode, sequences, seconds);
+        Self::note(&mut self.decode, &mut self.decode_n, sequences, seconds);
     }
 
     pub(crate) fn note_verify(&mut self, rows: usize, seconds: f64) {
-        Self::note(&mut self.verify, rows, seconds);
+        Self::note(&mut self.verify, &mut self.verify_n, rows, seconds);
     }
 
-    fn note(table: &mut Vec<f64>, n: usize, t: f64) {
+    fn note(table: &mut Vec<f64>, counts: &mut Vec<u32>, n: usize, t: f64) {
         if table.len() <= n {
             table.resize(n + 1, 0.0);
+            counts.resize(n + 1, 0);
         }
+        let c = &mut counts[n];
         let x = &mut table[n];
-        *x = if *x == 0.0 { t } else { 0.8 * *x + 0.2 * t };
+        *c = c.saturating_add(1);
+        if *c == 1 {
+            // First execution of a shape often includes one-time CUDA graph capture (30-100ms).
+            // Don't poison the bucket with a capture spike; wait for sample #2 (steady-state replay) to anchor it.
+            return;
+        }
+        if *c == 2 || *x == 0.0 {
+            *x = t;
+        } else {
+            // Clamp transient spikes (e.g. cold page fault) so a single outlier never locks out deeper drafts.
+            let clamped = t.min(*x * 2.5);
+            *x = 0.8 * *x + 0.2 * clamped;
+        }
     }
 
     /// Measured value at n, else interpolated between the nearest measured sizes (constant beyond them).
@@ -585,6 +603,22 @@ mod tests {
         assert_eq!(SpecCost::lookup(&table, 1), Some(1.0));
         assert_eq!(SpecCost::lookup(&table, 2), Some(2.0));
         assert_eq!(SpecCost::lookup(&table, 4), Some(3.0));
+    }
+
+    #[test]
+    fn speculation_cost_ignores_graph_capture_spike() {
+        let mut cost = SpecCost::default();
+        // First decode & verify samples simulate a 60ms CUDA graph capture spike.
+        cost.note_decode(1, 0.060);
+        cost.note_verify(5, 0.080);
+        // Steady-state samples anchor the EMA cleanly without being poisoned.
+        cost.note_decode(1, 0.010);
+        cost.note_verify(5, 0.012);
+        let mut acc = Acceptance::default();
+        for _ in 0..8 {
+            acc.note(3, 4);
+        }
+        assert_eq!(cost.choose(&[4], &[&acc]), vec![4]);
     }
 
     #[test]

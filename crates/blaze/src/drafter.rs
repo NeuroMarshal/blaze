@@ -151,6 +151,13 @@ impl Drafter {
         }
     }
 
+    pub fn uses_binary_head(&self) -> bool {
+        match self {
+            Self::Mtp(d) => d.uses_binary_head(),
+            Self::Eagle(_) | Self::DFlash(_) => false,
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self {
             Self::Eagle(d) => d.describe(),

@@ -347,7 +347,8 @@ void HybridMoe::swap_gpu_ram(int max_moves) {
     if (loading_[i]) continue;
     const Tier t = placement_.tier[i];
     if (t == Tier::kRam) hot.push_back(i);
-    else if ((t == Tier::kGpu0 && placement_.slot[i] < capacity_[0]) || t == Tier::kGpu1) cold.push_back(i);
+    else if (!layer_resident_[i / E] && ((t == Tier::kGpu0 && placement_.slot[i] < capacity_[0]) || t == Tier::kGpu1))
+      cold.push_back(i);
   }
   select(hot, score_, size_t(max_moves), true, cfg_.rank_experts);
   select(cold, score_, size_t(max_moves), false, cfg_.rank_experts);

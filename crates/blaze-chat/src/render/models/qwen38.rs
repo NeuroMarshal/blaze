@@ -136,6 +136,14 @@ fn template_args(
             .filter(|effort| !effort.is_null())
             .cloned()
     });
+    // Map OpenAI effort aliases onto Qwen4/Qwen3.8's supported tiers (`xhigh`, `high`, `low`, `off`).
+    let effort = effort.map(|v| match v.as_str() {
+        Some("none") => Value::String("off".to_owned()),
+        Some("minimal") => Value::String("low".to_owned()),
+        Some("medium") => Value::String("high".to_owned()),
+        Some("max") => Value::String("xhigh".to_owned()),
+        _ => v,
+    });
     // `_apply_jinja_template`: the kwargs override the effort, a default one included.
     let mut args: HashMap<String, Value> = effort
         .map(|effort| ("reasoning_effort".to_owned(), effort))

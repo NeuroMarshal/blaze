@@ -445,6 +445,8 @@ pub struct Info {
     pub qsa_budget: usize,
     /// attention window of the EAGLE-4 drafter (0: none loaded)
     pub draft_window: usize,
+    /// MTP drafter uses GPU 1-bit full-vocabulary screening (no CPU candidate shortlist needed)
+    pub draft_binary_head: bool,
     /// branching levels a tree verify can hold (0: no tree verify)
     pub tree_levels: usize,
     /// most verify rows per sequence
@@ -716,6 +718,7 @@ fn worker_main(
                 page: r.model.page_size(),
                 qsa_budget: r.model.qsa_budget(),
                 draft_window: r.draft.as_ref().map_or(0, |d| d.window()),
+                draft_binary_head: r.draft.as_ref().is_some_and(|d| d.uses_binary_head()),
                 tree_levels: if r.model.has_tree() { r.model.opts.tree_levels } else { 0 },
                 max_verify: r.model.opts.max_verify,
                 tree_width: if r.model.has_tree() { r.model.opts.tree_width } else { 0 },
@@ -725,7 +728,8 @@ fn worker_main(
                                                    info.ctx_stride as f32, info.vocab as f32, info.cache_rows as f32,
                                                    info.page as f32, info.qsa_budget.min(1 << 24) as f32,
                                                    info.draft_window as f32, info.tree_levels as f32,
-                                                   info.max_verify as f32, info.tree_width as f32, info.max_pen as f32])));
+                                                   info.max_verify as f32, info.tree_width as f32, info.max_pen as f32,
+                                                   info.draft_binary_head as u8 as f32])));
             r
         }
         Err(e) => {
@@ -960,6 +964,7 @@ impl Engine {
                         page: v[6] as usize,
                         qsa_budget: if v[7] as usize >= 1 << 24 { usize::MAX } else { v[7] as usize },
                         draft_window: v[8] as usize,
+                        draft_binary_head: v.get(13).copied().unwrap_or(0.0) != 0.0,
                         tree_levels: v[9] as usize,
                         max_verify: v[10] as usize,
                         tree_width: v[11] as usize,
@@ -1802,7 +1807,7 @@ mod tests {
                 free_rows: Vec::new(), free_cache_rows: Vec::new(), prefixes: PrefixCache::new(0),
                 deferred: Default::default(), ple_ranks: 0..0, lead: 0, watch: Watch::new(0, Vec::new(), 0), pp_chunk: 0,
                 info: Info { max_tokens: 16, max_seqs: 2, max_chunk: 8, ctx_stride: 8, vocab: 32,
-                    cache_rows: 0, page: 4, qsa_budget: usize::MAX, draft_window: 0, tree_levels: 1,
+                    cache_rows: 0, page: 4, qsa_budget: usize::MAX, draft_window: 0, draft_binary_head: false, tree_levels: 1,
                     max_verify: 2, max_pen: 64, tree_width: 2 },
             };
             let mut a = Seq { row: 0, slots: Vec::new(), mm: None, draft_history_start: None };

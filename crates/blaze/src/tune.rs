@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use std::sync::RwLock;
 
 /// Representative rows of the buckets (a call of m rows takes the first bucket >= m).
-pub const BUCKETS: [usize; 10] = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64];
+pub const BUCKETS: [usize; 13] = [1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64];
 /// Bump when kernel variants change: older cache files are ignored.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kernel {

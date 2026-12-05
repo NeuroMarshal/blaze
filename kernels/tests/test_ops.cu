@@ -363,6 +363,68 @@ static void test_gdn() {
     EXPECT(bad_layers == 0, "gdn commit batch: %d mismatched layers", bad_layers);
     std::printf("gdn commit batch (4 layers, offset=3, accepted=5): bit-exact (%d mismatched layers)\n", bad_layers);
   }
+
+  // Chunked WY Tensor-Core GDN prefill parity & benchmark (T=197 partial chunk + T=4096 Qwen4 shape)
+  for (int cT : {197, 4096}) {
+    const int cKH = 16, cVH = 16, cDK = 128, cDV = 128;
+    const int cLD = 2 * cKH * cDK + cVH * cDV;
+    auto qkv_h = rand_bf(cT * cLD, 0.5f);
+    std::uniform_real_distribution<float> gd(-0.4f, -0.01f), bd(0.05f, 0.9f);
+    std::vector<float> g_h(cT * cVH), b_h(cT * cVH), st_h(cVH * cDK * cDV);
+    for (auto& v : g_h) v = gd(rng);
+    for (auto& v : b_h) v = bd(rng);
+    for (auto& v : st_h) v = nd(rng);
+    Dev<uint16_t> dqkv(qkv_h), dout_ref(cT * cVH * cDV), dout_wy(cT * cVH * cDV);
+    Dev<float> dg_c(g_h), db_c(b_h), dst_ref(st_h), dst_wy(st_h);
+    Dev<int32_t> dstarts(std::vector<int32_t>{0, cT}), dslots(std::vector<int32_t>{0});
+    // tokens=0 forces exact scalar reference kernel; tokens=cT dispatches Chunked WY Tensor-Core prefill
+    CHECK_CUDA(blz_gdn_recurrent_ex(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, 0, cKH, cVH, cDK, cDV, dst_ref.p,
+                                    dout_ref.p, 1, 0));
+    CHECK_CUDA(blz_gdn_recurrent_ex(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, cT, cKH, cVH, cDK, cDV, dst_wy.p,
+                                    dout_wy.p, 1, 0));
+    const auto oref = dout_ref.down(), owy = dout_wy.down();
+    const auto sref = dst_ref.down(), swy = dst_wy.down();
+    double oe = 0, om = 1e-30, se = 0, sm = 1e-30;
+    for (size_t i = 0; i < oref.size(); ++i) {
+      double a = bf(oref[i]), b = bf(owy[i]);
+      oe = std::max(oe, std::fabs(a - b));
+      om = std::max(om, std::fabs(a));
+    }
+    for (size_t i = 0; i < sref.size(); ++i) {
+      se = std::max(se, std::fabs(double(sref[i]) - double(swy[i])));
+      sm = std::max(sm, std::fabs(double(sref[i])));
+    }
+    EXPECT(oe / om < 2.5e-2 && se / sm < 2.5e-2, "gdn chunked WY T=%d: out rel %.2e, state rel %.2e", cT, oe / om,
+           se / sm);
+    if (cT == 4096) {
+      cudaEvent_t e0, e1;
+      cudaEventCreate(&e0);
+      cudaEventCreate(&e1);
+      const int iters = 10;
+      cudaEventRecord(e0);
+      for (int it = 0; it < iters; ++it)
+        CHECK_CUDA(blz_gdn_recurrent_ex(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, 0, cKH, cVH, cDK, cDV,
+                                        dst_ref.p, dout_ref.p, 1, 0));
+      cudaEventRecord(e1);
+      cudaEventSynchronize(e1);
+      float ms_ref = 0;
+      cudaEventElapsedTime(&ms_ref, e0, e1);
+      cudaEventRecord(e0);
+      for (int it = 0; it < iters; ++it)
+        CHECK_CUDA(blz_gdn_recurrent_ex(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, cT, cKH, cVH, cDK, cDV,
+                                        dst_wy.p, dout_wy.p, 1, 0));
+      cudaEventRecord(e1);
+      cudaEventSynchronize(e1);
+      float ms_wy = 0;
+      cudaEventElapsedTime(&ms_wy, e0, e1);
+      cudaEventDestroy(e0);
+      cudaEventDestroy(e1);
+      std::printf("gdn chunked WY T=%d (16h x 128d): out rel %.2e, state rel %.2e | scalar %.2f ms -> WY %.2f ms (%.2fx)\n",
+                  cT, oe / om, se / sm, ms_ref / iters, ms_wy / iters, ms_ref / ms_wy);
+    } else {
+      std::printf("gdn chunked WY T=%d (partial chunk): out rel %.2e, state rel %.2e\n", cT, oe / om, se / sm);
+    }
+  }
 }
 
 static void test_gemm() {

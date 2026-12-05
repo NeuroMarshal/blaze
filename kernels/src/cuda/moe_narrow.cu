@@ -428,6 +428,12 @@ __global__ void __launch_bounds__(128) finalize_kernel(blz_moe_layer layer, blz_
 
 // wait
 
+__device__ __forceinline__ uint2 ld_volatile_v2(const void* p) {
+  uint2 v;
+  asm volatile("ld.volatile.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+  return v;
+}
+
 __device__ __forceinline__ uint4 ld_volatile_v4(const void* p) {
   uint4 v;
   asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -490,67 +496,66 @@ __global__ void defer_collect_kernel(int H, blz_moe_workspace ws, const uint16_t
 // GPU1 tier
 
 // Copy the current request's GPU1 items and the token planes from the mailbox into this GPU's plan/workspace.
-// Items get a global expert index (layer * E + expert) so the multipliers of every layer live in one table.
-__global__ void gpu1_import_kernel(int hidden, int num_experts, blz_moe_workspace ws, const uint8_t* mail) {
+// When exact_tokens is true, blocks 1..N skip the dependent hdr->tokens PCIe load and stream x_planes in parallel
+// with block 0 reading header metadata and items1.
+__global__ void gpu1_import_kernel(int hidden, int num_experts, int max_tokens, bool exact_tokens,
+                                   blz_moe_workspace ws, const uint8_t* mail) {
+  static_assert(offsetof(blz_mail_header, tokens) % 16 == 0, "tokens alignment");
+  static_assert(offsetof(blz_mail_header, x_emax) % 8 == 0, "x_emax alignment");
+  static_assert(offsetof(blz_mail_header, items1) % 8 == 0, "items1 alignment");
+  static_assert(offsetof(blz_moe_plan, gpu) % 8 == 0, "plan->gpu alignment");
+  static_assert(sizeof(blz_moe_item) % 8 == 0, "item size alignment");
   const auto* hdr = reinterpret_cast<const blz_mail_header*>(mail);
   blz_moe_plan* plan = ws.plan;
   const int tid = threadIdx.x;
-  const int tokens = *reinterpret_cast<const volatile int32_t*>(&hdr->tokens);
-  const int n = *reinterpret_cast<const volatile int32_t*>(&hdr->n_gpu1);
-  const int layer = *reinterpret_cast<const volatile int32_t*>(&hdr->layer);
-  if (tid == 0) {
-    plan->n_gpu = n;
-    plan->n_cpu = 0;
-    plan->n_gpu1 = 0;
-    plan->tokens = tokens;
-    plan->seq = uint32_t(*reinterpret_cast<const volatile uint64_t*>(&hdr->req) >> 32);
+  __shared__ int s_tokens;
+  if (blockIdx.x == 0) {
+    __shared__ int s_n, s_layer;
+    if (tid == 0) {
+      const uint4 meta = ld_volatile_v4(&hdr->tokens);
+      const int tokens = int(meta.x);
+      const int n = int(meta.z);
+      const int layer = int(meta.w);
+      const uint2 req2 = ld_volatile_v2(&hdr->req);
+      s_tokens = tokens;
+      s_n = n;
+      s_layer = layer;
+      plan->n_gpu = n;
+      plan->n_cpu = 0;
+      plan->n_gpu1 = 0;
+      plan->tokens = tokens;
+      plan->seq = req2.y;  // high 32 bits of uint64_t req
+    }
+    if (tid < (BLZ_MOE_MAX_TOKENS / 2)) {
+      reinterpret_cast<uint2*>(ws.x_emax)[tid] = ld_volatile_v2(&hdr->x_emax[tid * 2]);
+    }
+    __syncthreads();
+    const int n = s_n;
+    const int layer = s_layer;
+    const int u2_count = n * int(sizeof(blz_moe_item) / 8);
+    const auto* src_items = reinterpret_cast<const uint2*>(hdr->items1);
+    auto* dst_items = reinterpret_cast<uint2*>(plan->gpu);
+    for (int i = tid; i < u2_count; i += blockDim.x) {
+      dst_items[i] = ld_volatile_v2(src_items + i);
+    }
+    __syncthreads();
+    const int expert_off = layer * num_experts;
+    for (int i = tid; i < n; i += blockDim.x) {
+      plan->gpu[i].expert += expert_off;
+    }
+  } else if (!exact_tokens) {
+    if (tid == 0) s_tokens = *reinterpret_cast<const volatile int32_t*>(&hdr->tokens);
+    __syncthreads();
   }
-  for (int i = tid; i < n; i += blockDim.x) {
-    blz_moe_item it;
-    const volatile int32_t* src = reinterpret_cast<const volatile int32_t*>(&hdr->items1[i]);
-    int32_t* dst = reinterpret_cast<int32_t*>(&it);
-    for (int w = 0; w < int(sizeof(it) / 4); ++w) dst[w] = src[w];
-    it.expert += layer * num_experts;
-    plan->gpu[i] = it;
-  }
-  for (int t = 0; t < tokens; ++t) {
-    if (tid == 0) ws.x_emax[t] = *reinterpret_cast<const volatile int32_t*>(&hdr->x_emax[t]);
-  }
+  const int tokens = exact_tokens ? max_tokens : s_tokens;
   const blz_mail_layout ml = blz_mail_layout_for(hidden);
-  const auto* src = reinterpret_cast<const volatile uint4*>(mail + ml.planes);
+  const auto* src = reinterpret_cast<const uint4*>(mail + ml.planes);
   auto* dst = reinterpret_cast<uint4*>(ws.x_planes);
   const int vecs = tokens * 3 * hidden / 16;
-  for (int i = tid; i < vecs; i += blockDim.x) {
-    const uint4 v = const_cast<const uint4&>(src[i]);
-    dst[i] = v;
-  }
-}
-
-// Write the GPU1 items' outputs into the mailbox, then publish done1 = seq.
-__global__ void gpu1_export_kernel(int hidden, blz_moe_workspace ws, uint8_t* mail) {
-  const blz_moe_plan* plan = ws.plan;
-  const blz_mail_layout ml = blz_mail_layout_for(hidden);
-  auto* y1 = reinterpret_cast<uint4*>(mail + ml.y1);
-  const auto* y = reinterpret_cast<const uint4*>(ws.y);
-  const int n = plan->n_gpu;
-  const int per_col = hidden * 2 / 16;  // uint4 per column
-  for (int item = blockIdx.x; item < n; item += gridDim.x) {
-    const int ncols = plan->gpu[item].ncols;
-    const int route0 = plan->gpu[item].route0;
-    for (int c = 0; c < ncols; ++c) {
-      const size_t base = (size_t(route0) + c) * per_col;
-      for (int i = threadIdx.x; i < per_col; i += blockDim.x) y1[base + i] = y[base + i];
-    }
-  }
-  __threadfence_system();
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    // the last block to finish publishes done1
-    if (atomicAdd(ws.blocks_done, 1u) == gridDim.x - 1) {
-      *ws.blocks_done = 0;
-      auto* hdr = reinterpret_cast<blz_mail_header*>(mail);
-      asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(&hdr->done1), "r"(plan->seq) : "memory");
-    }
+  const int gid = blockIdx.x * blockDim.x + tid;
+  const int stride = gridDim.x * blockDim.x;
+  for (int i = gid; i < vecs; i += stride) {
+    dst[i] = ld_volatile_v4(src + i);
   }
 }
 
@@ -632,9 +637,12 @@ __device__ __forceinline__ void mma_s8s8(int32_t (&d)[4], uint32_t a0, uint32_t 
                : "r"(a0), "r"(a1), "r"(b), "r"(0));
 }
 
-template <bool kDown, bool kExtra = false, int kSplit = kKSplit, bool kMultiTile = false>
-__global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(blz_moe_layer layer, blz_moe_workspace ws) {
+template <bool kDown, bool kExtra = false, int kSplit = kKSplit, bool kMultiTile = false, bool kExport = false>
+__global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(blz_moe_layer layer, blz_moe_workspace ws,
+                                                               uint16_t* __restrict__ y1_mail = nullptr,
+                                                               uint8_t* __restrict__ mail_hdr = nullptr) {
   __shared__ int64_t red[kSplit - 1][32][4];
+  __shared__ __align__(16) uint16_t s_out[kExport ? 8 : 1][kExport ? 16 : 1];
   const blz_moe_plan* plan = ws.plan;
   const int item_idx = blockIdx.y;
   if (item_idx >= plan->n_gpu) return;
@@ -717,18 +725,39 @@ __global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(blz_moe_layer lay
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[j] += red[v][lane][j];
       const float md = kDown ? layer.mult[size_t(it.expert) * 3 + 2] : 0.0f;
+      if constexpr (kDown && kExport) {
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const int c = cbase + 2 * (lane & 3) + (j & 1);
-        if (c >= ncols) continue;
-        const size_t rslot = size_t(it.route0) + c;
-        const int row = 16 * g + r + (j < 2 ? 0 : 8);
-        if constexpr (kDown) {
+        for (int j = 0; j < 4; ++j) {
+          const int cc = 2 * (lane & 3) + (j & 1);
+          const int c = cbase + cc;
+          if (c >= ncols) continue;
+          const size_t rslot = size_t(it.route0) + c;
           const int e = ws.h_emax[rslot];
-          ws.y[rslot * layer.hidden + row] =
-              e < 0 ? canon::kCanonicalNaN : canon::a16_row_output(acc[j], e, md);
-        } else {
-          ws.gu_sums[rslot * geo.gu_rows() + row] = acc[j];
+          s_out[cc][r + (j < 2 ? 0 : 8)] = e < 0 ? canon::kCanonicalNaN : canon::a16_row_output(acc[j], e, md);
+        }
+        __syncwarp();
+        // Coalesced 16-byte uint4 PCIe stores directly to mailbox y1 (overlaps with other groups' compute).
+        if (lane < nsub * 2) {
+          const int cc = lane >> 1;
+          const int half = lane & 1;
+          const size_t rslot = size_t(it.route0) + cbase + cc;
+          reinterpret_cast<uint4*>(y1_mail + rslot * layer.hidden + 16 * g)[half] =
+              reinterpret_cast<const uint4*>(s_out[cc])[half];
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int c = cbase + 2 * (lane & 3) + (j & 1);
+          if (c >= ncols) continue;
+          const size_t rslot = size_t(it.route0) + c;
+          const int row = 16 * g + r + (j < 2 ? 0 : 8);
+          if constexpr (kDown) {
+            const int e = ws.h_emax[rslot];
+            ws.y[rslot * layer.hidden + row] =
+                e < 0 ? canon::kCanonicalNaN : canon::a16_row_output(acc[j], e, md);
+          } else {
+            ws.gu_sums[rslot * geo.gu_rows() + row] = acc[j];
+          }
         }
       }
     }
@@ -736,28 +765,47 @@ __global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(blz_moe_layer lay
       if (cbase + 8 < tile_end) __syncthreads();
     }
   }
+  if constexpr (kDown && kExport) {
+    if (warp == 0) {
+      __threadfence_system();
+      if (lane == 0) {
+        const uint32_t total_active = uint32_t(gridDim.x) * uint32_t(plan->n_gpu);
+        if (atomicAdd(ws.blocks_done, 1u) == total_active - 1u) {
+          *ws.blocks_done = 0u;
+          auto* hdr = reinterpret_cast<blz_mail_header*>(mail_hdr);
+          asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(&hdr->done1), "r"(plan->seq) : "memory");
+        }
+      }
+    }
+  }
 }
 
 // Columns per item never exceed the token count: use kSplit=2 for multi-token verify (higher block occupancy,
 // less shared memory & sync overhead) and kSplit=4 for single-token decode (more warps per block).
-template <bool kDown>
+template <bool kDown, bool kExport = false>
 void launch_rows(int groups, int max_items, int tokens, const blz_moe_layer& layer, const blz_moe_workspace& ws,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, uint16_t* y1_mail = nullptr, uint8_t* mail_hdr = nullptr) {
   if (tokens > 8) {
     if (layer.extra_pool)
-      rows_mma_kernel<kDown, true, 2, true><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
+      rows_mma_kernel<kDown, true, 2, true, kExport><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(
+          layer, ws, y1_mail, mail_hdr);
     else
-      rows_mma_kernel<kDown, false, 2, true><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
+      rows_mma_kernel<kDown, false, 2, true, kExport><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(
+          layer, ws, y1_mail, mail_hdr);
   } else if (tokens > 1) {
     if (layer.extra_pool)
-      rows_mma_kernel<kDown, true, 2, false><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
+      rows_mma_kernel<kDown, true, 2, false, kExport><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(
+          layer, ws, y1_mail, mail_hdr);
     else
-      rows_mma_kernel<kDown, false, 2, false><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(layer, ws);
+      rows_mma_kernel<kDown, false, 2, false, kExport><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(
+          layer, ws, y1_mail, mail_hdr);
   } else {
     if (layer.extra_pool)
-      rows_mma_kernel<kDown, true, kKSplit, false><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(layer, ws);
+      rows_mma_kernel<kDown, true, kKSplit, false, kExport><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(
+          layer, ws, y1_mail, mail_hdr);
     else
-      rows_mma_kernel<kDown, false, kKSplit, false><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(layer, ws);
+      rows_mma_kernel<kDown, false, kKSplit, false, kExport><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(
+          layer, ws, y1_mail, mail_hdr);
   }
 }
 
@@ -877,13 +925,19 @@ extern "C" cudaError_t blz_moe_gpu1_route(const blz_moe_layer* layer, const blz_
                                           int tokens, cudaStream_t stream) {
   if (tokens < 1 || tokens > BLZ_MOE_MAX_TOKENS) return cudaErrorInvalidValue;
   const blaze::expert::Geometry geo{layer->hidden, layer->inter};
+  const blz_mail_layout ml = blz_mail_layout_for(layer->hidden);
   const int max_items = tokens * layer->topk;
-  gpu1_import_kernel<<<1, 256, 0, stream>>>(layer->hidden, layer->num_experts, *ws, mail);
+  const bool exact = tokens <= 5;
+  const int vecs = tokens * 3 * layer->hidden / 16;
+  const int raw_b = (vecs + 255) / 256;
+  const int imp_blocks = raw_b < 2 ? 2 : (raw_b > 16 ? 16 : raw_b);
+  gpu1_import_kernel<<<imp_blocks, 256, 0, stream>>>(layer->hidden, layer->num_experts, tokens, exact, *ws, mail);
   launch_rows<false>(geo.gu_groups(), max_items, tokens, *layer, *ws, stream);
   if (layer->gate_cap > 0) finalize_kernel<true><<<dim3(max_items, tokens), 128, 0, stream>>>(*layer, *ws);
   else finalize_kernel<false><<<dim3(max_items, tokens), 128, 0, stream>>>(*layer, *ws);
-  launch_rows<true>(geo.d_groups(), max_items, tokens, *layer, *ws, stream);
-  gpu1_export_kernel<<<16, 256, 0, stream>>>(layer->hidden, *ws, mail);
+  // Fused down pass + coalesced PCIe export directly into mail + ml.y1 + done1 release (eliminates gpu1_export_kernel).
+  launch_rows<true, true>(geo.d_groups(), max_items, tokens, *layer, *ws, stream,
+                          reinterpret_cast<uint16_t*>(mail + ml.y1), mail);
   return cudaGetLastError();
 }
 

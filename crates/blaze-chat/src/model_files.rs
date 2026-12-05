@@ -70,6 +70,7 @@ fn discover_tokenizer_in_dir(directory: &Path) -> Option<PathBuf> {
         })
         .unwrap_or(false);
     let hugging_face = directory.join("tokenizer.json");
+    let compat_hf = directory.join("tokenizer-compat").join("tokenizer.json");
     let tiktoken = directory.join("tiktoken.model");
     let discovered_tiktoken = || {
         sorted_directory_files(directory).find(|path| {
@@ -84,10 +85,12 @@ fn discover_tokenizer_in_dir(directory: &Path) -> Option<PathBuf> {
             .then_some(tiktoken)
             .or_else(discovered_tiktoken)
             .or_else(|| hugging_face.is_file().then_some(hugging_face))
+            .or_else(|| compat_hf.is_file().then_some(compat_hf))
     } else {
         hugging_face
             .is_file()
             .then_some(hugging_face)
+            .or_else(|| compat_hf.is_file().then_some(compat_hf))
             .or_else(|| tiktoken.is_file().then_some(tiktoken))
             .or_else(discovered_tiktoken)
     }
@@ -95,7 +98,12 @@ fn discover_tokenizer_in_dir(directory: &Path) -> Option<PathBuf> {
 
 #[cfg(feature = "render")]
 fn discover_chat_template_in_dir(directory: &Path) -> Option<PathBuf> {
-    for name in ["chat_template.json", "chat_template.jinja"] {
+    for name in [
+        "chat_template.json",
+        "chat_template.jinja",
+        "tokenizer-compat/chat_template.json",
+        "tokenizer-compat/chat_template.jinja",
+    ] {
         let candidate = directory.join(name);
         if candidate.is_file() {
             return Some(candidate);

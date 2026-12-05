@@ -631,7 +631,7 @@ impl MetaLayout {
 
 /// QSA: query rows scored per pass (the scores scratch holds this many rows of the longest context's blocks); the row
 /// stride of the selection table is config::QSA_TABLE_STRIDE (checked against the indexer's budget at load).
-const QSA_SCORE_ROWS: usize = 128;
+const QSA_SCORE_ROWS: usize = 256;
 /// Rows of one sparse-attention call (a long prefill chunk goes in groups: smaller split-K partials).
 const SPARSE_ROWS: usize = 1024;
 
@@ -1438,6 +1438,33 @@ impl Model {
                 Some(pc) if pc.layers.contains(&i) => {
                     let q = format!("{l}ple.");
                     let e = format!("{q}ple_embedding.");
+                    let ple_layer_idx = pc.layers.iter().position(|&li| li == i).unwrap_or(0);
+                    let i64s_opt = |n: &str| -> Result<Option<Vec<i64>>> {
+                        if ckpt.get(n).is_none() {
+                            return Ok(None);
+                        }
+                        Ok(Some(
+                            ckpt.bytes(n)?
+                                .chunks_exact(8)
+                                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                                .collect(),
+                        ))
+                    };
+                    let (mult_h, sizes_h, offsets_h) = match (
+                        i64s_opt(&format!("{e}layer_multipliers"))?,
+                        i64s_opt(&format!("{e}ngram_heads_vocab_sizes"))?,
+                        i64s_opt(&format!("{e}ngram_heads_offsets"))?,
+                    ) {
+                        (Some(m), Some(sz), Some(of)) => (m, sz, of),
+                        _ => crate::ngram::ple_hash_tables(
+                            cfg.vocab,
+                            pc.ngram_size,
+                            pc.heads_per_ngram,
+                            pc.vocab_size_base,
+                            ple_layer_idx,
+                            pc.seed,
+                        ),
+                    };
                     Some(Ple {
                         key: Linear::load(&ckpt, &quant, &[all(format!("{q}key_proj"))], s)?,
                         value: Linear::load(&ckpt, &quant, &[all(format!("{q}value_proj"))], s)?,
@@ -1445,19 +1472,10 @@ impl Model {
                         norm_query: load_vec(&ckpt, &format!("{q}norm_query.weight"))?,
                         norm_conv: load_vec(&ckpt, &format!("{q}norm_conv.weight"))?,
                         conv_w: load_vec(&ckpt, &format!("{q}conv1d.weight"))?,
-                        mult: DevBuf::from_slice(ckpt.bytes(&format!("{e}layer_multipliers"))?)?,
-                        sizes: DevBuf::from_slice(ckpt.bytes(&format!("{e}ngram_heads_vocab_sizes"))?)?,
-                        offsets: DevBuf::from_slice(ckpt.bytes(&format!("{e}ngram_heads_offsets"))?)?,
-                        host_hash: {
-                            let i64s = |n: &str| -> Result<Vec<i64>> {
-                                Ok(ckpt.bytes(n)?.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect())
-                            };
-                            (
-                                i64s(&format!("{e}layer_multipliers"))?,
-                                i64s(&format!("{e}ngram_heads_vocab_sizes"))?,
-                                i64s(&format!("{e}ngram_heads_offsets"))?,
-                            )
-                        },
+                        mult: DevBuf::from_slice(&mult_h)?,
+                        sizes: DevBuf::from_slice(&sizes_h)?,
+                        offsets: DevBuf::from_slice(&offsets_h)?,
+                        host_hash: (mult_h, sizes_h, offsets_h),
                     })
                 }
                 _ => None,
@@ -1577,9 +1595,18 @@ impl Model {
             if pc.layers.len() != 1 {
                 bail!("PLE on {} layers (one supported)", pc.layers.len());
             }
-            let shard0 = format!("{p}layers.{}.ple.ple_embedding.ngram_embedding.shard_0.weight", pc.layers[0]);
-            let path = &ckpt.files[ckpt.info(&shard0)?.file];
-            let cpath = CString::new(path.to_string_lossy().as_bytes())?;
+            let ple_prefix = format!("{p}layers.{}.ple.ple_embedding.ngram_embedding.", pc.layers[0]);
+            let shard0 = format!("{ple_prefix}shard_0.weight");
+            let shard0_file = ckpt.info(&shard0)?.file;
+            // Fast path: if every shard (and optional weight_scale) lives in one safetensors file, pass that file;
+            // otherwise pass the checkpoint directory so PleService opens all backing shard files seamlessly!
+            let single_file = ckpt
+                .tensors
+                .iter()
+                .filter(|(k, _)| k.starts_with(&ple_prefix))
+                .all(|(_, info)| info.file == shard0_file);
+            let ple_path: &Path = if single_file { &ckpt.files[shard0_file] } else { dir };
+            let cpath = CString::new(ple_path.to_string_lossy().as_bytes())?;
             let max_ids = opts.max_chunk.max(opts.max_seqs).max(opts.verify_rows())
                 .checked_mul(2).and_then(|n| n.checked_mul(pc.heads_per_ngram))
                 .and_then(|n| c_int::try_from(n).ok()).context("PLE batch exceeds the 32-bit row table capacity")?;
@@ -1645,7 +1672,7 @@ impl Model {
         }
         let tree_pairs = DevBuf::zeroed(opts.max_seqs.max(1) * 4 * opts.max_verify.max(1) * 4, s)?;
         mark("draft-tree scratch", s)?;
-        let tokenizer = dir.join("tokenizer.json");
+        let tokenizer = crate::text::Text::tokenizer_json_path(dir);
         let mut valid_ids = vec![u32::MAX; cfg.vocab.div_ceil(32)];
         if tokenizer.is_file() {
             valid_ids.fill(0);
@@ -1813,7 +1840,7 @@ impl Model {
             let (major, minor) = crate::gpu::compute_capability();
             let fa2 = model.prefill_kernel == PrefillKernel::Flash && model.cfg.qsa.is_none();
             let prefill_f16 = if fa2 { model.attn_f16 } else { model.decode_f16 };
-            let prefill_path = if model.cfg.qsa.is_some() { "QSA selection + split decode path" }
+            let prefill_path = if model.cfg.qsa.is_some() { "QSA tensor-core sparse prefill (NVFP4 KV) + FA2 below budget" }
                 else if fa2 { "FlashAttention-2 for spans >= 64 tokens" } else { "split decode path" };
             let acc = |f16: bool| if f16 { "FP16 accumulation in short runs (summed in FP32)" } else { "FP32 accumulation" };
             let mut rows = vec![
@@ -2072,8 +2099,12 @@ impl Model {
         let stage = logging::stage(format!("routed experts → GPU{gpu0}{} slots, pinned RAM{} ({threads} CPU expert workers)",
                                            if gpu1 >= 0 { format!(" + GPU{gpu1}") } else { String::new() },
                                            if self.opts.experts.ram_gib >= 0.0 { ", SSD" } else { "" }));
-        let defaults = "host_reserve_gib=2";
-        let engine = MoeEngine::bind(store, top_k, (0.0, 0.0), settings, placement, defaults, &bindings,
+        let allow_quant_wide = self.opts.gemm != crate::linear::GemmRoute::Bf16;
+        let cc = crate::gpu::compute_capability();
+        let wide_fp4 = i32::from(allow_quant_wide && cc >= (12, 0));
+        let wide_a8 = i32::from(allow_quant_wide && cc == (8, 9));
+        let defaults = format!("host_reserve_gib=2,wide_fp4={wide_fp4},wide_a8={wide_a8}");
+        let engine = MoeEngine::bind(store, top_k, (0.0, 0.0), settings, placement, &defaults, &bindings,
             || crate::expert_runtime::default_heat(dir))?;
         let free_after = crate::gpu::mem_info()?.0;
         let gib_of = |b: usize| b as f64 / (1u64 << 30) as f64;
@@ -2485,10 +2516,14 @@ impl Model {
             unsafe { sys::blz_grouped_rmsnorm(streams.ptr(), ple.norm_query.ptr(), eps, t as c_int, g, h as c_int, query_n.ptr(), s.0) },
             "PLE query norm",
         )?;
-        check(unsafe { sys::blz_ple_gate(key.ptr(), query_n.ptr(), value.ptr(), t as c_int, g, h as c_int, gated.ptr(), s.0) }, "PLE gate")?;
         check(
-            unsafe { sys::blz_grouped_rmsnorm(gated.ptr(), ple.norm_conv.ptr(), eps, t as c_int, g, h as c_int, gatedn.ptr(), s.0) },
-            "PLE conv norm",
+            unsafe {
+                sys::blz_ple_gate_norm(
+                    key.ptr(), query_n.ptr(), value.ptr(), ple.norm_conv.ptr(), eps, t as c_int, g, h as c_int,
+                    gated.ptr(), gatedn.ptr(), s.0,
+                )
+            },
+            "PLE gate+norm",
         )?;
         if verify && let Some(rec) = &self.ple_record {
             check(unsafe { sys::cudaMemcpyAsync(rec.ptr(), gatedn.ptr::<u16>().cast(), t * ch * 2, sys::MEMCPY_D2D, s.0) }, "ple record")?;
@@ -2941,9 +2976,10 @@ impl Model {
                     "qsa scores",
                 )?;
             }
+            let sel_scores = if needs_scores { scores.ptr() } else { std::ptr::null() };
             check(
                 unsafe {
-                    sys::blz_qsa_select(scores.ptr(), max_blocks as i64, self.meta_ptr(m.positions), self.meta_ptr(m.tok_row), r0 as c_int,
+                    sys::blz_qsa_select(sel_scores, max_blocks as i64, self.meta_ptr(m.positions), self.meta_ptr(m.tok_row), r0 as c_int,
                                         n as c_int, q.compress_ratio as c_int, block_topk as c_int, rt, rt_stride, table.ptr(),
                                         QSA_TABLE_STRIDE as i64, counts.ptr(), s.0)
                 },
@@ -3054,10 +3090,73 @@ impl Model {
                 };
                 unsafe { attention.at(r0).split(pages, group, None) }
             };
+            let tc_sparse_prefill = hd == 256 && heads % kvh == 0 && heads / kvh <= 16 && view.format == sys::BLZ_KV_NVFP4;
             match &self.host_kv {
                 None => {
-                    for r0 in (0..t).step_by(SPARSE_ROWS) {
-                        mha(r0, (t - r0).min(SPARSE_ROWS), view, table.at::<i32>(r0 * QSA_TABLE_STRIDE))?;
+                    // Use Tensor-Core BF16 mma.m16n8k16 QSA sparse prefill directly on VRAM NVFP4 KV pool for
+                    // prefill spans (>= 16 rows), while coalescing adjacent decode/short/verify rows into single
+                    // batched split-K MHA launches (zero extra launch overhead on multi-sequence decode!).
+                    let flush_mha = |start: usize, end: usize| -> Result<()> {
+                        for r0 in (start..end).step_by(SPARSE_ROWS) {
+                            mha(r0, (end - r0).min(SPARSE_ROWS), view, table.at::<i32>(r0 * QSA_TABLE_STRIDE))?;
+                        }
+                        Ok(())
+                    };
+                    let mut run_start: Option<usize> = None;
+                    let mut run_end = 0usize;
+                    for sp in spans {
+                        if tc_sparse_prefill && sp.len >= 16 && !verify {
+                            if let Some(s0) = run_start.take() {
+                                flush_mha(s0, run_end)?;
+                            }
+                            check(
+                                unsafe {
+                                    sys::blz_nvfp4_qsa_sparse_prefill_counts(
+                                        w.q.at::<u16>(sp.offset * heads * hd).cast(),
+                                        (heads * hd) as i64,
+                                        hd as i64,
+                                        heads as c_int,
+                                        view,
+                                        null_mut(),
+                                        0,
+                                        sys::blz_index_ptr { ptr: null_mut(), kind: sys::BLZ_I32 },
+                                        table.at::<i32>(sp.offset * QSA_TABLE_STRIDE),
+                                        QSA_TABLE_STRIDE as i64,
+                                        0,
+                                        QSA_TABLE_STRIDE as c_int,
+                                        counts.at::<i32>(sp.offset),
+                                        null_mut(),
+                                        null_mut(),
+                                        null_mut(),
+                                        1,
+                                        sp.len as c_int,
+                                        1.0 / (hd as f32).sqrt(),
+                                        sys::BLZ_BF16,
+                                        w.attn.at::<u16>(sp.offset * heads * hd).cast(),
+                                        (heads * hd) as i64,
+                                        hd as i64,
+                                        s.0,
+                                    )
+                                },
+                                "qsa sparse prefill (vram)",
+                            )?;
+                        } else {
+                            match run_start {
+                                Some(_) if run_end == sp.offset => run_end = sp.offset + sp.len,
+                                Some(s0) => {
+                                    flush_mha(s0, run_end)?;
+                                    run_start = Some(sp.offset);
+                                    run_end = sp.offset + sp.len;
+                                }
+                                None => {
+                                    run_start = Some(sp.offset);
+                                    run_end = sp.offset + sp.len;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(s0) = run_start {
+                        flush_mha(s0, run_end)?;
                     }
                 }
                 Some(h) => {

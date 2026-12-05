@@ -37,6 +37,31 @@ cudaError_t blz_rope_neox(uint16_t* x, int64_t ld, int tokens, int heads, int he
 cudaError_t blz_candidate_logits(const uint16_t* hidden, int64_t ld_hidden, int rows, int dim, const uint16_t* table,
                                  const int32_t* ids, int c, float* out, cudaStream_t stream);
 
+/// \brief Fused streaming candidate logits + 2-stage argmax across all SMs: computes hidden[r] . table[ids[r, j]]
+/// (with streaming loads to avoid L2 thrashing) and reduces per-row (max logit, id + col0) into `pairs` (ties: lower
+/// id; no valid candidate: (-3e38, 0)). When `tok_out` is non-null (single-rank), also writes the chosen int64 token id
+/// to `tok_out[r]` and (if non-null) `record_out[r]`. `scratch` holds at least `rows * 280` floats.
+cudaError_t blz_candidate_argmax(const uint16_t* hidden, int64_t ld_hidden, int rows, int dim, const uint16_t* table,
+                                 const int32_t* ids, int c, int col0, float* scratch, float* pairs,
+                                 int64_t* tok_out, int64_t* record_out, cudaStream_t stream);
+
+/// \brief Pack a BF16 LM-head weight table [vocab, dim] (dim % 32 == 0) into a warp-coalesced 1-bit sign sketch
+/// `bits_out` [ceil(vocab/32) * (dim/32) * 32] u32 and L2-optimal per-row scales `scales_out` [vocab] f32.
+cudaError_t blz_binary_lm_head_pack(const uint16_t* table, int vocab, int dim, uint32_t* bits_out, float* scales_out,
+                                    cudaStream_t stream);
+
+/// \brief Number of int32 candidate slots required per row in `cand_buf` for `blz_binary_lm_head_argmax`.
+int blz_binary_lm_head_cand_stride(int vocab);
+
+/// \brief 2-stage full-vocabulary draft argmax: Stage 1 streams the 1-bit sign sketch (~61 MiB for 248K x 2048) across
+/// all SMs via a 4-bit FP32 LUT in SMEM to select up to 2240 candidates per row; Stage 2 evaluates the exact BF16
+/// `table` on those candidates and outputs exact `pairs` (and directly `tok_out`/`record_out` when non-null).
+/// `cand_buf` holds `rows * blz_binary_lm_head_cand_stride(vocab)` int32s; `scratch` holds `rows * 280` floats.
+cudaError_t blz_binary_lm_head_argmax(const uint16_t* hidden, int64_t ld_hidden, int rows, int vocab, int dim,
+                                      const uint32_t* bits, const float* scales, const uint16_t* table, int col0,
+                                      int32_t* cand_buf, float* scratch, float* pairs, int64_t* tok_out,
+                                      int64_t* record_out, cudaStream_t stream);
+
 /// \brief Greedy pick per row: the candidate with the largest logit (ties: lower id) as token[r] (int64), and, with
 /// `record` non-null, also record[r] = token (a chain step's draft output).
 cudaError_t blz_candidate_pick(const float* logits, const int32_t* ids, int rows, int c, int64_t* token,

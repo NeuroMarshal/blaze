@@ -426,8 +426,10 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
       }
     }
     const int gpu0_routes = gpu_routes[0], gpu1_routes = gpu_routes[1];
-    const bool use_gpu1_partial = has_gpu1 && !batches[1].empty() && gpu1_routes > 2 * T && 2 * T <= kBatchRoutes &&
-                                  size_t(2) * T <= size_t(W.routes_cap - gpu0_routes);
+    // Partial reduction on GPU1 exports compact BF16 [T][H] (half the PCIe bytes of FP32 and beats raw routes
+    // whenever GPU1 handles >1 route/token on average).
+    const bool use_gpu1_partial = has_gpu1 && !batches[1].empty() && gpu1_routes > T && T <= kBatchRoutes &&
+                                  size_t(T) <= size_t(W.routes_cap - gpu0_routes);
 
     // Tables.
     for (int g = 0; g < 2; ++g) {
@@ -449,6 +451,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
         check(cudaEventRecord(d.host_consumed[buf], cs), "host consumed0");
       } else {
         if (!batches[1].empty()) {
+          check(cudaStreamWaitEvent(cs, d.y_exported[1], 0), "wait prev y1 export");
           check(cudaStreamWaitEvent(cs, W.x_ready, 0), "wait x");
           check(cudaMemcpyAsync(d.x, W.x_host, size_t(T) * H * 2, cudaMemcpyHostToDevice, cs), "x to gpu1");
           check(cudaEventRecord(d.x_consumed, cs), "x consumed");
@@ -569,29 +572,51 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
           if (use_gpu1_partial) {
             float* y1_acc = reinterpret_cast<float*>(d.y + size_t(kBatchRoutes) * H);
             if (gpu1_bi == 0) check(cudaStreamWaitEvent(cs, d.y_exported[1], 0), "wait y1");
-            check(blz_wide_combine_accum_f32(d.route_of, d.wts, bt.y, b.route0, b.route0 + b.routes, T, K, H, y1_acc,
-                                             gpu1_bi == 0, cs),
-                  "combine accum");
-            ++gpu1_bi;
-            if (gpu1_bi == gpu1_nb) {
-              float* yh1 = reinterpret_cast<float*>(W.y_host + size_t(kBatchRoutes) * H);
-              float* y1_on_gpu0 = reinterpret_cast<float*>(d0.y + size_t(gpu0_routes) * H);
-              const size_t bytes = size_t(T) * H * sizeof(float);
+            const bool is_last = (gpu1_bi + 1 == gpu1_nb);
+            if (!is_last) {
+              check(blz_wide_combine_accum_f32(d.route_of, d.wts, bt.y, b.route0, b.route0 + b.routes, T, K, H, y1_acc,
+                                               gpu1_bi == 0, cs),
+                    "combine accum");
+            } else {
+              // Final batch accumulates in FP32 and writes compact BF16 [T][H] directly into d.x (free after encode).
+              check(blz_wide_combine_accum_bf16_final(d.route_of, d.wts, bt.y, b.route0, b.route0 + b.routes, T, K, H,
+                                                      y1_acc, gpu1_bi == 0, d.x, cs),
+                    "combine accum bf16");
+              uint16_t* yh1 = W.y_host + size_t(kBatchRoutes) * H;
+              uint16_t* y1_on_gpu0 = d0.y + size_t(gpu0_routes) * H;
+              const int t0 = T / 2, t1 = T - t0;
+              const size_t b0 = size_t(t0) * H * 2, b1 = size_t(t1) * H * 2;
               check(cudaEventRecord(d.y_ready[1], cs), "y1 ready");
               check(cudaStreamWaitEvent(d.aux, d.y_ready[1], 0), "wait y1 ready");
               check(cudaStreamWaitEvent(d.aux, d0.y_imported[1], 0), "wait host half1");
-              check(cudaMemcpyAsync(yh1, y1_acc, bytes, cudaMemcpyDeviceToHost, d.aux), "y1 to host");
+              if (b0 > 0) {
+                check(cudaMemcpyAsync(yh1, d.x, b0, cudaMemcpyDeviceToHost, d.aux), "y1 h0 to host");
+                check(cudaEventRecord(d.y_exported[0], d.aux), "y1 h0 exported");
+              }
+              if (b1 > 0) {
+                check(cudaMemcpyAsync(yh1 + size_t(t0) * H, d.x + size_t(t0) * H, b1, cudaMemcpyDeviceToHost, d.aux),
+                      "y1 h1 to host");
+              }
               check(cudaEventRecord(d.y_exported[1], d.aux), "y1 exported");
               check(cudaSetDevice(cfg_.gpu0), "set gpu0");
               if (!aux0_waited_kernels) {
                 check(cudaStreamWaitEvent(d0.aux, d0.kernels_done, 0), "wait prev gpu0 y");
                 aux0_waited_kernels = true;
               }
-              check(cudaStreamWaitEvent(d0.aux, d.y_exported[1], 0), "wait export1");
-              check(cudaMemcpyAsync(y1_on_gpu0, yh1, bytes, cudaMemcpyHostToDevice, d0.aux), "y1 to gpu0");
+              if (b0 > 0) {
+                check(cudaStreamWaitEvent(d0.aux, d.y_exported[0], 0), "wait export h0");
+                check(cudaMemcpyAsync(y1_on_gpu0, yh1, b0, cudaMemcpyHostToDevice, d0.aux), "y1 h0 to gpu0");
+              }
+              if (b1 > 0) {
+                check(cudaStreamWaitEvent(d0.aux, d.y_exported[1], 0), "wait export h1");
+                check(cudaMemcpyAsync(y1_on_gpu0 + size_t(t0) * H, yh1 + size_t(t0) * H, b1, cudaMemcpyHostToDevice,
+                                      d0.aux),
+                      "y1 h1 to gpu0");
+              }
               check(cudaEventRecord(d0.y_imported[1], d0.aux), "y1 imported");
               any_import = true;
             }
+            ++gpu1_bi;
           } else {
             // y half -> host -> GPU0's y at the batch's routes.
             uint16_t* yh = W.y_host + size_t(y_half) * kBatchRoutes * H;
@@ -621,10 +646,10 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
       check(cudaStreamWaitEvent(stream, W.imports_done, 0), "wait imports");
     }
     if (use_gpu1_partial) {
-      const float* y1_on_gpu0 = reinterpret_cast<const float*>(W.gpu[0].y + size_t(gpu0_routes) * H);
-      check(blz_wide_combine_add_f32(W.gpu[0].route_of, wts, W.gpu[0].y, y1_on_gpu0, gpu0_routes, T, K, H, out,
-                                     stream),
-            "combine add");
+      const uint16_t* y1_on_gpu0 = W.gpu[0].y + size_t(gpu0_routes) * H;
+      check(blz_wide_combine_add_bf16(W.gpu[0].route_of, wts, W.gpu[0].y, y1_on_gpu0, gpu0_routes, T, K, H, out,
+                                      stream),
+            "combine add bf16");
     } else {
       check(blz_wide_combine(W.gpu[0].route_of, wts, W.gpu[0].y, T, K, H, out, stream), "combine");
     }

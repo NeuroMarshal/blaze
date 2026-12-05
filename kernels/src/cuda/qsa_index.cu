@@ -140,28 +140,67 @@ __global__ void __launch_bounds__(kScoreThreads) scores_kernel(const uint16_t* _
   const float scale = rsqrtf(128.0f);
   if (b >= vis_max) return;
   // key of block b (sequence `seq`; the rows of a group share it)
-  float k[128];
-  const uint4* kp = reinterpret_cast<const uint4*>(comp + int64_t(rt[int64_t(seq) * rt_stride + int64_t(b) * ratio] / ratio) * 128);
+  const uint4* kp = reinterpret_cast<const uint4*>(
+      comp + int64_t(rt[int64_t(seq) * rt_stride + int64_t(b) * ratio] / ratio) * 128);
+  // Decode fast path (n == 1): stream K one uint4 (8 BF16) at a time with ZERO float[128] register spill!
+  if (n == 1) {
+    const int row = row0 + g0;
+    float s = -FLT_MAX;
+    if (b < (positions[row] + 1) / ratio) {
+      float dh[8] = {};
 #pragma unroll
-  for (int c = 0; c < 16; ++c) {
-    const uint4 u = kp[c];
-    const uint32_t wds[4] = {u.x, u.y, u.z, u.w};
+      for (int c = 0; c < 16; ++c) {
+        const uint4 ku = __ldg(kp + c);
+        const uint32_t kw[4] = {ku.x, ku.y, ku.z, ku.w};
+        float kf[8];
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      k[8 * c + 2 * e] = __uint_as_float(wds[e] << 16);
-      k[8 * c + 2 * e + 1] = __uint_as_float(wds[e] & 0xffff0000u);
+        for (int e = 0; e < 4; ++e) {
+          kf[2 * e] = __uint_as_float(kw[e] << 16);
+          kf[2 * e + 1] = __uint_as_float(kw[e] & 0xffff0000u);
+        }
+        for (int h = 0; h < heads; ++h) {
+          const uint4 qu = reinterpret_cast<const uint4*>(sq + h * 128)[c];
+          const uint32_t qw[4] = {qu.x, qu.y, qu.z, qu.w};
+          float d = dh[h];
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            d = fmaf(__uint_as_float(qw[e] << 16), kf[2 * e], d);
+            d = fmaf(__uint_as_float(qw[e] & 0xffff0000u), kf[2 * e + 1], d);
+          }
+          dh[h] = d;
+        }
+      }
+      s = 0.0f;
+      for (int h = 0; h < heads; ++h) s += fmaxf(dh[h], 0.0f);
+      s *= scale;
     }
+    scores[int64_t(g0) * ld + b] = s;
+    return;
   }
+  // Multi-row span path: hold packed BF16 key in 16 uint4s (64 regs instead of 128 float regs -> no spill!).
+  uint4 k_raw[16];
+#pragma unroll
+  for (int c = 0; c < 16; ++c) k_raw[c] = __ldg(kp + c);
   for (int r = 0; r < n; ++r) {
     const int row = row0 + g0 + r;
     float s = -FLT_MAX;
     if (b < (positions[row] + 1) / ratio) {
       s = 0.0f;
       for (int h = 0; h < heads; ++h) {
-        const uint16_t* qh = sq + (r * heads + h) * 128;
+        const uint4* qv = reinterpret_cast<const uint4*>(sq + (r * heads + h) * 128);
         float d = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 128; ++i) d = fmaf(bf(qh[i]), k[i], d);
+        for (int c = 0; c < 16; ++c) {
+          const uint4 ku = k_raw[c];
+          const uint4 qu = qv[c];
+          const uint32_t kw[4] = {ku.x, ku.y, ku.z, ku.w};
+          const uint32_t qw[4] = {qu.x, qu.y, qu.z, qu.w};
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            d = fmaf(__uint_as_float(qw[e] << 16), __uint_as_float(kw[e] << 16), d);
+            d = fmaf(__uint_as_float(qw[e] & 0xffff0000u), __uint_as_float(kw[e] & 0xffff0000u), d);
+          }
+        }
         s += fmaxf(d, 0.0f);
       }
       s *= scale;
@@ -174,7 +213,7 @@ __global__ void __launch_bounds__(kScoreThreads) scores_kernel(const uint16_t* _
 // consecutive) and K the span's compressed keys [blocks, 128]; per CTA 32 rows x 4 heads (8 m16 tiles) against 64
 // blocks (8 n8 tiles), Q and K in shared memory, ldmatrix + mma.m16n8k16 bf16 -> f32; relu and the sum over the four
 // heads in the fragments (the heads of a row sit in four consecutive fragment rows: lanes 4 and 8 apart).
-constexpr int kTcRows = 32, kTcBlocks = 64, kTcHeads = 4, kTcStride = 128 + 8;  // bf16 per smem row (padding)
+constexpr int kTcRows = 32, kTcBlocks = 64, kTcHeads = 4, kTcTileK = 32, kTcStride = kTcTileK + 8;  // 40 bf16: 16B aligned, bank-conflict free
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const uint16_t* p) {
   const uint32_t a = static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -197,15 +236,16 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
 }
 
 // grid: (block tiles, row tiles), block: 128 (4 warps; warp w: m tiles 2w, 2w + 1, all 8 n tiles)
+// Tiles K in 32-element slabs (15.6 KiB static SMEM vs 52.2 KiB -> 4-6 CTAs/SM occupancy) and hoists rt[] gathers.
 __global__ void __launch_bounds__(128) scores_tc_kernel(const uint16_t* __restrict__ q,
                                                         const int64_t* __restrict__ positions,
                                                         const int32_t* __restrict__ tok_row, int row0, int rows,
                                                         int ratio, const int32_t* __restrict__ rt, int64_t rt_stride,
                                                         const uint16_t* __restrict__ comp, int max_blocks,
                                                         float* __restrict__ scores, int64_t ld) {
-  extern __shared__ __align__(16) uint16_t tc_smem[];  // Q [32 * 4][136], K [64][136]
-  uint16_t* sq = tc_smem;
-  uint16_t* sk = tc_smem + kTcRows * kTcHeads * kTcStride;
+  __shared__ __align__(16) uint16_t sq[kTcRows * kTcHeads * kTcStride];  // [128][40] = 10,240 B
+  __shared__ __align__(16) uint16_t sk[kTcBlocks * kTcStride];           // [64][40]  =  5,120 B
+  __shared__ int32_t s_comp_row[kTcBlocks];                              // [64]      =    256 B
   const int r0 = blockIdx.y * kTcRows, b0 = blockIdx.x * kTcBlocks;
   const int nr = min(kTcRows, rows - r0);
   const int seq = tok_row[row0];
@@ -213,39 +253,58 @@ __global__ void __launch_bounds__(128) scores_tc_kernel(const uint16_t* __restri
   const int64_t vis_last = (positions[row0 + r0 + nr - 1] + 1) / ratio;
   const float scale = rsqrtf(128.0f);
   if (b0 >= vis_last) return;
-  // Q rows (row, head) and K rows (block), 16 bytes per thread step
-  for (int i = threadIdx.x; i < kTcRows * kTcHeads * 16; i += blockDim.x) {
-    const int m = i / 16, c = i % 16;
-    uint4 v = make_uint4(0, 0, 0, 0);
-    if (m / kTcHeads < nr) v = *reinterpret_cast<const uint4*>(q + (int64_t(row0 + r0) * kTcHeads + m) * 128 + c * 8);
-    *reinterpret_cast<uint4*>(sq + m * kTcStride + c * 8) = v;
-  }
-  for (int i = threadIdx.x; i < kTcBlocks * 16; i += blockDim.x) {
-    const int n = i / 16, c = i % 16, b = b0 + n;
-    uint4 v = make_uint4(0, 0, 0, 0);
-    if (b < vis_last && b < max_blocks)
-      v = *reinterpret_cast<const uint4*>(comp + int64_t(rt[int64_t(seq) * rt_stride + int64_t(b) * ratio] / ratio) * 128 + c * 8);
-    *reinterpret_cast<uint4*>(sk + n * kTcStride + c * 8) = v;
+
+  // Hoist req_to_token page gather ONCE per block (64 threads instead of 16x redundant gathers).
+  if (threadIdx.x < kTcBlocks) {
+    const int b = b0 + threadIdx.x;
+    s_comp_row[threadIdx.x] =
+        (b < vis_last && b < max_blocks) ? (__ldg(rt + int64_t(seq) * rt_stride + int64_t(b) * ratio) / ratio) : -1;
   }
   __syncthreads();
+
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   float acc[2][8][4] = {};
 #pragma unroll
-  for (int ks = 0; ks < 8; ++ks) {
-    uint32_t a[2][4];
+  for (int kbase = 0; kbase < 128; kbase += kTcTileK) {
+    // Load Q[128][32] (512 uint4s = 4 per thread) and K[64][32] (256 uint4s = 2 per thread).
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
-      const int m = (2 * warp + mt) * 16 + (lane & 15);
-      ldsm_x4(a[mt], sq + m * kTcStride + ks * 16 + (lane >> 4) * 8);
+    for (int i = threadIdx.x; i < kTcRows * kTcHeads * 4; i += 128) {
+      const int m = i >> 2, c = i & 3;
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if ((m >> 2) < nr) {
+        v = *reinterpret_cast<const uint4*>(q + (int64_t(row0 + r0) * kTcHeads + m) * 128 + kbase + c * 8);
+      }
+      *reinterpret_cast<uint4*>(sq + m * kTcStride + c * 8) = v;
     }
 #pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-      uint32_t bb[2];
-      const int n = nt * 8 + (lane & 7);
-      ldsm_x2(bb, sk + n * kTcStride + ks * 16 + ((lane >> 3) & 1) * 8);
-#pragma unroll
-      for (int mt = 0; mt < 2; ++mt) mma_bf16(acc[mt][nt], a[mt], bb);
+    for (int i = threadIdx.x; i < kTcBlocks * 4; i += 128) {
+      const int n = i >> 2, c = i & 3;
+      const int comp_r = s_comp_row[n];
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (comp_r >= 0) {
+        v = __ldg(reinterpret_cast<const uint4*>(comp + int64_t(comp_r) * 128 + kbase + c * 8));
+      }
+      *reinterpret_cast<uint4*>(sk + n * kTcStride + c * 8) = v;
     }
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      uint32_t a[2][4];
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) {
+        const int m = (2 * warp + mt) * 16 + (lane & 15);
+        ldsm_x4(a[mt], sq + m * kTcStride + ks * 16 + (lane >> 4) * 8);
+      }
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        uint32_t bb[2];
+        const int n = nt * 8 + (lane & 7);
+        ldsm_x2(bb, sk + n * kTcStride + ks * 16 + ((lane >> 3) & 1) * 8);
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) mma_bf16(acc[mt][nt], a[mt], bb);
+      }
+    }
+    __syncthreads();
   }
   // fragment: lane = 4 gr + c holds rows gr, gr + 8 (m = 4 row + head) and columns 2c, 2c + 1
   const int gr = lane / 4, c = lane % 4;
@@ -592,17 +651,8 @@ extern "C" cudaError_t blz_qsa_scores(const uint16_t* q, int heads, int dim, con
   if (dim != 128 || heads > 8) return cudaErrorInvalidValue;
   if (same_seq && heads == kTcHeads && rows >= 4) {
     const dim3 grid(unsigned((max_blocks + kTcBlocks - 1) / kTcBlocks), unsigned((rows + kTcRows - 1) / kTcRows));
-    const size_t smem = size_t(kTcRows * kTcHeads + kTcBlocks) * kTcStride * 2;
-    // per device: the opt-in to the large shared memory is a property of the kernel on each GPU
-    static bool attr[16] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev >= 16 || !attr[dev]) {
-      cudaFuncSetAttribute(scores_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
-      if (dev < 16) attr[dev] = true;
-    }
-    scores_tc_kernel<<<grid, 128, smem, stream>>>(q, positions, tok_row, row0, rows, ratio, req_to_token, rt_stride,
-                                                  comp, max_blocks, scores, ld_scores);
+    scores_tc_kernel<<<grid, 128, 0, stream>>>(q, positions, tok_row, row0, rows, ratio, req_to_token, rt_stride,
+                                               comp, max_blocks, scores, ld_scores);
     return cudaGetLastError();
   }
   // rows of one sequence (a prefill span) share key loads in groups of 16; decode rows (different sequences) go one by one

@@ -172,7 +172,7 @@ const TASKS: &[&str] = &[
     "read_url",
 ];
 
-const EFFORT_TIERS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_TIERS: &[&str] = &["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// `ChatCompletionMessageGenericParam` roles, matched case-insensitively.
 const GENERIC_ROLES: &[&str] = &[
@@ -580,7 +580,7 @@ fn normalize_reasoning_inputs(raw: &mut Map<String, Value>) -> Result<Option<Val
         if effort.is_boolean() {
             return Err(Unsupported("invalid_request"));
         }
-        thinking = Some(Value::Bool(effort != "none"));
+        thinking = Some(Value::Bool(effort != "none" && effort != "off"));
     }
     Ok(thinking)
 }

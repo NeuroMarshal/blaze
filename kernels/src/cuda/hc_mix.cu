@@ -340,9 +340,261 @@ bool mma_ok(int hc, int hs, int R) {
   return hc == kMmaHc && R % 16 == 0 && R <= 1024 && hs % 16 == 0 && (hc * hs / 16) % kMaxSplit == 0;
 }
 
+// High-throughput shared-memory tiled BF16 Tensor-Core kernels for prefill (rows >= 32).
+// Eliminates the 32x re-read of x in hc_down_mma_kernel, fuses silu(acc/hc) with zero FP32 workspace traffic,
+// and stages x coalesced through shared memory in hc_up to eliminate 32x uncoalesced DRAM amplification.
+template <int kBN>
+__global__ void __launch_bounds__(256) hc_down_tiled_mma_kernel(const uint16_t* __restrict__ x,
+                                                                const uint16_t* __restrict__ w_down,
+                                                                uint16_t* __restrict__ t, int rows, int K, int R,
+                                                                float inv_hc) {
+  static_assert(kBN % 64 == 0, "kBN must be a multiple of 64");
+  constexpr int kBM = 32;
+  constexpr int kBK = 32;
+  constexpr int kStride = 40;  // 32 + 8 bf16 padding: 16B-aligned uint4 stores, zero bank conflicts
+  constexpr int kWarpN = kBN / 8;
+  constexpr int kNTiles = kWarpN / 8;
+
+  __shared__ __align__(16) uint16_t smA[kBM][kStride];
+  __shared__ __align__(16) uint16_t smB[kBN][kStride];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gq = lane >> 2;
+  const int tq = lane & 3;
+  const int n0 = blockIdx.x * kBN;
+  const int m0 = blockIdx.y * kBM;
+
+  float acc[2][kNTiles][4];
+  float sub[2][kNTiles][4];
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+      acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
+      sub[mt][nt][0] = sub[mt][nt][1] = sub[mt][nt][2] = sub[mt][nt][3] = 0.0f;
+    }
+
+  // Accumulate in 4 K-quarters (matching 4-way split-K FP32 precision with zero workspace traffic).
+  const int q_stride = ((K / kBK) / 4) * kBK;
+  for (int k0 = 0; k0 < K; k0 += kBK) {
+    if (tid < kBM * 4) {
+      const int r = tid >> 2;
+      const int c8 = tid & 3;
+      const int m = m0 + r;
+      *reinterpret_cast<uint4*>(&smA[r][c8 * 8]) =
+          (m < rows) ? *reinterpret_cast<const uint4*>(x + size_t(m) * K + k0 + c8 * 8) : make_uint4(0, 0, 0, 0);
+    }
+#pragma unroll
+    for (int i = tid; i < kBN * 4; i += 256) {
+      const int nr = i >> 2;
+      const int c8 = i & 3;
+      *reinterpret_cast<uint4*>(&smB[nr][c8 * 8]) =
+          *reinterpret_cast<const uint4*>(w_down + size_t(n0 + nr) * K + k0 + c8 * 8);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int kk = ks * 16 + 2 * tq;
+      uint32_t a[2][4];
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) {
+        const int mr = mt * 16;
+        a[mt][0] = *reinterpret_cast<const uint32_t*>(&smA[mr + gq][kk]);
+        a[mt][1] = *reinterpret_cast<const uint32_t*>(&smA[mr + gq + 8][kk]);
+        a[mt][2] = *reinterpret_cast<const uint32_t*>(&smA[mr + gq][kk + 8]);
+        a[mt][3] = *reinterpret_cast<const uint32_t*>(&smA[mr + gq + 8][kk + 8]);
+      }
+#pragma unroll
+      for (int nt = 0; nt < kNTiles; ++nt) {
+        const int nr = warp * kWarpN + nt * 8 + gq;
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smB[nr][kk]);
+        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smB[nr][kk + 8]);
+        mma_bf16(sub[0][nt], a[0], b0, b1);
+        mma_bf16(sub[1][nt], a[1], b0, b1);
+      }
+    }
+    __syncthreads();
+
+    if (q_stride > 0 && (((k0 + kBK) % q_stride == 0) || (k0 + kBK >= K))) {
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < kNTiles; ++nt)
+#pragma unroll
+          for (int d = 0; d < 4; ++d) {
+            acc[mt][nt][d] += sub[mt][nt][d];
+            sub[mt][nt][d] = 0.0f;
+          }
+    }
+  }
+
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt) {
+    const int ma = m0 + mt * 16 + gq;
+    const int mb = ma + 8;
+#pragma unroll
+    for (int nt = 0; nt < kNTiles; ++nt) {
+      const int col = n0 + warp * kWarpN + nt * 8 + 2 * tq;
+      if (ma < rows) {
+        const float a0 = acc[mt][nt][0] * inv_hc;
+        const float a1 = acc[mt][nt][1] * inv_hc;
+        const __nv_bfloat162 packed = __floats2bfloat162_rn(a0 / (1.0f + __expf(-a0)), a1 / (1.0f + __expf(-a1)));
+        *reinterpret_cast<uint32_t*>(t + size_t(ma) * R + col) = *reinterpret_cast<const uint32_t*>(&packed);
+      }
+      if (mb < rows) {
+        const float a2 = acc[mt][nt][2] * inv_hc;
+        const float a3 = acc[mt][nt][3] * inv_hc;
+        const __nv_bfloat162 packed = __floats2bfloat162_rn(a2 / (1.0f + __expf(-a2)), a3 / (1.0f + __expf(-a3)));
+        *reinterpret_cast<uint32_t*>(t + size_t(mb) * R + col) = *reinterpret_cast<const uint32_t*>(&packed);
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) hc_up_tiled_mma_kernel(const uint16_t* __restrict__ x,
+                                                              const uint16_t* __restrict__ t,
+                                                              const uint16_t* __restrict__ w_up,
+                                                              uint16_t* __restrict__ out, int rows, int R, int hs,
+                                                              float inv_hc) {
+  constexpr int kBM = 64;
+  constexpr int kBJ = 32;
+  constexpr int kBK = 32;
+  constexpr int kStride = 40;
+  constexpr int kXStride = 40;  // 32 + 8 bf16 padding: 80 bytes (16B-aligned uint4 stores, zero bank conflicts)
+
+  union Smem {
+    struct {
+      uint16_t A[kBM][kStride];
+      uint16_t B[kMmaHc * kBJ][kStride];
+    } gemm;
+    uint16_t X[kBM][kMmaHc][kXStride];
+  };
+  __shared__ __align__(16) Smem sm;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int gq = lane >> 2;
+  const int tq = lane & 3;
+  const int wm = warp >> 1;  // 0..3 -> 16 rows per warp
+  const int wn = warp & 1;   // 0..1 -> 16 output cols per warp (across all 4 streams!)
+  const int j0 = blockIdx.x * kBJ;
+  const int m0 = blockIdx.y * kBM;
+
+  float acc[kMmaHc][2][4];
+#pragma unroll
+  for (int g = 0; g < kMmaHc; ++g)
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt)
+      acc[g][nt][0] = acc[g][nt][1] = acc[g][nt][2] = acc[g][nt][3] = 0.0f;
+
+  for (int k0 = 0; k0 < R; k0 += kBK) {
+    {
+      const int r = tid >> 2;
+      const int c8 = tid & 3;
+      const int m = m0 + r;
+      *reinterpret_cast<uint4*>(&sm.gemm.A[r][c8 * 8]) =
+          (m < rows) ? *reinterpret_cast<const uint4*>(t + size_t(m) * R + k0 + c8 * 8) : make_uint4(0, 0, 0, 0);
+    }
+#pragma unroll
+    for (int i = tid; i < kMmaHc * kBJ * 4; i += 256) {
+      const int nr = i >> 2;
+      const int c8 = i & 3;
+      const int g = nr >> 5;
+      const int jj = nr & 31;
+      *reinterpret_cast<uint4*>(&sm.gemm.B[nr][c8 * 8]) =
+          *reinterpret_cast<const uint4*>(w_up + (size_t(g) * hs + j0 + jj) * R + k0 + c8 * 8);
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int kk = ks * 16 + 2 * tq;
+      const int mr = wm * 16;
+      const uint32_t a[4] = {
+          *reinterpret_cast<const uint32_t*>(&sm.gemm.A[mr + gq][kk]),
+          *reinterpret_cast<const uint32_t*>(&sm.gemm.A[mr + gq + 8][kk]),
+          *reinterpret_cast<const uint32_t*>(&sm.gemm.A[mr + gq][kk + 8]),
+          *reinterpret_cast<const uint32_t*>(&sm.gemm.A[mr + gq + 8][kk + 8]),
+      };
+#pragma unroll
+      for (int g = 0; g < kMmaHc; ++g) {
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+          const int nr = g * kBJ + wn * 16 + nt * 8 + gq;
+          const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm.gemm.B[nr][kk]);
+          const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm.gemm.B[nr][kk + 8]);
+          mma_bf16(acc[g][nt], a, b0, b1);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Coalesced stage of x[m0..m0+63, g*hs + j0..j0+31] into shared memory (4 uint4 loads/thread).
+  const size_t K = size_t(kMmaHc) * hs;
+#pragma unroll
+  for (int i = tid; i < kBM * kMmaHc * 4; i += 256) {
+    const int r = i >> 4;
+    const int g = (i >> 2) & 3;
+    const int c8 = i & 3;
+    const int m = m0 + r;
+    *reinterpret_cast<uint4*>(&sm.X[r][g][c8 * 8]) =
+        (m < rows) ? *reinterpret_cast<const uint4*>(x + size_t(m) * K + size_t(g) * hs + j0 + c8 * 8)
+                   : make_uint4(0, 0, 0, 0);
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int nt = 0; nt < 2; ++nt) {
+    const int j_local = wn * 16 + nt * 8 + 2 * tq;
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int r = wm * 16 + gq + 8 * half;
+      const int m = m0 + r;
+      if (m < rows) {
+        float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+        for (int g = 0; g < kMmaHc; ++g) {
+          const uint32_t xp = *reinterpret_cast<const uint32_t*>(&sm.X[r][g][j_local]);
+          const float x0 = __uint_as_float(xp << 16);
+          const float x1 = __uint_as_float(xp & 0xFFFF0000u);
+          const float u0 = acc[g][nt][2 * half];
+          const float u1 = acc[g][nt][2 * half + 1];
+          s0 = fmaf(1.0f / (1.0f + __expf(-u0)), x0, s0);
+          s1 = fmaf(1.0f / (1.0f + __expf(-u1)), x1, s1);
+        }
+        const __nv_bfloat162 packed = __floats2bfloat162_rn(s0 * inv_hc, s1 * inv_hc);
+        *reinterpret_cast<uint32_t*>(out + size_t(m) * hs + j0 + j_local) = *reinterpret_cast<const uint32_t*>(&packed);
+      }
+    }
+  }
+}
+
+bool tiled_mma_ok(int hc, int hs, int R) {
+  return hc == kMmaHc && hs % 32 == 0 && R % 64 == 0 && (hc * hs) % 32 == 0;
+}
+
 cudaError_t launch_mma(const uint16_t* x, const uint16_t* w_down, const uint16_t* w_up, uint16_t* t, uint16_t* out,
                        int rows, int hs, int R, float* part, cudaStream_t stream) {
-  const int K = kMmaHc * hs, mtiles = (rows + 15) / 16, splits = mma_splits(rows);
+  const int K = kMmaHc * hs;
+  if (rows >= 32 && tiled_mma_ok(kMmaHc, hs, R)) {
+    const float inv_hc = 1.0f / float(kMmaHc);
+    const int mt32 = (rows + 31) / 32;
+    if (R % 256 == 0) {
+      hc_down_tiled_mma_kernel<256><<<dim3(R / 256, mt32), 256, 0, stream>>>(x, w_down, t, rows, K, R, inv_hc);
+    } else if (R % 128 == 0) {
+      hc_down_tiled_mma_kernel<128><<<dim3(R / 128, mt32), 256, 0, stream>>>(x, w_down, t, rows, K, R, inv_hc);
+    } else {
+      hc_down_tiled_mma_kernel<64><<<dim3(R / 64, mt32), 256, 0, stream>>>(x, w_down, t, rows, K, R, inv_hc);
+    }
+    hc_up_tiled_mma_kernel<<<dim3(hs / 32, (rows + 63) / 64), 256, 0, stream>>>(x, t, w_up, out, rows, R, hs, inv_hc);
+    return cudaGetLastError();
+  }
+  const int mtiles = (rows + 15) / 16, splits = mma_splits(rows);
   hc_down_mma_kernel<<<dim3(R / 8, splits, mtiles), 32, 0, stream>>>(x, w_down, part, rows, K, R);
   hc_t_kernel<<<(rows * R + 255) / 256, 256, 0, stream>>>(part, t, rows, mtiles * 16, R, splits, 1.0f / kMmaHc);
   hc_up_mma_kernel<<<dim3((hs / 2 + 7) / 8, mtiles), 256, size_t(16) * R * 2, stream>>>(x, t, w_up, out, rows, R, hs,

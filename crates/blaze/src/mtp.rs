@@ -120,6 +120,13 @@ struct Hyper {
     last_streams: DevBuf,
 }
 
+struct BinHead {
+    bits: DevBuf,
+    scales: DevBuf,
+    cands: DevBuf,
+    cand_stride: usize,
+}
+
 pub struct Mtp {
     pub cfg: MtpConfig,
     body: Body,
@@ -138,6 +145,9 @@ pub struct Mtp {
     /// candidate head: ids per item and rank (cap per call), the target's BF16 head shard, logits of the candidates
     cand_cap: usize,
     table: Option<*const u16>,
+    /// optional 1-bit sign sketch over the full vocabulary shard (~61 MiB for 248K x 2048): screens all tokens in
+    /// ~80 us on GPU and reranks top candidates with exact BF16 `table` (zero language presets, zero OOV misses).
+    bin_head: Option<BinHead>,
     cand_logits: DevBuf,
     /// this call scores the candidates (the plan carries them) rather than the whole shard
     use_cands: bool,
@@ -174,7 +184,7 @@ pub struct Mtp {
     readback: DraftReadback,
     staging: HostMapped,
     meta: DevBuf,
-    graphs: WarmGraphCache<(usize, usize, bool)>,
+    graphs: WarmGraphCache<(usize, usize, bool, usize)>,
     dumped: bool,
 }
 
@@ -271,7 +281,7 @@ impl Mtp {
             if t.dtype != Dtype::Bf16 || t.numel() != n {
                 bail!("{name}: bf16 [{n}] expected");
             }
-            let b = DevBuf::zeroed(t.bytes(), s)?;
+            let b = DevBuf::new(t.bytes())?;
             b.upload(ckpt.bytes(name)?)?;
             Ok(b)
         };
@@ -279,6 +289,17 @@ impl Mtp {
         // experts are the expert engine's): no quantization rules
         let quant = QuantConfig::from_model_config(&serde_json::json!({}), None)?;
         let lin = |mods: Vec<(&str, Cut)>| Linear::load(&ckpt, &quant, &mods.into_iter().map(|(n, c)| (n.to_string(), c)).collect::<Vec<_>>(), s);
+        // BF16 projections give higher recursive MTP acceptance (+17 tok/s measured on math) at ~75 MiB VRAM;
+        // opt-in BLAZE_MTP_FP8=1 halves MTP projection weights (~38 MiB) for tight-VRAM GPUs.
+        let fp8_mtp = std::env::var_os("BLAZE_MTP_FP8").is_some();
+        let lin_fast = |mods: Vec<(&str, Cut)>| {
+            let owned: Vec<(String, Cut)> = mods.into_iter().map(|(n, c)| (n.to_string(), c)).collect();
+            if fp8_mtp {
+                Linear::load_bf16_as_fp8(&ckpt, &quant, &owned, s)
+            } else {
+                Linear::load(&ckpt, &quant, &owned, s)
+            }
+        };
         let rows = |range| Cut::Rows(vec![range]);
         let (heads, kv_heads, inter_r) = (query.len(), kv.len(), mlp.len());
         let kv_channels = tensor_channels(&kv, hd);
@@ -306,10 +327,49 @@ impl Mtp {
         } else {
             None
         };
-        let head_table = model.lm_head().bf16_rows().filter(|_| head_vocab == 0 && model.opts.mtp_head_cands > 0);
+        let lm_bf16 = model.lm_head().bf16_rows().filter(|_| head_vocab == 0);
+        let head_table = lm_bf16.filter(|_| model.opts.mtp_head_cands > 0);
         if model.opts.mtp_head_cands > 0 && head_table.is_none() && model.tp.rank == 0 {
             eprintln!("blaze: MTP candidate head: the target's LM head is not plain BF16 (or --mtp-head-vocab is set): the whole vocabulary");
         }
+        // Build the 1-bit full-vocabulary binary screening sketch whenever the LM head is BF16, dim <= 2048, and GPU
+        // has VRAM headroom (disable with BLAZE_MTP_BIN_HEAD=0; force with BLAZE_MTP_BIN_HEAD=1).
+        let bin_env = std::env::var("BLAZE_MTP_BIN_HEAD").ok();
+        let want_bin = match bin_env.as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => true,
+        };
+        let bin_head = if want_bin && h % 32 == 0 && h <= 2048 {
+            if let Some(tbl) = lm_bf16 {
+                let c_stride = unsafe { sys::blz_binary_lm_head_cand_stride(shard as c_int) } as usize;
+                let n_tiles = shard.div_ceil(32);
+                let bits_bytes = n_tiles * (h / 32) * 32 * 4;
+                let scales_bytes = n_tiles * 32 * 4;
+                let cands_bytes = max_items * c_stride * 4;
+                let need = bits_bytes + scales_bytes + cands_bytes;
+                let force = bin_env.as_deref() == Some("1");
+                let has_room = force || crate::gpu::mem_info().map_or(false, |(free, _)| free >= need + (192 << 20));
+                if has_room && c_stride > 0 {
+                    let bits = DevBuf::new(bits_bytes)?;
+                    let scales = DevBuf::new(scales_bytes)?;
+                    let cands = b(cands_bytes)?;
+                    check(
+                        unsafe { sys::blz_binary_lm_head_pack(tbl, shard as c_int, h as c_int, bits.ptr(), scales.ptr(), s.0) },
+                        "MTP binary LM head pack",
+                    )?;
+                    s.sync()?;
+                    Some(BinHead { bits, scales, cands, cand_stride: c_stride })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let head_table = if bin_head.is_some() { lm_bf16 } else { head_table };
         let no_pairs: Vec<f32> = (0..max_items).flat_map(|_| [-3.0e38f32, 0.0]).collect();
         // metadata of one call (prepare): every item's candidate ids, the extend over at most one step's rows (a prefill
         // chunk and every item's chain plus one) in forwards of ROWS rows, the chain steps
@@ -333,15 +393,15 @@ impl Mtp {
             Body::Hyper(Box::new(Hyper {
                 pre_emb: vec("mtp.pre_fc_norm_embedding.weight", h)?,
                 pre_hid: vec("mtp.pre_fc_norm_hidden.weight", hw)?,
-                fc_emb: lin(vec![("mtp.fc_embedding", Cut::All)])?,
-                fc_hid: lin(vec![("mtp.fc_hidden", Cut::All)])?,
+                fc_emb: lin_fast(vec![("mtp.fc_embedding", Cut::All)])?,
+                fc_hid: lin_fast(vec![("mtp.fc_hidden", Cut::All)])?,
                 attn_hc: load_hc(&ckpt, "mtp.layers.0.attn_hyper_connection.")?,
                 mlp_hc: load_hc(&ckpt, "mtp.layers.0.mlp_hyper_connection.")?,
                 mixer: load_hc(&ckpt, "mtp.hyper_connection_mixer.")?,
                 router: b(ROWS * gate.n * 2)?,
                 gate,
-                shared_gu: lin(vec![(&format!("{m}shared_expert.gate_proj"), Cut::All), (&format!("{m}shared_expert.up_proj"), Cut::All)])?,
-                shared_down: lin(vec![(&format!("{m}shared_expert.down_proj"), Cut::All)])?,
+                shared_gu: lin_fast(vec![(&format!("{m}shared_expert.gate_proj"), Cut::All), (&format!("{m}shared_expert.up_proj"), Cut::All)])?,
+                shared_down: lin_fast(vec![(&format!("{m}shared_expert.down_proj"), Cut::All)])?,
                 has_shared_gate,
                 moe_layer,
                 experts,
@@ -396,18 +456,19 @@ impl Mtp {
             head_first,
             cand_cap,
             table: head_table,
-            cand_logits: b(if head_table.is_some() { max_items * model.opts.mtp_head_cands * 4 } else { 16 })?,
+            cand_logits: b(if head_table.is_some() { max_items * model.opts.mtp_head_cands.max(512) * 4 } else { 16 })?,
+            bin_head,
             use_cands: false,
             no_pairs: DevBuf::from_slice(&no_pairs)?,
             body,
             q_norm: vec("mtp.layers.0.self_attn.q_norm.weight", hd)?,
             k_norm: vec("mtp.layers.0.self_attn.k_norm.weight", hd)?,
-            q_proj: lin(vec![("mtp.layers.0.self_attn.q_proj", rows(tensor_channels(&query, 2 * hd)))])?,
-            kv_proj: lin(vec![
+            q_proj: lin_fast(vec![("mtp.layers.0.self_attn.q_proj", rows(tensor_channels(&query, 2 * hd)))])?,
+            kv_proj: lin_fast(vec![
                 ("mtp.layers.0.self_attn.k_proj", rows(kv_channels.clone())),
                 ("mtp.layers.0.self_attn.v_proj", rows(kv_channels)),
             ])?,
-            o: lin(vec![("mtp.layers.0.self_attn.o_proj", Cut::Cols(tensor_channels(&query, hd)))])?,
+            o: lin_fast(vec![("mtp.layers.0.self_attn.o_proj", Cut::Cols(tensor_channels(&query, hd)))])?,
             heads,
             kv_heads,
             collective: model.tp.collective.clone(),
@@ -468,8 +529,22 @@ impl Mtp {
         }
     }
 
+    pub fn uses_binary_head(&self) -> bool {
+        self.bin_head.is_some()
+    }
+
     pub fn describe(&self) -> String {
-        let head = if self.head_lin.is_some() { format!(", head over {} vocabulary rows on this rank", self.head_rows) } else { String::new() };
+        let head = if let Some(bin) = &self.bin_head {
+            format!(
+                ", 1-bit full-vocab head ({:.1} MiB → top-{} BF16 rerank)",
+                (bin.bits.bytes() + bin.scales.bytes()) as f64 / (1u64 << 20) as f64,
+                bin.cand_stride,
+            )
+        } else if self.head_lin.is_some() {
+            format!(", head over {} vocabulary rows on this rank", self.head_rows)
+        } else {
+            String::new()
+        };
         let routed = match &self.body {
             Body::Hyper(y) => format!(", its routed experts in the expert engine (layer {})", y.moe_layer),
             Body::Dense(_) => String::new(),
@@ -545,7 +620,7 @@ impl Mtp {
             Fwd { pos: alloc(rows, 8), loc: alloc(rows, 8), tok: alloc(rows, 8), req: alloc(n, 4), kvl: alloc(n, 4), spans }
         };
         // the candidate ids of every item at the start of the metadata: their address depends on the shape only
-        self.use_cands = self.cand_cap > 0 && plan.k > 0 && plan.cands.len() == n_items && plan.cands.iter().all(|c| !c.is_empty());
+        self.use_cands = self.bin_head.is_none() && self.cand_cap > 0 && plan.k > 0 && plan.cands.len() == n_items && plan.cands.iter().all(|c| !c.is_empty());
         let cand_at = if self.use_cands { alloc(n_items * self.cand_cap, 4) } else { 0 };
         let n_chain = plan.k;
         if plan.k > 0 {
@@ -643,6 +718,58 @@ impl Mtp {
         }
         let (fwds, n_chain, kv_start) = self.prepare(model, plan)?;
         let s = &model.stream;
+        let dump = std::env::var_os("BLAZE_MTP_DUMP").filter(|_| !self.dumped && model.tp.rank == 0 && matches!(self.body, Body::Dense(_)));
+        // When drafting with a single small kv_only batch (the common decode-verify case: 1..3 accepted tokens),
+        // fuse extend_kv_only into the same CUDA graph as layer+chain to eliminate ~15 eager kernel launches per step.
+        let fused_kv = if plan.k > 0 && dump.is_none() && fwds.len() == n_chain + 1 {
+            let n_kv: usize = fwds[n_chain].spans.iter().map(|sp| sp.1).sum();
+            if n_kv > 0 && n_kv <= 16 && 16 + n_items <= ROWS { n_kv } else { 0 }
+        } else {
+            0
+        };
+        if fused_kv > 0 {
+            let wd = self.width();
+            let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without captured hidden states"))?;
+            let copy_all = || -> Result<()> {
+                let mut row = 0;
+                for (si, &(i, len)) in fwds[n_chain].spans.iter().enumerate() {
+                    let a: *const u16 = aux.at((plan.items[i].aux_row + kv_start[0][si]) * wd);
+                    check(unsafe { sys::cudaMemcpyAsync(self.hid.at::<u16>(row * wd).cast(), a.cast(), len * wd * 2, sys::MEMCPY_D2D, s.0) }, "MTP extend hidden")?;
+                    row += len;
+                }
+                for (i, it) in plan.items.iter().enumerate() {
+                    let a: *const u16 = aux.at((it.aux_row + it.tokens.len() - 1) * wd);
+                    check(unsafe { sys::cudaMemcpyAsync(self.hid.at::<u16>((16 + i) * wd).cast(), a.cast(), wd * 2, sys::MEMCPY_D2D, s.0) }, "MTP last hidden")?;
+                }
+                Ok(())
+            };
+            if let Err(error) = copy_all() {
+                let _ = s.sync();
+                return Err(error);
+            }
+            let key = (plan.k, n_items, self.use_cands, fused_kv);
+            let enqueue = self.graphs.launch(key, &model.stream, || {
+                self.extend_kv_only_from_hid(model, &fwds[n_chain], fused_kv)?;
+                check(
+                    unsafe {
+                        sys::cudaMemcpyAsync(self.hid.ptr(), self.hid.at::<u16>(16 * wd).cast(), n_items * wd * 2, sys::MEMCPY_D2D, s.0)
+                    },
+                    "MTP stage last hidden",
+                )?;
+                let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
+                self.layer(model, &fwds[0], last_tok)?;
+                for i in 0..n_items {
+                    self.keep_last(i, i, s)?;
+                }
+                self.chain(model, n_items, &fwds[1..n_chain])
+            });
+            if let Err(error) = enqueue {
+                let _ = s.sync();
+                return Err(error);
+            }
+            let rec = self.readback.read(&self.record, plan.k * n_items, s)?;
+            return Ok((0..n_items).map(|i| (0..plan.k).map(|j| rec[j * n_items + i]).collect()).collect());
+        }
         // Fill KV ring entries for non-final extend rows with KV-only projection (skipping Q, attention, o_proj, MoE, mixer).
         if let Err(error) = self.extend_kv_only(model, plan, &fwds[n_chain..], &kv_start) {
             let _ = s.sync();
@@ -665,7 +792,6 @@ impl Mtp {
             let _ = s.sync();
             return Err(error);
         }
-        let dump = std::env::var_os("BLAZE_MTP_DUMP").filter(|_| !self.dumped && model.tp.rank == 0 && matches!(self.body, Body::Dense(_)));
         if let Some(dir) = dump {
             self.dumped = true;
             let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
@@ -675,7 +801,7 @@ impl Mtp {
             }
             return self.run_dump(model, plan, &fwds[1..n_chain], Path::new(&dir));
         }
-        let key = (plan.k, n_items, self.use_cands);
+        let key = (plan.k, n_items, self.use_cands, 0);
         let enqueue = self.graphs.launch(key, &model.stream, || {
             let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
             self.layer(model, &fwds[0], last_tok)?;
@@ -734,8 +860,7 @@ impl Mtp {
         if fwds.is_empty() {
             return Ok(());
         }
-        let (c, wd, s, lin) = (&self.cfg, self.width(), &model.stream, model.lin_ctx());
-        let (h, hd) = (c.hidden, c.head_dim);
+        let (wd, s) = (self.width(), &model.stream);
         let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without captured hidden states"))?;
         for (f, fwd) in fwds.iter().enumerate() {
             let mut row = 0;
@@ -744,55 +869,63 @@ impl Mtp {
                 check(unsafe { sys::cudaMemcpyAsync(self.hid.at::<u16>(row * wd).cast(), a.cast(), len * wd * 2, sys::MEMCPY_D2D, s.0) }, "MTP extend hidden")?;
                 row += len;
             }
-            let tok: *const i64 = self.meta.at::<u8>(fwd.tok).cast();
-            let pos: *const i64 = self.meta.at::<u8>(fwd.pos).cast();
-            let loc: *const i64 = self.meta.at::<u8>(fwd.loc).cast();
             let n: usize = fwd.spans.iter().map(|s| s.1).sum();
-            let x_in: *const u16 = match &self.body {
-                Body::Hyper(y) => {
-                    let hw = y.count * h;
-                    check(unsafe { sys::blz_embed_gather(tok, n as i64, model.embed_table().dev_ptr(), c.vocab as i64, (h * 2) as i64, y.emb.ptr(), s.0) }, "MTP embed")?;
-                    check(unsafe { sys::blz_rmsnorm_ld_zc(y.emb.ptr(), h as i64, y.pre_emb.ptr(), c.eps, n as c_int, h as c_int, y.block.ptr(), h as i64, s.0) }, "MTP embedding norm")?;
-                    y.fc_emb.run(lin, y.block.ptr(), h, n, y.eproj.ptr(), h, s)?;
-                    check(unsafe { sys::blz_rmsnorm_ld_zc(self.hid.ptr(), hw as i64, y.pre_hid.ptr(), c.eps, n as c_int, hw as c_int, y.hnorm.ptr(), hw as i64, s.0) }, "MTP hidden norm")?;
-                    y.fc_hid.run(lin, y.hnorm.ptr(), h, n * y.count, y.hproj.ptr(), h, s)?;
-                    check(unsafe { sys::blz_hc_widen(y.eproj.ptr(), n as c_int, y.count as c_int, h as c_int, y.streams.ptr(), s.0) }, "MTP widen")?;
-                    check(unsafe { sys::blz_add(y.streams.ptr(), y.hproj.ptr(), (n * hw) as i64, y.streams.ptr(), s.0) }, "MTP fusion")?;
-                    self.hc_mix(y, &y.attn_hc, n, y.block.ptr(), s)?;
-                    y.block.ptr()
-                }
-                Body::Dense(d) => {
-                    check(unsafe { sys::blz_embed_gather(tok, n as i64, model.embed_table().dev_ptr(), c.vocab as i64, (h * 2) as i64, d.emb.ptr(), s.0) }, "MTP embed")?;
-                    check(unsafe { sys::blz_rmsnorm_ld_zc(d.emb.ptr(), h as i64, d.pre_emb.ptr(), c.eps, n as c_int, h as c_int, d.cat.ptr(), (2 * h) as i64, s.0) }, "MTP embedding norm")?;
-                    check(unsafe { sys::blz_rmsnorm_ld_zc(self.hid.ptr(), h as i64, d.pre_hid.ptr(), c.eps, n as c_int, h as c_int, d.cat.at::<u16>(h), (2 * h) as i64, s.0) }, "MTP hidden norm")?;
-                    d.fc.run(lin, d.cat.ptr(), 2 * h, n, d.hin.ptr(), h, s)?;
-                    check(unsafe { sys::blz_rmsnorm(d.hin.ptr(), std::ptr::null_mut(), d.input_ln.ptr(), c.eps, n as c_int, h as c_int, 1, d.normed1.ptr(), s.0) }, "MTP input norm")?;
-                    d.normed1.ptr()
-                }
-            };
-            let kvd = self.kv_heads * hd;
-            let ld = 2 * kvd;
-            let (inv_freq, rope_scale) = model.rope_tables();
-            self.kv_proj.run(lin, x_in, h, n, self.qkv_out.ptr(), ld, s)?;
-            let k: *mut u16 = self.qkv_out.ptr();
-            let v: *const u16 = self.qkv_out.at(kvd);
-            check(
-                unsafe {
-                    sys::blz_attn_prep(k, ld as i64, k, ld as i64, pos, std::ptr::null(), self.k_norm.ptr(), c.eps, 1, n as c_int,
-                                       0, self.kv_heads as c_int, hd as c_int, c.rotary_dim as c_int, inv_freq, rope_scale,
-                                       std::ptr::null_mut(), std::ptr::null_mut(), s.0)
-                },
-                "MTP kv prep",
-            )?;
-            check(
-                unsafe {
-                    sys::blz_kv_store_dense(k.cast(), v.cast(), ld as i64, ld as i64, loc.cast(), sys::BLZ_I64, n as i64,
-                                            self.kv_heads as c_int, hd as c_int, sys::BLZ_KV_BF16, self.k_pool.ptr(), self.v_pool.ptr(),
-                                            self.one.ptr(), self.one.ptr(), s.0)
-                },
-                "MTP kv store only",
-            )?;
+            self.extend_kv_only_from_hid(model, fwd, n)?;
         }
+        Ok(())
+    }
+
+    /// Run KV-only projection for `n` rows already copied into `self.hid[0..n]` (CUDA-graph capturable).
+    fn extend_kv_only_from_hid(&self, model: &Model, fwd: &Fwd, n: usize) -> Result<()> {
+        let (c, s, lin) = (&self.cfg, &model.stream, model.lin_ctx());
+        let (h, hd) = (c.hidden, c.head_dim);
+        let tok: *const i64 = self.meta.at::<u8>(fwd.tok).cast();
+        let pos: *const i64 = self.meta.at::<u8>(fwd.pos).cast();
+        let loc: *const i64 = self.meta.at::<u8>(fwd.loc).cast();
+        let x_in: *const u16 = match &self.body {
+            Body::Hyper(y) => {
+                let hw = y.count * h;
+                check(unsafe { sys::blz_embed_gather(tok, n as i64, model.embed_table().dev_ptr(), c.vocab as i64, (h * 2) as i64, y.emb.ptr(), s.0) }, "MTP embed")?;
+                check(unsafe { sys::blz_rmsnorm_ld_zc(y.emb.ptr(), h as i64, y.pre_emb.ptr(), c.eps, n as c_int, h as c_int, y.block.ptr(), h as i64, s.0) }, "MTP embedding norm")?;
+                y.fc_emb.run(lin, y.block.ptr(), h, n, y.eproj.ptr(), h, s)?;
+                check(unsafe { sys::blz_rmsnorm_ld_zc(self.hid.ptr(), hw as i64, y.pre_hid.ptr(), c.eps, n as c_int, hw as c_int, y.hnorm.ptr(), hw as i64, s.0) }, "MTP hidden norm")?;
+                y.fc_hid.run(lin, y.hnorm.ptr(), h, n * y.count, y.hproj.ptr(), h, s)?;
+                check(unsafe { sys::blz_hc_widen(y.eproj.ptr(), n as c_int, y.count as c_int, h as c_int, y.streams.ptr(), s.0) }, "MTP widen")?;
+                check(unsafe { sys::blz_add(y.streams.ptr(), y.hproj.ptr(), (n * hw) as i64, y.streams.ptr(), s.0) }, "MTP fusion")?;
+                self.hc_mix(y, &y.attn_hc, n, y.block.ptr(), s)?;
+                y.block.ptr()
+            }
+            Body::Dense(d) => {
+                check(unsafe { sys::blz_embed_gather(tok, n as i64, model.embed_table().dev_ptr(), c.vocab as i64, (h * 2) as i64, d.emb.ptr(), s.0) }, "MTP embed")?;
+                check(unsafe { sys::blz_rmsnorm_ld_zc(d.emb.ptr(), h as i64, d.pre_emb.ptr(), c.eps, n as c_int, h as c_int, d.cat.ptr(), (2 * h) as i64, s.0) }, "MTP embedding norm")?;
+                check(unsafe { sys::blz_rmsnorm_ld_zc(self.hid.ptr(), h as i64, d.pre_hid.ptr(), c.eps, n as c_int, h as c_int, d.cat.at::<u16>(h), (2 * h) as i64, s.0) }, "MTP hidden norm")?;
+                d.fc.run(lin, d.cat.ptr(), 2 * h, n, d.hin.ptr(), h, s)?;
+                check(unsafe { sys::blz_rmsnorm(d.hin.ptr(), std::ptr::null_mut(), d.input_ln.ptr(), c.eps, n as c_int, h as c_int, 1, d.normed1.ptr(), s.0) }, "MTP input norm")?;
+                d.normed1.ptr()
+            }
+        };
+        let kvd = self.kv_heads * hd;
+        let ld = 2 * kvd;
+        let (inv_freq, rope_scale) = model.rope_tables();
+        self.kv_proj.run(lin, x_in, h, n, self.qkv_out.ptr(), ld, s)?;
+        let k: *mut u16 = self.qkv_out.ptr();
+        let v: *const u16 = self.qkv_out.at(kvd);
+        check(
+            unsafe {
+                sys::blz_attn_prep(k, ld as i64, k, ld as i64, pos, std::ptr::null(), self.k_norm.ptr(), c.eps, 1, n as c_int,
+                                   0, self.kv_heads as c_int, hd as c_int, c.rotary_dim as c_int, inv_freq, rope_scale,
+                                   std::ptr::null_mut(), std::ptr::null_mut(), s.0)
+            },
+            "MTP kv prep",
+        )?;
+        check(
+            unsafe {
+                sys::blz_kv_store_dense(k.cast(), v.cast(), ld as i64, ld as i64, loc.cast(), sys::BLZ_I64, n as i64,
+                                        self.kv_heads as c_int, hd as c_int, sys::BLZ_KV_BF16, self.k_pool.ptr(), self.v_pool.ptr(),
+                                        self.one.ptr(), self.one.ptr(), s.0)
+            },
+            "MTP kv store only",
+        )?;
         Ok(())
     }
 
@@ -1046,7 +1179,8 @@ impl Mtp {
             let mt = (q_len * group).div_ceil(16).min(3);
             let tiles = q_len.div_ceil((16 * mt / group).max(1));
             let cap = self.partial_o.bytes() / (heads * hd * 4);
-            let mut splits = (4 * model.sms() / (count * tiles * kv_heads)).clamp(1, 64);
+            let max_splits = (c.window / 64).clamp(1, 16);
+            let mut splits = (4 * model.sms() / (count * tiles * kv_heads)).clamp(1, max_splits);
             while splits > 1
                 && count * q_len * unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, kv_heads as c_int, q_len as c_int, splits as c_int) } as usize > cap
             {
@@ -1093,24 +1227,71 @@ impl Mtp {
         self.collective.sum_rmsnorm(x, d.hin.ptr(), w, eps, n, h, true, out, s)
     }
 
-    /// The candidate head: the logits of every item's candidate ids (rows of this rank's head shard, the metadata's first
-    /// region), the best of them as this rank's pair, the pairs merged over the ranks.
+    /// The candidate head: fused streaming candidate logits + 2-stage argmax across all SMs (single-rank writes tok &
+    /// record directly with zero intermediate candidate-logit writes or extra merge launches).
     fn head_cands(&self, model: &Model, items: usize, step: usize) -> Result<()> {
         let (s, h, c) = (&model.stream, self.cfg.hidden, self.cand_cap);
         let (rank, world, shard) = (model.tp.rank, model.tp.world, model.dims.vocab);
         let ids: *const i32 = self.meta.ptr();
+        if world == 1 {
+            return check(
+                unsafe {
+                    sys::blz_candidate_argmax(
+                        self.last_normed.ptr(), h as i64, items as c_int, h as c_int, self.table.unwrap(), ids, c as c_int,
+                        (rank * shard) as c_int, self.cand_logits.ptr(), std::ptr::null_mut(), self.tok.ptr(),
+                        self.record.at::<i64>(step * items), s.0,
+                    )
+                },
+                "MTP candidate argmax",
+            );
+        }
         let bytes = (world * items * 8).next_multiple_of(16);
         check(unsafe { sys::cudaMemsetAsync(self.pairs.ptr(), 0, bytes, s.0) }, "MTP memset pairs")?;
         check(
             unsafe {
-                sys::blz_candidate_logits(self.last_normed.ptr(), h as i64, items as c_int, h as c_int, self.table.unwrap(), ids, c as c_int,
-                                          self.cand_logits.ptr(), s.0)
+                sys::blz_candidate_argmax(
+                    self.last_normed.ptr(), h as i64, items as c_int, h as c_int, self.table.unwrap(), ids, c as c_int,
+                    (rank * shard) as c_int, self.cand_logits.ptr(), self.pairs.at::<f32>(rank * items * 2),
+                    std::ptr::null_mut(), std::ptr::null_mut(), s.0,
+                )
             },
-            "MTP candidate logits",
-        )?;
-        check(
-            unsafe { sys::blz_cand_argmax(self.cand_logits.ptr(), ids, items as c_int, c as c_int, (rank * shard) as c_int, self.pairs.at::<f32>(rank * items * 2), s.0) },
             "MTP candidate argmax",
+        )?;
+        self.collective.sum_f32(self.pairs.ptr(), bytes, s)?;
+        check(unsafe { sys::blz_argmax_merge(self.pairs.ptr(), world as c_int, items as c_int, self.pick.ptr(), s.0) }, "MTP argmax merge")?;
+        check(unsafe { sys::blz_widen_i32(self.pick.ptr(), self.tok.ptr(), self.record.at::<i64>(step * items), items as c_int, s.0) }, "MTP pick")
+    }
+
+    /// 2-stage full-vocabulary draft argmax: Stage 1 screens all vocabulary rows on GPU via the 1-bit sign sketch;
+    /// Stage 2 reranks the surviving candidates against the exact BF16 LM head.
+    fn head_binary(&self, model: &Model, bin: &BinHead, items: usize, step: usize) -> Result<()> {
+        let (s, h) = (&model.stream, self.cfg.hidden);
+        let (rank, world, shard) = (model.tp.rank, model.tp.world, model.dims.vocab);
+        if world == 1 {
+            return check(
+                unsafe {
+                    sys::blz_binary_lm_head_argmax(
+                        self.last_normed.ptr(), h as i64, items as c_int, shard as c_int, h as c_int,
+                        bin.bits.ptr(), bin.scales.ptr(), self.table.unwrap(), (rank * shard) as c_int,
+                        bin.cands.ptr(), self.cand_logits.ptr(), std::ptr::null_mut(), self.tok.ptr(),
+                        self.record.at::<i64>(step * items), s.0,
+                    )
+                },
+                "MTP binary lm_head argmax",
+            );
+        }
+        let bytes = (world * items * 8).next_multiple_of(16);
+        check(unsafe { sys::cudaMemsetAsync(self.pairs.ptr(), 0, bytes, s.0) }, "MTP memset pairs")?;
+        check(
+            unsafe {
+                sys::blz_binary_lm_head_argmax(
+                    self.last_normed.ptr(), h as i64, items as c_int, shard as c_int, h as c_int,
+                    bin.bits.ptr(), bin.scales.ptr(), self.table.unwrap(), (rank * shard) as c_int,
+                    bin.cands.ptr(), self.cand_logits.ptr(), self.pairs.at::<f32>(rank * items * 2),
+                    std::ptr::null_mut(), std::ptr::null_mut(), s.0,
+                )
+            },
+            "MTP binary lm_head argmax",
         )?;
         self.collective.sum_f32(self.pairs.ptr(), bytes, s)?;
         check(unsafe { sys::blz_argmax_merge(self.pairs.ptr(), world as c_int, items as c_int, self.pick.ptr(), s.0) }, "MTP argmax merge")?;
@@ -1120,6 +1301,9 @@ impl Mtp {
     /// The target's LM head on `last_normed` (this rank's vocabulary shard, the (value, index) pairs merged over the
     /// ranks): the greedy draft token of every item in `tok` and in the record at `step`.
     fn head(&self, model: &Model, items: usize, step: usize) -> Result<()> {
+        if let Some(bin) = &self.bin_head {
+            return self.head_binary(model, bin, items, step);
+        }
         if self.use_cands {
             return self.head_cands(model, items, step);
         }

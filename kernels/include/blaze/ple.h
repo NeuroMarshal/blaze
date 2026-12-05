@@ -1,10 +1,11 @@
-// PLE n-gram rows read from the checkpoint's BF16 safetensors shard on disk, through the GPU <-> CPU mailbox pattern
-// (CUDA-graph capturable). Nothing is loaded up front: rows are gathered from the mmapped file on demand.
+// PLE n-gram rows read from the checkpoint's BF16 or FP8 (F8_E4M3 + weight_scale) safetensors shards on disk,
+// through the GPU <-> CPU mailbox pattern (CUDA-graph capturable). Supports both single-file and multi-file
+// checkpoints. Nothing is loaded up front: rows are gathered from the mmapped shard files on demand.
 //
 //   request (GPU kernel): copies the row ids [n] (int64) into the mapped mailbox and release-stores
 //                         req = (seq << 32) | n
-//   CPU service        : acquires req, copies the rows (BF16, as stored) into the mapped output, release-stores
-//                         done = seq
+//   CPU service        : acquires req, copies (and dequantizes if FP8 via L1 LUT) the rows into the mapped BF16
+//                         output, release-stores done = seq
 //   fetch (GPU kernel)  : waits for done == seq and copies the rows into a device tensor [n][row_dim] BF16
 // The request can be issued early (as soon as the ids are known) and the fetch late, so the reads overlap compute.
 #pragma once
@@ -40,12 +41,12 @@ struct PleMailHeader {
 
 class PleService {
  public:
-  /// \param path      safetensors file holding the table as BF16 tensors "...ngram_embedding.shard_N.weight"
-  ///                  [rows_per_shard, dim] (orcarouter's checkpoint)
+  /// \param path      safetensors file OR checkpoint directory holding "...ngram_embedding.shard_N.weight"
+  ///                  [rows_per_shard, dim] in BF16 or F8_E4M3 (+ optional "...ngram_embedding.weight_scale")
   /// \param max_ids   largest request (ids per call)
   /// \param threads   CPU gather threads
-  /// \param cache_bytes  RAM for a row cache (8-way set associative, rows of row_dim BF16): the page cache keeps a
-  ///                    320-byte row as a 4 KiB page, this keeps 12.8x more hot rows in the same memory; 0: none
+  /// \param cache_bytes  RAM for a row cache (8-way set associative, stored in native disk dtype: BF16 or compact FP8,
+  ///                    giving 2x row capacity for FP8 PLE tables); 0: none
   PleService(const std::string& path, int max_ids, int threads, size_t cache_bytes = 0);
   ~PleService();
   PleService(const PleService&) = delete;
@@ -73,23 +74,38 @@ class PleService {
   void run();
   void gather(uint32_t seq, int n);
 
+  struct BackingFile {
+    int fd = -1;
+    int fd_direct = -1;
+    const uint8_t* map = nullptr;
+    size_t bytes = 0;
+  };
+  struct ShardRef {
+    int file_idx = 0;
+    uint64_t file_offset = 0;
+    const uint8_t* ptr = nullptr;
+  };
+
   int row_dim_ = 0;
+  size_t elem_bytes_ = 2;      // 2 for BF16, 1 for F8_E4M3
+  size_t disk_row_bytes_ = 0;  // row_dim_ * elem_bytes_
+  bool is_fp8_ = false;
+  uint16_t fp8_lut_[256] = {};  // precomputed bf16(e4m3(b) * weight_scale)
   uint64_t rows_ = 0;
-  int fd_ = -1;
-  const uint8_t* table_ = nullptr;  // mmap of the shard file
-  size_t table_bytes_ = 0;
+  std::vector<BackingFile> files_;
   int max_ids_;
   int threads_;
   uint8_t* mail_ = nullptr;         // mapped pinned: header, ids [max_ids] int64, rows [max_ids][row_dim] BF16
   uint8_t* mail_dev_ = nullptr;
   uint32_t* seq_dev_ = nullptr;     // device counter
-  std::vector<const uint8_t*> shard_;  // row 0 of each table shard
+  std::vector<ShardRef> shard_;     // row 0 of each table shard (single-file or multi-file)
   uint64_t shard_rows_ = 0;
   std::atomic<bool> stop_{false};
   std::atomic<uint64_t> served_{0};
   std::thread thread_;
   std::vector<std::thread> pool_;
-  // row cache: sets x 8 ways; tag = id + 1 (0: empty); one spin lock and a round-robin victim per set
+  // row cache: sets x 8 ways; tag = id + 1 (0: empty); one spin lock and a round-robin victim per set.
+  // Stores native disk_row_bytes_ per row (compact 1-byte FP8 when is_fp8_ == true -> 2x hot row capacity!).
   static constexpr int kWays = 8;
   size_t cache_sets_ = 0;
   uint64_t* cache_tags_ = nullptr;
@@ -100,16 +116,15 @@ class PleService {
   void* cache_map_ = nullptr;
   std::atomic<uint64_t> hits_{0}, misses_{0};
   bool cache_get(int64_t id, uint16_t* dst);
-  void cache_put(int64_t id, const uint16_t* src);
+  void cache_put(int64_t id, const uint8_t* src_raw);
   bool cache_contains(int64_t id);
+  void dequant_row_fp8(const uint8_t* src, uint16_t* dst) const;
   // warm-up queue (row ids), its dispatcher and the O_DIRECT reader pool: the dispatcher publishes a job (ids, next
   // index) and waits until the readers have taken every id
   std::mutex warm_mu_;
   std::condition_variable warm_cv_;
   std::vector<int64_t> warm_ids_;
   std::thread warm_thread_;
-  int fd_direct_ = -1;
-  uint64_t file_bytes_ = 0;
   std::vector<std::thread> warm_pool_;
   std::vector<int64_t> warm_job_;
   std::atomic<size_t> warm_next_{0};

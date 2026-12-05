@@ -199,6 +199,7 @@ class HybridMoe {
   HybridConfig cfg_;
   std::unique_ptr<ExpertStore> store_;
   Placement placement_;
+  std::vector<uint8_t> layer_resident_;  // per-layer: all E experts live on GPU0 (no swap -> skip mailbox/wait)
   size_t stride_ = 0;
   int capacity_[3] = {0, 0, 0};    // slots per tier (GPU0, GPU1, RAM)
   // GPU0

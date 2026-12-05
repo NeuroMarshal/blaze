@@ -12,9 +12,56 @@ pub struct Text {
     bytes: std::sync::OnceLock<Vec<Box<[u8]>>>,
 }
 
+/// Natural Unicode-block token clustering (zero hardcoded language presets): maps every vocab token to its coarse
+/// Unicode block (0 = ASCII/byte-level, non-ASCII folded by contiguous block) and keeps per-block token IDs in
+/// ascending BPE merge-rank (corpus frequency) order.
+#[derive(Clone, Default)]
+pub struct VocabClusters {
+    pub token_cluster: Vec<u16>,
+    pub ranked: std::collections::HashMap<u16, Vec<i32>>,
+}
+
+impl VocabClusters {
+    pub fn cluster_of(&self, id: i32) -> u16 {
+        if id >= 0 && (id as usize) < self.token_cluster.len() {
+            self.token_cluster[id as usize]
+        } else {
+            0
+        }
+    }
+}
+
+fn char_cluster(c: char) -> u16 {
+    let u = c as u32;
+    if u < 0x80 {
+        0
+    } else if (0x4E00..=0x9FFF).contains(&u) {
+        0x004E // CJK Unified Ideographs (contiguous script)
+    } else if (0xAC00..=0xD7AF).contains(&u) {
+        0x00AC // Hangul Syllables (contiguous script)
+    } else if u < 0x10000 {
+        (u >> 8) as u16
+    } else {
+        (0x0100 + ((u - 0x10000) >> 10)) as u16
+    }
+}
+
 impl Text {
+    /// Locate `tokenizer.json` at checkpoint root, falling back to `tokenizer-compat/tokenizer.json` (Qwen4 HF layout).
+    pub(crate) fn tokenizer_json_path(dir: &Path) -> std::path::PathBuf {
+        let root = dir.join("tokenizer.json");
+        if root.is_file() {
+            return root;
+        }
+        let compat = dir.join("tokenizer-compat").join("tokenizer.json");
+        if compat.is_file() {
+            return compat;
+        }
+        root
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
-        let mut tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| anyhow!("tokenizer.json: {e}"))?;
+        let mut tok = tokenizers::Tokenizer::from_file(Self::tokenizer_json_path(dir)).map_err(|e| anyhow!("tokenizer.json: {e}"))?;
         // some checkpoints ship a training-time truncation (e.g. max_length 2048) that would cut long prompts
         tok.with_truncation(None).map_err(|e| anyhow!("tokenizer.json: {e}"))?;
         tok.with_padding(None);
@@ -99,6 +146,26 @@ impl Text {
         bits
     }
 
+    /// Build natural Unicode-block clusters across `0..vocab` in BPE merge-rank (ascending ID) order, with no
+    /// hardcoded language presets or ratios.
+    pub fn vocab_clusters(&self, vocab: usize, max_per_cluster: usize) -> VocabClusters {
+        let mut token_cluster = vec![0u16; vocab];
+        let mut ranked: std::collections::HashMap<u16, Vec<i32>> = std::collections::HashMap::new();
+        for id in 0..vocab {
+            let Ok(s) = self.tok.decode(&[id as u32], false) else { continue };
+            if s.is_empty() || s.contains('\u{fffd}') {
+                continue;
+            }
+            let cl = s.chars().find(|c| !c.is_ascii()).map_or(0u16, char_cluster);
+            token_cluster[id] = cl;
+            let list = ranked.entry(cl).or_default();
+            if list.len() < max_per_cluster {
+                list.push(id as i32);
+            }
+        }
+        VocabClusters { token_cluster, ranked }
+    }
+
     /// Bitset of special / added token IDs `< vocab` (e.g. `</think>`, `<|im_end|>`, tool tokens) so speculative
     /// candidate shortlists prioritize them above generic frequent tokens.
     pub fn special_ids(&self, vocab: usize) -> Vec<u64> {
@@ -168,5 +235,12 @@ impl Text {
     /// Decode without the special tokens (chat output: the stop token is not part of the text).
     pub fn decode_skip(&self, ids: &[u32]) -> Result<String> {
         self.tok.decode(ids, true).map_err(|e| anyhow!("decode: {e}"))
+    }
+
+    /// Whether `token` exists in the vocabulary and is flagged `special: true` in `tokenizer.json`.
+    pub fn is_special_token(&self, token: &str) -> bool {
+        self.token_id(token)
+            .and_then(|id| self.tok.get_added_tokens_decoder().get(&id).map(|t| t.special))
+            .unwrap_or(false)
     }
 }

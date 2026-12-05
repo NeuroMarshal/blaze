@@ -70,25 +70,53 @@ HybridMoe::HybridMoe(const HybridConfig& cfg) : cfg_(cfg) {
     HeatProfile profile = load_heat(cfg_.swap.heat_path, L, E);
     heat = std::move(profile.recent), heat_long = std::move(profile.longterm);
   }
-  if (heat.size() == n && store_->main_layers() < L) {
+  if (store_->main_layers() < L) {
     const size_t main_n = size_t(store_->main_layers()) * E;
-    double sum = 0.0, mtp_max = 0.0;
-    size_t pos_cnt = 0;
-    for (size_t i = 0; i < main_n; ++i)
-      if (heat[i] > 0.0) {
-        sum += heat[i];
-        ++pos_cnt;
+    const size_t gpu0_eff = size_t(std::max(0, capacity_[0] - spare[0]));
+    const size_t gpu1_eff = size_t(std::max(0, capacity_[1] - spare[1]));
+    if (heat.size() == n) {
+      double sum = 0.0, main_max = 0.0, mtp_max = 0.0;
+      size_t pos_cnt = 0;
+      for (size_t i = 0; i < main_n; ++i)
+        if (heat[i] > 0.0) {
+          sum += heat[i];
+          main_max = std::max(main_max, heat[i]);
+          ++pos_cnt;
+        }
+      for (size_t i = main_n; i < n; ++i) mtp_max = std::max(mtp_max, heat[i]);
+      if (pos_cnt > 0 && mtp_max == 0.0) {
+        const double seed = (sum / double(pos_cnt)) * 1.5;
+        std::fill(heat.begin() + main_n, heat.end(), seed);
+        if (heat_long.size() == n) std::fill(heat_long.begin() + main_n, heat_long.end(), seed);
       }
-    for (size_t i = main_n; i < n; ++i) mtp_max = std::max(mtp_max, heat[i]);
-    if (pos_cnt > 0 && mtp_max == 0.0) {
-      const double seed = (sum / double(pos_cnt)) * 1.5;
-      std::fill(heat.begin() + main_n, heat.end(), seed);
-      if (heat_long.size() == n) std::fill(heat_long.begin() + main_n, heat_long.end(), seed);
+      // When all routed experts fit across GPU0+GPU1 and GPU0 has room, pin the sequential MTP draft layer
+      // on GPU0 to avoid PCIe mailbox round-trips on every speculative draft token.
+      if (cfg_.gpu1 >= 0 && gpu0_eff >= size_t(n - main_n) + size_t(E) && gpu0_eff + gpu1_eff >= held) {
+        const double pin = std::max(main_max, mtp_max) * 2.0 + 1.0;
+        for (size_t i = main_n; i < n; ++i) heat[i] = pin + heat[i];
+      }
+    } else if (heat.empty() && cfg_.gpu1 >= 0 && gpu0_eff >= size_t(n - main_n) + size_t(E) &&
+               gpu0_eff + gpu1_eff >= held) {
+      heat.assign(n, 1.0);
+      std::fill(heat.begin() + main_n, heat.end(), 1e6);
     }
   }
   if (heat_long.size() != n) heat_long = heat;
   placement_ = place_experts(L, E, heat, capacity_[0] - spare[0], capacity_[1] - spare[1], capacity_[2] - spare[2],
                              heat_long, cfg_.layer_begin, cfg_.layer_end);
+  layer_resident_.assign(L, 0);
+  if (!cfg_.swap.enabled || (placement_.used[2] == 0 && placement_.used[3] == 0)) {
+    for (int l = cfg_.layer_begin; l < cfg_.layer_end; ++l) {
+      uint8_t all_gpu0 = 1;
+      for (int e = 0; e < E; ++e) {
+        if (placement_.tier[size_t(l) * E + e] != Tier::kGpu0) {
+          all_gpu0 = 0;
+          break;
+        }
+      }
+      layer_resident_[l] = all_gpu0;
+    }
+  }
   log("blaze: routed experts: %d layers x %d = %zu experts of %.2f MiB (%s): GPU0 %d, GPU1 %d, RAM %d%s; placement %s",
       L, E, held, stride_ / double(1 << 20), store_->prefix().c_str(), placement_.used[0], placement_.used[1],
       placement_.used[2], placement_.used[3] ? (", SSD " + std::to_string(placement_.used[3])).c_str() : "",
@@ -444,22 +472,35 @@ blz_moe_layer make_moe_layer(const HybridConfig& cfg, const ExpertStore& store, 
 
 cudaError_t HybridMoe::forward_begin(int layer, const uint16_t* x, int tokens, const int32_t* ids, const float* w,
                                      cudaStream_t stream, bool allow_defer) {
-  const bool deferral = ws_.defer && cfg_.defer_last >= 0;
+  const bool res = resident_only() || (layer >= 0 && layer < int(layer_resident_.size()) && layer_resident_[layer]);
+  const bool deferral = !res && ws_.defer && cfg_.defer_last >= 0;
   const blz_moe_layer l = make_moe_layer(cfg_, *store_, stride_, slot0_dev_, slot1_dev_, pool0_, mult0_, heat_dev_,
-                                         resident_only(), extra_pool_, capacity_[0], layer, w, deferral, allow_defer);
-  cudaError_t err = deferral ? blz_moe_defer_collect(l.hidden, tokens, &ws_, stream) : cudaSuccess;
+                                         res, extra_pool_, capacity_[0], layer, w, deferral, allow_defer);
+  blz_moe_workspace ws_use = ws_;
+  if (res) {
+    ws_use.mail = nullptr;
+    ws_use.defer = nullptr;
+  }
+  cudaError_t err = deferral ? blz_moe_defer_collect(l.hidden, tokens, &ws_use, stream) : cudaSuccess;
   if (err != cudaSuccess) return err;
-  return blz_moe_gpu_route_layer(&l, layer, x, tokens, ids, &ws_, stream);
+  return blz_moe_gpu_route_layer(&l, layer, x, tokens, ids, &ws_use, stream);
 }
 
 cudaError_t HybridMoe::forward_end(int layer, int tokens, const float* w, uint16_t* out, cudaStream_t stream,
                                    bool allow_defer) {
-  const bool deferral = ws_.defer && cfg_.defer_last >= 0;
+  const bool res = resident_only() || (layer >= 0 && layer < int(layer_resident_.size()) && layer_resident_[layer]);
+  const bool deferral = !res && ws_.defer && cfg_.defer_last >= 0;
   const blz_moe_layer l = make_moe_layer(cfg_, *store_, stride_, slot0_dev_, slot1_dev_, pool0_, mult0_, heat_dev_,
-                                         resident_only(), extra_pool_, capacity_[0], layer, w, deferral, allow_defer);
-  const cudaError_t err = deferral ? blz_moe_wait_defer(&ws_, stream) : blz_moe_wait_cpu(&ws_, stream);
-  if (err != cudaSuccess) return err;
-  return blz_moe_combine(&l, tokens, w, &ws_, nullptr, out, stream);
+                                         res, extra_pool_, capacity_[0], layer, w, deferral, allow_defer);
+  blz_moe_workspace ws_use = ws_;
+  if (res) {
+    ws_use.mail = nullptr;
+    ws_use.defer = nullptr;
+  } else {
+    const cudaError_t err = deferral ? blz_moe_wait_defer(&ws_use, stream) : blz_moe_wait_cpu(&ws_use, stream);
+    if (err != cudaSuccess) return err;
+  }
+  return blz_moe_combine(&l, tokens, w, &ws_use, nullptr, out, stream);
 }
 
 cudaError_t HybridMoe::forward(int layer, const uint16_t* x, int tokens, const int32_t* ids, const float* w,

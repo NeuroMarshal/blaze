@@ -37,6 +37,9 @@ fn main() {
 /// nvidia-smi.
 fn local_archs() -> Option<String> {
     let out = std::process::Command::new("nvidia-smi").args(["--query-gpu=compute_cap", "--format=csv,noheader"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let mut archs: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| {

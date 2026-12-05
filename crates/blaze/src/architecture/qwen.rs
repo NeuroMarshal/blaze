@@ -73,8 +73,10 @@ pub(super) fn decoder(_: &Value, t: &Value, n: usize, attention: LayerKind, attn
             }).collect::<Result<_>>()?,
             ngram_size: need(t, "ngram_size")?,
             heads_per_ngram: need(t, "heads_per_ngram")?,
-            embed_dim: need(t, "ple_embed_dim")?,
+            embed_dim: usize_of(t, "ple_embed_dim").unwrap_or_else(|| usize_of(t, "hidden_size").unwrap_or(0)),
             conv_kernel: usize_of(t, "ple_conv_kernel_size").unwrap_or(4),
+            vocab_size_base: usize_of(t, "ngram_vocab_size_base").unwrap_or(10_000_000),
+            seed: t.get("seed").and_then(Value::as_u64).unwrap_or(1234),
         }),
         _ => None,
     };
