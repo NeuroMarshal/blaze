@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Instant;
 use blaze::eprintln;
@@ -488,6 +489,9 @@ enum Command {
         /// tokens of one step (decode tokens + the prefill chunk)
         #[arg(long, alias = "max-num-batched-tokens", default_value_t = 2048)]
         step_tokens: usize,
+        /// Cap on prompt tokens in a batch with decode (0 uses the regular batch limit).
+        #[arg(long, default_value_t = 0)]
+        mixed_prefill_chunk: usize,
         /// speculative decoding: draft tokens per verify, 0 off (at most --max-verify - 1; default: the draft
         /// source's measured best, see --max-verify)
         #[arg(long)]
@@ -606,7 +610,8 @@ fn exit_on_thread_panic() {
 #[allow(clippy::too_many_arguments)]
 fn startup_summary(engine: &EngineArgs, runtime: blaze::launch::RuntimeDefaults, service: &blaze::service::ServiceArgs, sampling: &blaze::sampler::SamplingParams,
                    instruct: Option<&blaze::sampler::SamplingParams>, host: &str, port: u16, served: Option<&str>, spec_method: Method,
-                   thinking_budget: Option<usize>, max_tokens: usize, step_tokens: usize, vision: blaze::vision::VisionMode) {
+                   thinking_budget: Option<usize>, max_tokens: usize, step_tokens: usize, mixed_prefill_chunk: usize,
+                   vision: blaze::vision::VisionMode) {
     let compact = |p: &blaze::sampler::SamplingParams| {
         let v = serde_json::to_value(p).unwrap_or_default();
         let mut parts = Vec::new();
@@ -641,6 +646,9 @@ fn startup_summary(engine: &EngineArgs, runtime: blaze::launch::RuntimeDefaults,
                                          engine.cache_rows())),
         ("speculation".to_string(), spec_method.to_string()),
     ];
+    if mixed_prefill_chunk != 0 {
+        rows.push(("mixed prefill".to_string(), format!("up to {mixed_prefill_chunk} prompt tokens per decode batch")));
+    }
     if engine.expert_gpu1_gib.unwrap_or_default() > 0.0 || engine.expert_defer >= 0 || !engine.expert_cores.is_empty() {
         rows.push(("routed experts".to_string(), format!("GPU1 {} GiB · {} CPU workers{}{}", blaze::logging::num(engine.expert_gpu1_gib.unwrap_or_default()),
             engine.expert_threads, if engine.expert_cores.is_empty() { String::new() } else { format!(" on cores {}", engine.expert_cores) },
@@ -905,6 +913,7 @@ fn main() -> Result<()> {
             presence_penalty,
             max_tokens,
             step_tokens,
+            mixed_prefill_chunk,
             spec_ngram,
             spec_fixed,
             spec_method,
@@ -949,6 +958,7 @@ fn main() -> Result<()> {
                 }
             }
             effective["execution"] = plan.effective.take();
+            effective["execution"]["mixed_prefill_chunk"] = serde_json::json!(mixed_prefill_chunk);
             let instruct_defaults = service.instruct_sampling(&engine.model, &cli_sampling)?;
             if service.log_format == blaze::logging::Format::Json {
                 blaze::logging::event(blaze::logging::Level::Info, "startup", serde_json::json!({"version":env!("CARGO_PKG_VERSION"),
@@ -957,7 +967,7 @@ fn main() -> Result<()> {
                     "request_timeout_s":service.request_timeout,"sampling":defaults,"execution":effective["execution"]}));
             } else {
                 startup_summary(&engine, plan.runtime, &service, &defaults, instruct_defaults.as_ref(), &host, port, served_model_name.as_deref(),
-                                spec_method, thinking_budget, max_tokens, step_tokens, vision);
+                                spec_method, thinking_budget, max_tokens, step_tokens, mixed_prefill_chunk, vision);
             }
             blaze::logging::event(blaze::logging::Level::Debug, "startup.config", serde_json::json!({"config":effective}));
             let api_keys = service.keys()?;
@@ -993,6 +1003,7 @@ fn main() -> Result<()> {
                 blaze::launch::ServingOptions {
                     adaptive_verify: !spec_fixed,
                     step_tokens,
+                    mixed_prefill_chunk: NonZeroUsize::new(mixed_prefill_chunk),
                     queue: service.max_queued_requests,
                     vision, vision_threads,
                     processor_kwargs: mm_processor_kwargs.as_deref(),
