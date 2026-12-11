@@ -12,7 +12,6 @@ use anyhow::{Result, ensure};
 use clap::ValueEnum;
 use serde_json::{Value, json};
 use std::io::Write;
-use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -302,7 +301,6 @@ impl LaunchOptions<'_> {
 
 pub struct ServingOptions<'a> {
     pub step_tokens: usize,
-    pub mixed_prefill_chunk: Option<NonZeroUsize>,
     pub adaptive_verify: bool,
     pub queue: usize,
     pub vision: VisionMode,
@@ -319,12 +317,11 @@ pub struct ServingOptions<'a> {
 impl LaunchPlan {
     fn start_worker(
         self, runtime: &tokio::runtime::Runtime, path: &Path, text: Arc<Text>,
-        queue: usize, step_tokens: Option<usize>, mixed_prefill_chunk: Option<NonZeroUsize>, adaptive: bool,
+        queue: usize, step_tokens: Option<usize>, adaptive: bool,
         load_standard: impl FnOnce(PreparedCheckpoint, RuntimeDefaults) -> Result<Engine>,
     ) -> Result<(Scheduler, usize)> {
         match self.backend {
             ExecutionBackend::Relative(mut options) => {
-                ensure!(mixed_prefill_chunk.is_none(), "--mixed-prefill-chunk requires the standard decoder scheduler");
                 options.adaptive_verify = adaptive;
                 if let Some(limit) = step_tokens {
                     options.prefill_step = options.prefill_step.min(limit);
@@ -336,9 +333,8 @@ impl LaunchPlan {
             ExecutionBackend::Standard => {
                 let e = load_standard(self.checkpoint, self.runtime)?;
                 let context = e.info.ctx_stride;
-                let mut cfg = SchedConfig::for_launch(self.speculation, self.draft_kind, self.draft_limits, self.mtp_head_cands,
+                let cfg = SchedConfig::for_launch(self.speculation, self.draft_kind, self.draft_limits, self.mtp_head_cands,
                     &e.info, &text, step_tokens.unwrap_or(e.info.max_chunk), queue, adaptive)?;
-                cfg.mixed_prefill_chunk = mixed_prefill_chunk;
                 Ok((Scheduler::start(e, cfg), context))
             }
         }
@@ -388,7 +384,7 @@ impl LaunchPlan {
         } else { None };
         let mut tower = None;
         let (sched, context) = self.start_worker(runtime, path, text.clone(), options.queue, Some(options.step_tokens),
-            options.mixed_prefill_chunk, options.adaptive_verify, |checkpoint, defaults| {
+            options.adaptive_verify, |checkpoint, defaults| {
                 let bytes = tower_plan.as_ref().map_or(0, vision::TowerPlan::vram);
                 let e = load_layered(checkpoint, defaults, bytes)?;
                 if let Some(plan) = tower_plan {
@@ -433,7 +429,7 @@ impl LaunchPlan {
             options.cache_rows = 0;
         }
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let (sched, _) = self.start_worker(&runtime, path, text.clone(), 1, None, None, false, load_layered)?;
+        let (sched, _) = self.start_worker(&runtime, path, text.clone(), 1, None, false, load_layered)?;
         run_prompt(sched, &text, prompt, max_tokens)
     }
 }

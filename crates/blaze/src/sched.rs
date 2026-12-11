@@ -10,7 +10,6 @@ use crate::suffix::{SuffixCorpus, SuffixIndex};
 use anyhow::Result;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -235,7 +234,6 @@ pub struct SchedConfig {
     pub max_requests: usize,
     /// most tokens of one step (decode tokens + the prefill chunk)
     pub step_tokens: usize,
-    pub mixed_prefill_chunk: Option<NonZeroUsize>,
     /// n-gram speculative decoding: draft tokens per verify (0: off; the engine needs max_verify >= this + 1)
     pub spec_tokens: usize,
     /// cut or skip drafts by the measured cost of a verify against a decode step (else always verify the full draft)
@@ -277,7 +275,6 @@ impl SchedConfig {
         };
         Ok(Self {
             step_tokens, max_requests, spec_adaptive, spec_method, spec_label, draft_cands, draft_cand_cap,
-            mixed_prefill_chunk: None,
             spec_tokens: limits.tokens, suffix_assist: limits.suffix_assist,
             special: if draft_cands { text.special_ids(engine.vocab) } else { Vec::new() },
             clusters: if draft_cands { text.vocab_clusters(engine.vocab, draft_cand_cap.max(4096)) } else { crate::text::VocabClusters::default() },
@@ -749,7 +746,6 @@ impl Scheduler {
                     engine,
                     cfg,
                     active: Vec::new(),
-                    prefill_turn: 0,
                     pen_turn: 0,
                     pen_split_logged: false,
                     spec_stats: crate::health::SpecCounts::default(),
@@ -1113,7 +1109,6 @@ struct Loop {
     engine: Engine,
     cfg: SchedConfig,
     active: Vec<Active>,
-    prefill_turn: u64,
     /// steps whose logit edits overflowed the engine's table rotate the requests that go first
     pen_turn: usize,
     pen_split_logged: bool,
@@ -1274,14 +1269,9 @@ impl ScheduledWork for Loop {
 }
 
 impl Loop {
-    fn next_prefill(&self) -> Option<(usize, &Active)> {
-        self.active.iter().enumerate().filter(|(_, request)| request.pending.is_none())
-            .min_by_key(|(_, request)| (request.id <= self.prefill_turn, request.id))
-    }
-
     fn step_shape(&self) -> crate::health::StepShape {
         let decoding = self.active.iter().filter(|a| a.pending.is_some()).count();
-        let prefill = self.next_prefill().map(|(_, a)| (a.fed, a.req.tokens.len()));
+        let prefill = self.active.iter().find(|a| a.pending.is_none()).map(|a| (a.fed, a.req.tokens.len()));
         crate::health::StepShape { decoding, prefilling: self.active.len() - decoding, prefill, spec: self.cfg.spec_tokens > 0 }
     }
 
@@ -2179,13 +2169,9 @@ impl Loop {
         let (mut order, prefill) = BatchShape::decode_then_prefill(
             self.active.iter().map(|active| active.pending.is_some()), self.cfg.step_tokens, &limits,
         );
-        let prefill = prefill.and_then(|(_, budget)| self.next_prefill().map(|(i, _)| (i, budget)));
-        let mixed_limit = self.cfg.mixed_prefill_chunk.filter(|_| !order.is_empty()).map(NonZeroUsize::get);
         let mut chunk_len = 0;
         if let Some((i, budget)) = prefill {
             let a = &self.active[i];
-            self.prefill_turn = a.id;
-            let budget = mixed_limit.map_or(budget, |limit| budget.min(limit));
             chunk_len = (a.req.tokens.len() - a.fed).min(budget).min(self.engine.info.max_chunk);
             if self.engine.info.cache_rows > 0
                 && let Some(&p) = a.points.front()
@@ -2227,8 +2213,7 @@ impl Loop {
         if let Some((i, _)) = prefill.filter(|_| chunk_len > 0) {
             let a = &self.active[i];
             let next0 = a.fed + chunk_len;
-            let next_chunk = mixed_limit.map_or(self.engine.info.max_chunk, |limit| self.engine.info.max_chunk.min(limit));
-            let next1 = (next0 + next_chunk).min(a.req.tokens.len());
+            let next1 = (next0 + self.engine.info.max_chunk).min(a.req.tokens.len());
             if next0 < next1 {
                 let prev = &a.req.tokens[next0.saturating_sub(2)..next0];
                 let _ = self.engine.ple_warm(prev, &a.req.tokens[next0..next1]);

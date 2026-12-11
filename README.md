@@ -39,19 +39,6 @@ Use `--tp 1` for one GPU. `server` and `blaze serve` share the same implementati
 - `--config FILE`: flat JSON configuration; explicit flags take precedence.
 - `--log-format json`: structured logs. `/health`, `/server_info` and `/metrics` expose runtime state.
 
-`--mixed-prefill-chunk` caps the number of prompt tokens in a batch that also decodes.
-It defaults to `0`, which uses the regular batch limit. Prefill-only batches use the full chunk budget.
-Smaller mixed chunks favor decode latency and can increase the time to the first token of a long prompt.
-The following configuration was tested with Qwen4-35B-A3B NVFP4 on two RTX 5070 Ti GPUs.
-
-```json
-{
-  "pp": 2,
-  "max-seqs": 4,
-  "mixed-prefill-chunk": 12
-}
-```
-
 HTTP endpoints include chat/completions, Responses, Messages, embeddings and tokenization.
 Discover the model id at `/v1/models`. Configure `BLAZE_API_KEY` or `--api-key-file` for authentication;
 without keys, the service is unauthenticated.
