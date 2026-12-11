@@ -488,13 +488,12 @@ enum Command {
         /// tokens of one step (decode tokens + the prefill chunk)
         #[arg(long, alias = "max-num-batched-tokens", default_value_t = 2048)]
         step_tokens: usize,
-        /// share of the GPU time prompt reading gets while requests generate (0 off: prompt chunks join the decode
-        /// steps); the rest goes to the decode steps, so a long prompt slows no request to a crawl
-        #[arg(long, default_value_t = 0.3)]
-        prefill_share: f64,
-        /// longest a prompt slice holds the GPU between two decode steps, milliseconds
-        #[arg(long, default_value_t = 150)]
-        prefill_slice_ms: u64,
+        /// share of the GPU time prompt reading gets while requests generate (0..=0.9; 0 mixes prompts into decode steps)
+        #[arg(long)]
+        prefill_share: Option<f64>,
+        /// target duration of a prompt slice between decode steps, in milliseconds (>= 10)
+        #[arg(long)]
+        prefill_slice_ms: Option<u64>,
         /// speculative decoding: draft tokens per verify, 0 off (at most --max-verify - 1; default: the draft
         /// source's measured best, see --max-verify)
         #[arg(long)]
@@ -957,7 +956,18 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            let fair_default = blaze::sched::FairShare::default();
+            let fair_explicit = prefill_share.is_some() || prefill_slice_ms.is_some();
+            let fair = blaze::sched::FairShare {
+                prefill_share: prefill_share.unwrap_or(fair_default.prefill_share),
+                slice_ms: prefill_slice_ms.unwrap_or(fair_default.slice_ms),
+            };
+            anyhow::ensure!(fair.prefill_share.is_finite() && (0.0..=0.9).contains(&fair.prefill_share),
+                "--prefill-share must be finite and within 0..=0.9 (got {})", fair.prefill_share);
+            anyhow::ensure!(fair.slice_ms >= 10, "--prefill-slice-ms must be at least 10 ms (got {})", fair.slice_ms);
             effective["execution"] = plan.effective.take();
+            effective["execution"]["prefill_share"] = serde_json::json!(fair.prefill_share);
+            effective["execution"]["prefill_slice_ms"] = serde_json::json!(fair.slice_ms);
             let instruct_defaults = service.instruct_sampling(&engine.model, &cli_sampling)?;
             if service.log_format == blaze::logging::Format::Json {
                 blaze::logging::event(blaze::logging::Level::Info, "startup", serde_json::json!({"version":env!("CARGO_PKG_VERSION"),
@@ -1002,7 +1012,8 @@ fn main() -> Result<()> {
                 blaze::launch::ServingOptions {
                     adaptive_verify: !spec_fixed,
                     step_tokens,
-                    fair: blaze::sched::FairShare { prefill_share: prefill_share.clamp(0.0, 0.9), slice_ms: prefill_slice_ms.max(10) },
+                    fair,
+                    fair_explicit,
                     queue: service.max_queued_requests,
                     vision, vision_threads,
                     processor_kwargs: mm_processor_kwargs.as_deref(),

@@ -302,6 +302,7 @@ impl LaunchOptions<'_> {
 pub struct ServingOptions<'a> {
     pub step_tokens: usize,
     pub fair: crate::sched::FairShare,
+    pub fair_explicit: bool,
     pub adaptive_verify: bool,
     pub queue: usize,
     pub vision: VisionMode,
@@ -318,11 +319,12 @@ pub struct ServingOptions<'a> {
 impl LaunchPlan {
     fn start_worker(
         self, runtime: &tokio::runtime::Runtime, path: &Path, text: Arc<Text>,
-        queue: usize, step_tokens: Option<usize>, fair: crate::sched::FairShare, adaptive: bool,
+        queue: usize, step_tokens: Option<usize>, fair: crate::sched::FairShare, fair_explicit: bool, adaptive: bool,
         load_standard: impl FnOnce(PreparedCheckpoint, RuntimeDefaults) -> Result<Engine>,
     ) -> Result<(Scheduler, usize)> {
         match self.backend {
             ExecutionBackend::Relative(mut options) => {
+                ensure!(!fair_explicit, "--prefill-share / --prefill-slice-ms require the standard decoder scheduler");
                 options.adaptive_verify = adaptive;
                 if let Some(limit) = step_tokens {
                     options.prefill_step = options.prefill_step.min(limit);
@@ -386,7 +388,7 @@ impl LaunchPlan {
         } else { None };
         let mut tower = None;
         let (sched, context) = self.start_worker(runtime, path, text.clone(), options.queue, Some(options.step_tokens),
-            options.fair, options.adaptive_verify, |checkpoint, defaults| {
+            options.fair, options.fair_explicit, options.adaptive_verify, |checkpoint, defaults| {
                 let bytes = tower_plan.as_ref().map_or(0, vision::TowerPlan::vram);
                 let e = load_layered(checkpoint, defaults, bytes)?;
                 if let Some(plan) = tower_plan {
@@ -431,7 +433,7 @@ impl LaunchPlan {
             options.cache_rows = 0;
         }
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let (sched, _) = self.start_worker(&runtime, path, text.clone(), 1, None, crate::sched::FairShare::default(), false, load_layered)?;
+        let (sched, _) = self.start_worker(&runtime, path, text.clone(), 1, None, crate::sched::FairShare::default(), false, false, load_layered)?;
         run_prompt(sched, &text, prompt, max_tokens)
     }
 }

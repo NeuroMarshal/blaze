@@ -8,8 +8,6 @@
 
 #include <cuda_bf16.h>
 
-#include <mutex>
-
 #include "blaze/ops.h"
 
 namespace blaze {
@@ -863,26 +861,18 @@ __global__ void __launch_bounds__(128) gdn_chunk_scan_kernel(
   }
 }
 
-struct ChunkWs {
-  void* ptr = nullptr;
-  size_t bytes = 0;
-};
-
-ChunkWs& chunk_ws_for(int dev) {
-  static ChunkWs ws[64];
-  return ws[dev & 63];
-}
-
 struct ChunkWsSizes {
   size_t W, U, Q, K, A, D, total;
 };
 
-// Workspace of one strip: always the full kStripChunks strip (a shorter prompt chunk uses a prefix of it), so its size
-// depends on the model only and never grows with the step: no allocation or free ever happens inside a forward (a
-// cudaFree there waits for the whole device while a pipeline stage spins on its hand-off: a deadlock).
-ChunkWsSizes chunk_ws_sizes(int v_heads, int dv) {
+int strip_chunks_for(int tokens) {
+  const int total_chunks = (tokens + kChunk - 1) / kChunk;
+  return total_chunks < kStripChunks ? total_chunks : kStripChunks;
+}
+
+ChunkWsSizes chunk_ws_sizes(int strip, int v_heads, int dv) {
   auto align256 = [](size_t b) { return (b + 255) & ~size_t(255); };
-  const size_t nch = size_t(kStripChunks) * v_heads;
+  const size_t nch = size_t(strip) * size_t(v_heads);
   ChunkWsSizes z{};
   z.W = align256(nch * kChunk * kDk * 2);
   z.U = align256(nch * kChunk * dv * 2);
@@ -894,50 +884,21 @@ ChunkWsSizes chunk_ws_sizes(int v_heads, int dv) {
   return z;
 }
 
-std::mutex& chunk_ws_mutex() {
-  static std::mutex mu;
-  return mu;
-}
-
-cudaError_t reserve_chunk_ws(int dev, size_t need) {
-  std::lock_guard<std::mutex> lk(chunk_ws_mutex());
-  ChunkWs& cw = chunk_ws_for(dev);
-  if (cw.bytes >= need) return cudaSuccess;
-  void* p = nullptr;
-  cudaError_t err = cudaMalloc(&p, need);
-  if (err != cudaSuccess) return err;
-  // a larger model on the same device (never inside a forward: the reserve runs at load): the old one is idle then
-  if (cw.ptr) cudaFree(cw.ptr);
-  cw.ptr = p;
-  cw.bytes = need;
-  return cudaSuccess;
-}
-
 cudaError_t launch_gdn_chunked_prefill(const uint16_t* qkv, const float* g, const float* beta,
                                        const int32_t* seq_start, const int32_t* slots, int tokens, int k_heads,
-                                       int v_heads, int dv, float* state, uint16_t* out, cudaStream_t stream) {
-  int dev = 0;
-  cudaError_t err = cudaGetDevice(&dev);
-  if (err != cudaSuccess) return err;
+                                       int v_heads, int dv, float* state, uint16_t* out, void* workspace,
+                                       size_t workspace_bytes, cudaStream_t stream) {
   const int total_chunks = (tokens + kChunk - 1) / kChunk;
-  const int strip = total_chunks < kStripChunks ? total_chunks : kStripChunks;
-  const ChunkWsSizes z = chunk_ws_sizes(v_heads, dv);
-  const size_t sz_W = z.W, sz_U = z.U, sz_Q = z.Q, sz_K = z.K, sz_A = z.A;
-  (void)strip;
-  uint8_t* base = nullptr;
-  {
-    std::lock_guard<std::mutex> lk(chunk_ws_mutex());
-    ChunkWs& cw = chunk_ws_for(dev);
-    if (cw.bytes < z.total) return cudaErrorMemoryAllocation;  // blz_gdn_prefill_reserve was not called at load
-    base = static_cast<uint8_t*>(cw.ptr);
-  }
-
+  const int strip = strip_chunks_for(tokens);
+  const ChunkWsSizes z = chunk_ws_sizes(strip, v_heads, dv);
+  if (workspace_bytes < z.total) return cudaErrorInvalidValue;
+  auto* base = static_cast<uint8_t*>(workspace);
   auto* ws_W = reinterpret_cast<uint16_t*>(base);
-  auto* ws_U = reinterpret_cast<uint16_t*>(base + sz_W);
-  auto* ws_Q = reinterpret_cast<uint16_t*>(base + sz_W + sz_U);
-  auto* ws_K = reinterpret_cast<uint16_t*>(base + sz_W + sz_U + sz_Q);
-  auto* ws_A = reinterpret_cast<uint16_t*>(base + sz_W + sz_U + sz_Q + sz_K);
-  auto* ws_D = reinterpret_cast<float*>(base + sz_W + sz_U + sz_Q + sz_K + sz_A);
+  auto* ws_U = reinterpret_cast<uint16_t*>(base + z.W);
+  auto* ws_Q = reinterpret_cast<uint16_t*>(base + z.W + z.U);
+  auto* ws_K = reinterpret_cast<uint16_t*>(base + z.W + z.U + z.Q);
+  auto* ws_A = reinterpret_cast<uint16_t*>(base + z.W + z.U + z.Q + z.K);
+  auto* ws_D = reinterpret_cast<float*>(base + z.W + z.U + z.Q + z.K + z.A);
 
   for (int c0 = 0; c0 < total_chunks; c0 += strip) {
     const int n_cur = (total_chunks - c0) < strip ? (total_chunks - c0) : strip;
@@ -950,36 +911,36 @@ cudaError_t launch_gdn_chunked_prefill(const uint16_t* qkv, const float* g, cons
 }
 
 }  // namespace
-
-cudaError_t reserve_chunk_ws_for(int v_heads, int dv) {
-  int dev = 0;
-  cudaError_t err = cudaGetDevice(&dev);
-  if (err != cudaSuccess) return err;
-  return reserve_chunk_ws(dev, chunk_ws_sizes(v_heads, dv).total);
-}
 }  // namespace blaze
 
-extern "C" cudaError_t blz_gdn_prefill_reserve(int v_heads, int dv) {
-  return blaze::reserve_chunk_ws_for(v_heads, dv);
+extern "C" size_t blz_gdn_prefill_workspace_bytes(int max_tokens, int v_heads, int dv) {
+  if (max_tokens < 128 || v_heads <= 0 || dv <= 0 || dv > 256 || dv % blaze::kSlice != 0) return 0;
+  return blaze::chunk_ws_sizes(blaze::strip_chunks_for(max_tokens), v_heads, dv).total;
+}
+
+extern "C" cudaError_t blz_gdn_recurrent_ws(const uint16_t* qkv, const float* g, const float* beta,
+                                            const int32_t* seq_start, const int32_t* slots, int seqs, int tokens,
+                                            int k_heads, int v_heads, int dk, int dv, float* state, uint16_t* out,
+                                            int write_state, void* workspace, size_t workspace_bytes,
+                                            cudaStream_t stream) {
+  if (seqs == 0) return cudaSuccess;
+  if (dk != blaze::kDk || dv % blaze::kSlice || v_heads % k_heads) return cudaErrorInvalidValue;
+  if (write_state && seqs == 1 && tokens >= 128 && dv <= 256 && workspace != nullptr) {
+    return blaze::launch_gdn_chunked_prefill(qkv, g, beta, seq_start, slots, tokens, k_heads, v_heads, dv, state, out,
+                                             workspace, workspace_bytes, stream);
+  }
+  const dim3 grid(unsigned(seqs), unsigned(v_heads), unsigned(dv / blaze::kSlice));
+  blaze::gdn_recurrent_kernel<<<grid, 128, 0, stream>>>(qkv, g, beta, seq_start, slots, k_heads, v_heads, dv, state,
+                                                        out, write_state);
+  return cudaGetLastError();
 }
 
 extern "C" cudaError_t blz_gdn_recurrent_ex(const uint16_t* qkv, const float* g, const float* beta,
                                             const int32_t* seq_start, const int32_t* slots, int seqs, int tokens,
                                             int k_heads, int v_heads, int dk, int dv, float* state, uint16_t* out,
                                             int write_state, cudaStream_t stream) {
-  if (seqs == 0) return cudaSuccess;
-  if (dk != blaze::kDk || dv % blaze::kSlice || v_heads % k_heads) return cudaErrorInvalidValue;
-  if (write_state && seqs == 1 && tokens >= 128 && dv <= 256) {
-    cudaStreamCaptureStatus cap_stat = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_stat) == cudaSuccess && cap_stat == cudaStreamCaptureStatusNone) {
-      return blaze::launch_gdn_chunked_prefill(qkv, g, beta, seq_start, slots, tokens, k_heads, v_heads, dv, state,
-                                               out, stream);
-    }
-  }
-  const dim3 grid(unsigned(seqs), unsigned(v_heads), unsigned(dv / blaze::kSlice));
-  blaze::gdn_recurrent_kernel<<<grid, 128, 0, stream>>>(qkv, g, beta, seq_start, slots, k_heads, v_heads, dv, state,
-                                                        out, write_state);
-  return cudaGetLastError();
+  return blz_gdn_recurrent_ws(qkv, g, beta, seq_start, slots, seqs, tokens, k_heads, v_heads, dk, dv, state, out,
+                              write_state, nullptr, 0, stream);
 }
 
 extern "C" cudaError_t blz_gdn_recurrent(const uint16_t* qkv, const float* g, const float* beta,

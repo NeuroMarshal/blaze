@@ -377,12 +377,13 @@ static void test_gdn() {
     Dev<uint16_t> dqkv(qkv_h), dout_ref(cT * cVH * cDV), dout_wy(cT * cVH * cDV);
     Dev<float> dg_c(g_h), db_c(b_h), dst_ref(st_h), dst_wy(st_h);
     Dev<int32_t> dstarts(std::vector<int32_t>{0, cT}), dslots(std::vector<int32_t>{0});
-    // tokens=0 forces exact scalar reference kernel; tokens=cT dispatches Chunked WY Tensor-Core prefill
-    CHECK_CUDA(blz_gdn_prefill_reserve(cVH, cDV));
+    // nullptr forces exact scalar reference kernel; caller-owned workspace dispatches Chunked WY Tensor-Core prefill
+    const size_t ws_bytes = blz_gdn_prefill_workspace_bytes(cT, cVH, cDV);
+    Dev<uint8_t> dws(ws_bytes > 0 ? ws_bytes : 1);
     CHECK_CUDA(blz_gdn_recurrent_ex(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, 0, cKH, cVH, cDK, cDV, dst_ref.p,
                                     dout_ref.p, 1, 0));
-    CHECK_CUDA(blz_gdn_recurrent_ex(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, cT, cKH, cVH, cDK, cDV, dst_wy.p,
-                                    dout_wy.p, 1, 0));
+    CHECK_CUDA(blz_gdn_recurrent_ws(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, cT, cKH, cVH, cDK, cDV, dst_wy.p,
+                                    dout_wy.p, 1, dws.p, ws_bytes, 0));
     const auto oref = dout_ref.down(), owy = dout_wy.down();
     const auto sref = dst_ref.down(), swy = dst_wy.down();
     double oe = 0, om = 1e-30, se = 0, sm = 1e-30;
@@ -412,8 +413,8 @@ static void test_gdn() {
       cudaEventElapsedTime(&ms_ref, e0, e1);
       cudaEventRecord(e0);
       for (int it = 0; it < iters; ++it)
-        CHECK_CUDA(blz_gdn_recurrent_ex(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, cT, cKH, cVH, cDK, cDV,
-                                        dst_wy.p, dout_wy.p, 1, 0));
+        CHECK_CUDA(blz_gdn_recurrent_ws(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, cT, cKH, cVH, cDK, cDV,
+                                        dst_wy.p, dout_wy.p, 1, dws.p, ws_bytes, 0));
       cudaEventRecord(e1);
       cudaEventSynchronize(e1);
       float ms_wy = 0;

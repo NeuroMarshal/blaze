@@ -118,8 +118,14 @@ cudaError_t blz_gdn_recurrent_ex(const uint16_t* qkv, const float* g, const floa
                                  const int32_t* slots, int seqs, int tokens, int k_heads, int v_heads, int dk, int dv,
                                  float* state, uint16_t* out, int write_state, cudaStream_t stream);
 
-/// \brief Reserve the chunked-prefill workspace of this device (call at load: a forward never allocates or frees).
-cudaError_t blz_gdn_prefill_reserve(int v_heads, int dv);
+/// \brief Caller-owned scratch bytes required for chunked WY GDN prefill (0 when scalar fallback applies).
+size_t blz_gdn_prefill_workspace_bytes(int max_tokens, int v_heads, int dv);
+
+/// \brief Like blz_gdn_recurrent_ex, dispatching chunked WY prefill into caller-owned `workspace` when non-null.
+cudaError_t blz_gdn_recurrent_ws(const uint16_t* qkv, const float* g, const float* beta, const int32_t* seq_start,
+                                 const int32_t* slots, int seqs, int tokens, int k_heads, int v_heads, int dk, int dv,
+                                 float* state, uint16_t* out, int write_state, void* workspace, size_t workspace_bytes,
+                                 cudaStream_t stream);
 
 /// \brief Batched state-only GDN commit over `layers` layers: meta = [begin, end, slot] on device.
 /// blz_gdn_conv_commit_batch updates each layer's state and transforms qkv[begin..end) in place.

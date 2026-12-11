@@ -91,6 +91,9 @@ struct Active {
     progress_spec: (usize, usize, usize),
     prefill_work: usize,
     prefill_secs: f64,
+    last_prefill: Instant,
+    /// Exclusive end of PLE read-ahead for this continuation.
+    warmed_to: usize,
     /// tokens of the request's prompt; `req.tokens` holds more after a preemption (the prompt and the output it had,
     /// read again when it resumes)
     orig_len: usize,
@@ -235,7 +238,7 @@ impl SpecLog {
 pub struct FairShare {
     /// share of the GPU time prompt reading gets while requests generate (0: off, mixed steps as before)
     pub prefill_share: f64,
-    /// longest a prompt slice holds the GPU between two decode steps, milliseconds
+    /// Target wall time for one prompt slice between decode steps, in milliseconds.
     pub slice_ms: u64,
 }
 
@@ -248,12 +251,14 @@ impl Default for FairShare {
 struct LaneClock {
     decode: f64,
     prefill: f64,
+    last_was_prefill: bool,
 }
 
 impl LaneClock {
     const WINDOW_SECS: f64 = 3.0;
 
     fn add(&mut self, prefill: bool, secs: f64) {
+        self.last_was_prefill = prefill;
         let keep = (-secs / Self::WINDOW_SECS).exp();
         self.decode *= keep;
         self.prefill *= keep;
@@ -261,39 +266,85 @@ impl LaneClock {
     }
 
     fn prefill_due(&self, share: f64) -> bool {
-        self.prefill < share * (self.decode + self.prefill)
+        !self.last_was_prefill && self.prefill < share * (self.decode + self.prefill)
     }
 }
 
-/// Prompt tokens per second measured by context depth (32K buckets): sizes a slice to its time.
-#[derive(Default)]
-struct PrefillRate([f64; 8]);
+/// Prompt tokens per second measured by context depth (32K buckets, up to 480K+): sizes a slice to its target wall time.
+struct PrefillRate([f64; 16]);
+
+impl Default for PrefillRate {
+    fn default() -> Self { Self([0.0; 16]) }
+}
 
 impl PrefillRate {
     const GUESS: f64 = 1500.0;
 
-    fn bucket(fed: usize) -> usize { (fed / 32768).min(7) }
+    fn bucket(fed: usize) -> usize { (fed / 32768).min(15) }
 
     fn rate(&self, fed: usize) -> f64 {
         let b = Self::bucket(fed);
         if self.0[b] > 0.0 { return self.0[b]; }
-        // an unmeasured depth: the nearest measured one, deeper contexts being slower, else a guess
-        (0..8).filter(|&i| self.0[i] > 0.0).min_by_key(|&i| i.abs_diff(b)).map_or(Self::GUESS, |i| self.0[i])
+        // Probe a new, deeper context conservatively before trusting a shallow-context rate past the 128K HostKV cliff.
+        (0..self.0.len()).filter(|&i| self.0[i] > 0.0).min_by_key(|&i| i.abs_diff(b))
+            .map_or(Self::GUESS, |i| if i < b { self.0[i].min(Self::GUESS) } else { self.0[i] })
     }
 
     fn note(&mut self, fed: usize, tokens: usize, secs: f64) {
         if tokens < 64 || secs <= 0.0 { return; }
         let (b, r) = (Self::bucket(fed), tokens as f64 / secs);
-        self.0[b] = if self.0[b] > 0.0 { 0.5 * self.0[b] + 0.5 * r } else { r };
+        // Shrink immediately after a slowdown; recover smoothly once throughput rises again.
+        self.0[b] = if self.0[b] > 0.0 && r > self.0[b] { 0.5 * (self.0[b] + r) } else { r };
     }
 
-    /// Tokens of a slice that takes about `slice_ms`, 64-aligned (the GDN chunk), and whether it reads the rest of the
-    /// prompt (a tail up to half again as long goes in the same slice: no tiny last step).
-    fn slice(&self, fed: usize, remaining: usize, slice_ms: u64, max_chunk: usize) -> (usize, bool) {
+    /// Returns `(rows, finishes_prompt)` sized to `slice_ms`, floored at one 64-token GDN chunk (so a single cold-PLE
+    /// stall cannot trap slicing at 1-token fixed-overhead steps), aligned to the KV page boundary when possible, and
+    /// absorbing a trailing tail up to +25% of the target slice so nearly complete prompts finish without an extra turn.
+    fn slice(&self, fed: usize, remaining: usize, slice_ms: u64, limit: usize, page: usize) -> (usize, bool) {
+        let cap = limit.max(1);
+        let min_slice = 64.min(cap);
         let want = (self.rate(fed) * slice_ms as f64 * 1e-3) as usize;
-        let want = (want / 64 * 64).clamp(256.min(max_chunk), max_chunk.max(64));
-        if remaining <= want + want / 2 { (remaining.min(max_chunk), remaining <= max_chunk) } else { (want, false) }
+        let want = (want / 64 * 64).clamp(min_slice, cap);
+        let align = page.max(1);
+        let aligned = if align > 1 && align <= want {
+            let span = ((fed + want) / align * align).saturating_sub(fed);
+            if span >= min_slice { span } else { want }
+        } else {
+            want
+        };
+        let fit_cap = want.saturating_add(want / 4).min(cap);
+        if remaining <= fit_cap {
+            (remaining, true)
+        } else {
+            (aligned.min(remaining), false)
+        }
     }
+}
+
+const MAX_SHORT_PREFILL_STREAK: u8 = 3;
+
+/// Pick the next prefill candidate `(index, rows, ends, last_prefill)`. Prompts that finish in one slice go first
+/// (shortest remaining) for up to `MAX_SHORT_PREFILL_STREAK` turns while longer prompts wait; otherwise the oldest
+/// unserved prompt runs next so multiple long prompts rotate round-robin without starvation.
+fn pick_prefill_candidate<T: Ord + Copy>(
+    candidates: &[(usize, usize, bool, T)], short_streak: &mut u8,
+) -> (usize, usize) {
+    let has_long = candidates.iter().any(|&(_, _, ends, _)| !ends);
+    if *short_streak < MAX_SHORT_PREFILL_STREAK
+        && let Some(&(idx, rows, _, _)) = candidates.iter().filter(|&&(_, _, ends, _)| ends)
+            .min_by_key(|&&(_, rows, _, last)| (rows, last))
+    {
+        if has_long {
+            *short_streak += 1;
+        } else {
+            *short_streak = 0;
+        }
+        return (idx, rows);
+    }
+    *short_streak = 0;
+    let &(idx, rows, _, _) = candidates.iter().min_by_key(|&&(_, _, _, last)| last)
+        .expect("prefill lane has a request");
+    (idx, rows)
 }
 
 pub struct SchedConfig {
@@ -816,8 +867,7 @@ impl Scheduler {
                     active: Vec::new(),
                     lanes: LaneClock::default(),
                     pf_rate: PrefillRate::default(),
-                    slice_budget: None,
-                    lane_decode: false,
+                    short_prefill_streak: 0,
                     pen_turn: 0,
                     pen_split_logged: false,
                     spec_stats: crate::health::SpecCounts::default(),
@@ -1183,10 +1233,7 @@ struct Loop {
     active: Vec<Active>,
     lanes: LaneClock,
     pf_rate: PrefillRate,
-    /// prompt tokens the next step may read (a prompt slice between decode steps)
-    slice_budget: Option<usize>,
-    /// the last step was a decode lane step of a shared GPU
-    lane_decode: bool,
+    short_prefill_streak: u8,
     /// steps whose logit edits overflowed the engine's table rotate the requests that go first
     pen_turn: usize,
     pen_split_logged: bool,
@@ -1313,13 +1360,13 @@ impl ScheduledWork for Loop {
             std::thread::sleep(Duration::from_millis(2));
             return;
         }
-        let shape = self.step_shape();
+        let mut shape = self.step_shape();
         let t0 = Instant::now();
         let tokens0 = self.stats.generation_tokens.load(Ordering::Relaxed);
-        let r = self.step();
+        let r = self.step(&mut shape);
         let secs = t0.elapsed().as_secs_f64();
         self.health.step(secs, shape);
-        if shape.prefilling > 0 && !self.lane_decode {
+        if shape.prefilling > 0 {
             self.stats.prefill_step.observe(secs);
             self.stats.prefill_micros.fetch_add((secs * 1e6) as u64, Ordering::Relaxed);
         } else {
@@ -1384,11 +1431,8 @@ impl Loop {
         let mut seq = seq;
         seq.mm = req.mm.clone();
         let fed = seq.len();
-        // read-ahead of the first prefill chunk
-        {
-            let end = (fed + self.engine.info.max_chunk).min(req.tokens.len());
-            let _ = self.engine.ple_warm(&req.tokens[fed.saturating_sub(2)..fed], &req.tokens[fed..end]);
-        }
+        let warmed_to = (fed + self.engine.info.max_chunk).min(req.tokens.len());
+        let _ = self.engine.ple_warm(&req.tokens[fed.saturating_sub(2)..fed], &req.tokens[fed..warmed_to]);
         self.stats.record_started(&req, req.tokens.len(), fed);
         let id = self.health.next_id();
         self.health.cur.prompt += req.tokens.len() as u64;
@@ -1437,6 +1481,8 @@ impl Loop {
             progress: Instant::now(),
             progress_tokens: 0,
             progress_spec: (0, 0, 0),
+            last_prefill: Instant::now(),
+            warmed_to,
             prefill_work: 0,
             prefill_secs: 0.0,
             orig_len: req.tokens.len(),
@@ -2104,19 +2150,21 @@ impl Loop {
         self.engine.reclaim_pages(pages, None)
     }
 
+    fn decode_pages(&self) -> usize {
+        let rows = self.engine.info.max_verify.max(1);
+        self.active.iter().filter(|a| a.pending.is_some()).map(|a| self.engine.pages_for(a.seq.len(), rows)).sum()
+    }
+
     /// Before a step: the KV pages every decoding request may take this step (a verify of max_verify rows). When the
     /// pool cannot hold them even without the prompt cache, the newest decoding request ends (finish "length", logged)
     /// instead of the step failing for every request.
     fn decode_room(&mut self) -> Result<()> {
-        let rows = self.engine.info.max_verify.max(1);
-        let pages = |worker: &Self| worker.active.iter().filter(|a| a.pending.is_some())
-            .map(|a| worker.engine.pages_for(a.seq.len(), rows)).sum::<usize>();
-        crate::kv::reclaim(self, |worker| Ok(worker.engine.free_page_count() >= pages(worker)), |worker| {
+        crate::kv::reclaim(self, |worker| Ok(worker.engine.free_page_count() >= worker.decode_pages()), |worker| {
             if worker.engine.evict_prefix(None) {
                 return true;
             }
             let Some(index) = worker.active.iter().rposition(|request| request.pending.is_some()) else { return false };
-            let need = pages(worker);
+            let need = worker.decode_pages();
             if worker.active.len() == 1 {
                 // alone and still without room: the pool holds less than its context (admission let it in when it
                 // fit); it ends rather than waiting for pages nobody frees
@@ -2211,6 +2259,7 @@ impl Loop {
                     a.seq = seq;
                     let (fed, end) = (a.fed, (a.fed + self.engine.info.max_chunk).min(a.req.tokens.len()));
                     let _ = self.engine.ple_warm(&a.req.tokens[fed.saturating_sub(2)..fed], &a.req.tokens[fed..end]);
+                    a.warmed_to = end;
                     if self.health.req_log {
                         eprintln!("blaze req {}: resumes, {} of {} tokens from the prompt cache", a.id, a.fed, a.req.tokens.len());
                     }
@@ -2235,54 +2284,68 @@ impl Loop {
     /// One step. While requests generate and others read prompts, the two take turns by GPU time (`FairShare`): decode
     /// steps (speculation, CUDA graphs) of every generating request, then a slice of one prompt that holds the GPU for
     /// about `slice_ms`, so no request waits for a whole prompt chunk and each keeps a steady rate.
-    fn step(&mut self) -> Result<()> {
+    fn step(&mut self, shape: &mut crate::health::StepShape) -> Result<()> {
         self.decode_room()?;
-        self.lane_decode = false;
-        let decoding = self.active.iter().filter(|a| a.pending.is_some()).count();
+        *shape = self.step_shape();
         let fair = self.cfg.fair;
-        if decoding == 0 || decoding == self.active.len() || fair.prefill_share <= 0.0 {
-            return self.step_lane();
+        let sharing = shape.decoding > 0 && shape.prefilling > 0;
+        if !sharing {
+            self.lanes = LaneClock::default();
         }
-        let prefill_turn = self.lanes.prefill_due(fair.prefill_share);
-        let max_chunk = self.engine.info.max_chunk;
-        let mut all = std::mem::take(&mut self.active);
-        let (keep, parked): (Vec<Active>, Vec<Active>) = if prefill_turn {
-            // the prompt that ends within a slice first (shortest), else the one read the least so far
-            let pick = all.iter().enumerate().filter(|(_, a)| a.pending.is_none())
-                .min_by_key(|(_, a)| {
+        if fair.prefill_share <= 0.0 || shape.prefilling == 0 {
+            return self.step_lane(None);
+        }
+        if !sharing || self.lanes.prefill_due(fair.prefill_share) {
+            let limit = self.engine.info.max_chunk.min(self.engine.info.step_capacity()).min(self.cfg.step_tokens.max(1));
+            let page = self.engine.info.page;
+            let candidates: Vec<(usize, usize, bool, Instant)> = self.active.iter().enumerate()
+                .filter(|(_, a)| a.pending.is_none())
+                .map(|(i, a)| {
                     let remaining = a.req.tokens.len() - a.fed;
-                    let (_, ends) = self.pf_rate.slice(a.fed, remaining, fair.slice_ms, max_chunk);
-                    (!ends, if ends { remaining } else { a.prefill_work })
-                }).map(|(i, _)| i).unwrap();
-            let chosen = all.swap_remove(pick);
-            let remaining = chosen.req.tokens.len() - chosen.fed;
-            self.slice_budget = Some(self.pf_rate.slice(chosen.fed, remaining, fair.slice_ms, max_chunk).0);
-            all.push(chosen);
-            let last = all.len() - 1;
-            let mut keep = Vec::new();
-            let mut parked = Vec::new();
-            for (i, a) in all.into_iter().enumerate() { if i == last { keep.push(a) } else { parked.push(a) } }
-            (keep, parked)
-        } else {
-            self.lane_decode = true;
-            all.into_iter().partition(|a| a.pending.is_some())
-        };
-        let tracked = prefill_turn.then(|| (keep[0].id, keep[0].fed));
-        self.active = keep;
-        let t0 = Instant::now();
-        let r = self.step_lane();
-        let secs = t0.elapsed().as_secs_f64();
-        self.slice_budget = None;
-        self.lanes.add(prefill_turn, secs);
-        if let Some((id, fed0)) = tracked && let Some(a) = self.active.iter().find(|a| a.id == id) {
-            self.pf_rate.note(fed0, a.fed - fed0, secs);
+                    let (rows, ends) = if sharing {
+                        self.pf_rate.slice(a.fed, remaining, fair.slice_ms, limit, page)
+                    } else {
+                        (remaining.min(limit), remaining <= limit)
+                    };
+                    (i, rows, ends, a.last_prefill)
+                })
+                .collect();
+            let (i, mut rows) = pick_prefill_candidate(&candidates, &mut self.short_prefill_streak);
+            let a = &self.active[i];
+            let fed = a.fed;
+            if self.engine.info.cache_rows > 0 && let Some(&point) = a.points.front() {
+                rows = rows.min(point - fed);
+            }
+            // Keep the parked decoders' verify rows available. If a slice cannot fit, let them generate.
+            let fits = !sharing || self.make_room(self.decode_pages() + self.engine.pages_for(fed, rows))?;
+            if fits {
+                shape.decoding = 0;
+                shape.prefilling = 1;
+                shape.prefill = Some((fed, self.active[i].req.tokens.len()));
+                shape.spec = false;
+                let tokens0 = self.stats.prefill_tokens.load(Ordering::Relaxed);
+                let start = Instant::now();
+                let result = self.step_lane(Some((i, rows)));
+                let secs = start.elapsed().as_secs_f64();
+                let tokens = self.stats.prefill_tokens.load(Ordering::Relaxed) - tokens0;
+                if sharing {
+                    self.lanes.add(true, secs);
+                }
+                self.pf_rate.note(fed, tokens as usize, secs);
+                return result;
+            }
         }
+        let (decoders, parked) = std::mem::take(&mut self.active).into_iter().partition(|a: &Active| a.pending.is_some());
+        self.active = decoders;
+        *shape = self.step_shape();
+        let start = Instant::now();
+        let result = self.step_lane(None);
+        self.lanes.add(false, start.elapsed().as_secs_f64());
         self.active.extend(parked);
-        r
+        result
     }
 
-    fn step_lane(&mut self) -> Result<()> {
-        self.decode_room()?;
+    fn step_lane(&mut self, slice: Option<(usize, usize)>) -> Result<()> {
         if self.cfg.spec_tokens > 0
             && !self.active.is_empty()
             && self.active.iter().all(|a| a.pending.is_some())
@@ -2293,13 +2356,15 @@ impl Loop {
         let t0 = Instant::now();
         let capacity = self.engine.info.step_capacity();
         let limits = BatchShape { rows: capacity, outputs: capacity, sequences: self.engine.info.max_seqs };
-        let (mut order, prefill) = BatchShape::decode_then_prefill(
-            self.active.iter().map(|active| active.pending.is_some()), self.cfg.step_tokens, &limits,
-        );
+        let (mut order, prefill) = match slice {
+            Some(slice) => (Vec::new(), Some(slice)),
+            None => BatchShape::decode_then_prefill(
+                self.active.iter().map(|active| active.pending.is_some()), self.cfg.step_tokens, &limits,
+            ),
+        };
         let mut chunk_len = 0;
         if let Some((i, budget)) = prefill {
             let a = &self.active[i];
-            let budget = self.slice_budget.take().map_or(budget, |slice| budget.min(slice));
             chunk_len = (a.req.tokens.len() - a.fed).min(budget).min(self.engine.info.max_chunk);
             if self.engine.info.cache_rows > 0
                 && let Some(&p) = a.points.front()
@@ -2339,12 +2404,14 @@ impl Loop {
         }
         // PLE read-ahead of the next prefill chunk of this request while this step computes
         if let Some((i, _)) = prefill.filter(|_| chunk_len > 0) {
-            let a = &self.active[i];
-            let next0 = a.fed + chunk_len;
-            let next1 = (next0 + self.engine.info.max_chunk).min(a.req.tokens.len());
+            let a = &mut self.active[i];
+            let end = a.fed + chunk_len;
+            let next0 = end.max(a.warmed_to);
+            let next1 = (end + self.engine.info.max_chunk).min(a.req.tokens.len());
             if next0 < next1 {
                 let prev = &a.req.tokens[next0.saturating_sub(2)..next0];
                 let _ = self.engine.ple_warm(prev, &a.req.tokens[next0..next1]);
+                a.warmed_to = next1;
             }
         }
         // Intermediate prompt chunks need no penalties, candidate transfer or RNG draw.
@@ -2456,6 +2523,7 @@ impl Loop {
             if a.pending.is_none() {
                 a.fed += chunk_len;
                 let secs=t0.elapsed().as_secs_f64();
+                a.last_prefill = Instant::now();
                 a.prefill_work+=chunk_len;
                 a.prefill_secs+=secs;
                 self.stats.prefill_tokens.fetch_add(chunk_len as u64,Ordering::Relaxed);
@@ -3110,7 +3178,7 @@ mod tests {
 
 #[cfg(test)]
 mod fair_share_tests {
-    use super::{LaneClock, PrefillRate};
+    use super::{LaneClock, PrefillRate, pick_prefill_candidate};
 
     #[test]
     fn lanes_converge_to_their_share() {
@@ -3143,21 +3211,45 @@ mod fair_share_tests {
     }
 
     #[test]
-    fn slices_follow_the_measured_rate_and_end_short_tails() {
+    fn slices_floor_at_gdn_chunk_align_pages_and_absorb_short_tails() {
         let mut rate = PrefillRate::default();
-        // unmeasured: the guess (1500 tok/s x 150 ms = 225 tokens, raised to 256)
-        assert_eq!(rate.slice(0, 100_000, 150, 4096), (256, false));
+        assert_eq!(rate.slice(0, 100_000, 150, 4096, 4), (192, false));
         rate.note(0, 1000, 1.0);
-        assert_eq!(rate.slice(0, 100_000, 150, 4096), (256, false));
-        rate.note(0, 3000, 1.0); // ema -> 2000 tok/s
-        assert_eq!(rate.slice(0, 100_000, 150, 4096), (256, false));
-        rate.0[0] = 5000.0;
-        assert_eq!(rate.slice(0, 100_000, 150, 4096).0, 704);
-        // a tail within half again of a slice is read at once
-        assert_eq!(rate.slice(0, 1000, 150, 4096), (1000, true));
-        assert_eq!(rate.slice(0, 1100, 150, 4096), (704, false));
-        // deeper unmeasured contexts borrow the nearest measured rate
-        assert_eq!(rate.rate(200_000), 5000.0);
-        assert!(rate.slice(0, 100_000, 150, 4096).0 % 64 == 0);
+        assert_eq!(rate.slice(0, 100_000, 150, 4096, 4), (128, false));
+        // Deeper unmeasured bucket starts conservatively at GUESS rather than assuming shallow throughput.
+        rate.note(0, 4096, 0.8); // EMA above GUESS
+        assert_eq!(rate.rate(200_000), PrefillRate::GUESS);
+        // Measured deep bucket scales to target slice and absorbs a tail within +25%.
+        rate.note(200_000, 4096, 0.8); // 5120 tok/s -> 768
+        assert_eq!(rate.slice(200_000, 100_000, 150, 4096, 4), (768, false));
+        assert_eq!(rate.slice(200_000, 960, 150, 4096, 4), (960, true));
+        assert_eq!(rate.slice(200_000, 961, 150, 4096, 4), (768, false));
+        // A one-off slowdown shrinks immediately to one 64-token GDN chunk, never down to 1-token thrashing.
+        rate.note(200_000, 64, 1.6); // 40 tok/s
+        assert_eq!(rate.slice(200_000, 100_000, 150, 4096, 4), (64, false));
+        assert_eq!(rate.slice(0, 100, 150, 17, 4), (17, false));
+    }
+
+    #[test]
+    fn short_prompts_finish_promptly_without_starving_long_prompts() {
+        let mut streak = 0u8;
+        // Two long prompts alternate by oldest last_prefill timestamp.
+        assert_eq!(pick_prefill_candidate(&[(0, 768, false, 10), (1, 768, false, 5)], &mut streak), (1, 768));
+        assert_eq!(pick_prefill_candidate(&[(0, 768, false, 10), (1, 768, false, 15)], &mut streak), (0, 768));
+        // A one-slice prompt jumps ahead up to MAX_SHORT_PREFILL_STREAK times, then the oldest long prompt runs.
+        for _ in 0..3 {
+            assert_eq!(pick_prefill_candidate(&[(0, 768, false, 1), (1, 300, true, 50), (2, 120, true, 60)], &mut streak), (2, 120));
+        }
+        assert_eq!(pick_prefill_candidate(&[(0, 768, false, 1), (1, 300, true, 50)], &mut streak), (0, 768));
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn slow_decode_does_not_trigger_back_to_back_prefill() {
+        let mut clock = LaneClock::default();
+        clock.add(false, 5.15);
+        assert!(clock.prefill_due(0.3));
+        clock.add(true, 0.08);
+        assert!(!clock.prefill_due(0.3));
     }
 }

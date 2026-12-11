@@ -702,6 +702,7 @@ struct Work {
     beta: DevBuf,
     core: DevBuf,
     core_normed: DevBuf,
+    gdn_prefill_ws: DevBuf,
     q: DevBuf,
     gate: DevBuf,
     attn: DevBuf,
@@ -2191,11 +2192,6 @@ impl Model {
         let ctx = cfg.max_positions.min(opts.max_tokens);
         let hcw = cfg.hc.as_ref().map(|hc| hc.count * h);
         let ple_c = cfg.ple.as_ref().and(hcw);
-        if let Some(g) = &cfg.gdn {
-            // the chunked GDN prefill's workspace is reserved here, never inside a forward: a cudaFree there waits for the
-            // whole device, and a pipeline stage spinning on its hand-off then deadlocks against it
-            check(unsafe { sys::blz_gdn_prefill_reserve(d.v_heads as c_int, g.v_dim as c_int) }, "GDN prefill workspace")?;
-        }
         let b = |n: usize| DevBuf::zeroed(n, s);
         let proj = b(t.max(opts.max_seqs) * proj_cols * 2)?;
         // PLE runs at the start of its layer, when proj holds nothing live: key -> proj -> gatedn.
@@ -2224,6 +2220,10 @@ impl Model {
         let r_beta = alloc(&mut off_gdn, t * vh * 4);
         let r_core = alloc(&mut off_gdn, t * vh * vd * 2);
         let r_core_normed = alloc(&mut off_gdn, t * vh * vd * 2);
+        let gdn_ws_bytes = cfg.gdn.as_ref().map_or(0, |g| unsafe {
+            sys::blz_gdn_prefill_workspace_bytes(t as c_int, d.v_heads as c_int, g.v_dim as c_int)
+        });
+        let r_gdn_prefill_ws = alloc(&mut off_gdn, gdn_ws_bytes);
 
         let mut off_attn = 0usize;
         let r_q = alloc(&mut off_attn, t * heads * hd * 2);
@@ -2264,6 +2264,7 @@ impl Model {
             beta: take(r_beta)?,
             core: take(r_core)?,
             core_normed: take(r_core_normed)?,
+            gdn_prefill_ws: take(r_gdn_prefill_ws)?,
             q: take(r_q)?,
             gate: take(r_gate)?,
             attn: take(r_attn)?,
@@ -3653,11 +3654,16 @@ impl Model {
                 "gdn_recurrent tree",
             )?;
         } else {
+            let (ws_ptr, ws_bytes) = if w.gdn_prefill_ws.bytes() > 0 {
+                (w.gdn_prefill_ws.ptr(), w.gdn_prefill_ws.bytes())
+            } else {
+                (null_mut(), 0)
+            };
             check(
                 unsafe {
-                    sys::blz_gdn_recurrent_ex(w.conv.ptr(), g_out, beta_out, self.meta_ptr(m.seq_start), self.meta_ptr(m.seq_slots),
+                    sys::blz_gdn_recurrent_ws(w.conv.ptr(), g_out, beta_out, self.meta_ptr(m.seq_start), self.meta_ptr(m.seq_slots),
                                               seqs as c_int, t as c_int, kh as c_int, vh as c_int, gc.k_dim as c_int, gc.v_dim as c_int,
-                                              self.rec_state[slot].ptr(), w.core.ptr(), write, s.0)
+                                              self.rec_state[slot].ptr(), w.core.ptr(), write, ws_ptr, ws_bytes, s.0)
                 },
                 "gdn_recurrent",
             )?;

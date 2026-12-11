@@ -134,7 +134,11 @@ unsafe extern "C" {
                                 slots: *const i32, seqs: c_int, tokens: c_int, k_heads: c_int, v_heads: c_int, dk: c_int,
                                 dv: c_int, state: *mut f32, out: *mut bf16, write_state: c_int, s: cudaStream_t)
                                 -> cudaError_t;
-    pub fn blz_gdn_prefill_reserve(v_heads: c_int, dv: c_int) -> cudaError_t;
+    pub fn blz_gdn_prefill_workspace_bytes(max_tokens: c_int, v_heads: c_int, dv: c_int) -> usize;
+    pub fn blz_gdn_recurrent_ws(qkv: *const bf16, g: *const f32, beta: *const f32, seq_start: *const i32,
+                                slots: *const i32, seqs: c_int, tokens: c_int, k_heads: c_int, v_heads: c_int, dk: c_int,
+                                dv: c_int, state: *mut f32, out: *mut bf16, write_state: c_int, workspace: *mut c_void,
+                                workspace_bytes: usize, s: cudaStream_t) -> cudaError_t;
     pub fn blz_gdn_conv_commit_batch(qkv_ptrs: *const *mut bf16, weight_ptrs: *const *const bf16,
                                      state_ptrs: *const *mut bf16, layers: c_int, meta: *const i32, channels: c_int,
                                      kernel: c_int, s: cudaStream_t) -> cudaError_t;
