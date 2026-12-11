@@ -293,8 +293,14 @@ impl PrefillRate {
     fn note(&mut self, fed: usize, tokens: usize, secs: f64) {
         if tokens < 64 || secs <= 0.0 { return; }
         let (b, r) = (Self::bucket(fed), tokens as f64 / secs);
-        // Shrink immediately after a slowdown; recover smoothly once throughput rises again.
-        self.0[b] = if self.0[b] > 0.0 && r > self.0[b] { 0.5 * (self.0[b] + r) } else { r };
+        // Clamp per-slice excursions so a single transient stall (e.g. cold PLE SSD read) cannot slam slicing into a
+        // low-efficiency 64-token feedback loop, while genuine sustained slowdowns still converge within a few slices.
+        self.0[b] = if self.0[b] > 0.0 {
+            let clamped = r.clamp(self.0[b] * 0.5, self.0[b] * 2.0);
+            0.5 * (self.0[b] + clamped)
+        } else {
+            r
+        };
     }
 
     /// Returns `(rows, finishes_prompt)` sized to `slice_ms`, floored at one 64-token GDN chunk (so a single cold-PLE
@@ -1801,7 +1807,7 @@ impl Loop {
         if self.cfg.spec_adaptive {
             let max: Vec<usize> = drafts.iter().map(Vec::len).collect();
             let acc: Vec<&Acceptance> = self.active.iter().map(|a| &a.chain.acceptance).collect();
-            let lens = self.spec_cost.choose(&max, &acc);
+            let lens = self.spec_cost.choose_after_baseline(&max, &acc);
             for (i, d) in drafts.iter_mut().enumerate() {
                 if lens[i] == 0 && !d.is_empty() {
                     shadow[i] = Some(d[0]);
@@ -3217,15 +3223,22 @@ mod fair_share_tests {
         rate.note(0, 1000, 1.0);
         assert_eq!(rate.slice(0, 100_000, 150, 4096, 4), (128, false));
         // Deeper unmeasured bucket starts conservatively at GUESS rather than assuming shallow throughput.
-        rate.note(0, 4096, 0.8); // EMA above GUESS
+        for _ in 0..3 {
+            rate.note(0, 4096, 0.8); // EMA rises above GUESS
+        }
         assert_eq!(rate.rate(200_000), PrefillRate::GUESS);
         // Measured deep bucket scales to target slice and absorbs a tail within +25%.
         rate.note(200_000, 4096, 0.8); // 5120 tok/s -> 768
         assert_eq!(rate.slice(200_000, 100_000, 150, 4096, 4), (768, false));
         assert_eq!(rate.slice(200_000, 960, 150, 4096, 4), (960, true));
         assert_eq!(rate.slice(200_000, 961, 150, 4096, 4), (768, false));
-        // A one-off slowdown shrinks immediately to one 64-token GDN chunk, never down to 1-token thrashing.
-        rate.note(200_000, 64, 1.6); // 40 tok/s
+        // A single outlier stall (e.g. cold PLE SSD burst) must not collapse slicing straight to 64 tokens.
+        rate.note(200_000, 768, 2.83); // ~271 tok/s spike
+        assert!(rate.slice(200_000, 100_000, 150, 4096, 4).0 >= 512);
+        // Sustained genuine slowdowns still converge smoothly down to one 64-token GDN chunk, never 1-token thrashing.
+        for _ in 0..16 {
+            rate.note(200_000, 64, 1.6); // 40 tok/s
+        }
         assert_eq!(rate.slice(200_000, 100_000, 150, 4096, 4), (64, false));
         assert_eq!(rate.slice(0, 100, 150, 17, 4), (17, false));
     }

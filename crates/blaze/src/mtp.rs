@@ -1020,12 +1020,8 @@ impl Mtp {
 
     /// The streams' mix for a block: their grouped norm into `hnorm` (the combine's gates read it), the block's input in
     /// `out`.
-    fn hc_mix(&self, y: &Hyper, hc: &HcBlock, n: usize, out: *mut u16, s: &crate::gpu::Stream) -> Result<()> {
+    fn hc_mix_only(&self, y: &Hyper, hc: &HcBlock, n: usize, out: *mut u16, s: &crate::gpu::Stream) -> Result<()> {
         let h = self.cfg.hidden;
-        check(
-            unsafe { sys::blz_grouped_rmsnorm(y.streams.ptr(), hc.norm.ptr(), self.cfg.eps, n as c_int, y.count as c_int, h as c_int, y.hnorm.ptr(), s.0) },
-            "MTP hc norm",
-        )?;
         check(
             unsafe {
                 sys::blz_hc_mix(y.hnorm.ptr(), hc.down.ptr(), hc.up.ptr(), y.hc_t.ptr(), out, n as c_int, y.count as c_int, h as c_int,
@@ -1035,20 +1031,30 @@ impl Mtp {
         )
     }
 
-    /// A block's output back into the streams (gated injection, gates from the mix's norm).
-    fn hc_combine(&self, y: &Hyper, hc: &HcBlock, out: *const u16, n: usize, s: &crate::gpu::Stream) -> Result<()> {
+    fn hc_mix(&self, y: &Hyper, hc: &HcBlock, n: usize, out: *mut u16, s: &crate::gpu::Stream) -> Result<()> {
+        let h = self.cfg.hidden;
+        check(
+            unsafe { sys::blz_grouped_rmsnorm(y.streams.ptr(), hc.norm.ptr(), self.cfg.eps, n as c_int, y.count as c_int, h as c_int, y.hnorm.ptr(), s.0) },
+            "MTP hc norm",
+        )?;
+        self.hc_mix_only(y, hc, n, out, s)
+    }
+
+    /// A block's output back into the streams fused with the next sublayer's grouped RMSNorm into `y.hnorm`.
+    fn hc_combine_norm(&self, y: &Hyper, hc: &HcBlock, next_w: &DevBuf, out: *const u16, n: usize, s: &crate::gpu::Stream) -> Result<()> {
         let h = self.cfg.hidden;
         let inject = hc.inject.as_ref().ok_or_else(|| anyhow!("MTP: a hyper-connection block without block_inject_weight"))?;
         check(
             unsafe {
                 if n <= 16 {
-                    sys::blz_hc_combine_split(y.streams.ptr(), y.hnorm.ptr(), inject.ptr(), out, h as i64, n as c_int, y.count as c_int,
-                                              h as c_int, y.hc_partial.ptr(), s.0)
+                    sys::blz_hc_combine_split_norm(y.streams.ptr(), y.hnorm.ptr(), inject.ptr(), out, h as i64, next_w.ptr(), self.cfg.eps,
+                                                   n as c_int, y.count as c_int, h as c_int, y.hc_partial.ptr(), y.hnorm.ptr(), s.0)
                 } else {
-                    sys::blz_hc_combine(y.streams.ptr(), y.hnorm.ptr(), inject.ptr(), out, h as i64, n as c_int, y.count as c_int, h as c_int, s.0)
+                    sys::blz_hc_combine_norm(y.streams.ptr(), y.hnorm.ptr(), inject.ptr(), out, h as i64, next_w.ptr(), self.cfg.eps,
+                                             n as c_int, y.count as c_int, h as c_int, y.hnorm.ptr(), s.0)
                 }
             },
-            "MTP hc combine",
+            "MTP hc combine norm",
         )
     }
 
@@ -1078,9 +1084,9 @@ impl Mtp {
         // attention between its mix and combine
         self.hc_mix(y, &y.attn_hc, n, y.block.ptr(), s)?;
         self.attention(model, fwd, y.block.ptr())?;
-        self.hc_combine(y, &y.attn_hc, self.o_out.ptr(), n, s)?;
+        self.hc_combine_norm(y, &y.attn_hc, &y.mlp_hc.norm, self.o_out.ptr(), n, s)?;
         // the routed MLP (the experts in the expert engine) and the shared expert, gated
-        self.hc_mix(y, &y.mlp_hc, n, y.block.ptr(), s)?;
+        self.hc_mix_only(y, &y.mlp_hc, n, y.block.ptr(), s)?;
         y.gate.run(lin, y.block.ptr(), h, n, y.router.ptr(), y.gate.n, s)?;
         check(
             unsafe {
@@ -1116,9 +1122,9 @@ impl Mtp {
         } else {
             check(unsafe { sys::blz_add(y.moe_out.ptr(), y.shared.ptr(), (n * h) as i64, y.x.ptr(), s.0) }, "MTP shared add")?;
         }
-        self.hc_combine(y, &y.mlp_hc, y.x.ptr(), n, s)?;
+        self.hc_combine_norm(y, &y.mlp_hc, &y.mixer.norm, y.x.ptr(), n, s)?;
         // the head's input: the final mixer's mix (the streams stay for the next draft row)
-        self.hc_mix(y, &y.mixer, n, self.normed.ptr(), s)
+        self.hc_mix_only(y, &y.mixer, n, self.normed.ptr(), s)
     }
 
     /// The layer's attention on x (its rows of the forward): gated query, q / k norms, partial rotary, KV into the ring;

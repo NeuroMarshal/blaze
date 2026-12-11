@@ -53,6 +53,7 @@ unsafe extern "C" {
     pub fn cudaGraphLaunch(exec: cudaGraphExec_t, s: cudaStream_t) -> cudaError_t;
     pub fn cudaGraphExecDestroy(exec: cudaGraphExec_t) -> cudaError_t;
     pub fn cudaGraphDestroy(graph: cudaGraph_t) -> cudaError_t;
+    pub fn cudaDeviceGraphMemTrim(device: c_int) -> cudaError_t;
     pub fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> cudaError_t;
     pub fn cudaEventCreateWithFlags(e: *mut cudaEvent_t, flags: u32) -> cudaError_t;
     pub fn cudaEventDestroy(e: cudaEvent_t) -> cudaError_t;
@@ -321,6 +322,11 @@ unsafe extern "C" {
                               s: cudaStream_t) -> cudaError_t;
     pub fn blz_kv_host_fill(cache: blz_nvfp4_row_cache, out: blz_nvfp4_pool, fills: *const i32, fill_n: *const i32, fill_cap: c_int,
                             s: cudaStream_t) -> cudaError_t;
+    pub fn blz_kv_host_dedup_gather(pool: blz_nvfp4_pool, cache: blz_nvfp4_row_cache, table: *const i32, ldt: i64,
+                                    counts: *const i32, rows: c_int, max_count: c_int, ht_key: *mut i32, ht_val: *mut i32,
+                                    ht_cap: c_int, unique_slots: *mut i32, unique_n: *mut i32, unique_cap: c_int,
+                                    remapped: *mut i32, remap_stride: i64, out: blz_nvfp4_pool, fills: *mut i32,
+                                    fill_n: *mut i32, fill_cap: c_int, s: cudaStream_t) -> cudaError_t;
 }
 
 pub const BLZ_KV_NVFP4: c_int = 0;
@@ -603,6 +609,12 @@ unsafe extern "C" {
                           rows: c_int, hc: c_int, dim: c_int, s: cudaStream_t) -> cudaError_t;
     pub fn blz_hc_combine_split(streams: *mut bf16, normed: *const bf16, inject: *const bf16, y: *const bf16, ld_y: i64,
                                 rows: c_int, hc: c_int, dim: c_int, partial: *mut f32, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_hc_combine_norm(streams: *mut bf16, normed: *const bf16, inject: *const bf16, y: *const bf16, ld_y: i64,
+                               next_w: *const bf16, eps: f32, rows: c_int, hc: c_int, dim: c_int, next_normed: *mut bf16,
+                               s: cudaStream_t) -> cudaError_t;
+    pub fn blz_hc_combine_split_norm(streams: *mut bf16, normed: *const bf16, inject: *const bf16, y: *const bf16, ld_y: i64,
+                                     next_w: *const bf16, eps: f32, rows: c_int, hc: c_int, dim: c_int, partial: *mut f32,
+                                     next_normed: *mut bf16, s: cudaStream_t) -> cudaError_t;
     pub fn blz_hc_widen(x: *const bf16, rows: c_int, hc: c_int, dim: c_int, streams: *mut bf16, s: cudaStream_t)
                         -> cudaError_t;
     pub fn blz_hc_mix_supported(rows: c_int, hc: c_int, hs: c_int, lowrank: c_int) -> c_int;
@@ -638,17 +650,19 @@ unsafe extern "C" {
     pub fn blz_qsa_index_q(proj: *const bf16, ld: i64, col: c_int, positions: *const i64, norm_w: *const bf16, eps: f32,
                            tokens: c_int, heads: c_int, dim: c_int, rotary_dim: c_int, inv_freq: *const f32, rope_scale: f32,
                            out: *mut bf16, s: cudaStream_t) -> cudaError_t;
-    pub fn blz_qsa_compress(proj: *const bf16, ld: i64, kcol: c_int, positions: *const i64, tok_row: *const i32,
-                            tok_kv_len: *const i32, tokens: c_int, dim: c_int, ratio: c_int, norm_w: *const bf16, eps: f32,
-                            rotary_dim: c_int, inv_freq: *const f32, rope_scale: f32, req_to_token: *const i32,
-                            rt_stride: i64, ring: *mut bf16, comp: *mut bf16, s: cudaStream_t) -> cudaError_t;
-    pub fn blz_qsa_scores(q: *const bf16, heads: c_int, dim: c_int, positions: *const i64, tok_row: *const i32, row0: c_int,
-                          rows: c_int, same_seq: c_int, ratio: c_int, req_to_token: *const i32, rt_stride: i64,
-                          comp: *const bf16, max_blocks: c_int, scores: *mut f32, ld_scores: i64, s: cudaStream_t)
-                          -> cudaError_t;
-    pub fn blz_qsa_select(scores: *const f32, ld_scores: i64, positions: *const i64, tok_row: *const i32, row0: c_int,
-                          rows: c_int, ratio: c_int, block_topk: c_int, req_to_token: *const i32, rt_stride: i64,
-                          table: *mut i32, table_stride: i64, counts: *mut i32, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_qsa_compress(proj: *const bf16, ld: i64, kcol: c_int, positions: *const i64, rt_index: *const i64,
+                            tok_row: *const i32, tok_kv_len: *const i32, tokens: c_int, dim: c_int, ratio: c_int,
+                            norm_w: *const bf16, eps: f32, rotary_dim: c_int, inv_freq: *const f32, rope_scale: f32,
+                            req_to_token: *const i32, rt_stride: i64, ring: *mut bf16, comp: *mut bf16, s: cudaStream_t)
+                            -> cudaError_t;
+    pub fn blz_qsa_scores(q: *const bf16, heads: c_int, dim: c_int, positions: *const i64, rt_index: *const i64,
+                          tok_row: *const i32, row0: c_int, rows: c_int, same_seq: c_int, ratio: c_int,
+                          req_to_token: *const i32, rt_stride: i64, comp: *const bf16, max_blocks: c_int,
+                          scores: *mut f32, ld_scores: i64, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_qsa_select(scores: *const f32, ld_scores: i64, positions: *const i64, rt_index: *const i64, kv_stride: i64,
+                          tok_row: *const i32, row0: c_int, rows: c_int, ratio: c_int, block_topk: c_int,
+                          req_to_token: *const i32, rt_stride: i64, table: *mut i32, table_stride: i64, counts: *mut i32,
+                          s: cudaStream_t) -> cudaError_t;
 }
 
 // CUDA driver API: a context of a rank's own (ranks that share a GPU, BLAZE_RANK_GPUS)

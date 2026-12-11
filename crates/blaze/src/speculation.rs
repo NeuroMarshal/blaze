@@ -370,9 +370,15 @@ pub(crate) struct Acceptance {
 impl Acceptance {
     /// A round: the first `matched` of `tried` compared draft tokens were accepted.
     pub(crate) fn note(&mut self, matched: usize, tried: usize) {
-        for j in 0..tried.min(16) {
+        let tried = tried.min(16);
+        for j in 0..tried {
             self.reached[j] = 0.9 * self.reached[j] + 1.0;
             self.accepted[j] = 0.9 * self.accepted[j] + (j < matched) as u8 as f64;
+        }
+        // Gently decay unprobed deeper depths back toward the conditional prior so trimmed lengths do not stay frozen.
+        for j in tried..16 {
+            self.reached[j] *= 0.97;
+            self.accepted[j] *= 0.97;
         }
     }
 
@@ -455,17 +461,21 @@ impl<T: Copy + Eq> ChainTracker<T> {
 pub(crate) struct SpecCost {
     /// seconds of a plain decode step including the next draft, by batch size
     decode: Vec<f64>,
-    /// sample counts per decode batch size (sample #1 may include CUDA graph capture; sample #2 resets the EMA)
+    /// sample counts per decode batch size (#1: eager warmup, #2: CUDA graph capture/instantiate, #3: anchors EMA)
     decode_n: Vec<u32>,
     /// seconds of a verify round (verify + commit + next draft), by rows in the step
     verify: Vec<f64>,
-    /// sample counts per verify row count (sample #1 may include CUDA graph capture; sample #2 resets the EMA)
+    /// sample counts per verify row count (#1: eager warmup, #2: CUDA graph capture/instantiate, #3: anchors EMA)
     verify_n: Vec<u32>,
+    /// total recorded rounds, used for periodic +1 draft exploration so stale buckets can recover
+    rounds: u64,
 }
 
 impl SpecCost {
     pub(crate) fn choose_after_baseline(&self, max: &[usize], acc: &[&Acceptance]) -> Vec<usize> {
-        if !self.decode.iter().any(|&t| t > 0.0) { return vec![0; max.len()]; }
+        if self.decode.get(max.len()).copied().unwrap_or(0.0) <= 0.0 {
+            return vec![0; max.len()];
+        }
         self.choose(max, acc)
     }
 
@@ -474,10 +484,12 @@ impl SpecCost {
     }
 
     pub(crate) fn note_decode(&mut self, sequences: usize, seconds: f64) {
+        self.rounds = self.rounds.wrapping_add(1);
         Self::note(&mut self.decode, &mut self.decode_n, sequences, seconds);
     }
 
     pub(crate) fn note_verify(&mut self, rows: usize, seconds: f64) {
+        self.rounds = self.rounds.wrapping_add(1);
         Self::note(&mut self.verify, &mut self.verify_n, rows, seconds);
     }
 
@@ -489,12 +501,12 @@ impl SpecCost {
         let c = &mut counts[n];
         let x = &mut table[n];
         *c = c.saturating_add(1);
-        if *c == 1 {
-            // First execution of a shape often includes one-time CUDA graph capture (30-100ms).
-            // Don't poison the bucket with a capture spike; wait for sample #2 (steady-state replay) to anchor it.
+        if *c <= 2 {
+            // StageGraphs executes call #1 eagerly (warmup) and call #2 with stream.sync() + graph capture/instantiate
+            // (30-100 ms spike). Wait for call #3 (first steady-state graph replay) before anchoring the bucket.
             return;
         }
-        if *c == 2 || *x == 0.0 {
+        if *c == 3 || *x == 0.0 {
             *x = t;
         } else {
             // Clamp transient spikes (e.g. cold page fault) so a single outlier never locks out deeper drafts.
@@ -520,10 +532,24 @@ impl SpecCost {
         }
     }
 
-    /// Verify seconds of `rows` rows in a batch of `n`: measured or interpolated, else a little above a decode step
-    /// (so that every size is tried once).
+    /// Verify seconds of `rows` rows in a batch of `n`: measured, interpolated (anchored at `(n, decode)` below the
+    /// smallest measured verify row count), or slightly above decode past the largest measured size so deeper drafts
+    /// are probed instead of extrapolated flat.
     fn verify_time(&self, n: usize, rows: usize, decode: f64) -> f64 {
-        Self::lookup(&self.verify, rows).unwrap_or(decode * (1.0 + 0.05 * (rows - n) as f64))
+        if let Some(&t) = self.verify.get(rows).filter(|&&t| t > 0.0) {
+            return t;
+        }
+        let measured = |(_, value): &(usize, f64)| *value > 0.0;
+        let split = rows.min(self.verify.len());
+        let lower = self.verify[..split].iter().copied().enumerate().rev().find(measured)
+            .filter(|&(lo, _)| lo > n)
+            .or(Some((n, decode)));
+        let upper = self.verify[split..].iter().copied().enumerate()
+            .map(|(i, value)| (i + split, value)).find(measured);
+        match (lower, upper) {
+            (Some((lo, a)), Some((hi, b))) if hi > lo => a + (b - a) * (rows as f64 - lo as f64) / (hi as f64 - lo as f64),
+            _ => decode * (1.0 + 0.05 * rows.saturating_sub(n) as f64),
+        }
     }
 
     /// Draft lengths of a batch (requests with drafts of up to `max[i]` tokens, acceptance `acc[i]`); all zero: a
@@ -535,6 +561,7 @@ impl SpecCost {
         let (mut d, mut p, mut c) = (vec![0usize; n], vec![1.0f64; n], vec![0.5f64; n]);
         let mut tokens = n as f64;
         let (mut best, mut rate) = (d.clone(), n as f64 / decode);
+        let mut probe_idx = None;
         loop {
             let next = (0..n)
                 .filter(|&i| d[i] < max[i])
@@ -548,7 +575,13 @@ impl SpecCost {
             let r = tokens / self.verify_time(n, n + d.iter().sum::<usize>(), decode);
             if r > rate {
                 (best, rate) = (d.clone(), r);
+                probe_idx = None;
+            } else if probe_idx.is_none() {
+                probe_idx = Some(i);
             }
+        }
+        if self.rounds > 0 && self.rounds.is_multiple_of(64) && let Some(i) = probe_idx {
+            best[i] += 1;
         }
         best
     }
@@ -608,17 +641,44 @@ mod tests {
     #[test]
     fn speculation_cost_ignores_graph_capture_spike() {
         let mut cost = SpecCost::default();
-        // First decode & verify samples simulate a 60ms CUDA graph capture spike.
+        // Call #1: eager warmup; call #2: CUDA graph capture/instantiate spike.
+        cost.note_decode(1, 0.025);
         cost.note_decode(1, 0.060);
+        cost.note_verify(5, 0.030);
         cost.note_verify(5, 0.080);
-        // Steady-state samples anchor the EMA cleanly without being poisoned.
+        // Neither bucket is anchored until call #3 (first steady-state graph replay).
+        assert_eq!(SpecCost::lookup(&cost.decode, 1), None);
+        assert_eq!(SpecCost::lookup(&cost.verify, 5), None);
         cost.note_decode(1, 0.010);
         cost.note_verify(5, 0.012);
         let mut acc = Acceptance::default();
         for _ in 0..8 {
             acc.note(3, 4);
         }
-        assert_eq!(cost.choose(&[4], &[&acc]), vec![4]);
+        // With linear interpolation from (1, 0.010) to (5, 0.012), d=3 avoids the 0%-accepted 4th token rather than collapsing to 0.
+        assert_eq!(cost.choose(&[4], &[&acc]), vec![3]);
+        let mut acc4 = Acceptance::default();
+        for _ in 0..8 {
+            acc4.note(4, 4);
+        }
+        assert_eq!(cost.choose(&[4], &[&acc4]), vec![4]);
+        // Unprobed deeper depths slowly decay back toward the parent prior rather than staying frozen.
+        let mut trimmed = Acceptance::default();
+        for _ in 0..10 {
+            trimmed.note(1, 2);
+        }
+        let cold = trimmed.conditional(2, 0.8);
+        for _ in 0..40 {
+            trimmed.note(1, 1);
+        }
+        assert!(trimmed.conditional(2, 0.8) > cold);
+        // verify_time interpolates down to (n, decode) instead of clamping flat to the sole higher verify sample.
+        let mut interp = SpecCost::default();
+        for _ in 0..3 {
+            interp.note_decode(4, 0.010);
+            interp.note_verify(16, 0.034);
+        }
+        assert!((interp.verify_time(4, 8, 0.010) - 0.018).abs() < 1e-9);
     }
 
     #[test]

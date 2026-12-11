@@ -658,9 +658,12 @@ extern "C" cudaError_t blz_wide_gate_up(const blz_wide_batch* bt, cudaStream_t s
   if (bt->n_tiles <= 0) return cudaSuccess;
   const blaze::expert::Geometry geo{bt->hidden, bt->inter};
   const dim3 grid((geo.gu_groups() + kWarps - 1) / kWarps, bt->n_tiles);
-  if (bt->native_fp4 && bt->gate_cap > 0) native_fp4_project<false, true><<<grid, 32 * kWarps, 0, stream>>>(*bt);
-  else if (bt->native_fp4) native_fp4_project<false, false><<<grid, 32 * kWarps, 0, stream>>>(*bt);
-  else if (bt->gate_cap <= 0) gate_up_kernel<false, -1><<<grid, 32 * kWarps, 0, stream>>>(*bt);
+  if (bt->native_fp4) {
+    if (!blz_nvfp4_gemm_w4a4_supported()) return cudaErrorNotSupported;
+    if (bt->hidden % 64 != 0) return cudaErrorInvalidValue;
+    if (bt->gate_cap > 0) native_fp4_project<false, true><<<grid, 32 * kWarps, 0, stream>>>(*bt);
+    else native_fp4_project<false, false><<<grid, 32 * kWarps, 0, stream>>>(*bt);
+  } else if (bt->gate_cap <= 0) gate_up_kernel<false, -1><<<grid, 32 * kWarps, 0, stream>>>(*bt);
   else if (bt->a8) gate_up_kernel<true, 1><<<grid, 32 * kWarps, 0, stream>>>(*bt);
   else gate_up_kernel<true, 0><<<grid, 32 * kWarps, 0, stream>>>(*bt);
   return cudaGetLastError();
@@ -680,8 +683,11 @@ extern "C" cudaError_t blz_wide_down(const blz_wide_batch* bt, cudaStream_t stre
   if (bt->n_tiles <= 0) return cudaSuccess;
   const blaze::expert::Geometry geo{bt->hidden, bt->inter};
   const dim3 grid((geo.d_groups() + kWarps - 1) / kWarps, bt->n_tiles);
-  if (bt->native_fp4) native_fp4_project<true, false><<<grid, 32 * kWarps, 0, stream>>>(*bt);
-  else if (bt->gate_cap <= 0) down_kernel<-1><<<grid, 32 * kWarps, 0, stream>>>(*bt);
+  if (bt->native_fp4) {
+    if (!blz_nvfp4_gemm_w4a4_supported()) return cudaErrorNotSupported;
+    if (bt->inter % 64 != 0) return cudaErrorInvalidValue;
+    native_fp4_project<true, false><<<grid, 32 * kWarps, 0, stream>>>(*bt);
+  } else if (bt->gate_cap <= 0) down_kernel<-1><<<grid, 32 * kWarps, 0, stream>>>(*bt);
   else if (bt->a8) down_kernel<1><<<grid, 32 * kWarps, 0, stream>>>(*bt);
   else down_kernel<0><<<grid, 32 * kWarps, 0, stream>>>(*bt);
   return cudaGetLastError();

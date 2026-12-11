@@ -2,15 +2,19 @@
 //! Supported constraints include JSON schema, JSON objects, regex, choices and Lark grammars.
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::{Result, anyhow, bail};
 use llguidance::api::TopLevelGrammar;
 use llguidance::{Matcher, ParserFactory};
 use serde_json::{Value, json};
 
+const MATCHER_CACHE_CAP: usize = 64;
+
 /// The grammar compiler of one tokenizer (built once: the token trie of the whole vocabulary).
 pub struct Grammars {
     factory: ParserFactory,
+    cache: Mutex<Vec<(String, Matcher)>>,
 }
 
 /// The token environment of the grammars: toktrie_hf_tokenizers' bytes of every token, except that an added token
@@ -70,15 +74,34 @@ impl Grammars {
         let env: llguidance::toktrie::TokEnv = std::sync::Arc::new(TokEnvText { trie, tok });
         let mut factory = ParserFactory::new_simple(&env)?;
         factory.quiet();
-        Ok(Self { factory })
+        Ok(Self { factory, cache: Mutex::new(Vec::new()) })
     }
 
     pub fn matcher(&self, grammar: TopLevelGrammar) -> Result<Matcher> {
-        let m = Matcher::new(self.factory.create_parser(grammar));
-        match m.get_error() {
-            Some(e) => bail!("grammar: {e}"),
-            None => Ok(m),
+        let key = serde_json::to_string(&grammar).ok();
+        if let Some(ref k) = key {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = cache.iter().position(|(cached, _)| cached == k) {
+                let entry = cache.remove(pos);
+                let cloned = entry.1.clone();
+                cache.push(entry);
+                return Ok(cloned);
+            }
         }
+        let m = Matcher::new(self.factory.create_parser(grammar));
+        if let Some(e) = m.get_error() {
+            bail!("grammar: {e}");
+        }
+        if let Some(k) = key {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !cache.iter().any(|(cached, _)| cached == &k) {
+                if cache.len() >= MATCHER_CACHE_CAP {
+                    cache.remove(0);
+                }
+                cache.push((k, m.clone()));
+            }
+        }
+        Ok(m)
     }
 }
 

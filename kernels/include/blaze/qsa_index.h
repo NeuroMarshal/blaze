@@ -28,34 +28,40 @@ cudaError_t blz_qsa_index_q(const uint16_t* proj, int64_t ld, int col, const int
 /// norm, rope at the block's first position) into comp[page]; then the raw keys of every sequence's trailing
 /// incomplete block are kept in its ring (ring[row, p % ratio]) for the next step.
 /// \param proj       [tokens, ld] bf16, the raw key at column `kcol`
+/// \param positions  [tokens] RoPE temporal position of each token
+/// \param rt_index   [tokens] optional row * rt_stride + logical_kv_pos (when non-null, decouples KV indexing from M-RoPE positions)
 /// \param tok_row    [tokens] the KV-table row (sequence) of each token
 /// \param kv_lens    per token: its sequence's length after the step (positions < kv_len are written)
 /// \param req_to_token [rows, rt_stride] KV slot of each position
 /// \param ring       [rows, ratio, dim] bf16
 /// \param comp       [pages, dim] bf16
 cudaError_t blz_qsa_compress(const uint16_t* proj, int64_t ld, int kcol, const int64_t* positions,
-                             const int32_t* tok_row, const int32_t* tok_kv_len, int tokens, int dim, int ratio,
-                             const uint16_t* norm_w, float eps, int rotary_dim, const float* inv_freq, float rope_scale,
-                             const int32_t* req_to_token, int64_t rt_stride, uint16_t* ring, uint16_t* comp,
-                             cudaStream_t stream);
+                             const int64_t* rt_index, const int32_t* tok_row, const int32_t* tok_kv_len, int tokens,
+                             int dim, int ratio, const uint16_t* norm_w, float eps, int rotary_dim,
+                             const float* inv_freq, float rope_scale, const int32_t* req_to_token, int64_t rt_stride,
+                             uint16_t* ring, uint16_t* comp, cudaStream_t stream);
 
 /// \brief Block scores of query rows [row0, row0 + rows): scores[r - row0, b] = sum_h relu(q[r, h] . K[b]) / sqrt(dim)
-/// for blocks b < visible(r) = (positions[r] + 1) / ratio of the row's sequence, -inf beyond (up to max_blocks).
+/// for blocks b < visible(r) = (kv_pos(r) + 1) / ratio of the row's sequence, -inf beyond (up to max_blocks).
+/// When rt_index is non-null, kv_pos(r) = rt_index[r] - tok_row[r] * rt_stride; otherwise positions[r].
 /// K[b] = comp[req_to_token[tok_row[r], b * ratio] / ratio]. dim = 128, heads <= 8. With same_seq (every row of the
 /// call belongs to one sequence, a prefill span) groups of 16 rows share their key loads.
-cudaError_t blz_qsa_scores(const uint16_t* q, int heads, int dim, const int64_t* positions, const int32_t* tok_row,
-                           int row0, int rows, int same_seq, int ratio, const int32_t* req_to_token, int64_t rt_stride,
-                           const uint16_t* comp, int max_blocks, float* scores, int64_t ld_scores, cudaStream_t stream);
+cudaError_t blz_qsa_scores(const uint16_t* q, int heads, int dim, const int64_t* positions, const int64_t* rt_index,
+                           const int32_t* tok_row, int row0, int rows, int same_seq, int ratio,
+                           const int32_t* req_to_token, int64_t rt_stride, const uint16_t* comp, int max_blocks,
+                           float* scores, int64_t ld_scores, cudaStream_t stream);
 
 /// \brief The positions each query row attends to, as KV slots: the best `block_topk` visible blocks (all of them when
 /// fewer; the scores of rows [row0, row0 + rows) at `scores`) expanded to their `ratio` tokens, plus the tokens of the
 /// row's own incomplete block; slots written to table[r, 0 .. count) and count to counts[r] (r - row0 rows of
-/// table / counts are written, at row r). With scores == null the visible blocks are taken, the newest block_topk of
-/// them when there are more. A row takes up to block_topk * ratio + ratio - 1 slots: table_stride must hold them.
-cudaError_t blz_qsa_select(const float* scores, int64_t ld_scores, const int64_t* positions, const int32_t* tok_row,
-                           int row0, int rows, int ratio, int block_topk, const int32_t* req_to_token,
-                           int64_t rt_stride, int32_t* table, int64_t table_stride, int32_t* counts,
-                           cudaStream_t stream);
+/// table / counts are written, at row r). When rt_index is non-null, logical KV position is
+/// rt_index[r] - tok_row[r] * kv_stride (separate from rt_stride, which may be 0 for identity staging tables).
+/// With scores == null the visible blocks are taken, the newest block_topk of them when there are more. A row takes up
+/// to block_topk * ratio + ratio - 1 slots: table_stride must hold them.
+cudaError_t blz_qsa_select(const float* scores, int64_t ld_scores, const int64_t* positions, const int64_t* rt_index,
+                           int64_t kv_stride, const int32_t* tok_row, int row0, int rows, int ratio, int block_topk,
+                           const int32_t* req_to_token, int64_t rt_stride, int32_t* table, int64_t table_stride,
+                           int32_t* counts, cudaStream_t stream);
 
 cudaError_t blz_qsa_commit_ring(uint16_t* const* buffers, int layers, int ratio, int dim, size_t row,
                                 size_t slot, size_t start, size_t accepted, size_t offset, int save, cudaStream_t stream);

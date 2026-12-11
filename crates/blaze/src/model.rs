@@ -676,6 +676,12 @@ struct HostKv {
     lines: usize,
     scratch: [DevBuf; 4],
     identity: DevBuf,
+    ht_key: DevBuf,
+    ht_val: DevBuf,
+    ht_cap: usize,
+    unique_slots: DevBuf,
+    unique_n: DevBuf,
+    remapped: DevBuf,
     fills: DevBuf,
     fill_n: DevBuf,
 }
@@ -683,11 +689,22 @@ struct HostKv {
 /// Rows of one gather into the compact pool.
 const GATHER_ROWS: usize = 64;
 
+/// Power-of-two KV length bucket used to size QSA indexer score grids without scanning up to max_model_len.
+pub(crate) fn qsa_kv_bucket(max_kv_len: usize) -> usize {
+    max_kv_len.saturating_add(16).next_power_of_two().max(4096)
+}
+
 impl HostKv {
     /// Row cache of softmax layer `slot` (tag, K / V data, K / V scales).
     fn cache(&self, slot: usize) -> sys::blz_nvfp4_row_cache {
         let c = &self.caches[slot];
         sys::blz_nvfp4_row_cache { tag: c[0].ptr(), k_data: c[1].ptr(), v_data: c[2].ptr(), k_scale: c[3].ptr(), v_scale: c[4].ptr(), lines: self.lines as c_int }
+    }
+
+    /// Stage the full sequence prefix sequentially only when forced or when short enough that full staging beats
+    /// deduplicated sparse window gathering.
+    fn should_stage(&self, multi_row: bool, verify: bool, kv_len: usize, budget: usize) -> bool {
+        self.stage_all || (multi_row && !verify && kv_len <= self.scratch_rows && kv_len <= 4 * budget)
     }
 }
 
@@ -982,6 +999,7 @@ struct LayeredStep<'a> {
     tree: bool,
     need_lse: bool,
     execution: u32,
+    hnorm_ready: bool,
     profile: Option<ForwardProfile>,
 }
 
@@ -1005,6 +1023,7 @@ impl LayeredStep<'_> {
                 }
             }
             Mixing::Hyper { attn, .. } => {
+                let ready = std::mem::replace(&mut self.hnorm_ready, false);
                 let streams = w.streams.as_ref().unwrap();
                 if first {
                     let c = cfg.hc.as_ref().unwrap().count;
@@ -1016,7 +1035,11 @@ impl LayeredStep<'_> {
                     self.lap(0)?;
                     model.dump(format_args!("l{li}_ple"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
                 }
-                model.hc_enter(attn, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
+                if ready && !first && layer.ple.is_none() {
+                    model.hc_mix_only(attn, t, w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
+                } else {
+                    model.hc_enter(attn, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
+                }
                 model.dump(format_args!("l{li}_attn_in"), w.normed.ptr(), t, h)?;
             }
         }
@@ -1051,9 +1074,8 @@ impl LayeredStep<'_> {
             Mixing::Norm { post, .. } => model.reduce_norm(post, t)?,
             Mixing::Hyper { attn, mlp } => {
                 model.dump(format_args!("l{li}_attn_out"), w.x.ptr(), t, h)?;
-                model.hc_exit(attn, t)?;
-                let streams = w.streams.as_ref().unwrap();
-                model.hc_enter(mlp, t, streams.ptr(), w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
+                model.hc_exit_norm(attn, &mlp.norm, t)?;
+                model.hc_mix_only(mlp, t, w.hnorm.as_ref().unwrap().ptr(), w.normed.ptr())?;
             }
         }
         self.lap(4)?;
@@ -1061,7 +1083,23 @@ impl LayeredStep<'_> {
         self.lap(3)?;
         if let Mixing::Hyper { mlp, .. } = &layer.mix {
             model.dump(format_args!("l{li}_mlp_out"), w.x.ptr(), t, h)?;
-            model.hc_exit(mlp, t)?;
+            let next_norm = model.visits.get(vi + 1).and_then(|nv| {
+                let nl = &model.layers[nv.weight];
+                if nl.ple.is_some() {
+                    return None;
+                }
+                match &nl.mix {
+                    Mixing::Hyper { attn, .. } => Some(&attn.norm),
+                    _ => None,
+                }
+            });
+            if let Some(next_w) = next_norm {
+                model.hc_exit_norm(mlp, next_w, t)?;
+                self.hnorm_ready = true;
+            } else {
+                model.hc_exit(mlp, t)?;
+                self.hnorm_ready = false;
+            }
             let streams = w.streams.as_ref().unwrap();
             model.dump(format_args!("l{li}_streams"), streams.ptr(), t, cfg.hc.as_ref().unwrap().count * h)?;
         }
@@ -1946,6 +1984,7 @@ impl Model {
         }
         let stage_all = std::env::var_os("BLAZE_KV_HOST_STAGE_ALL").is_some();
         let crow = GATHER_ROWS * QSA_TABLE_STRIDE;
+        let ht_cap = (2 * crow).next_power_of_two();
         let scratch_rows = if stage_all { crow.max(self.ctx_stride()) } else { crow };
         let scratch = [DevBuf::new(scratch_rows * row_codes)?, DevBuf::new(scratch_rows * row_codes)?,
                        DevBuf::new(scratch_rows * row_scales.max(4))?, DevBuf::new(scratch_rows * row_scales.max(4))?];
@@ -1958,6 +1997,12 @@ impl Model {
             lines,
             scratch,
             identity: DevBuf::from_slice(&identity)?,
+            ht_key: DevBuf::new(ht_cap * 4)?,
+            ht_val: DevBuf::new(ht_cap * 4)?,
+            ht_cap,
+            unique_slots: DevBuf::new(crow * 4)?,
+            unique_n: DevBuf::zeroed(4, s)?,
+            remapped: DevBuf::new(crow * 4)?,
             fills: DevBuf::new(crow * 12)?,
             fill_n: DevBuf::zeroed(4, s)?,
         });
@@ -2458,20 +2503,55 @@ impl Model {
         Ok(())
     }
 
-    /// The streams' input to a block: per-stream norm, then the gated low-rank mix into `normed`.
-    fn hc_enter(&self, hc: &HcBlock, rows: usize, streams: *const u16, hnorm: *mut u16, out: *mut u16) -> Result<()> {
+    pub(crate) fn has_qsa(&self) -> bool {
+        self.cfg.qsa.is_some()
+    }
+
+    /// Low-rank hyper-connection mix from pre-normalized streams `hnorm`.
+    fn hc_mix_only(&self, hc: &HcBlock, rows: usize, hnorm: *const u16, out: *mut u16) -> Result<()> {
         let (w, s, h) = (&self.work, &self.stream, self.cfg.hidden);
         let c = self.cfg.hc.as_ref().unwrap();
-        check(
-            unsafe { sys::blz_grouped_rmsnorm(streams, hc.norm.ptr(), self.cfg.rms_eps, rows as c_int, c.count as c_int, h as c_int, hnorm, s.0) },
-            "hc norm",
-        )?;
         check(
             unsafe {
                 sys::blz_hc_mix(hnorm, hc.down.ptr(), hc.up.ptr(), w.hc_t.as_ref().unwrap().ptr(), out, rows as c_int, c.count as c_int,
                                 h as c_int, c.lowrank as c_int, w.hc_ws.as_ref().unwrap().ptr(), s.0)
             },
             "hc mix",
+        )
+    }
+
+    /// The streams' input to a block: per-stream norm, then the gated low-rank mix into `normed`.
+    fn hc_enter(&self, hc: &HcBlock, rows: usize, streams: *const u16, hnorm: *mut u16, out: *mut u16) -> Result<()> {
+        let (s, h) = (&self.stream, self.cfg.hidden);
+        let c = self.cfg.hc.as_ref().unwrap();
+        check(
+            unsafe { sys::blz_grouped_rmsnorm(streams, hc.norm.ptr(), self.cfg.rms_eps, rows as c_int, c.count as c_int, h as c_int, hnorm, s.0) },
+            "hc norm",
+        )?;
+        self.hc_mix_only(hc, rows, hnorm, out)
+    }
+
+    /// The block's output x back into the streams fused with the next sublayer's grouped RMSNorm into `hnorm`.
+    fn hc_exit_norm(&self, hc: &HcBlock, next_w: &DevBuf, rows: usize) -> Result<()> {
+        let (w, s, h) = (&self.work, &self.stream, self.cfg.hidden);
+        let c = self.cfg.hc.as_ref().unwrap();
+        let (streams, hnorm, inject) = (w.streams.as_ref().unwrap(), w.hnorm.as_ref().unwrap(), hc.inject.as_ref().unwrap());
+        if rows <= 16 {
+            return check(
+                unsafe {
+                    sys::blz_hc_combine_split_norm(streams.ptr(), hnorm.ptr(), inject.ptr(), w.x.ptr(), h as i64, next_w.ptr(),
+                                                   self.cfg.rms_eps, rows as c_int, c.count as c_int, h as c_int,
+                                                   w.hc_partial.as_ref().unwrap().ptr(), hnorm.ptr(), s.0)
+                },
+                "hc combine norm",
+            );
+        }
+        check(
+            unsafe {
+                sys::blz_hc_combine_norm(streams.ptr(), hnorm.ptr(), inject.ptr(), w.x.ptr(), h as i64, next_w.ptr(),
+                                         self.cfg.rms_eps, rows as c_int, c.count as c_int, h as c_int, hnorm.ptr(), s.0)
+            },
+            "hc combine norm",
         )
     }
 
@@ -2669,7 +2749,7 @@ impl Model {
     pub fn forward(&self, spans: &[Span], n_logits: usize, verify: bool, sample: bool, sparse: bool, tree: bool, need_lse: bool, execution: u32) -> Result<()> {
         execution::forward(&mut LayeredStep {
             model: self, spans, rows: spans.iter().map(|span| span.len).sum(),
-            n_logits, verify, sample, sparse, tree, need_lse, execution, profile: None,
+            n_logits, verify, sample, sparse, tree, need_lse, execution, hnorm_ready: false, profile: None,
         })
     }
 
@@ -2952,12 +3032,14 @@ impl Model {
                 "qsa record",
             )?;
         }
+        let rt_index = self.meta_ptr::<i64>(m.rt_index);
+        let kv_stride = self.ctx_stride() as i64;
         check(
             unsafe {
                 sys::blz_qsa_compress(w.proj.ptr(), ld as i64, (col + q.heads * q.head_dim) as c_int, self.meta_ptr(m.positions),
-                                      self.meta_ptr(m.tok_row), self.meta_ptr(m.tok_kv_len), t as c_int, q.head_dim as c_int,
+                                      rt_index, self.meta_ptr(m.tok_row), self.meta_ptr(m.tok_kv_len), t as c_int, q.head_dim as c_int,
                                       q.compress_ratio as c_int, kn.ptr(), cfg.rms_eps, cfg.rope.rotary_dim as c_int,
-                                      self.inv_freq.ptr(), self.rope_scale, self.req_to_token.ptr(), self.ctx_stride() as i64,
+                                      self.inv_freq.ptr(), self.rope_scale, self.req_to_token.ptr(), kv_stride,
                                       ring.ptr(), comp.ptr(), s.0)
             },
             "qsa compress",
@@ -2965,10 +3047,12 @@ impl Model {
         if !select {
             return Ok(());
         }
+        let cap_blocks = self.ctx_stride() / q.compress_ratio + 1;
+        let max_kv = spans.iter().map(|sp| sp.kv_len).max().unwrap_or(0);
         let max_blocks = if !verify && spans.iter().any(|sp| sp.len > 1) {
-            spans.iter().map(|sp| sp.kv_len / q.compress_ratio).max().unwrap_or(0)
+            max_kv / q.compress_ratio
         } else {
-            self.ctx_stride() / q.compress_ratio + 1
+            (qsa_kv_bucket(max_kv) / q.compress_ratio).min(cap_blocks)
         };
         let (scores, table, counts) = (w.qsa_scores.as_ref().unwrap(), w.qsa_table.as_ref().unwrap(), w.qsa_counts.as_ref().unwrap());
         let block_topk = q.budget / q.compress_ratio;
@@ -2994,15 +3078,16 @@ impl Model {
         }
         for (r0, n, same, kv_len) in passes {
             let (rt, rt_stride) = match &self.host_kv {
-                Some(h) if h.stage_all || (same && !verify && kv_len <= h.scratch_rows) => (h.identity.ptr::<i32>(), 0i64),
-                _ => (self.req_to_token.ptr::<i32>(), self.ctx_stride() as i64),
+                Some(h) if h.should_stage(same, verify, kv_len, q.budget) => (h.identity.ptr::<i32>(), 0i64),
+                _ => (self.req_to_token.ptr::<i32>(), kv_stride),
             };
             if needs_scores {
                 check(
                     unsafe {
-                        sys::blz_qsa_scores(qbuf.ptr(), q.heads as c_int, q.head_dim as c_int, self.meta_ptr(m.positions), self.meta_ptr(m.tok_row),
-                                            r0 as c_int, n as c_int, same as c_int, q.compress_ratio as c_int, self.req_to_token.ptr(),
-                                            self.ctx_stride() as i64, comp.ptr(), max_blocks as c_int, scores.ptr(), max_blocks as i64, s.0)
+                        sys::blz_qsa_scores(qbuf.ptr(), q.heads as c_int, q.head_dim as c_int, self.meta_ptr(m.positions), rt_index,
+                                            self.meta_ptr(m.tok_row), r0 as c_int, n as c_int, same as c_int, q.compress_ratio as c_int,
+                                            self.req_to_token.ptr(), kv_stride, comp.ptr(), max_blocks as c_int, scores.ptr(),
+                                            max_blocks as i64, s.0)
                     },
                     "qsa scores",
                 )?;
@@ -3010,9 +3095,9 @@ impl Model {
             let sel_scores = if needs_scores { scores.ptr() } else { std::ptr::null() };
             check(
                 unsafe {
-                    sys::blz_qsa_select(sel_scores, max_blocks as i64, self.meta_ptr(m.positions), self.meta_ptr(m.tok_row), r0 as c_int,
-                                        n as c_int, q.compress_ratio as c_int, block_topk as c_int, rt, rt_stride, table.ptr(),
-                                        QSA_TABLE_STRIDE as i64, counts.ptr(), s.0)
+                    sys::blz_qsa_select(sel_scores, max_blocks as i64, self.meta_ptr(m.positions), rt_index, kv_stride,
+                                        self.meta_ptr(m.tok_row), r0 as c_int, n as c_int, q.compress_ratio as c_int,
+                                        block_topk as c_int, rt, rt_stride, table.ptr(), QSA_TABLE_STRIDE as i64, counts.ptr(), s.0)
                 },
                 "qsa select",
             )?;
@@ -3196,9 +3281,44 @@ impl Model {
                     let no_cache = sys::blz_nvfp4_row_cache { tag: null_mut(), k_data: null_mut(), v_data: null_mut(), k_scale: null_mut(), v_scale: null_mut(), lines: 0 };
                     // BLAZE_KV_HOST_NOCACHE / BLAZE_KV_HOST_STAGE_ALL (checks): gathers without the row cache, every span staged
                     let cache = if h.use_cache { h.cache(slot) } else { no_cache };
+                    let budget = self.cfg.qsa.as_ref().unwrap().budget;
+                    let can_sparse_prefill = hd == 256 && heads % kvh == 0 && heads / kvh <= 16 && format == sys::BLZ_KV_NVFP4 && !verify;
+                    let sparse_prefill = |r0: usize, n: usize, idx_tab: *const i32| -> Result<()> {
+                        check(
+                            unsafe {
+                                sys::blz_nvfp4_qsa_sparse_prefill_counts(
+                                    w.q.at::<u16>(r0 * heads * hd).cast(),
+                                    (heads * hd) as i64,
+                                    hd as i64,
+                                    heads as c_int,
+                                    compact,
+                                    null_mut(),
+                                    0,
+                                    sys::blz_index_ptr { ptr: null_mut(), kind: sys::BLZ_I32 },
+                                    idx_tab,
+                                    QSA_TABLE_STRIDE as i64,
+                                    0,
+                                    QSA_TABLE_STRIDE as c_int,
+                                    counts.at::<i32>(r0),
+                                    null_mut(),
+                                    null_mut(),
+                                    null_mut(),
+                                    1,
+                                    n as c_int,
+                                    1.0 / (hd as f32).sqrt(),
+                                    sys::BLZ_BF16,
+                                    w.attn.at::<u16>(r0 * heads * hd).cast(),
+                                    (heads * hd) as i64,
+                                    hd as i64,
+                                    s.0,
+                                )
+                            },
+                            "qsa sparse prefill",
+                        )
+                    };
                     for (i, sp) in spans.iter().enumerate() {
-                        if (sp.len > 1 && !verify && sp.kv_len <= h.scratch_rows) || h.stage_all {
-                            // a prefill span: its sequence's prefix (this chunk included) staged with sequential reads
+                        if h.should_stage(sp.len > 1, verify, sp.kv_len, budget) {
+                            // short prefill span (or STAGE_ALL): stage the prefix sequentially
                             check(
                                 unsafe {
                                     sys::blz_kv_host_gather(view, no_cache, self.req_to_token.at::<i32>(sp.row * self.ctx_stride()), 0,
@@ -3207,38 +3327,8 @@ impl Model {
                                 },
                                 "kv host stage",
                             )?;
-                            if hd == 256 && heads % kvh == 0 && heads / kvh <= 16 && format == sys::BLZ_KV_NVFP4 && sp.len >= 16 && !verify {
-                                check(
-                                    unsafe {
-                                        sys::blz_nvfp4_qsa_sparse_prefill_counts(
-                                            w.q.at::<u16>(sp.offset * heads * hd).cast(),
-                                            (heads * hd) as i64,
-                                            hd as i64,
-                                            heads as c_int,
-                                            compact,
-                                            null_mut(),
-                                            0,
-                                            sys::blz_index_ptr { ptr: null_mut(), kind: sys::BLZ_I32 },
-                                            table.at::<i32>(sp.offset * QSA_TABLE_STRIDE),
-                                            QSA_TABLE_STRIDE as i64,
-                                            0,
-                                            QSA_TABLE_STRIDE as c_int,
-                                            counts.at::<i32>(sp.offset),
-                                            null_mut(),
-                                            null_mut(),
-                                            null_mut(),
-                                            1,
-                                            sp.len as c_int,
-                                            1.0 / (hd as f32).sqrt(),
-                                            sys::BLZ_BF16,
-                                            w.attn.at::<u16>(sp.offset * heads * hd).cast(),
-                                            (heads * hd) as i64,
-                                            hd as i64,
-                                            s.0,
-                                        )
-                                    },
-                                    "qsa sparse prefill",
-                                )?;
+                            if can_sparse_prefill && sp.len >= 16 {
+                                sparse_prefill(sp.offset, sp.len, table.at::<i32>(sp.offset * QSA_TABLE_STRIDE))?;
                             } else {
                                 for r0 in (sp.offset..sp.offset + sp.len).step_by(SPARSE_ROWS) {
                                     mha(r0, (sp.offset + sp.len - r0).min(SPARSE_ROWS), compact, table.at::<i32>(r0 * QSA_TABLE_STRIDE))?;
@@ -3246,7 +3336,36 @@ impl Model {
                             }
                             continue;
                         }
-                        // decode and verify rows: their selections through the row cache into the compact pool
+                        if !verify && sp.len >= 8 {
+                            // long prefill span: deduplicate selected KV slots across each window before gathering
+                            // through the row cache so shared rows cross PCIe once.
+                            for r0 in (sp.offset..sp.offset + sp.len).step_by(GATHER_ROWS) {
+                                let n = (sp.offset + sp.len - r0).min(GATHER_ROWS);
+                                let cap = (n * QSA_TABLE_STRIDE) as c_int;
+                                let win_ht_cap = (2 * n * QSA_TABLE_STRIDE).next_power_of_two().min(h.ht_cap) as c_int;
+                                check(
+                                    unsafe {
+                                        sys::blz_kv_host_dedup_gather(
+                                            view, cache, table.at::<i32>(r0 * QSA_TABLE_STRIDE), QSA_TABLE_STRIDE as i64,
+                                            counts.at::<i32>(r0), n as c_int, QSA_TABLE_STRIDE as c_int,
+                                            h.ht_key.ptr(), h.ht_val.ptr(), win_ht_cap,
+                                            h.unique_slots.ptr(), h.unique_n.ptr(), cap,
+                                            h.remapped.ptr(), QSA_TABLE_STRIDE as i64,
+                                            compact, h.fills.ptr(), h.fill_n.ptr(), cap, s.0,
+                                        )
+                                    },
+                                    "kv host dedup gather",
+                                )?;
+                                check(unsafe { sys::blz_kv_host_fill(cache, compact, h.fills.ptr(), h.fill_n.ptr(), cap, s.0) }, "kv host fill")?;
+                                if can_sparse_prefill && n >= 16 {
+                                    sparse_prefill(r0, n, h.remapped.ptr())?;
+                                } else {
+                                    mha(r0, n, compact, h.remapped.ptr())?;
+                                }
+                            }
+                            continue;
+                        }
+                        // decode, short prefill (< 8 rows), and verify spans: gather directly through the row cache
                         for r0 in (sp.offset..sp.offset + sp.len).step_by(GATHER_ROWS) {
                             let n = (sp.offset + sp.len - r0).min(GATHER_ROWS);
                             let cap = (n * QSA_TABLE_STRIDE) as c_int;

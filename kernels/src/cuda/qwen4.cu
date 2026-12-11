@@ -256,6 +256,151 @@ __global__ void __launch_bounds__(kSplitThreads) hc_apply_kernel(uint16_t* __res
   }
 }
 
+// Fused apply + grouped RMSNorm for split-gate decode: grid (HC, rows), block kThreads.
+// Keeps the rounded BF16 stream row in registers when dim <= 8 * kThreads (2048), eliminating DRAM re-reads of streams.
+template <int HC>
+__global__ void __launch_bounds__(kThreads) hc_apply_norm_kernel(uint16_t* __restrict__ streams,
+                                                                 const float* __restrict__ partial, int chunks,
+                                                                 const uint16_t* __restrict__ y, int64_t ld_y,
+                                                                 const uint16_t* __restrict__ next_w, float eps,
+                                                                 int dim, uint16_t* __restrict__ next_normed) {
+  __shared__ float s_a;
+  __shared__ float red[1][kThreads / 32];
+  const int c = blockIdx.x, row = blockIdx.y;
+  if (threadIdx.x == 0) {
+    float t = 0.0f;
+    for (int k = 0; k < chunks; ++k) t += partial[(int64_t(row) * chunks + k) * HC + c];
+    s_a = 2.0f / (1.0f + __expf(-t / float(HC)));
+  }
+  __syncthreads();
+  const float ac = s_a;
+  const int vec_d = dim >> 3;
+  uint4* srv = reinterpret_cast<uint4*>(streams + (int64_t(row) * HC + c) * dim);
+  const uint4* yrv = reinterpret_cast<const uint4*>(y + int64_t(row) * ld_y);
+  const uint4* wv = reinterpret_cast<const uint4*>(next_w + int64_t(c) * dim);
+  uint4* ov = reinterpret_cast<uint4*>(next_normed + (int64_t(row) * HC + c) * dim);
+  float ss[1] = {0.0f};
+  if (vec_d <= kThreads) {
+    float nf[8];
+    if (threadIdx.x < vec_d) {
+      float sf[8], yf[8], outf[8];
+      unpack8(srv[threadIdx.x], sf);
+      unpack8(yrv[threadIdx.x], yf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) outf[k] = sf[k] + ac * yf[k];
+      const uint4 packed = pack8(outf);
+      srv[threadIdx.x] = packed;
+      unpack8(packed, nf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) ss[0] += nf[k] * nf[k];
+    }
+    block_sum<1, kThreads>(ss, red);
+    if (threadIdx.x < vec_d) {
+      const float inv = rsqrtf(ss[0] / float(dim) + eps);
+      float wf[8], outf[8];
+      unpack8(wv[threadIdx.x], wf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) outf[k] = nf[k] * inv * (1.0f + wf[k]);
+      ov[threadIdx.x] = pack8(outf);
+    }
+    return;
+  }
+  for (int i = threadIdx.x; i < vec_d; i += kThreads) {
+    float sf[8], yf[8], outf[8], nf[8];
+    unpack8(srv[i], sf);
+    unpack8(yrv[i], yf);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) outf[k] = sf[k] + ac * yf[k];
+    const uint4 packed = pack8(outf);
+    srv[i] = packed;
+    unpack8(packed, nf);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) ss[0] += nf[k] * nf[k];
+  }
+  block_sum<1, kThreads>(ss, red);
+  const float inv = rsqrtf(ss[0] / float(dim) + eps);
+  for (int i = threadIdx.x; i < vec_d; i += kThreads) {
+    float nf[8], wf[8], outf[8];
+    unpack8(srv[i], nf);
+    unpack8(wv[i], wf);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) outf[k] = nf[k] * inv * (1.0f + wf[k]);
+    ov[i] = pack8(outf);
+  }
+}
+
+// Fused HC combine + next grouped RMSNorm for prefill rows when dim <= 8 * kThreads: grid (rows), block kThreads.
+// All reads of `normed` finish prior to the first block_sum barrier, so `next_normed` may alias `normed`.
+template <int HC>
+__global__ void __launch_bounds__(kThreads) hc_combine_norm_kernel(uint16_t* __restrict__ streams,
+                                                                   const uint16_t* __restrict__ normed,
+                                                                   const uint16_t* __restrict__ inject,
+                                                                   const uint16_t* __restrict__ y, int64_t ld_y,
+                                                                   const uint16_t* __restrict__ next_w, float eps,
+                                                                   int dim, uint16_t* __restrict__ next_normed) {
+  __shared__ float red[HC][kThreads / 32];
+  const int64_t row = blockIdx.x;
+  const int width = HC * dim;
+  const int vec_w = width >> 3, vec_d = dim >> 3;
+  const uint4* nrv = reinterpret_cast<const uint4*>(normed + row * width);
+  float acc[HC];
+#pragma unroll
+  for (int c = 0; c < HC; ++c) acc[c] = 0.0f;
+  for (int i = threadIdx.x; i < vec_w; i += kThreads) {
+    float vf[8];
+    unpack8(nrv[i], vf);
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+      float inf[8];
+      unpack8(reinterpret_cast<const uint4*>(inject + int64_t(c) * width)[i], inf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) acc[c] = fmaf(vf[k], inf[k], acc[c]);
+    }
+  }
+  block_sum<HC>(acc, red);
+  float a[HC], ss[HC];
+  uint4 saved[HC];
+#pragma unroll
+  for (int c = 0; c < HC; ++c) {
+    a[c] = 2.0f / (1.0f + __expf(-acc[c] / float(HC)));
+    ss[c] = 0.0f;
+  }
+  uint4* srv = reinterpret_cast<uint4*>(streams + row * width);
+  const uint4* yrv = reinterpret_cast<const uint4*>(y + row * ld_y);
+  if (threadIdx.x < vec_d) {
+    float yf[8];
+    unpack8(yrv[threadIdx.x], yf);
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+      float sf[8], outf[8], nf[8];
+      unpack8(srv[c * vec_d + threadIdx.x], sf);
+      const float ac = a[c];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) outf[k] = sf[k] + ac * yf[k];
+      const uint4 packed = pack8(outf);
+      srv[c * vec_d + threadIdx.x] = packed;
+      saved[c] = packed;
+      unpack8(packed, nf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) ss[c] += nf[k] * nf[k];
+    }
+  }
+  block_sum<HC>(ss, red);
+  if (threadIdx.x < vec_d) {
+    uint4* ov = reinterpret_cast<uint4*>(next_normed + row * width);
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+      const float inv = rsqrtf(ss[c] / float(dim) + eps);
+      float nf[8], wf[8], outf[8];
+      unpack8(saved[c], nf);
+      unpack8(reinterpret_cast<const uint4*>(next_w + int64_t(c) * dim)[threadIdx.x], wf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) outf[k] = nf[k] * inv * (1.0f + wf[k]);
+      ov[c * vec_d + threadIdx.x] = pack8(outf);
+    }
+  }
+}
+
 __global__ void hc_widen_kernel(const uint16_t* __restrict__ x, int rows, int hc, int dim,
                                 uint16_t* __restrict__ streams) {
   const int64_t total = int64_t(rows) * hc * dim;
@@ -567,6 +712,51 @@ extern "C" cudaError_t blz_hc_combine(uint16_t* streams, const uint16_t* normed,
     default: return cudaErrorInvalidValue;
   }
   return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_hc_combine_norm(uint16_t* streams, const uint16_t* normed, const uint16_t* inject,
+                                           const uint16_t* y, int64_t ld_y, const uint16_t* next_w, float eps, int rows,
+                                           int hc, int dim, uint16_t* next_normed, cudaStream_t stream) {
+  if (rows == 0) return cudaSuccess;
+  if ((dim & 7) == 0 && (ld_y & 7) == 0 && (dim >> 3) <= kThreads) {
+    switch (hc) {
+      case 2:
+        hc_combine_norm_kernel<2><<<rows, kThreads, 0, stream>>>(streams, normed, inject, y, ld_y, next_w, eps, dim,
+                                                                 next_normed);
+        return cudaGetLastError();
+      case 4:
+        hc_combine_norm_kernel<4><<<rows, kThreads, 0, stream>>>(streams, normed, inject, y, ld_y, next_w, eps, dim,
+                                                                 next_normed);
+        return cudaGetLastError();
+      default: break;
+    }
+  }
+  const cudaError_t e = blz_hc_combine(streams, normed, inject, y, ld_y, rows, hc, dim, stream);
+  if (e != cudaSuccess) return e;
+  return blz_grouped_rmsnorm(streams, next_w, eps, rows, hc, dim, next_normed, stream);
+}
+
+extern "C" cudaError_t blz_hc_combine_split_norm(uint16_t* streams, const uint16_t* normed, const uint16_t* inject,
+                                                 const uint16_t* y, int64_t ld_y, const uint16_t* next_w, float eps,
+                                                 int rows, int hc, int dim, float* partial, uint16_t* next_normed,
+                                                 cudaStream_t stream) {
+  if (rows == 0) return cudaSuccess;
+  if ((dim & 7) == 0 && (ld_y & 7) == 0 && (hc == 4 || hc == 2)) {
+    const int width = hc * dim, chunks = (width + kGateChunk - 1) / kGateChunk;
+    const dim3 g1{unsigned(chunks), unsigned(rows)};
+    const dim3 g2{unsigned(hc), unsigned(rows)};
+    if (hc == 4) {
+      hc_gate_partial_kernel<4><<<g1, kSplitThreads, 0, stream>>>(normed, inject, width, partial);
+      hc_apply_norm_kernel<4><<<g2, kThreads, 0, stream>>>(streams, partial, chunks, y, ld_y, next_w, eps, dim,
+                                                           next_normed);
+    } else {
+      hc_gate_partial_kernel<2><<<g1, kSplitThreads, 0, stream>>>(normed, inject, width, partial);
+      hc_apply_norm_kernel<2><<<g2, kThreads, 0, stream>>>(streams, partial, chunks, y, ld_y, next_w, eps, dim,
+                                                           next_normed);
+    }
+    return cudaGetLastError();
+  }
+  return blz_hc_combine_norm(streams, normed, inject, y, ld_y, next_w, eps, rows, hc, dim, next_normed, stream);
 }
 
 extern "C" cudaError_t blz_hc_widen(const uint16_t* x, int rows, int hc, int dim, uint16_t* streams,

@@ -97,6 +97,12 @@ pub fn mem_info() -> Result<(usize, usize)> {
     Ok((free, total))
 }
 
+/// Release unused memory slabs cached by the CUDA graph runtime on the current device.
+pub fn trim_graph_mem() -> Result<()> {
+    let dev = device()?;
+    check(unsafe { sys::cudaDeviceGraphMemTrim(dev) }, "cudaDeviceGraphMemTrim")
+}
+
 struct HostReduction(*mut sys::blz_host_ar);
 
 impl Drop for HostReduction {

@@ -8,6 +8,8 @@
 
 #include <cuda_bf16.h>
 
+#include <atomic>
+
 #include "blaze/ops.h"
 
 namespace blaze {
@@ -213,11 +215,30 @@ __global__ void __launch_bounds__(128) gdn_recurrent_commit_batch_kernel(
 
 // ============================================================================
 // Chunked WY Tensor-Core GDN Prefill (chunk_size = 64, dk = 128, dv % 32 == 0)
-// Processes strips of kStripChunks = 16 chunks (1024 tokens, ~18 MiB workspace
-// that fits inside L2 cache) to achieve 6-8x speedup over scalar token-by-token.
+// Processes strips of up to 16 chunks (1024 tokens, 36.0 MiB workspace at v_heads=32, dv=128) on GPUs with >32 MiB L2,
+// or 8 chunks (512 tokens, 18.0 MiB workspace) when L2 <= 32 MiB to avoid L2 thrashing.
 // ============================================================================
 constexpr int kChunk = 64;
 constexpr int kStripChunks = 16;
+constexpr int kStripChunksSmallL2 = 8;
+
+int max_strip_chunks() {
+  constexpr int kMaxDevs = 64;
+  static std::atomic<int> cached[kMaxDevs] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return kStripChunks;
+  if (dev >= 0 && dev < kMaxDevs) {
+    const int v = cached[dev].load(std::memory_order_acquire);
+    if (v > 0) return v;
+  }
+  int l2 = 0;
+  int strip = kStripChunks;
+  if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) == cudaSuccess && l2 > 0 && l2 <= 32 * 1024 * 1024) {
+    strip = kStripChunksSmallL2;
+  }
+  if (dev >= 0 && dev < kMaxDevs) cached[dev].store(strip, std::memory_order_release);
+  return strip;
+}
 
 __device__ __forceinline__ void gdn_mma_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   asm volatile(
@@ -867,7 +888,8 @@ struct ChunkWsSizes {
 
 int strip_chunks_for(int tokens) {
   const int total_chunks = (tokens + kChunk - 1) / kChunk;
-  return total_chunks < kStripChunks ? total_chunks : kStripChunks;
+  const int cap = max_strip_chunks();
+  return total_chunks < cap ? total_chunks : cap;
 }
 
 ChunkWsSizes chunk_ws_sizes(int strip, int v_heads, int dv) {
@@ -889,8 +911,12 @@ cudaError_t launch_gdn_chunked_prefill(const uint16_t* qkv, const float* g, cons
                                        int v_heads, int dv, float* state, uint16_t* out, void* workspace,
                                        size_t workspace_bytes, cudaStream_t stream) {
   const int total_chunks = (tokens + kChunk - 1) / kChunk;
-  const int strip = strip_chunks_for(tokens);
-  const ChunkWsSizes z = chunk_ws_sizes(strip, v_heads, dv);
+  int strip = strip_chunks_for(tokens);
+  ChunkWsSizes z = chunk_ws_sizes(strip, v_heads, dv);
+  while (strip > 1 && z.total > workspace_bytes) {
+    strip /= 2;
+    z = chunk_ws_sizes(strip, v_heads, dv);
+  }
   if (workspace_bytes < z.total) return cudaErrorInvalidValue;
   auto* base = static_cast<uint8_t*>(workspace);
   auto* ws_W = reinterpret_cast<uint16_t*>(base);
@@ -914,7 +940,7 @@ cudaError_t launch_gdn_chunked_prefill(const uint16_t* qkv, const float* g, cons
 }  // namespace blaze
 
 extern "C" size_t blz_gdn_prefill_workspace_bytes(int max_tokens, int v_heads, int dv) {
-  if (max_tokens < 128 || v_heads <= 0 || dv <= 0 || dv > 256 || dv % blaze::kSlice != 0) return 0;
+  if (max_tokens < blaze::kChunk || v_heads <= 0 || dv <= 0 || dv > 256 || dv % blaze::kSlice != 0) return 0;
   return blaze::chunk_ws_sizes(blaze::strip_chunks_for(max_tokens), v_heads, dv).total;
 }
 
@@ -925,7 +951,7 @@ extern "C" cudaError_t blz_gdn_recurrent_ws(const uint16_t* qkv, const float* g,
                                             cudaStream_t stream) {
   if (seqs == 0) return cudaSuccess;
   if (dk != blaze::kDk || dv % blaze::kSlice || v_heads % k_heads) return cudaErrorInvalidValue;
-  if (write_state && seqs == 1 && tokens >= 128 && dv <= 256 && workspace != nullptr) {
+  if (write_state && seqs == 1 && tokens >= blaze::kChunk && dv <= 256 && workspace != nullptr) {
     return blaze::launch_gdn_chunked_prefill(qkv, g, beta, seq_start, slots, tokens, k_heads, v_heads, dv, state, out,
                                              workspace, workspace_bytes, stream);
   }

@@ -15,6 +15,7 @@
 #include "nvfp4_attn.cuh"
 #include "blaze/nvfp4.h"
 #include "blaze/qsa.h"
+#include "blaze/smem_attr.cuh"
 
 namespace blaze {
 
@@ -389,30 +390,17 @@ extern "C" cudaError_t blz_nvfp4_qsa_sparse_prefill_counts(
   if (total_q == 0 || (batch == 0 && !(counts && !stage_cu && !req_to_token))) return cudaSuccess;
   const int group = q_heads / pool.heads;
   const size_t smem = blaze::smem_bytes(topk);
-  // The opt-in above 48 KB is a per-device function attribute: raised when a launch needs more than set so far.
-  static size_t configured8[64] = {}, configured16[64] = {};
-  int device = 0;
-  cudaError_t err = cudaGetDevice(&device);
-  if (err != cudaSuccess) return err;
   const dim3 grid(static_cast<unsigned>(total_q), static_cast<unsigned>(pool.heads));
   if (group <= 8) {
-    if (smem > 49152 && (device >= 64 || configured8[device] < smem)) {
-      err = cudaFuncSetAttribute(blaze::qsa_sparse_prefill_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 int(smem));
-      if (err != cudaSuccess) return err;
-      if (device < 64) configured8[device] = smem;
-    }
+    const cudaError_t err = BLZ_ENSURE_MAX_DYNAMIC_SMEM(blaze::qsa_sparse_prefill_kernel<true>, smem);
+    if (err != cudaSuccess) return err;
     blaze::qsa_sparse_prefill_kernel<true><<<grid, blaze::kThreads, smem, stream>>>(
         static_cast<const __nv_bfloat16*>(q), q_stride_row, q_stride_head, group, pool, req_to_token, req_stride,
         req_indices, indices, idx_stride_row, idx_stride_group, topk, counts, cu_q, kv_lens, stage_cu, batch, scale,
         static_cast<__nv_bfloat16*>(out), out_stride_row, out_stride_head);
   } else {
-    if (smem > 49152 && (device >= 64 || configured16[device] < smem)) {
-      err = cudaFuncSetAttribute(blaze::qsa_sparse_prefill_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 int(smem));
-      if (err != cudaSuccess) return err;
-      if (device < 64) configured16[device] = smem;
-    }
+    const cudaError_t err = BLZ_ENSURE_MAX_DYNAMIC_SMEM(blaze::qsa_sparse_prefill_kernel<false>, smem);
+    if (err != cudaSuccess) return err;
     blaze::qsa_sparse_prefill_kernel<false><<<grid, blaze::kThreads, smem, stream>>>(
         static_cast<const __nv_bfloat16*>(q), q_stride_row, q_stride_head, group, pool, req_to_token, req_stride,
         req_indices, indices, idx_stride_row, idx_stride_group, topk, counts, cu_q, kv_lens, stage_cu, batch, scale,

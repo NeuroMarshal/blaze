@@ -251,7 +251,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
   const int R = T * K;
   const bool has_gpu1 = cfg_.gpu1 >= 0;
   const bool async = resident_only() || (cfg_.device_routes && !has_gpu1);
-  const auto native = [&](int gpu) { return T >= 256 && W.gpu[gpu].native_fp4; };
+  const auto native = [&](int gpu) { return T >= 64 && W.gpu[gpu].native_fp4; };
   const auto encode = [&](int gpu, const uint16_t* input, cudaStream_t s) {
     auto& d = W.gpu[gpu];
     if (native(gpu)) {

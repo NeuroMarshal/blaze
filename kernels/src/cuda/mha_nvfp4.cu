@@ -117,7 +117,8 @@ __device__ __forceinline__ int permuted_dim(int s, int r) {
 }
 
 __device__ __forceinline__ __half2 scale_h2(uint32_t e4m3_byte) {
-  return __half2half2(__float2half_rn(e4m3_to_float(uint8_t(e4m3_byte))));
+  const uint32_t b = e4m3_byte & 0xffu;
+  return e4m3x2_to_f16x2(b | (b << 8));
 }
 
 __device__ __forceinline__ uint32_t h2_bits(__half2 v) { return *reinterpret_cast<const uint32_t*>(&v); }

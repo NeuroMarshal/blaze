@@ -208,6 +208,36 @@ int main() {
     ok &= host(hist, 4) == std::vector<int64_t>{4, 5, 11, 12};
     cudaFree(hist);
   }
+  // Fused hc_combine_norm and hc_combine_split_norm must match unfused combine + grouped_rmsnorm (including aliased normed).
+  for (int rows : {1, 4, 16, 33, 64}) {
+    const int W = HC * H;
+    auto streams = randbf(size_t(rows) * W, rng);
+    auto normed = randbf(size_t(rows) * W, rng);
+    auto inject = randbf(size_t(HC) * W, rng, 0.25f);
+    auto y = randbf(size_t(rows) * H, rng);
+    auto nw = randbf(size_t(W), rng, 0.25f);
+    uint16_t *ds_ref = dev(streams), *dn_ref = dev(normed), *di = dev(inject), *dy = dev(y), *dnw = dev(nw);
+    uint16_t *ds_fus = dev(streams), *dn_fus = dev(normed), *do_ref = nullptr;
+    float* dpart = nullptr;
+    const int chunks = (W + 1023) / 1024;
+    check(cudaMalloc(&do_ref, streams.size() * 2), "hc ref out");
+    check(cudaMalloc(&dpart, size_t(rows) * chunks * HC * sizeof(float)), "hc part");
+    if (rows <= 16) {
+      check(blz_hc_combine_split(ds_ref, dn_ref, di, dy, H, rows, HC, H, dpart, 0), "hc split ref");
+      check(blz_grouped_rmsnorm(ds_ref, dnw, 1e-6f, rows, HC, H, do_ref, 0), "hc norm ref");
+      check(blz_hc_combine_split_norm(ds_fus, dn_fus, di, dy, H, dnw, 1e-6f, rows, HC, H, dpart, dn_fus, 0), "hc split fused");
+    } else {
+      check(blz_hc_combine(ds_ref, dn_ref, di, dy, H, rows, HC, H, 0), "hc ref");
+      check(blz_grouped_rmsnorm(ds_ref, dnw, 1e-6f, rows, HC, H, do_ref, 0), "hc norm ref");
+      check(blz_hc_combine_norm(ds_fus, dn_fus, di, dy, H, dnw, 1e-6f, rows, HC, H, dn_fus, 0), "hc fused");
+    }
+    const bool s_eq = host(ds_ref, streams.size()) == host(ds_fus, streams.size());
+    const bool n_eq = host(do_ref, streams.size()) == host(dn_fus, streams.size());
+    std::printf("hc_combine_norm rows=%-2d streams=%s normed=%s\n", rows, s_eq ? "exact" : "FAIL", n_eq ? "exact" : "FAIL");
+    ok &= s_eq && n_eq;
+    cudaFree(ds_ref), cudaFree(dn_ref), cudaFree(di), cudaFree(dy), cudaFree(dnw);
+    cudaFree(ds_fus), cudaFree(dn_fus), cudaFree(do_ref), cudaFree(dpart);
+  }
   std::printf("%s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }

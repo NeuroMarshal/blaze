@@ -327,16 +327,16 @@ pub(crate) struct Nvfp4Ref {
 /// accumulation); `x16`: the FP16 inputs if an earlier call already made them for the same rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn nvfp4_mma(ctx: &LinCtx, w: &Nvfp4Ref, x: *const u16, ldx: usize, m: usize, o: *mut u16, ldo: usize, s: &Stream,
-                        x16: &mut Option<(*const u16, *mut u16, *mut i32)>) -> Result<()> {
+                        x16: &mut Option<(*const u16, usize, *mut u16, *mut i32)>) -> Result<()> {
     let (n, k) = (w.n, w.k);
     let (s16, t16) = if w.f16 && crate::tune::f16_enabled() { ctx.tune.get(crate::tune::Kernel::Nvfp4F16, n, k, m) } else { (0, 0) };
     if s16 > 0 && m * k + 2 * m + 8 <= ctx.scratch_elems {
         let (xh, sh) = match *x16 {
-            Some((key, xh, sh)) if key == x => (xh, sh),
+            Some((key, rows, xh, sh)) if key == x && rows == m => (xh, sh),
             _ => {
                 let v = (ctx.scratch, unsafe { ctx.scratch.add((m * k).next_multiple_of(8)) }.cast::<i32>());
                 check(unsafe { sys::blz_nvfp4_f16_rows(x, ldx as i64, m as c_int, k as c_int, v.0, v.1, s.0) }, "f16 rows")?;
-                *x16 = Some((x, v.0, v.1));
+                *x16 = Some((x, m, v.0, v.1));
                 v
             }
         };
@@ -775,7 +775,7 @@ impl Linear {
         let k = self.k;
         // the FP16 inputs of the FP16-accumulate GEMV, made once per input rows for every part that takes it (in the
         // scratch the prefill's widened weights use; tensor-core calls never widen)
-        let mut x16: Option<(*const u16, *mut u16, *mut i32)> = None;
+        let mut x16: Option<(*const u16, usize, *mut u16, *mut i32)> = None;
         // the NVFP4 rows of x for the W4A4 GEMM, quantized once for every part (in the scratch)
         let mut xq = None;
         // the FP16 rows of all of x for the W4A16 GEMM (key, rows, values, shifts)

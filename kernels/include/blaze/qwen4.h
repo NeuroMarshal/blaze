@@ -26,6 +26,18 @@ cudaError_t blz_hc_combine(uint16_t* streams, const uint16_t* normed, const uint
 cudaError_t blz_hc_combine_split(uint16_t* streams, const uint16_t* normed, const uint16_t* inject, const uint16_t* y,
                                  int64_t ld_y, int rows, int hc, int dim, float* partial, cudaStream_t stream);
 
+/// \brief Fused HC combine followed immediately by the next sublayer's grouped RMSNorm on the updated BF16 streams.
+/// Safe when `next_normed == normed` (all reads of `normed` finish before any write to `next_normed`).
+cudaError_t blz_hc_combine_norm(uint16_t* streams, const uint16_t* normed, const uint16_t* inject, const uint16_t* y,
+                                int64_t ld_y, const uint16_t* next_w, float eps, int rows, int hc, int dim,
+                                uint16_t* next_normed, cudaStream_t stream);
+
+/// \brief Split-gate decode variant of blz_hc_combine_norm using the same `partial` buffer as blz_hc_combine_split.
+/// Safe when `next_normed == normed`.
+cudaError_t blz_hc_combine_split_norm(uint16_t* streams, const uint16_t* normed, const uint16_t* inject,
+                                      const uint16_t* y, int64_t ld_y, const uint16_t* next_w, float eps, int rows,
+                                      int hc, int dim, float* partial, uint16_t* next_normed, cudaStream_t stream);
+
 /// \brief streams[m, c * dim + i] = x[m, i] for every stream c (the layer stack's input).
 cudaError_t blz_hc_widen(const uint16_t* x, int rows, int hc, int dim, uint16_t* streams, cudaStream_t stream);
 

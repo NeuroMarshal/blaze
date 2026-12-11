@@ -5,6 +5,7 @@
 #include <cfloat>
 
 #include "blaze/qsa_index.h"
+#include "blaze/smem_attr.cuh"
 
 namespace {
 
@@ -67,32 +68,41 @@ __global__ void index_q_kernel(const uint16_t* __restrict__ proj, int64_t ld, in
   for (int i = 0; i < 4; ++i) dst[i] = to_bf(v[i]);
 }
 
+__device__ __forceinline__ int64_t logical_pos(const int64_t* positions, const int64_t* rt_index, int row,
+                                               int64_t kv_stride, int j) {
+  return rt_index ? (rt_index[j] - int64_t(row) * kv_stride) : positions[j];
+}
+
 // One warp per token completing a block: mean of the block's raw keys (rows of this step, or the ring), norm, rope.
 __global__ void compress_kernel(const uint16_t* __restrict__ proj, int64_t ld, int kcol,
-                                const int64_t* __restrict__ positions, const int32_t* __restrict__ tok_row, int tokens,
-                                int ratio, const uint16_t* __restrict__ w, float eps, int rotary_dim,
+                                const int64_t* __restrict__ positions, const int64_t* __restrict__ rt_index,
+                                const int32_t* __restrict__ tok_row, int tokens, int ratio,
+                                const uint16_t* __restrict__ w, float eps, int rotary_dim,
                                 const float* __restrict__ inv_freq, float rope_scale,
                                 const int32_t* __restrict__ rt, int64_t rt_stride, const uint16_t* __restrict__ ring,
                                 uint16_t* __restrict__ comp) {
   const int j = int((int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5);
   if (j >= tokens) return;
-  const int64_t p = positions[j];
-  if ((p + 1) % ratio != 0) return;
   const int row = tok_row[j], lane = threadIdx.x & 31;
+  const int64_t p = logical_pos(positions, rt_index, row, rt_stride, j);
+  if ((p + 1) % ratio != 0) return;
+  int64_t rope_first = positions[j] - (ratio - 1);
+  if (rope_first < 0) rope_first = 0;
   float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (int m = 0; m < ratio; ++m) {
     const int64_t pm = p - (ratio - 1) + m;
     const int jm = j - int(p - pm);
-    const uint16_t* src = (jm >= 0 && tok_row[jm] == row && positions[jm] == pm)
-                              ? proj + int64_t(jm) * ld + kcol
-                              : ring + (int64_t(row) * ratio + pm % ratio) * 128;
+    const bool in_step = jm >= 0 && tok_row[jm] == row && logical_pos(positions, rt_index, row, rt_stride, jm) == pm;
+    if (m == 0 && in_step) rope_first = positions[jm];
+    const uint16_t* src = in_step ? proj + int64_t(jm) * ld + kcol
+                                  : ring + (int64_t(row) * ratio + pm % ratio) * 128;
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[i] += bf(src[4 * lane + i]);
   }
 #pragma unroll
   for (int i = 0; i < 4; ++i) v[i] = rbf(v[i] / float(ratio));
   const int64_t first = p - (ratio - 1);
-  norm_rope_128(v, w, eps, first, rotary_dim, inv_freq, rope_scale);
+  norm_rope_128(v, w, eps, rope_first, rotary_dim, inv_freq, rope_scale);
   const int64_t page = rt[int64_t(row) * rt_stride + first] / ratio;
   uint16_t* dst = comp + page * 128 + 4 * lane;
 #pragma unroll
@@ -101,15 +111,17 @@ __global__ void compress_kernel(const uint16_t* __restrict__ proj, int64_t ld, i
 
 // Raw keys of each sequence's trailing incomplete block into its ring.
 __global__ void ring_kernel(const uint16_t* __restrict__ proj, int64_t ld, int kcol,
-                            const int64_t* __restrict__ positions, const int32_t* __restrict__ tok_row,
+                            const int64_t* __restrict__ positions, const int64_t* __restrict__ rt_index,
+                            int64_t rt_stride, const int32_t* __restrict__ tok_row,
                             const int32_t* __restrict__ tok_kv_len, int tokens, int ratio, uint16_t* __restrict__ ring) {
   const int j = int((int64_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5);
   if (j >= tokens) return;
-  const int64_t p = positions[j];
+  const int row = tok_row[j];
+  const int64_t p = logical_pos(positions, rt_index, row, rt_stride, j);
   if (p < int64_t(tok_kv_len[j] / ratio) * ratio) return;
   const int lane = threadIdx.x & 31;
   const uint16_t* src = proj + int64_t(j) * ld + kcol + 4 * lane;
-  uint16_t* dst = ring + (int64_t(tok_row[j]) * ratio + p % ratio) * 128 + 4 * lane;
+  uint16_t* dst = ring + (int64_t(row) * ratio + p % ratio) * 128 + 4 * lane;
 #pragma unroll
   for (int i = 0; i < 4; ++i) dst[i] = src[i];
 }
@@ -121,6 +133,7 @@ constexpr int kMaxGroupRows = 16;
 // group > 1 only for rows of one sequence (a prefill span): the key is loaded once for all of them.
 __global__ void __launch_bounds__(kScoreThreads) scores_kernel(const uint16_t* __restrict__ q, int heads,
                                                                const int64_t* __restrict__ positions,
+                                                               const int64_t* __restrict__ rt_index,
                                                                const int32_t* __restrict__ tok_row, int row0, int rows,
                                                                int group, int ratio, const int32_t* __restrict__ rt,
                                                                int64_t rt_stride, const uint16_t* __restrict__ comp,
@@ -129,25 +142,28 @@ __global__ void __launch_bounds__(kScoreThreads) scores_kernel(const uint16_t* _
   __shared__ __align__(16) uint16_t sq[kMaxGroupRows * 8 * 128];
   const int g0 = blockIdx.y * group;
   const int n = min(group, rows - g0);
+  const int b0 = blockIdx.x * kScoreThreads;
+  if (b0 >= max_blocks) return;
+  int64_t vis_max = 0;
+  for (int r = 0; r < n; ++r) {
+    const int row = row0 + g0 + r;
+    vis_max = max(vis_max, (logical_pos(positions, rt_index, tok_row[row], rt_stride, row) + 1) / ratio);
+  }
+  // Uniform CTA exit before loading Q into shared memory (avoids empty CTA traffic when max_blocks > vis_max).
+  if (b0 >= vis_max) return;
   for (int i = threadIdx.x; i < n * heads * 128; i += kScoreThreads)
     sq[i] = q[(int64_t(row0 + g0) * heads) * 128 + i];
   __syncthreads();
-  const int b = blockIdx.x * kScoreThreads + threadIdx.x;
-  if (b >= max_blocks) return;
+  const int b = b0 + threadIdx.x;
+  if (b >= max_blocks || b >= vis_max) return;
   const int seq = tok_row[row0 + g0];
-  int64_t vis_max = 0;
-  for (int r = 0; r < n; ++r) vis_max = max(vis_max, (positions[row0 + g0 + r] + 1) / ratio);
   const float scale = rsqrtf(128.0f);
-  if (b >= vis_max) return;
   // key of block b (sequence `seq`; the rows of a group share it)
   const uint4* kp = reinterpret_cast<const uint4*>(
       comp + int64_t(rt[int64_t(seq) * rt_stride + int64_t(b) * ratio] / ratio) * 128);
   // Decode fast path (n == 1): stream K one uint4 (8 BF16) at a time with ZERO float[128] register spill!
   if (n == 1) {
-    const int row = row0 + g0;
-    float s = -FLT_MAX;
-    if (b < (positions[row] + 1) / ratio) {
-      float dh[8] = {};
+    float dh[8] = {};
 #pragma unroll
       for (int c = 0; c < 16; ++c) {
         const uint4 ku = __ldg(kp + c);
@@ -170,10 +186,9 @@ __global__ void __launch_bounds__(kScoreThreads) scores_kernel(const uint16_t* _
           dh[h] = d;
         }
       }
-      s = 0.0f;
-      for (int h = 0; h < heads; ++h) s += fmaxf(dh[h], 0.0f);
-      s *= scale;
-    }
+    float s = 0.0f;
+    for (int h = 0; h < heads; ++h) s += fmaxf(dh[h], 0.0f);
+    s *= scale;
     scores[int64_t(g0) * ld + b] = s;
     return;
   }
@@ -184,7 +199,7 @@ __global__ void __launch_bounds__(kScoreThreads) scores_kernel(const uint16_t* _
   for (int r = 0; r < n; ++r) {
     const int row = row0 + g0 + r;
     float s = -FLT_MAX;
-    if (b < (positions[row] + 1) / ratio) {
+    if (b < (logical_pos(positions, rt_index, seq, rt_stride, row) + 1) / ratio) {
       s = 0.0f;
       for (int h = 0; h < heads; ++h) {
         const uint4* qv = reinterpret_cast<const uint4*>(sq + (r * heads + h) * 128);
@@ -239,6 +254,7 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
 // Tiles K in 32-element slabs (15.6 KiB static SMEM vs 52.2 KiB -> 4-6 CTAs/SM occupancy) and hoists rt[] gathers.
 __global__ void __launch_bounds__(128) scores_tc_kernel(const uint16_t* __restrict__ q,
                                                         const int64_t* __restrict__ positions,
+                                                        const int64_t* __restrict__ rt_index,
                                                         const int32_t* __restrict__ tok_row, int row0, int rows,
                                                         int ratio, const int32_t* __restrict__ rt, int64_t rt_stride,
                                                         const uint16_t* __restrict__ comp, int max_blocks,
@@ -249,8 +265,8 @@ __global__ void __launch_bounds__(128) scores_tc_kernel(const uint16_t* __restri
   const int r0 = blockIdx.y * kTcRows, b0 = blockIdx.x * kTcBlocks;
   const int nr = min(kTcRows, rows - r0);
   const int seq = tok_row[row0];
-  // the last row of the tile sees the most blocks (one sequence, ascending positions)
-  const int64_t vis_last = (positions[row0 + r0 + nr - 1] + 1) / ratio;
+  // the last row of the tile sees the most blocks (one sequence, ascending logical KV positions)
+  const int64_t vis_last = (logical_pos(positions, rt_index, seq, rt_stride, row0 + r0 + nr - 1) + 1) / ratio;
   const float scale = rsqrtf(128.0f);
   if (b0 >= vis_last) return;
 
@@ -322,7 +338,7 @@ __global__ void __launch_bounds__(128) scores_tc_kernel(const uint16_t* __restri
           const int r = (16 * (2 * warp + mt) + gr + 8 * (e >> 1)) / 4;
           const int b = b0 + nt * 8 + 2 * c + (e & 1);
           if (r < nr && b < max_blocks) {
-            const int64_t vis = (positions[row0 + r0 + r] + 1) / ratio;
+            const int64_t vis = (logical_pos(positions, rt_index, seq, rt_stride, row0 + r0 + r) + 1) / ratio;
             scores[int64_t(r0 + r) * ld + b] = b < vis ? v * scale : -FLT_MAX;
           }
         }
@@ -453,6 +469,7 @@ __device__ void mark_ge(const float* __restrict__ sc, int nvis, uint32_t t1, uin
 // memory with two more radix levels. When more than kCand blocks share the best bins the levels run over the row.
 __global__ void __launch_bounds__(kSelThreads) select_kernel(const float* __restrict__ scores, int64_t ld,
                                                              const int64_t* __restrict__ positions,
+                                                             const int64_t* __restrict__ rt_index, int64_t kv_stride,
                                                              const int32_t* __restrict__ tok_row, int row0, int ratio,
                                                              int block_topk, const int32_t* __restrict__ rt,
                                                              int64_t rt_stride, int32_t* __restrict__ table,
@@ -464,9 +481,9 @@ __global__ void __launch_bounds__(kSelThreads) select_kernel(const float* __rest
   Cand* cand = reinterpret_cast<Cand*>(smem_raw + kBitWords * 4);
   int* lh = reinterpret_cast<int*>(smem_raw + kBitWords * 4 + kCand * sizeof(Cand));  // kBins + kBins / 2 bins
   const int r = blockIdx.x, row = row0 + r, tid = threadIdx.x;
-  const int64_t pos = positions[row];
-  const int nvis = int((pos + 1) / ratio);
   const int seq = tok_row[row];
+  const int64_t pos = logical_pos(positions, rt_index, seq, kv_stride, row);
+  const int nvis = int((pos + 1) / ratio);
   const float* sc = scores ? scores + int64_t(r) * ld : nullptr;
   const int K = block_topk;
   int nsel;
@@ -630,56 +647,56 @@ extern "C" cudaError_t blz_qsa_index_q(const uint16_t* proj, int64_t ld, int col
 }
 
 extern "C" cudaError_t blz_qsa_compress(const uint16_t* proj, int64_t ld, int kcol, const int64_t* positions,
-                                        const int32_t* tok_row, const int32_t* tok_kv_len, int tokens, int dim,
-                                        int ratio, const uint16_t* norm_w, float eps, int rotary_dim,
-                                        const float* inv_freq, float rope_scale, const int32_t* req_to_token,
-                                        int64_t rt_stride, uint16_t* ring, uint16_t* comp, cudaStream_t stream) {
+                                        const int64_t* rt_index, const int32_t* tok_row, const int32_t* tok_kv_len,
+                                        int tokens, int dim, int ratio, const uint16_t* norm_w, float eps,
+                                        int rotary_dim, const float* inv_freq, float rope_scale,
+                                        const int32_t* req_to_token, int64_t rt_stride, uint16_t* ring, uint16_t* comp,
+                                        cudaStream_t stream) {
   if (tokens == 0) return cudaSuccess;
   if (dim != 128) return cudaErrorInvalidValue;
   const unsigned blocks = unsigned((int64_t(tokens) * 32 + 255) / 256);
-  compress_kernel<<<blocks, 256, 0, stream>>>(proj, ld, kcol, positions, tok_row, tokens, ratio, norm_w, eps,
+  compress_kernel<<<blocks, 256, 0, stream>>>(proj, ld, kcol, positions, rt_index, tok_row, tokens, ratio, norm_w, eps,
                                               rotary_dim, inv_freq, rope_scale, req_to_token, rt_stride, ring, comp);
-  ring_kernel<<<blocks, 256, 0, stream>>>(proj, ld, kcol, positions, tok_row, tok_kv_len, tokens, ratio, ring);
+  ring_kernel<<<blocks, 256, 0, stream>>>(proj, ld, kcol, positions, rt_index, rt_stride, tok_row, tok_kv_len, tokens,
+                                          ratio, ring);
   return cudaGetLastError();
 }
 
 extern "C" cudaError_t blz_qsa_scores(const uint16_t* q, int heads, int dim, const int64_t* positions,
-                                      const int32_t* tok_row, int row0, int rows, int same_seq, int ratio,
-                                      const int32_t* req_to_token, int64_t rt_stride, const uint16_t* comp,
+                                      const int64_t* rt_index, const int32_t* tok_row, int row0, int rows, int same_seq,
+                                      int ratio, const int32_t* req_to_token, int64_t rt_stride, const uint16_t* comp,
                                       int max_blocks, float* scores, int64_t ld_scores, cudaStream_t stream) {
   if (rows == 0 || max_blocks == 0) return cudaSuccess;
   if (dim != 128 || heads > 8) return cudaErrorInvalidValue;
   if (same_seq && heads == kTcHeads && rows >= 4) {
     const dim3 grid(unsigned((max_blocks + kTcBlocks - 1) / kTcBlocks), unsigned((rows + kTcRows - 1) / kTcRows));
-    scores_tc_kernel<<<grid, 128, 0, stream>>>(q, positions, tok_row, row0, rows, ratio, req_to_token, rt_stride,
-                                               comp, max_blocks, scores, ld_scores);
+    scores_tc_kernel<<<grid, 128, 0, stream>>>(q, positions, rt_index, tok_row, row0, rows, ratio, req_to_token,
+                                               rt_stride, comp, max_blocks, scores, ld_scores);
     return cudaGetLastError();
   }
   // rows of one sequence (a prefill span) share key loads in groups of 16; decode rows (different sequences) go one by one
   const int group = same_seq ? kMaxGroupRows : 1;
   const dim3 grid(unsigned((max_blocks + kScoreThreads - 1) / kScoreThreads), unsigned((rows + group - 1) / group));
-  scores_kernel<<<grid, kScoreThreads, 0, stream>>>(q, heads, positions, tok_row, row0, rows, group, ratio,
+  scores_kernel<<<grid, kScoreThreads, 0, stream>>>(q, heads, positions, rt_index, tok_row, row0, rows, group, ratio,
                                                     req_to_token, rt_stride, comp, max_blocks, scores, ld_scores);
   return cudaGetLastError();
 }
 
 extern "C" cudaError_t blz_qsa_select(const float* scores, int64_t ld_scores, const int64_t* positions,
-                                      const int32_t* tok_row, int row0, int rows, int ratio, int block_topk,
-                                      const int32_t* req_to_token, int64_t rt_stride, int32_t* table,
-                                      int64_t table_stride, int32_t* counts, cudaStream_t stream) {
+                                      const int64_t* rt_index, int64_t kv_stride, const int32_t* tok_row, int row0,
+                                      int rows, int ratio, int block_topk, const int32_t* req_to_token,
+                                      int64_t rt_stride, int32_t* table, int64_t table_stride, int32_t* counts,
+                                      cudaStream_t stream) {
   if (rows == 0) return cudaSuccess;
   // a row takes up to block_topk * ratio + ratio - 1 slots (the top blocks and the trailing partial one)
-  if (block_topk > 2048 || ratio < 1 || int64_t(block_topk) * ratio + ratio - 1 > table_stride) return cudaErrorInvalidValue;
-  static bool attr[16] = {};
-  int dev = 0;
-  cudaGetDevice(&dev);
-  if (dev < 16 && !attr[dev]) {
-    cudaFuncSetAttribute(select_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSelSmem));
-    attr[dev] = true;
-  }
-  select_kernel<<<rows, kSelThreads, kSelSmem, stream>>>(scores, ld_scores, positions, tok_row, row0, ratio, block_topk,
-                                                  req_to_token, rt_stride, table + int64_t(row0) * table_stride,
-                                                  table_stride, counts + row0);
+  if (block_topk <= 0 || block_topk > 2048 || ratio < 1 || int64_t(block_topk) * ratio + ratio - 1 > table_stride)
+    return cudaErrorInvalidValue;
+  const cudaError_t attr_err = BLZ_ENSURE_MAX_DYNAMIC_SMEM(select_kernel, kSelSmem);
+  if (attr_err != cudaSuccess) return attr_err;
+  select_kernel<<<rows, kSelThreads, kSelSmem, stream>>>(scores, ld_scores, positions, rt_index, kv_stride, tok_row,
+                                                         row0, ratio, block_topk, req_to_token, rt_stride,
+                                                         table + int64_t(row0) * table_stride, table_stride,
+                                                         counts + row0);
   return cudaGetLastError();
 }
 

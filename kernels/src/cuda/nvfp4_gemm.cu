@@ -16,9 +16,13 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <atomic>
+#include <cstdint>
+
 #include "blaze/nvfp4.h"
 #include "blaze/nvfp4_gemm.h"
 #include "blaze/nvfp4_mma.cuh"
+#include "blaze/smem_attr.cuh"
 
 namespace {
 
@@ -31,6 +35,86 @@ __device__ __forceinline__ uint32_t e2m1_code(float v) {
   return s | uint32_t(blaze::e2m1_index(fabsf(v)));
 }
 
+__device__ __forceinline__ float load_block16_vec(const uint16_t* p, float (&v)[16]) {
+  const uint4 u0 = *reinterpret_cast<const uint4*>(p);
+  const uint4 u1 = *reinterpret_cast<const uint4*>(p + 8);
+  const uint32_t w[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+  float bmax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    v[2 * i] = __uint_as_float(w[i] << 16);
+    v[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
+    bmax = fmaxf(bmax, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+  }
+  return bmax;
+}
+
+__device__ __forceinline__ void quant_store_block16(const float (&v)[16], float bmax, float s, uint8_t* codes,
+                                                    uint8_t* scales, int r, int k, int blocks, int b) {
+  // four over six: the block's largest value at 6 or at 4 of the E2M1 grid (4: finer steps for the rest, the
+  // largest exact), the one with the smaller squared error
+  uint32_t lo = 0, hi = 0;
+  __nv_fp8_e4m3 sc;
+  float best = INFINITY;
+#pragma unroll
+  for (int c = 0; c < 2; ++c) {
+    const __nv_fp8_e4m3 cand(bmax / ((c ? 4.0f : 6.0f) * s));  // round to nearest, saturating at 448
+    const float bs = float(cand) * s;
+    const float inv = bs > 0.0f ? 1.0f / bs : 0.0f;
+    uint32_t l = 0, h = 0;
+    float err = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      const uint32_t code = e2m1_code(v[j] * inv);
+      const float d = v[j] - blaze::e2m1_value(int(code)) * bs;
+      err = fmaf(d, d, err);
+      if (j < 8) l |= code << (4 * j);
+      else h |= code << (4 * (j - 8));
+    }
+    if (err < best) best = err, lo = l, hi = h, sc = cand;
+  }
+  uint2* dst = reinterpret_cast<uint2*>(codes + int64_t(r) * (k / 2) + b * 8);
+  *dst = make_uint2(lo, hi);
+  scales[int64_t(r) * blocks + b] = sc.__x;
+}
+
+// Single-pass vectorized row quantizer when k = kThreadsPerRow * 16 (512 -> 1 warp/row, 2048 -> 4 warps/row):
+// keeps every thread's 16 BF16 values in registers across the row-amax reduction with zero idle lanes.
+template <int kBlockThreads, int kThreadsPerRow>
+__global__ void __launch_bounds__(kBlockThreads) quant_rows_1pass_kernel(const uint16_t* __restrict__ x, int64_t ldx,
+                                                                         int m, uint8_t* __restrict__ codes,
+                                                                         uint8_t* __restrict__ scales,
+                                                                         float* __restrict__ row_scale) {
+  constexpr int kRowsPerBlock = kBlockThreads / kThreadsPerRow;
+  constexpr int kWarpsPerRow = kThreadsPerRow / 32;
+  constexpr int kBlocks = kThreadsPerRow;
+  constexpr int k = kBlocks * 16;
+  const int local_row = threadIdx.x / kThreadsPerRow;
+  const int b = threadIdx.x % kThreadsPerRow;
+  const int r = blockIdx.x * kRowsPerBlock + local_row;
+  float v[16];
+  float bmax = 0.0f;
+  if (r < m) {
+    bmax = load_block16_vec(x + int64_t(r) * ldx + b * 16, v);
+  }
+  float amax = bmax;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  if constexpr (kWarpsPerRow > 1) {
+    __shared__ float red[kRowsPerBlock][kWarpsPerRow];
+    const int warp = b >> 5;
+    if ((b & 31) == 0) red[local_row][warp] = amax;
+    __syncthreads();
+    amax = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarpsPerRow; ++w) amax = fmaxf(amax, red[local_row][w]);
+  }
+  if (r >= m) return;
+  const float s = amax > 0.0f ? amax / (6.0f * 448.0f) : 1.0f;
+  if (b == 0) row_scale[r] = s;
+  quant_store_block16(v, bmax, s, codes, scales, r, k, kBlocks, b);
+}
+
 __global__ void __launch_bounds__(kQuantThreads) quant_rows_kernel(const uint16_t* __restrict__ x, int64_t ldx, int k,
                                                                    uint8_t* __restrict__ codes,
                                                                    uint8_t* __restrict__ scales,
@@ -38,8 +122,22 @@ __global__ void __launch_bounds__(kQuantThreads) quant_rows_kernel(const uint16_
   __shared__ float red[kQuantThreads / 32];
   const int r = blockIdx.x, tid = threadIdx.x;
   const uint16_t* row = x + int64_t(r) * ldx;
+  const bool vec = (ldx & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0;
   float amax = 0.0f;
-  for (int i = tid; i < k; i += kQuantThreads) amax = fmaxf(amax, fabsf(bf16f(row[i])));
+  if (vec) {
+    const uint4* rv = reinterpret_cast<const uint4*>(row);
+    const int nvec = k >> 3;
+    for (int i = tid; i < nvec; i += kQuantThreads) {
+      const uint4 u = rv[i];
+      const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        amax = fmaxf(amax, fmaxf(fabsf(__uint_as_float(w[e] << 16)), fabsf(__uint_as_float(w[e] & 0xffff0000u))));
+      }
+    }
+  } else {
+    for (int i = tid; i < k; i += kQuantThreads) amax = fmaxf(amax, fabsf(bf16f(row[i])));
+  }
   for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
   if ((tid & 31) == 0) red[tid >> 5] = amax;
   __syncthreads();
@@ -54,36 +152,16 @@ __global__ void __launch_bounds__(kQuantThreads) quant_rows_kernel(const uint16_
   const int blocks = k / 16;
   for (int b = tid; b < blocks; b += kQuantThreads) {
     float v[16], bmax = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-      v[j] = bf16f(row[b * 16 + j]);
-      bmax = fmaxf(bmax, fabsf(v[j]));
-    }
-    // four over six: the block's largest value at 6 or at 4 of the E2M1 grid (4: finer steps for the rest, the
-    // largest exact), the one with the smaller squared error
-    uint32_t lo = 0, hi = 0;
-    __nv_fp8_e4m3 sc;
-    float best = INFINITY;
-#pragma unroll
-    for (int c = 0; c < 2; ++c) {
-      const __nv_fp8_e4m3 cand(bmax / ((c ? 4.0f : 6.0f) * s));  // round to nearest, saturating at 448
-      const float bs = float(cand) * s;
-      const float inv = bs > 0.0f ? 1.0f / bs : 0.0f;
-      uint32_t l = 0, h = 0;
-      float err = 0.0f;
+    if (vec) {
+      bmax = load_block16_vec(row + b * 16, v);
+    } else {
 #pragma unroll
       for (int j = 0; j < 16; ++j) {
-        const uint32_t code = e2m1_code(v[j] * inv);
-        const float d = v[j] - blaze::e2m1_value(int(code)) * bs;
-        err = fmaf(d, d, err);
-        if (j < 8) l |= code << (4 * j);
-        else h |= code << (4 * (j - 8));
+        v[j] = bf16f(row[b * 16 + j]);
+        bmax = fmaxf(bmax, fabsf(v[j]));
       }
-      if (err < best) best = err, lo = l, hi = h, sc = cand;
     }
-    uint2* dst = reinterpret_cast<uint2*>(codes + int64_t(r) * (k / 2) + b * 8);
-    *dst = make_uint2(lo, hi);
-    scales[int64_t(r) * blocks + b] = sc.__x;
+    quant_store_block16(v, bmax, s, codes, scales, r, k, blocks, b);
   }
 }
 
@@ -384,13 +462,8 @@ extern "C" cudaError_t blz_nvfp4_gemm_f16(const uint16_t* x16, const int32_t* sh
                                           int64_t ldy, int m, int n, int k, cudaStream_t stream) {
   if (m <= 0 || n <= 0) return cudaSuccess;
   if (k % 128 != 0) return cudaErrorInvalidValue;
-  static bool attr[16] = {};
-  int dev = 0;
-  cudaGetDevice(&dev);
-  if (dev >= 16 || !attr[dev]) {
-    cudaFuncSetAttribute(w4a16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kFSmem);
-    if (dev < 16) attr[dev] = true;
-  }
+  const cudaError_t attr_err = BLZ_ENSURE_MAX_DYNAMIC_SMEM(w4a16_kernel, kFSmem);
+  if (attr_err != cudaSuccess) return attr_err;
   const dim3 grid((n + FBN - 1) / FBN, (m + FBM - 1) / FBM);
   w4a16_kernel<<<grid, kThreads, kFSmem, stream>>>(x16, shift, w_codes, w_scales, w_alpha, wshift, y, ldy, m, n, k);
   return cudaGetLastError();
@@ -400,15 +473,30 @@ extern "C" cudaError_t blz_nvfp4_quant_rows(const uint16_t* x, int64_t ldx, int 
                                             float* row_scale, cudaStream_t stream) {
   if (m <= 0) return cudaSuccess;
   if (k % 16 != 0) return cudaErrorInvalidValue;
-  quant_rows_kernel<<<m, kQuantThreads, 0, stream>>>(x, ldx, k, codes, scales, row_scale);
+  const bool vec = (ldx & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0;
+  if (vec && k == 512) {
+    quant_rows_1pass_kernel<128, 32><<<(m + 3) / 4, 128, 0, stream>>>(x, ldx, m, codes, scales, row_scale);
+  } else if (vec && k == 1024) {
+    quant_rows_1pass_kernel<128, 64><<<(m + 1) / 2, 128, 0, stream>>>(x, ldx, m, codes, scales, row_scale);
+  } else if (vec && k == 2048) {
+    quant_rows_1pass_kernel<128, 128><<<m, 128, 0, stream>>>(x, ldx, m, codes, scales, row_scale);
+  } else if (vec && k == 4096) {
+    quant_rows_1pass_kernel<256, 256><<<m, 256, 0, stream>>>(x, ldx, m, codes, scales, row_scale);
+  } else {
+    quant_rows_kernel<<<m, kQuantThreads, 0, stream>>>(x, ldx, k, codes, scales, row_scale);
+  }
   return cudaGetLastError();
 }
 
 extern "C" int blz_nvfp4_gemm_w4a4_supported(void) {
-  static int known[16] = {};  // 0 unknown, 1 no, 2 yes
+  constexpr int kMaxDevs = 64;
+  static std::atomic<int> known[kMaxDevs] = {};  // 0 unknown, 1 no, 2 yes
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-  if (dev < 16 && known[dev]) return known[dev] == 2;
+  if (dev >= 0 && dev < kMaxDevs) {
+    const int cached = known[dev].load(std::memory_order_acquire);
+    if (cached != 0) return cached == 2;
+  }
   int* d = nullptr;
   int v = 0;
   if (cudaMalloc(&d, 4) == cudaSuccess) {
@@ -417,7 +505,7 @@ extern "C" int blz_nvfp4_gemm_w4a4_supported(void) {
     cudaFree(d);
   }
   cudaGetLastError();  // a build without this architecture: the launch fails, the route is off
-  if (dev < 16) known[dev] = v ? 2 : 1;
+  if (dev >= 0 && dev < kMaxDevs) known[dev].store(v ? 2 : 1, std::memory_order_release);
   return v;
 }
 
@@ -426,13 +514,8 @@ extern "C" cudaError_t blz_nvfp4_gemm_w4a4(const uint8_t* x_codes, const uint8_t
                                            uint16_t* y, int64_t ldy, int m, int n, int k, cudaStream_t stream) {
   if (m <= 0 || n <= 0) return cudaSuccess;
   if (k % BK != 0 || !blz_nvfp4_gemm_w4a4_supported()) return cudaErrorNotSupported;
-  static bool attr[16] = {};
-  int dev = 0;
-  cudaGetDevice(&dev);
-  if (dev >= 16 || !attr[dev]) {
-    cudaFuncSetAttribute(w4a4_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
-    if (dev < 16) attr[dev] = true;
-  }
+  const cudaError_t attr_err = BLZ_ENSURE_MAX_DYNAMIC_SMEM(w4a4_kernel, kSmem);
+  if (attr_err != cudaSuccess) return attr_err;
   const dim3 grid((n + BN - 1) / BN, (m + BM - 1) / BM);
   w4a4_kernel<<<grid, kThreads, kSmem, stream>>>(x_codes, x_scales, x_row_scale, w_codes, w_scales, w_alpha, y, ldy, m, n,
                                                  k);

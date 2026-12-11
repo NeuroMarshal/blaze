@@ -157,11 +157,16 @@ enum Reply {
 }
 
 /// A captured step: the rows of every sequence (decode: all 1), sampled head, sparse attention, speculative verify,
-/// tree verify.
-type GraphKey = (Vec<usize>, bool, bool, bool, bool, bool, u32, usize);
+/// tree verify, LSE flag, sampling mode, logit row count, and QSA KV-length power-of-two bucket (0 without QSA).
+type GraphKey = (Vec<usize>, bool, bool, bool, bool, bool, u32, usize, usize);
 
-fn graph_key(meta: &StepMeta, verify: bool) -> GraphKey {
-    (meta.spans.iter().map(|sp| sp.len).collect(), meta.sample, meta.sparse, verify, meta.tree, meta.need_lse, meta.sampling_execution, meta.logit_rows.len())
+fn graph_key(meta: &StepMeta, verify: bool, qsa: bool) -> GraphKey {
+    let kv_bucket = if qsa {
+        crate::model::qsa_kv_bucket(meta.spans.iter().map(|sp| sp.kv_len).max().unwrap_or(0))
+    } else {
+        0
+    };
+    (meta.spans.iter().map(|sp| sp.len).collect(), meta.sample, meta.sparse, verify, meta.tree, meta.need_lse, meta.sampling_execution, meta.logit_rows.len(), kv_bucket)
 }
 
 /// Most verify graphs kept (their span shapes vary with the draft lengths); beyond them verify steps run eagerly.
@@ -271,7 +276,7 @@ impl Runner {
         let n = meta.logit_rows.len();
         let eligible = allow_graph && meta.tokens.len() <= self.graph_rows && !meta.mrope && meta.segs.is_empty()
             && (verify || meta.spans.iter().all(|sp| sp.len == 1));
-        let key = eligible.then(|| graph_key(meta, verify)).filter(|key| {
+        let key = eligible.then(|| graph_key(meta, verify, self.model.has_qsa())).filter(|key| {
             !verify || self.graphs.contains(key) || self.graphs.keys().filter(|k| k.3).count() < MAX_VERIFY_GRAPHS
         });
         if verify && let Some((every, c)) = self.graph_log.as_mut() {
@@ -1757,12 +1762,16 @@ mod tests {
     #[test]
     fn sampled_graphs_distinguish_lse_requirement() {
         let mut meta = StepMeta { sample: true, spans: vec![super::Span { offset: 0, len: 1, kv_len: 1, row: 0 }], ..Default::default() };
-        let without_lse = graph_key(&meta, false);
+        let without_lse = graph_key(&meta, false, false);
         meta.need_lse = true;
-        let with_lse = graph_key(&meta, false);
+        let with_lse = graph_key(&meta, false, false);
         assert_ne!(without_lse, with_lse);
         meta.sampling_execution = 1 << 24;
-        assert_ne!(with_lse, graph_key(&meta, false));
+        assert_ne!(with_lse, graph_key(&meta, false, false));
+        // QSA graphs partition by power-of-two KV bucket so score-kernel grid sizes match the captured graph.
+        let qsa_short = graph_key(&meta, false, true);
+        meta.spans[0].kv_len = 8192;
+        assert_ne!(qsa_short, graph_key(&meta, false, true));
         assert_eq!(without_lse.0, with_lse.0);
         assert_eq!(without_lse.1, with_lse.1);
         assert_eq!(without_lse.2, with_lse.2);

@@ -90,7 +90,7 @@ __global__ void __launch_bounds__(512) kv_store_kernel(
   amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
   const float g = active ? __ldg(is_v ? v_g : k_g) : 1.0f;
 
-  const int lo = e4m3_bits(amax / (6.0f * g));
+  const int lo = g > 0.0f ? e4m3_bits(amax / (6.0f * g)) : 0;
   Candidate c = quantize8(x, uint8_t(lo), g);
   if constexpr (kScaleSearch) {
     // Both lanes of a block add the same two partial sums, so they pick the same candidate. Every lane reaches every
@@ -105,7 +105,7 @@ __global__ void __launch_bounds__(512) kv_store_kernel(
         c = t;
       }
     };
-    consider(e4m3_bits(amax / (4.0f * g)));
+    consider(g > 0.0f ? e4m3_bits(amax / (4.0f * g)) : 0);
 #pragma unroll
     for (int s = kScaleSearchFirst; s <= kScaleSearchLast; ++s) {
       if (s != 0) consider(lo + s);

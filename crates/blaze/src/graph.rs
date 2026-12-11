@@ -30,7 +30,7 @@ impl Capture {
         Ok(capture)
     }
 
-    pub fn instantiate(self) -> Result<CudaGraph> {
+    pub fn instantiate(&self) -> Result<CudaGraph> {
         let mut graph = CudaGraph(null_mut());
         check(
             unsafe { sys::cudaGraphInstantiate(&mut graph.0, self.0, 0) },
@@ -104,7 +104,7 @@ impl<K: Eq + Hash> GraphCache<K> {
         if graphs.len() >= self.limit {
             return eager();
         }
-        let captured = Capture::record(stream, capture).and_then(Capture::instantiate);
+        let captured = Capture::record(stream, capture).and_then(|c| c.instantiate());
         let graph = if required { Some(captured?) } else { captured.ok() };
         let result = graph.as_ref().map_or_else(eager, |graph| graph.launch(stream));
         if !required || result.is_ok() {
@@ -202,7 +202,11 @@ impl<K: Eq + Hash + Clone> StageGraphs<K> {
             if self.evict_lru(keep).is_none() {
                 break;
             }
-            let free_after = crate::gpu::mem_info()?.0;
+            let mut free_after = crate::gpu::mem_info()?.0;
+            if free_after <= free {
+                let _ = crate::gpu::trim_graph_mem();
+                free_after = crate::gpu::mem_info()?.0;
+            }
             if free_after <= free {
                 stale_evictions += 1;
                 // CUDA may hold destroyed graph execs in its driver pool before returning slabs to
@@ -229,25 +233,35 @@ impl<K: Eq + Hash + Clone> StageGraphs<K> {
             }
             return g.launch(stream);
         }
-        if self.no_graph.contains(&key)
-            || self.limit.is_some_and(|limit| self.graphs.len() >= limit)
-            || self.warmed.insert(key.clone())
-        {
+        if self.no_graph.contains(&key) || self.warmed.insert(key.clone()) {
             return enqueue();
         }
         // The step's own metadata copy is already enqueued; capture after it completes (and earlier replays: graphs
         // may go below).
         stream.sync()?;
+        if let Some(limit) = self.limit {
+            while self.graphs.len() >= limit {
+                if self.evict_lru(None).is_none() {
+                    return enqueue();
+                }
+            }
+        }
         let mut free0 = crate::gpu::mem_info()?.0;
         let budget = *self.budget.get_or_insert(free0 / self.budget_div.max(1));
         let floor = *self.floor.get_or_insert_with(|| vram_floor(free0));
         // Reclaim cold LRU graphs before instantiating if GPU free memory has already dipped below the headroom floor.
         self.evict_for_headroom(floor, None)?;
         free0 = crate::gpu::mem_info()?.0;
-        let capture = Capture::record(stream, &enqueue)?;
-        let Ok(graph) = capture.instantiate() else {
-            // Reclaim cold graphs to restore device headroom, remember this shape as eager-only, and run eagerly.
+        let Ok(capture) = Capture::record(stream, &enqueue) else {
+            return enqueue();
+        };
+        let instantiated = capture.instantiate().or_else(|_| {
+            let _ = self.evict_lru(None);
             let _ = self.evict_for_headroom(floor, None);
+            let _ = crate::gpu::trim_graph_mem();
+            capture.instantiate()
+        });
+        let Ok(graph) = instantiated else {
             if !self.logged_oom {
                 self.logged_oom = true;
                 eprintln!(

@@ -121,11 +121,11 @@ bool decode_case(int nvis, int max_blocks) {
   cudaStreamCreate(&st);
   int turn = 0;
   auto run_scores = [&] {
-    check(blz_qsa_scores(dq, HEADS, D, dp, dtr, 0, 1, 0, RATIO, drt, stride, dcomps[turn++ % copies], max_blocks, scores, max_blocks, st),
+    check(blz_qsa_scores(dq, HEADS, D, dp, nullptr, dtr, 0, 1, 0, RATIO, drt, stride, dcomps[turn++ % copies], max_blocks, scores, max_blocks, st),
           "scores");
   };
   auto run_select = [&] {
-    check(blz_qsa_select(scores, max_blocks, dp, dtr, 0, 1, RATIO, TOPK_BLOCKS, drt, stride, table, 2056, counts, st), "select");
+    check(blz_qsa_select(scores, max_blocks, dp, nullptr, stride, dtr, 0, 1, RATIO, TOPK_BLOCKS, drt, stride, table, 2056, counts, st), "select");
   };
   run_scores();
   run_select();
@@ -229,7 +229,7 @@ int main() {
     uint16_t* dproj = dev(proj);
     int64_t* dpos = dev(pos);
     int32_t *dtrow = dev(trow), *dtkv = dev(tkv);
-    check(blz_qsa_compress(dproj, ld, HEADS * D, dpos, dtrow, dtkv, T, D, RATIO, dkw, EPS, ROT, dfreq, 1.0f, drt, stride,
+    check(blz_qsa_compress(dproj, ld, HEADS * D, dpos, nullptr, dtrow, dtkv, T, D, RATIO, dkw, EPS, ROT, dfreq, 1.0f, drt, stride,
                            ring, comp, 0),
           "compress");
     uint16_t* dq;
@@ -247,10 +247,10 @@ int main() {
       int row = 0;
       for (size_t s = 0; s < seqs.size(); ++s) {
         // seq 0 rows share keys (same_seq), seq 1 one row
-        check(blz_qsa_scores(dq, HEADS, D, dpos, dtrow, row, lens[s], seqs[s] == 0, RATIO, drt, stride, comp, max_blocks,
+        check(blz_qsa_scores(dq, HEADS, D, dpos, nullptr, dtrow, row, lens[s], seqs[s] == 0, RATIO, drt, stride, comp, max_blocks,
                              scores + size_t(row) * max_blocks, max_blocks, 0),
               "scores");
-        check(blz_qsa_select(scores + size_t(row) * max_blocks, max_blocks, dpos, dtrow, row, lens[s], RATIO, TOPK_BLOCKS,
+        check(blz_qsa_select(scores + size_t(row) * max_blocks, max_blocks, dpos, nullptr, stride, dtrow, row, lens[s], RATIO, TOPK_BLOCKS,
                              drt, stride, table, 2056, counts, 0),
               "select");
         row += lens[s];
@@ -358,7 +358,7 @@ int main() {
         int32_t *table, *counts;
         check(cudaMalloc(&table, 2056 * 4), "malloc");
         check(cudaMalloc(&counts, 4), "malloc");
-        check(blz_qsa_select(dsc, nvis, dp, dtr, 0, 1, RATIO, TOPK_BLOCKS, drt, stride, table, 2056, counts, 0), "select");
+        check(blz_qsa_select(dsc, nvis, dp, nullptr, stride, dtr, 0, 1, RATIO, TOPK_BLOCKS, drt, stride, table, 2056, counts, 0), "select");
         auto ht = host(table, 2056);
         auto hc = host(counts, 1);
         const auto want = ref_table(sc, nvis, pos, rt, TOPK_BLOCKS);
@@ -366,7 +366,7 @@ int main() {
         cudaEventCreate(&e0), cudaEventCreate(&e1);
         cudaEventRecord(e0);
         for (int it = 0; it < 50; ++it)
-          blz_qsa_select(dsc, nvis, dp, dtr, 0, 1, RATIO, TOPK_BLOCKS, drt, stride, table, 2056, counts, 0);
+          blz_qsa_select(dsc, nvis, dp, nullptr, stride, dtr, 0, 1, RATIO, TOPK_BLOCKS, drt, stride, table, 2056, counts, 0);
         cudaEventRecord(e1);
         check(cudaEventSynchronize(e1), "time");
         float ms = 0;
@@ -402,6 +402,53 @@ int main() {
       ok &= host(live, ring.size()) == expected;
     }
     cudaFree(table), cudaFree(live), cudaFree(saved), cudaFree(rec);
+  }
+  {
+    // M-RoPE regression: repeated image temporal coordinate and shifted text positions must not truncate KV visibility.
+    constexpr int T = 23, stride = 64, row_id = 1, max_blocks = 16;
+    constexpr int ld = (HEADS + 1) * D;
+    std::vector<uint16_t> hproj(size_t(T) * ld, 0x3c00), hw(D, 0);
+    std::vector<float> hfreq(ROT / 2, 1.0f);
+    std::vector<int64_t> hpos(T), hrti(T);
+    std::vector<int32_t> htrow(T, row_id), htkv(T, T), hrt(2 * stride, 0);
+    for (int j = 0; j < T; ++j) {
+      hpos[j] = j < 2 ? j : (j < 18 ? 2 : j - 12);
+      hrti[j] = int64_t(row_id) * stride + j;
+      hrt[row_id * stride + j] = 100 + (j / RATIO) * RATIO + (j % RATIO);
+    }
+    uint16_t *dproj = dev(hproj), *dw = dev(hw), *dq = nullptr, *dring = nullptr, *dcomp = nullptr;
+    float *df = dev(hfreq), *dsc = nullptr;
+    int64_t *dp = dev(hpos), *drti = dev(hrti);
+    int32_t *dtr = dev(htrow), *dtkv = dev(htkv), *drt = dev(hrt), *dtab = nullptr, *dcnt = nullptr;
+    check(cudaMalloc(&dq, size_t(T) * HEADS * D * 2), "mm dq");
+    check(cudaMalloc(&dring, size_t(2) * RATIO * D * 2), "mm ring");
+    check(cudaMalloc(&dcomp, size_t(128) * D * 2), "mm comp");
+    check(cudaMalloc(&dsc, size_t(T) * max_blocks * 4), "mm sc");
+    check(cudaMalloc(&dtab, size_t(T) * 2056 * 4), "mm tab");
+    check(cudaMalloc(&dcnt, size_t(T) * 4), "mm cnt");
+    check(cudaMemset(dring, 0, size_t(2) * RATIO * D * 2), "mm ring zero");
+    check(cudaMemset(dcomp, 0, size_t(128) * D * 2), "mm comp zero");
+    check(blz_qsa_index_q(dproj, ld, 0, dp, dw, EPS, T, HEADS, D, ROT, df, 1.0f, dq, 0), "mm q");
+    check(blz_qsa_compress(dproj, ld, HEADS * D, dp, drti, dtr, dtkv, T, D, RATIO, dw, EPS, ROT, df, 1.0f, drt, stride,
+                           dring, dcomp, 0), "mm compress");
+    check(blz_qsa_scores(dq, HEADS, D, dp, drti, dtr, 0, T, 1, RATIO, drt, stride, dcomp, max_blocks, dsc, max_blocks, 0),
+          "mm scores");
+    check(blz_qsa_select(dsc, max_blocks, dp, drti, stride, dtr, 0, T, RATIO, TOPK_BLOCKS, drt, stride, dtab, 2056, dcnt,
+                         0), "mm select");
+    const auto hcnt = host(dcnt, T);
+    const auto htab = host(dtab, size_t(T) * 2056);
+    const auto hring = host(dring, size_t(2) * RATIO * D);
+    for (int j = 0; j < T; ++j) {
+      ok &= hcnt[j] == j + 1;
+      for (int k = 0; k <= j; ++k) ok &= htab[size_t(j) * 2056 + k] == hrt[row_id * stride + k];
+    }
+    // Trailing incomplete block holds logical positions 20, 21, 22 in ring slots 0, 1, 2.
+    for (int m = 0; m < T % RATIO; ++m) ok &= hring[(row_id * RATIO + m) * D] == 0x3c00;
+    // block_topk <= 0 must be rejected instead of reading uninitialized shared bins.
+    ok &= blz_qsa_select(dsc, max_blocks, dp, drti, stride, dtr, 0, 1, RATIO, 0, drt, stride, dtab, 2056, dcnt, 0) ==
+          cudaErrorInvalidValue;
+    cudaFree(dproj), cudaFree(dw), cudaFree(dq), cudaFree(dring), cudaFree(dcomp), cudaFree(df), cudaFree(dsc);
+    cudaFree(dp), cudaFree(drti), cudaFree(dtr), cudaFree(dtkv), cudaFree(drt), cudaFree(dtab), cudaFree(dcnt);
   }
   std::printf("%s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;

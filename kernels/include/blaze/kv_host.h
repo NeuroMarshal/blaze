@@ -36,6 +36,16 @@ cudaError_t blz_kv_host_gather(blz_nvfp4_pool pool, blz_nvfp4_row_cache cache, c
 cudaError_t blz_kv_host_fill(blz_nvfp4_row_cache cache, blz_nvfp4_pool out, const int32_t* fills, const int32_t* fill_n,
                              int fill_cap, cudaStream_t stream);
 
+/// \brief Deduplicate selected slots across `rows` rows (each up to `max_count`, length `counts[r]`) into compact rows
+/// `[0, *unique_n)` of `out` through `cache`, remapping each `table[r * ldt + j]` to its compact index in
+/// `remapped[r * remap_stride + j]`. `ht_cap` must be a power of two >= 2 * rows * max_count, and `unique_cap` >=
+/// rows * max_count. Resets `ht_key`, `unique_n`, and `fill_n` on `stream` before running (CUDA-graph capturable).
+cudaError_t blz_kv_host_dedup_gather(blz_nvfp4_pool pool, blz_nvfp4_row_cache cache, const int32_t* table, int64_t ldt,
+                                     const int32_t* counts, int rows, int max_count, int32_t* ht_key, int32_t* ht_val,
+                                     int ht_cap, int32_t* unique_slots, int32_t* unique_n, int unique_cap,
+                                     int32_t* remapped, int64_t remap_stride, blz_nvfp4_pool out, int32_t* fills,
+                                     int32_t* fill_n, int fill_cap, cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

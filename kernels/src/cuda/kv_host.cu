@@ -30,6 +30,20 @@ __device__ __forceinline__ void copy_row(const uint8_t* ak, const uint8_t* av, c
                                          int64_t src, uint8_t* bk, uint8_t* bv, uint8_t* bks, uint8_t* bvs, int64_t dst,
                                          RowWords rw, int lane) {
   const int db = rw.data * 4, sb = rw.scale * 4;
+  // Common NVFP4 geometry (2 KV heads * dim 256): copy K (lanes 0..15) and V (lanes 16..31) side-by-side.
+  if (db == 256 && sb == 32) {
+    const bool is_v = lane >= 16;
+    const int col = lane & 15;
+    reinterpret_cast<uint4*>((is_v ? bv : bk) + dst * 256)[col] =
+        reinterpret_cast<const uint4*>((is_v ? av : ak) + src * 256)[col];
+    if (lane < 4) {
+      const bool sv = lane >= 2;
+      const int scol = lane & 1;
+      reinterpret_cast<uint4*>((sv ? bvs : bks) + dst * 32)[scol] =
+          reinterpret_cast<const uint4*>((sv ? avs : aks) + src * 32)[scol];
+    }
+    return;
+  }
   if (db % 16 == 0 && sb % 16 == 0) {
     copy_words<uint4>(ak, src, bk, dst, db, lane);
     copy_words<uint4>(av, src, bv, dst, db, lane);
@@ -101,6 +115,7 @@ __global__ void kv_host_gather_kernel(blz_nvfp4_pool pool, blz_nvfp4_row_cache c
   const int j = blockIdx.x * kWarps + (threadIdx.x >> 5);
   if (j >= counts[r]) return;
   const int32_t slot = table[int64_t(r) * ldt + j];
+  if (slot < 0) return;
   const int64_t dst = int64_t(r) * out_stride + j;
   const RowWords rw = row_words(pool);
   uint8_t* ok = const_cast<uint8_t*>(out.k_data);
@@ -138,6 +153,94 @@ __global__ void kv_host_claim_kernel(blz_nvfp4_row_cache cache, blz_nvfp4_pool o
     if (!won) continue;
     copy_row(out.k_data, out.v_data, out.k_scale, out.v_scale, src, cache.k_data, cache.v_data, cache.k_scale,
              cache.v_scale, line, rw, lane);
+  }
+}
+
+__device__ __forceinline__ uint32_t slot_hash(int32_t slot, uint32_t mask) {
+  return (uint32_t(slot) * 0x9e3779b1u) & mask;
+}
+
+__global__ void kv_host_dedup_insert_kernel(const int32_t* __restrict__ table, int64_t ldt,
+                                            const int32_t* __restrict__ counts, int rows, int max_count,
+                                            int32_t* __restrict__ ht_key, int32_t* __restrict__ ht_val, uint32_t mask,
+                                            int32_t* __restrict__ unique_slots, int32_t* __restrict__ unique_n,
+                                            int unique_cap) {
+  const int64_t total = int64_t(rows) * max_count;
+  const int64_t step = int64_t(gridDim.x) * blockDim.x;
+  for (int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += step) {
+    const int r = int(idx / max_count);
+    const int j = int(idx % max_count);
+    if (j >= counts[r]) continue;
+    const int32_t slot = table[int64_t(r) * ldt + j];
+    if (slot < 0) continue;
+    uint32_t h = slot_hash(slot, mask);
+    for (;;) {
+      const int32_t cur = ht_key[h];
+      if (cur == slot) break;
+      if (cur == -1) {
+        const int32_t prev = atomicCAS(&ht_key[h], -1, slot);
+        if (prev == -1) {
+          const int32_t u = atomicAdd(unique_n, 1);
+          if (u < unique_cap) {
+            ht_val[h] = u;
+            unique_slots[u] = slot;
+          }
+          break;
+        }
+        if (prev == slot) break;
+      }
+      h = (h + 1) & mask;
+    }
+  }
+}
+
+__global__ void kv_host_dedup_remap_kernel(const int32_t* __restrict__ table, int64_t ldt,
+                                           const int32_t* __restrict__ counts, int rows, int max_count,
+                                           const int32_t* __restrict__ ht_key, const int32_t* __restrict__ ht_val,
+                                           uint32_t mask, int32_t* __restrict__ remapped, int64_t remap_stride) {
+  const int64_t total = int64_t(rows) * max_count;
+  const int64_t step = int64_t(gridDim.x) * blockDim.x;
+  for (int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += step) {
+    const int r = int(idx / max_count);
+    const int j = int(idx % max_count);
+    if (j >= counts[r]) continue;
+    const int32_t slot = table[int64_t(r) * ldt + j];
+    if (slot < 0) {
+      remapped[int64_t(r) * remap_stride + j] = -1;
+      continue;
+    }
+    uint32_t h = slot_hash(slot, mask);
+    while (ht_key[h] != slot) h = (h + 1) & mask;
+    remapped[int64_t(r) * remap_stride + j] = ht_val[h];
+  }
+}
+
+__global__ void kv_host_gather_unique_kernel(blz_nvfp4_pool pool, blz_nvfp4_row_cache cache,
+                                             const int32_t* __restrict__ unique_slots,
+                                             const int32_t* __restrict__ unique_n, int unique_cap, blz_nvfp4_pool out,
+                                             int32_t* __restrict__ fills, int32_t* __restrict__ fill_n, int fill_cap) {
+  const int n = min(*unique_n, unique_cap);
+  const int lane = threadIdx.x & 31;
+  const int warp_id = blockIdx.x * kWarps + (threadIdx.x >> 5);
+  const int warp_step = gridDim.x * kWarps;
+  const RowWords rw = row_words(pool);
+  uint8_t* ok = const_cast<uint8_t*>(out.k_data);
+  uint8_t* ov = const_cast<uint8_t*>(out.v_data);
+  uint8_t* oks = const_cast<uint8_t*>(out.k_scale);
+  uint8_t* ovs = const_cast<uint8_t*>(out.v_scale);
+  for (int u = warp_id; u < n; u += warp_step) {
+    const int32_t slot = unique_slots[u];
+    if (slot < 0) continue;
+    const int line = cache.lines > 0 ? slot % cache.lines : 0;
+    if (cache.lines > 0 && cache.tag[line] == slot) {
+      copy_row(cache.k_data, cache.v_data, cache.k_scale, cache.v_scale, line, ok, ov, oks, ovs, u, rw, lane);
+      continue;
+    }
+    copy_row(pool.k_data, pool.v_data, pool.k_scale, pool.v_scale, slot, ok, ov, oks, ovs, u, rw, lane);
+    if (cache.lines > 0 && fill_n != nullptr && lane == 0) {
+      const int i = atomicAdd(fill_n, 1);
+      if (i < fill_cap) fills[3 * i] = line, fills[3 * i + 1] = slot, fills[3 * i + 2] = u;
+    }
   }
 }
 
@@ -182,5 +285,38 @@ extern "C" cudaError_t blz_kv_host_publish(blz_nvfp4_pool packed, blz_nvfp4_pool
   blaze::kv_host_tag_writes<<<(rows + 255) / 256, 256, 0, stream>>>(cache, slots, rows);
   blaze::kv_host_publish<<<(rows + blaze::kWarps - 1) / blaze::kWarps, blaze::kWarps * 32, 0, stream>>>(
       packed, host, cache, slots, rows);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_kv_host_dedup_gather(blz_nvfp4_pool pool, blz_nvfp4_row_cache cache, const int32_t* table,
+                                                int64_t ldt, const int32_t* counts, int rows, int max_count,
+                                                int32_t* ht_key, int32_t* ht_val, int ht_cap, int32_t* unique_slots,
+                                                int32_t* unique_n, int unique_cap, int32_t* remapped,
+                                                int64_t remap_stride, blz_nvfp4_pool out, int32_t* fills,
+                                                int32_t* fill_n, int fill_cap, cudaStream_t stream) {
+  if (rows <= 0 || max_count <= 0) return cudaSuccess;
+  if (pool.format != BLZ_KV_NVFP4 || out.format != BLZ_KV_NVFP4) return cudaErrorNotSupported;
+  if ((pool.heads * pool.dim) % 64 != 0) return cudaErrorInvalidValue;
+  const int64_t total = int64_t(rows) * max_count;
+  if (ht_cap <= 0 || (ht_cap & (ht_cap - 1)) != 0 || int64_t(ht_cap) < 2 * total || int64_t(unique_cap) < total) {
+    return cudaErrorInvalidValue;
+  }
+  cudaError_t err = cudaMemsetAsync(ht_key, 0xff, size_t(ht_cap) * sizeof(int32_t), stream);
+  if (err != cudaSuccess) return err;
+  err = cudaMemsetAsync(unique_n, 0, sizeof(int32_t), stream);
+  if (err != cudaSuccess) return err;
+  if (fill_n != nullptr) {
+    err = cudaMemsetAsync(fill_n, 0, sizeof(int32_t), stream);
+    if (err != cudaSuccess) return err;
+  }
+  const uint32_t mask = uint32_t(ht_cap - 1);
+  const int tblocks = int((total + 255) / 256 < 1024 ? (total + 255) / 256 : 1024);
+  blaze::kv_host_dedup_insert_kernel<<<tblocks, 256, 0, stream>>>(table, ldt, counts, rows, max_count, ht_key, ht_val,
+                                                                  mask, unique_slots, unique_n, unique_cap);
+  blaze::kv_host_dedup_remap_kernel<<<tblocks, 256, 0, stream>>>(table, ldt, counts, rows, max_count, ht_key, ht_val,
+                                                                 mask, remapped, remap_stride);
+  const int wblocks = int((total + blaze::kWarps - 1) / blaze::kWarps < 2048 ? (total + blaze::kWarps - 1) / blaze::kWarps : 2048);
+  blaze::kv_host_gather_unique_kernel<<<wblocks, 32 * blaze::kWarps, 0, stream>>>(
+      pool, cache, unique_slots, unique_n, unique_cap, out, fills, fill_n, fill_cap);
   return cudaGetLastError();
 }

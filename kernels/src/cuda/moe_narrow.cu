@@ -201,8 +201,11 @@ __global__ void plan_kernel(blz_moe_layer layer, int layer_id, const uint16_t* _
     const int token = blockIdx.x - 1;
     __shared__ bool export_planes;
     if (ws.mail != nullptr && tid < 32) {
-      const int expert = tid < K ? topk_ids[token * K + tid] : -1;
-      const bool remote = unsigned(expert) < unsigned(layer.num_experts) && layer.slot_of[expert] < 0;
+      bool remote = false;
+      for (int k = tid; k < K; k += 32) {
+        const int expert = topk_ids[token * K + k];
+        remote |= unsigned(expert) < unsigned(layer.num_experts) && layer.slot_of[expert] < 0;
+      }
       const bool any_remote = __any_sync(0xffffffffu, remote);
       if (tid == 0) export_planes = any_remote;
     }

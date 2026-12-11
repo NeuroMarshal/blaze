@@ -2,9 +2,11 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 
 #include "blaze/hc_mix.h"
+#include "blaze/smem_attr.cuh"
 
 namespace blaze {
 namespace {
@@ -175,19 +177,8 @@ cudaError_t launch(const uint16_t* x, const uint16_t* w_down, const uint16_t* w_
   hc_down_kernel<kRows><<<(R + kDownRows - 1) / kDownRows, 32 * kWarps, 0, stream>>>(x, w_down, t, rows, K, R, inv_hc);
   const size_t smem = size_t(kRows) * R * sizeof(float);
   // 16 rows of a 1024 low rank: 64 KiB, past the default 48 KiB of dynamic shared memory
-  if (smem > 48 * 1024) {
-    static uint64_t configured = 0;
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const int k = kRows == 16 ? 0 : 1;
-    const uint64_t bit = 1ull << ((dev & 15) * 2 + k);
-    if ((configured & bit) == 0) {
-      const cudaError_t attr_err =
-          cudaFuncSetAttribute(hc_up_kernel<kRows, kHc>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
-      if (attr_err != cudaSuccess) return attr_err;
-      configured |= bit;
-    }
-  }
+  const cudaError_t attr_err = BLZ_ENSURE_MAX_DYNAMIC_SMEM((hc_up_kernel<kRows, kHc>), smem);
+  if (attr_err != cudaSuccess) return attr_err;
   hc_up_kernel<kRows, kHc><<<(hs + kWarps - 1) / kWarps, 32 * kWarps, smem, stream>>>(x, t, w_up, out, rows, R, hs,
                                                                                      inv_hc);
   return cudaGetLastError();
@@ -578,18 +569,38 @@ bool tiled_mma_ok(int hc, int hs, int R) {
   return hc == kMmaHc && hs % 32 == 0 && R % 64 == 0 && (hc * hs) % 32 == 0;
 }
 
+int device_sm_count() {
+  constexpr int kMaxDevs = 64;
+  static std::atomic<int> cached[kMaxDevs] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return 64;
+  if (dev >= 0 && dev < kMaxDevs) {
+    const int v = cached[dev].load(std::memory_order_acquire);
+    if (v > 0) return v;
+  }
+  int sms = 0;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 64;
+  if (dev >= 0 && dev < kMaxDevs) cached[dev].store(sms, std::memory_order_release);
+  return sms;
+}
+
 cudaError_t launch_mma(const uint16_t* x, const uint16_t* w_down, const uint16_t* w_up, uint16_t* t, uint16_t* out,
                        int rows, int hs, int R, float* part, cudaStream_t stream) {
   const int K = kMmaHc * hs;
   if (rows >= 32 && tiled_mma_ok(kMmaHc, hs, R)) {
     const float inv_hc = 1.0f / float(kMmaHc);
     const int mt32 = (rows + 31) / 32;
-    if (R % 256 == 0) {
+    const int sms = device_sm_count();
+    if (R % 256 == 0 && (R / 256) * mt32 >= sms) {
       hc_down_tiled_mma_kernel<256><<<dim3(R / 256, mt32), 256, 0, stream>>>(x, w_down, t, rows, K, R, inv_hc);
-    } else if (R % 128 == 0) {
+    } else if (R % 128 == 0 && (R / 128) * mt32 >= sms) {
       hc_down_tiled_mma_kernel<128><<<dim3(R / 128, mt32), 256, 0, stream>>>(x, w_down, t, rows, K, R, inv_hc);
-    } else {
+    } else if ((R / 64) * mt32 * 2 >= sms || part == nullptr) {
       hc_down_tiled_mma_kernel<64><<<dim3(R / 64, mt32), 256, 0, stream>>>(x, w_down, t, rows, K, R, inv_hc);
+    } else {
+      const int mtiles = (rows + 15) / 16, splits = mma_splits(rows);
+      hc_down_mma_kernel<<<dim3(R / 8, splits, mtiles), 32, 0, stream>>>(x, w_down, part, rows, K, R);
+      hc_t_kernel<<<(rows * R + 255) / 256, 256, 0, stream>>>(part, t, rows, mtiles * 16, R, splits, inv_hc);
     }
     hc_up_tiled_mma_kernel<<<dim3(hs / 32, (rows + 63) / 64), 256, 0, stream>>>(x, t, w_up, out, rows, R, hs, inv_hc);
     return cudaGetLastError();
