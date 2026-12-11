@@ -653,7 +653,7 @@ fn startup_summary(engine: &EngineArgs, runtime: blaze::launch::RuntimeDefaults,
             if engine.expert_defer >= 0 { format!(" · defer rank >= {}", engine.expert_defer) } else { String::new() })));
     }
     rows.push(("vision".to_string(), format!("{vision:?}").to_lowercase()));
-    rows.push(("sampling".to_string(), compact(sampling)));
+    rows.push(("sampling".to_string(), format!("{}{}", compact(sampling), if service.lock_sampling { " (locked)" } else { "" })));
     if let Some(i) = instruct {
         rows.push(("thinking off".to_string(), compact(i)));
     }
@@ -988,6 +988,7 @@ fn main() -> Result<()> {
                 port,
                 defaults,
                 instruct_defaults,
+                lock_sampling: service.lock_sampling,
                 api_keys,
                 max_concurrent_requests: service.max_concurrent_requests,
                 request_timeout: std::time::Duration::from_secs_f64(service.request_timeout),

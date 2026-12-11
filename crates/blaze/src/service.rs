@@ -69,6 +69,10 @@ pub struct ServiceArgs {
     /// {"temperature":0.7,"top_p":0.8,"presence_penalty":1.5}. Request parameters take precedence.
     #[arg(long)]
     pub instruct_sampling: Option<String>,
+    /// Ignore per-request sampling distribution overrides (samplers, temperature, top_p, top_k, min_p, penalties,
+    /// top_nsigma, top_h) and always enforce server defaults (or --instruct-sampling when thinking is off).
+    #[arg(long)]
+    pub lock_sampling: bool,
     /// Ordered sampling stages, as a comma-separated list or JSON array
     #[arg(long)]
     pub samplers: Option<SamplingPipeline>,
