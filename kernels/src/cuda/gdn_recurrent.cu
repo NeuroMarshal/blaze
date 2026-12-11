@@ -873,6 +873,46 @@ ChunkWs& chunk_ws_for(int dev) {
   return ws[dev & 63];
 }
 
+struct ChunkWsSizes {
+  size_t W, U, Q, K, A, D, total;
+};
+
+// Workspace of one strip: always the full kStripChunks strip (a shorter prompt chunk uses a prefix of it), so its size
+// depends on the model only and never grows with the step: no allocation or free ever happens inside a forward (a
+// cudaFree there waits for the whole device while a pipeline stage spins on its hand-off: a deadlock).
+ChunkWsSizes chunk_ws_sizes(int v_heads, int dv) {
+  auto align256 = [](size_t b) { return (b + 255) & ~size_t(255); };
+  const size_t nch = size_t(kStripChunks) * v_heads;
+  ChunkWsSizes z{};
+  z.W = align256(nch * kChunk * kDk * 2);
+  z.U = align256(nch * kChunk * dv * 2);
+  z.Q = align256(nch * kChunk * kDk * 2);
+  z.K = align256(nch * kChunk * kDk * 2);
+  z.A = align256(nch * kChunk * kChunk * 2);
+  z.D = align256(nch * sizeof(float));
+  z.total = z.W + z.U + z.Q + z.K + z.A + z.D;
+  return z;
+}
+
+std::mutex& chunk_ws_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+cudaError_t reserve_chunk_ws(int dev, size_t need) {
+  std::lock_guard<std::mutex> lk(chunk_ws_mutex());
+  ChunkWs& cw = chunk_ws_for(dev);
+  if (cw.bytes >= need) return cudaSuccess;
+  void* p = nullptr;
+  cudaError_t err = cudaMalloc(&p, need);
+  if (err != cudaSuccess) return err;
+  // a larger model on the same device (never inside a forward: the reserve runs at load): the old one is idle then
+  if (cw.ptr) cudaFree(cw.ptr);
+  cw.ptr = p;
+  cw.bytes = need;
+  return cudaSuccess;
+}
+
 cudaError_t launch_gdn_chunked_prefill(const uint16_t* qkv, const float* g, const float* beta,
                                        const int32_t* seq_start, const int32_t* slots, int tokens, int k_heads,
                                        int v_heads, int dv, float* state, uint16_t* out, cudaStream_t stream) {
@@ -881,29 +921,14 @@ cudaError_t launch_gdn_chunked_prefill(const uint16_t* qkv, const float* g, cons
   if (err != cudaSuccess) return err;
   const int total_chunks = (tokens + kChunk - 1) / kChunk;
   const int strip = total_chunks < kStripChunks ? total_chunks : kStripChunks;
-  const size_t nch = size_t(strip) * v_heads;
-  auto align256 = [](size_t b) { return (b + 255) & ~size_t(255); };
-  const size_t sz_W = align256(nch * kChunk * kDk * 2);
-  const size_t sz_U = align256(nch * kChunk * dv * 2);
-  const size_t sz_Q = align256(nch * kChunk * kDk * 2);
-  const size_t sz_K = align256(nch * kChunk * kDk * 2);
-  const size_t sz_A = align256(nch * kChunk * kChunk * 2);
-  const size_t sz_D = align256(nch * sizeof(float));
-  const size_t need = sz_W + sz_U + sz_Q + sz_K + sz_A + sz_D;
-
-  static std::mutex ws_mu;
+  const ChunkWsSizes z = chunk_ws_sizes(v_heads, dv);
+  const size_t sz_W = z.W, sz_U = z.U, sz_Q = z.Q, sz_K = z.K, sz_A = z.A;
+  (void)strip;
   uint8_t* base = nullptr;
   {
-    std::lock_guard<std::mutex> lk(ws_mu);
+    std::lock_guard<std::mutex> lk(chunk_ws_mutex());
     ChunkWs& cw = chunk_ws_for(dev);
-    if (cw.bytes < need) {
-      if (cw.ptr) cudaFree(cw.ptr);
-      cw.ptr = nullptr;
-      cw.bytes = 0;
-      err = cudaMalloc(&cw.ptr, need);
-      if (err != cudaSuccess) return err;
-      cw.bytes = need;
-    }
+    if (cw.bytes < z.total) return cudaErrorMemoryAllocation;  // blz_gdn_prefill_reserve was not called at load
     base = static_cast<uint8_t*>(cw.ptr);
   }
 
@@ -925,7 +950,18 @@ cudaError_t launch_gdn_chunked_prefill(const uint16_t* qkv, const float* g, cons
 }
 
 }  // namespace
+
+cudaError_t reserve_chunk_ws_for(int v_heads, int dv) {
+  int dev = 0;
+  cudaError_t err = cudaGetDevice(&dev);
+  if (err != cudaSuccess) return err;
+  return reserve_chunk_ws(dev, chunk_ws_sizes(v_heads, dv).total);
+}
 }  // namespace blaze
+
+extern "C" cudaError_t blz_gdn_prefill_reserve(int v_heads, int dv) {
+  return blaze::reserve_chunk_ws_for(v_heads, dv);
+}
 
 extern "C" cudaError_t blz_gdn_recurrent_ex(const uint16_t* qkv, const float* g, const float* beta,
                                             const int32_t* seq_start, const int32_t* slots, int seqs, int tokens,

@@ -118,6 +118,9 @@ cudaError_t blz_gdn_recurrent_ex(const uint16_t* qkv, const float* g, const floa
                                  const int32_t* slots, int seqs, int tokens, int k_heads, int v_heads, int dk, int dv,
                                  float* state, uint16_t* out, int write_state, cudaStream_t stream);
 
+/// \brief Reserve the chunked-prefill workspace of this device (call at load: a forward never allocates or frees).
+cudaError_t blz_gdn_prefill_reserve(int v_heads, int dv);
+
 /// \brief Batched state-only GDN commit over `layers` layers: meta = [begin, end, slot] on device.
 /// blz_gdn_conv_commit_batch updates each layer's state and transforms qkv[begin..end) in place.
 cudaError_t blz_gdn_conv_commit_batch(uint16_t* const* qkv_ptrs, const uint16_t* const* weight_ptrs,

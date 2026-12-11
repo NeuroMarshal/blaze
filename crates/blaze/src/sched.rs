@@ -230,8 +230,75 @@ impl SpecLog {
     }
 }
 
+/// How the GPU's time is shared between the requests that generate and the prompts being read.
+#[derive(Clone, Copy, Debug)]
+pub struct FairShare {
+    /// share of the GPU time prompt reading gets while requests generate (0: off, mixed steps as before)
+    pub prefill_share: f64,
+    /// longest a prompt slice holds the GPU between two decode steps, milliseconds
+    pub slice_ms: u64,
+}
+
+impl Default for FairShare {
+    fn default() -> Self { Self { prefill_share: 0.3, slice_ms: 150 } }
+}
+
+/// Decayed GPU seconds each lane used: the next step goes to the lane that is behind its share.
+#[derive(Default)]
+struct LaneClock {
+    decode: f64,
+    prefill: f64,
+}
+
+impl LaneClock {
+    const WINDOW_SECS: f64 = 3.0;
+
+    fn add(&mut self, prefill: bool, secs: f64) {
+        let keep = (-secs / Self::WINDOW_SECS).exp();
+        self.decode *= keep;
+        self.prefill *= keep;
+        if prefill { self.prefill += secs } else { self.decode += secs }
+    }
+
+    fn prefill_due(&self, share: f64) -> bool {
+        self.prefill < share * (self.decode + self.prefill)
+    }
+}
+
+/// Prompt tokens per second measured by context depth (32K buckets): sizes a slice to its time.
+#[derive(Default)]
+struct PrefillRate([f64; 8]);
+
+impl PrefillRate {
+    const GUESS: f64 = 1500.0;
+
+    fn bucket(fed: usize) -> usize { (fed / 32768).min(7) }
+
+    fn rate(&self, fed: usize) -> f64 {
+        let b = Self::bucket(fed);
+        if self.0[b] > 0.0 { return self.0[b]; }
+        // an unmeasured depth: the nearest measured one, deeper contexts being slower, else a guess
+        (0..8).filter(|&i| self.0[i] > 0.0).min_by_key(|&i| i.abs_diff(b)).map_or(Self::GUESS, |i| self.0[i])
+    }
+
+    fn note(&mut self, fed: usize, tokens: usize, secs: f64) {
+        if tokens < 64 || secs <= 0.0 { return; }
+        let (b, r) = (Self::bucket(fed), tokens as f64 / secs);
+        self.0[b] = if self.0[b] > 0.0 { 0.5 * self.0[b] + 0.5 * r } else { r };
+    }
+
+    /// Tokens of a slice that takes about `slice_ms`, 64-aligned (the GDN chunk), and whether it reads the rest of the
+    /// prompt (a tail up to half again as long goes in the same slice: no tiny last step).
+    fn slice(&self, fed: usize, remaining: usize, slice_ms: u64, max_chunk: usize) -> (usize, bool) {
+        let want = (self.rate(fed) * slice_ms as f64 * 1e-3) as usize;
+        let want = (want / 64 * 64).clamp(256.min(max_chunk), max_chunk.max(64));
+        if remaining <= want + want / 2 { (remaining.min(max_chunk), remaining <= max_chunk) } else { (want, false) }
+    }
+}
+
 pub struct SchedConfig {
     pub max_requests: usize,
+    pub fair: FairShare,
     /// most tokens of one step (decode tokens + the prefill chunk)
     pub step_tokens: usize,
     /// n-gram speculative decoding: draft tokens per verify (0: off; the engine needs max_verify >= this + 1)
@@ -274,6 +341,7 @@ impl SchedConfig {
             (SpecMethod::Eagle, _, _) => "EAGLE-4",
         };
         Ok(Self {
+            fair: FairShare::default(),
             step_tokens, max_requests, spec_adaptive, spec_method, spec_label, draft_cands, draft_cand_cap,
             spec_tokens: limits.tokens, suffix_assist: limits.suffix_assist,
             special: if draft_cands { text.special_ids(engine.vocab) } else { Vec::new() },
@@ -746,6 +814,10 @@ impl Scheduler {
                     engine,
                     cfg,
                     active: Vec::new(),
+                    lanes: LaneClock::default(),
+                    pf_rate: PrefillRate::default(),
+                    slice_budget: None,
+                    lane_decode: false,
                     pen_turn: 0,
                     pen_split_logged: false,
                     spec_stats: crate::health::SpecCounts::default(),
@@ -1109,6 +1181,12 @@ struct Loop {
     engine: Engine,
     cfg: SchedConfig,
     active: Vec<Active>,
+    lanes: LaneClock,
+    pf_rate: PrefillRate,
+    /// prompt tokens the next step may read (a prompt slice between decode steps)
+    slice_budget: Option<usize>,
+    /// the last step was a decode lane step of a shared GPU
+    lane_decode: bool,
     /// steps whose logit edits overflowed the engine's table rotate the requests that go first
     pen_turn: usize,
     pen_split_logged: bool,
@@ -1241,7 +1319,7 @@ impl ScheduledWork for Loop {
         let r = self.step();
         let secs = t0.elapsed().as_secs_f64();
         self.health.step(secs, shape);
-        if shape.prefilling > 0 {
+        if shape.prefilling > 0 && !self.lane_decode {
             self.stats.prefill_step.observe(secs);
             self.stats.prefill_micros.fetch_add((secs * 1e6) as u64, Ordering::Relaxed);
         } else {
@@ -2154,7 +2232,56 @@ impl Loop {
         }
     }
 
+    /// One step. While requests generate and others read prompts, the two take turns by GPU time (`FairShare`): decode
+    /// steps (speculation, CUDA graphs) of every generating request, then a slice of one prompt that holds the GPU for
+    /// about `slice_ms`, so no request waits for a whole prompt chunk and each keeps a steady rate.
     fn step(&mut self) -> Result<()> {
+        self.decode_room()?;
+        self.lane_decode = false;
+        let decoding = self.active.iter().filter(|a| a.pending.is_some()).count();
+        let fair = self.cfg.fair;
+        if decoding == 0 || decoding == self.active.len() || fair.prefill_share <= 0.0 {
+            return self.step_lane();
+        }
+        let prefill_turn = self.lanes.prefill_due(fair.prefill_share);
+        let max_chunk = self.engine.info.max_chunk;
+        let mut all = std::mem::take(&mut self.active);
+        let (keep, parked): (Vec<Active>, Vec<Active>) = if prefill_turn {
+            // the prompt that ends within a slice first (shortest), else the one read the least so far
+            let pick = all.iter().enumerate().filter(|(_, a)| a.pending.is_none())
+                .min_by_key(|(_, a)| {
+                    let remaining = a.req.tokens.len() - a.fed;
+                    let (_, ends) = self.pf_rate.slice(a.fed, remaining, fair.slice_ms, max_chunk);
+                    (!ends, if ends { remaining } else { a.prefill_work })
+                }).map(|(i, _)| i).unwrap();
+            let chosen = all.swap_remove(pick);
+            let remaining = chosen.req.tokens.len() - chosen.fed;
+            self.slice_budget = Some(self.pf_rate.slice(chosen.fed, remaining, fair.slice_ms, max_chunk).0);
+            all.push(chosen);
+            let last = all.len() - 1;
+            let mut keep = Vec::new();
+            let mut parked = Vec::new();
+            for (i, a) in all.into_iter().enumerate() { if i == last { keep.push(a) } else { parked.push(a) } }
+            (keep, parked)
+        } else {
+            self.lane_decode = true;
+            all.into_iter().partition(|a| a.pending.is_some())
+        };
+        let tracked = prefill_turn.then(|| (keep[0].id, keep[0].fed));
+        self.active = keep;
+        let t0 = Instant::now();
+        let r = self.step_lane();
+        let secs = t0.elapsed().as_secs_f64();
+        self.slice_budget = None;
+        self.lanes.add(prefill_turn, secs);
+        if let Some((id, fed0)) = tracked && let Some(a) = self.active.iter().find(|a| a.id == id) {
+            self.pf_rate.note(fed0, a.fed - fed0, secs);
+        }
+        self.active.extend(parked);
+        r
+    }
+
+    fn step_lane(&mut self) -> Result<()> {
         self.decode_room()?;
         if self.cfg.spec_tokens > 0
             && !self.active.is_empty()
@@ -2172,6 +2299,7 @@ impl Loop {
         let mut chunk_len = 0;
         if let Some((i, budget)) = prefill {
             let a = &self.active[i];
+            let budget = self.slice_budget.take().map_or(budget, |slice| budget.min(slice));
             chunk_len = (a.req.tokens.len() - a.fed).min(budget).min(self.engine.info.max_chunk);
             if self.engine.info.cache_rows > 0
                 && let Some(&p) = a.points.front()
@@ -2977,5 +3105,59 @@ mod tests {
         assert_eq!(ids3.len(), 1024);
         assert!(ids3.windows(2).all(|w| w[0] < w[1]));
         assert!(ids3.contains(&248_310) && ids3.contains(&248_315));
+    }
+}
+
+#[cfg(test)]
+mod fair_share_tests {
+    use super::{LaneClock, PrefillRate};
+
+    #[test]
+    fn lanes_converge_to_their_share() {
+        let mut clock = LaneClock::default();
+        let (mut prefill, mut total) = (0.0, 0.0);
+        for step in 0..4000 {
+            let turn = clock.prefill_due(0.3);
+            let secs = if turn { 0.15 } else { 0.03 };
+            clock.add(turn, secs);
+            if step > 1000 {
+                total += secs;
+                if turn { prefill += secs }
+            }
+        }
+        assert!((prefill / total - 0.3).abs() < 0.03, "{}", prefill / total);
+    }
+
+    #[test]
+    fn a_decode_pause_never_exceeds_one_slice() {
+        let mut clock = LaneClock::default();
+        let mut longest_gap = 0.0f64;
+        let mut gap = 0.0;
+        for _ in 0..2000 {
+            let turn = clock.prefill_due(0.3);
+            let secs = if turn { 0.15 } else { 0.03 };
+            clock.add(turn, secs);
+            if turn { gap += secs } else { longest_gap = longest_gap.max(gap); gap = 0.0 }
+        }
+        assert!(longest_gap <= 0.15 + 1e-9, "{longest_gap}");
+    }
+
+    #[test]
+    fn slices_follow_the_measured_rate_and_end_short_tails() {
+        let mut rate = PrefillRate::default();
+        // unmeasured: the guess (1500 tok/s x 150 ms = 225 tokens, raised to 256)
+        assert_eq!(rate.slice(0, 100_000, 150, 4096), (256, false));
+        rate.note(0, 1000, 1.0);
+        assert_eq!(rate.slice(0, 100_000, 150, 4096), (256, false));
+        rate.note(0, 3000, 1.0); // ema -> 2000 tok/s
+        assert_eq!(rate.slice(0, 100_000, 150, 4096), (256, false));
+        rate.0[0] = 5000.0;
+        assert_eq!(rate.slice(0, 100_000, 150, 4096).0, 704);
+        // a tail within half again of a slice is read at once
+        assert_eq!(rate.slice(0, 1000, 150, 4096), (1000, true));
+        assert_eq!(rate.slice(0, 1100, 150, 4096), (704, false));
+        // deeper unmeasured contexts borrow the nearest measured rate
+        assert_eq!(rate.rate(200_000), 5000.0);
+        assert!(rate.slice(0, 100_000, 150, 4096).0 % 64 == 0);
     }
 }

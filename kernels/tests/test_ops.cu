@@ -378,6 +378,7 @@ static void test_gdn() {
     Dev<float> dg_c(g_h), db_c(b_h), dst_ref(st_h), dst_wy(st_h);
     Dev<int32_t> dstarts(std::vector<int32_t>{0, cT}), dslots(std::vector<int32_t>{0});
     // tokens=0 forces exact scalar reference kernel; tokens=cT dispatches Chunked WY Tensor-Core prefill
+    CHECK_CUDA(blz_gdn_prefill_reserve(cVH, cDV));
     CHECK_CUDA(blz_gdn_recurrent_ex(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, 0, cKH, cVH, cDK, cDV, dst_ref.p,
                                     dout_ref.p, 1, 0));
     CHECK_CUDA(blz_gdn_recurrent_ex(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, cT, cKH, cVH, cDK, cDV, dst_wy.p,

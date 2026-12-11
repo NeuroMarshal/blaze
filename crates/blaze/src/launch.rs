@@ -301,6 +301,7 @@ impl LaunchOptions<'_> {
 
 pub struct ServingOptions<'a> {
     pub step_tokens: usize,
+    pub fair: crate::sched::FairShare,
     pub adaptive_verify: bool,
     pub queue: usize,
     pub vision: VisionMode,
@@ -317,7 +318,7 @@ pub struct ServingOptions<'a> {
 impl LaunchPlan {
     fn start_worker(
         self, runtime: &tokio::runtime::Runtime, path: &Path, text: Arc<Text>,
-        queue: usize, step_tokens: Option<usize>, adaptive: bool,
+        queue: usize, step_tokens: Option<usize>, fair: crate::sched::FairShare, adaptive: bool,
         load_standard: impl FnOnce(PreparedCheckpoint, RuntimeDefaults) -> Result<Engine>,
     ) -> Result<(Scheduler, usize)> {
         match self.backend {
@@ -333,8 +334,9 @@ impl LaunchPlan {
             ExecutionBackend::Standard => {
                 let e = load_standard(self.checkpoint, self.runtime)?;
                 let context = e.info.ctx_stride;
-                let cfg = SchedConfig::for_launch(self.speculation, self.draft_kind, self.draft_limits, self.mtp_head_cands,
+                let mut cfg = SchedConfig::for_launch(self.speculation, self.draft_kind, self.draft_limits, self.mtp_head_cands,
                     &e.info, &text, step_tokens.unwrap_or(e.info.max_chunk), queue, adaptive)?;
+                cfg.fair = fair;
                 Ok((Scheduler::start(e, cfg), context))
             }
         }
@@ -384,7 +386,7 @@ impl LaunchPlan {
         } else { None };
         let mut tower = None;
         let (sched, context) = self.start_worker(runtime, path, text.clone(), options.queue, Some(options.step_tokens),
-            options.adaptive_verify, |checkpoint, defaults| {
+            options.fair, options.adaptive_verify, |checkpoint, defaults| {
                 let bytes = tower_plan.as_ref().map_or(0, vision::TowerPlan::vram);
                 let e = load_layered(checkpoint, defaults, bytes)?;
                 if let Some(plan) = tower_plan {
@@ -429,7 +431,7 @@ impl LaunchPlan {
             options.cache_rows = 0;
         }
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let (sched, _) = self.start_worker(&runtime, path, text.clone(), 1, None, false, load_layered)?;
+        let (sched, _) = self.start_worker(&runtime, path, text.clone(), 1, None, crate::sched::FairShare::default(), false, load_layered)?;
         run_prompt(sched, &text, prompt, max_tokens)
     }
 }

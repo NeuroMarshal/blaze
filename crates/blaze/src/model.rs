@@ -2191,6 +2191,11 @@ impl Model {
         let ctx = cfg.max_positions.min(opts.max_tokens);
         let hcw = cfg.hc.as_ref().map(|hc| hc.count * h);
         let ple_c = cfg.ple.as_ref().and(hcw);
+        if let Some(g) = &cfg.gdn {
+            // the chunked GDN prefill's workspace is reserved here, never inside a forward: a cudaFree there waits for the
+            // whole device, and a pipeline stage spinning on its hand-off then deadlocks against it
+            check(unsafe { sys::blz_gdn_prefill_reserve(d.v_heads as c_int, g.v_dim as c_int) }, "GDN prefill workspace")?;
+        }
         let b = |n: usize| DevBuf::zeroed(n, s);
         let proj = b(t.max(opts.max_seqs) * proj_cols * 2)?;
         // PLE runs at the start of its layer, when proj holds nothing live: key -> proj -> gatedn.
