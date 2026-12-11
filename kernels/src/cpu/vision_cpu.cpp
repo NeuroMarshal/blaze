@@ -41,7 +41,7 @@ inline uint16_t f2bf(float f) {
 // Workers wait between jobs; run() hands out task indices dynamically and the calling thread works too.
 class Pool {
  public:
-  explicit Pool(int threads) : n_(std::max(threads, 1)) {
+  explicit Pool(int threads, const int* cancel = nullptr) : n_(std::max(threads, 1)), cancel_(cancel) {
     for (int t = 1; t < n_; ++t) workers_.emplace_back([this, t] { loop(t); });
   }
   ~Pool() {
@@ -54,11 +54,15 @@ class Pool {
     for (auto& w : workers_) w.join();
   }
   int size() const { return n_; }
+  bool cancelled() const { return cancel_ && __atomic_load_n(cancel_, __ATOMIC_RELAXED) != 0; }
 
   void run(int64_t tasks, const std::function<void(int64_t, int)>& fn) {
-    if (tasks <= 0) return;
+    if (tasks <= 0 || cancelled()) return;
     if (n_ == 1 || tasks == 1) {
-      for (int64_t i = 0; i < tasks; ++i) fn(i, 0);
+      for (int64_t i = 0; i < tasks; ++i) {
+        if (cancelled()) return;
+        fn(i, 0);
+      }
       return;
     }
     {
@@ -78,6 +82,7 @@ class Pool {
  private:
   void work(int t) {
     for (;;) {
+      if (cancelled()) break;
       const int64_t i = next_.fetch_add(1);
       if (i >= total_) break;
       (*fn_)(i, t);
@@ -99,6 +104,7 @@ class Pool {
   }
 
   int n_;
+  const int* cancel_ = nullptr;
   std::vector<std::thread> workers_;
   std::mutex m_;
   std::condition_variable cv_, done_;
@@ -211,6 +217,7 @@ void gemm(Pool& pool, std::vector<Scratch>& sc, const float* A, int64_t lda, con
     float* bp = sc[tid].b.data();
     const int np = (nc + NR - 1) / NR, mp = (mc + MR - 1) / MR;
     for (int k0 = 0; k0 < K; k0 += KC) {
+      if (pool.cancelled()) return;
       const int kc = std::min(KC, K - k0);
       for (int q = 0; q < np; ++q) {
         float* dst = bp + int64_t(q) * kc * NR;
@@ -407,6 +414,7 @@ void attention(Pool& pool, std::vector<Scratch>& sc, const AttnLayout& L, const 
     for (int p = 0; p < QB / MR; ++p)
       for (int i = 0; i < MR; ++i) qa[p][i] = q + int64_t(std::min(q0 + p * MR + i, n - 1)) * width + int64_t(h) * hd;
     for (int kb = 0; kb < L.nkb; ++kb) {
+      if ((kb & 3) == 0 && pool.cancelled()) return;
       // S = Q K^T for the 64 keys of the block
       for (int pq = 0; pq < KB / NR; ++pq) {
         const float* b = kp + (int64_t(h) * (L.nk / 16) + kb * (KB / NR) + pq) * hd * 16;
@@ -453,15 +461,16 @@ void attention(Pool& pool, std::vector<Scratch>& sc, const AttnLayout& L, const 
 
 }  // namespace
 
-extern "C" int blz_vis_cpu_encode(const blz_vis_weights* w, const uint16_t* pixels, int gh, int gw, int threads, uint16_t* out,
-                                  float* stages) {
+extern "C" int blz_vis_cpu_encode_cancel(const blz_vis_weights* w, const uint16_t* pixels, int gh, int gw, int threads,
+                                         uint16_t* out, float* stages, const int* cancel) {
   const blz_vis_cfg& c = w->cfg;
   const int H = c.hidden, heads = c.heads, hd = H / heads, merge = c.merge;
   if (H % heads || hd % 4 || hd > 128 || gh % merge || gw % merge || c.intermediate % 16 || H % 16 || c.out_hidden % 16) return 1;
+  if (cancel && __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0) return 2;
   const int n = gh * gw;
   const int kpatch = c.channels * c.temporal * c.patch * c.patch;
   const int unit = merge * merge, nm = n / unit, mh = H * unit;
-  Pool pool(threads);
+  Pool pool(threads, cancel);
   std::vector<Scratch> sc(pool.size());
   AttnLayout L{n, (n + KB - 1) / KB * KB, 0, heads, hd, (hd + 15) / 16};
   L.nkb = L.nk / KB;
@@ -485,13 +494,16 @@ extern "C" int blz_vis_cpu_encode(const blz_vis_weights* w, const uint16_t* pixe
     gemm(pool, sc, px.data(), kpatch, w->patch_w, n, H, kpatch, x.data(), H);
     embed_pos(pool, x.data(), w->patch_b, w->pos_table, c.side, gh, gw, merge, H);
   }
+  if (pool.cancelled()) return 2;
   if (stages) std::memcpy(stages, x.data(), sizeof(float) * nh);
   for (int l = 0; l < c.depth; ++l) {
+    if (pool.cancelled()) return 2;
     const blz_vis_layer& y = w->layers[l];
     layernorm(pool, x.data(), y.n1_w, y.n1_b, c.eps, n, H, xn.data());
     gemm(pool, sc, xn.data(), H, y.qkv_w, n, 3 * H, H, qkv.data(), 3 * H);
     qkv_rope(pool, L, qkv.data(), y.qkv_b, gw, merge, c.theta, q.data(), kp.data(), vp.data());
     attention(pool, sc, L, q.data(), kp.data(), vp.data(), ob.data());
+    if (pool.cancelled()) return 2;
     gemm(pool, sc, ob.data(), H, y.proj_w, n, H, H, xn.data(), H);
     bias_residual(pool, x.data(), xn.data(), y.proj_b, n, H);
     layernorm(pool, x.data(), y.n2_w, y.n2_b, c.eps, n, H, xn.data());
@@ -499,18 +511,26 @@ extern "C" int blz_vis_cpu_encode(const blz_vis_weights* w, const uint16_t* pixe
     bias_act(pool, hbuf.data(), y.fc1_b, n, c.intermediate, c.act_tanh ? 1 : 2);
     gemm(pool, sc, hbuf.data(), c.intermediate, y.fc2_w, n, H, c.intermediate, xn.data(), H);
     bias_residual(pool, x.data(), xn.data(), y.fc2_b, n, H);
+    if (pool.cancelled()) return 2;
     if (stages && l == 0) std::memcpy(stages + nh, x.data(), sizeof(float) * nh);
     if (stages && l == c.depth - 1) std::memcpy(stages + 2 * nh, x.data(), sizeof(float) * nh);
   }
+  if (pool.cancelled()) return 2;
   // patch merger: norm per patch, merge x merge neighbours side by side, MLP with the exact GELU
   layernorm(pool, x.data(), w->mrg_norm_w, w->mrg_norm_b, c.eps, n, H, xn.data());
   gemm(pool, sc, xn.data(), mh, w->mrg_fc1_w, nm, mh, mh, hbuf.data(), mh);
   bias_act(pool, hbuf.data(), w->mrg_fc1_b, nm, mh, 2);
+  if (pool.cancelled()) return 2;
   std::vector<float> res(int64_t(nm) * c.out_hidden);
   gemm(pool, sc, hbuf.data(), mh, w->mrg_fc2_w, nm, c.out_hidden, mh, res.data(), c.out_hidden);
   bias_act(pool, res.data(), w->mrg_fc2_b, nm, c.out_hidden, 0);
   rows(pool, int64_t(nm) * c.out_hidden, 1 << 16, [&](int64_t a, int64_t b) {
     for (int64_t i = a; i < b; ++i) out[i] = f2bf(res[i]);
   });
-  return 0;
+  return pool.cancelled() ? 2 : 0;
+}
+
+extern "C" int blz_vis_cpu_encode(const blz_vis_weights* w, const uint16_t* pixels, int gh, int gw, int threads, uint16_t* out,
+                                  float* stages) {
+  return blz_vis_cpu_encode_cancel(w, pixels, gh, gw, threads, out, stages, nullptr);
 }

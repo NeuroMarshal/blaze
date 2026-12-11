@@ -7,8 +7,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use blaze_sys as sys;
 use serde_json::Value;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 // configuration
 
@@ -839,11 +840,26 @@ impl CpuEncoder {
     }
 
     pub fn encode(&self, px: &[u16], gh: usize, gw: usize) -> Result<Vec<u16>> {
-        self.encode_stages(px, gh, gw, None)
+        self.encode_inner(px, gh, gw, None, None)
+    }
+
+    pub fn encode_cancellable(&self, px: &[u16], gh: usize, gw: usize, cancel: &AtomicI32) -> Result<Vec<u16>> {
+        self.encode_inner(px, gh, gw, None, Some(cancel))
     }
 
     /// `stages`: receives the activations after the position embedding, the first block and the last block (fp32).
     pub fn encode_stages(&self, px: &[u16], gh: usize, gw: usize, stages: Option<&mut Vec<f32>>) -> Result<Vec<u16>> {
+        self.encode_inner(px, gh, gw, stages, None)
+    }
+
+    fn encode_inner(
+        &self,
+        px: &[u16],
+        gh: usize,
+        gw: usize,
+        stages: Option<&mut Vec<f32>>,
+        cancel: Option<&AtomicI32>,
+    ) -> Result<Vec<u16>> {
         let c = &self.cfg;
         if px.len() != gh * gw * c.patch_dim() {
             bail!("{} pixel values for {} patches", px.len(), gh * gw);
@@ -856,7 +872,22 @@ impl CpuEncoder {
             }
             None => std::ptr::null_mut(),
         };
-        let rc = unsafe { sys::blz_vis_cpu_encode(&self.w, px.as_ptr(), gh as i32, gw as i32, self.threads as i32, out.as_mut_ptr(), dbg) };
+        let cancel_ptr = cancel.map_or(std::ptr::null(), |flag| flag.as_ptr() as *const std::ffi::c_int);
+        let rc = unsafe {
+            sys::blz_vis_cpu_encode_cancel(
+                &self.w,
+                px.as_ptr(),
+                gh as i32,
+                gw as i32,
+                self.threads as i32,
+                out.as_mut_ptr(),
+                dbg,
+                cancel_ptr,
+            )
+        };
+        if rc == 2 {
+            bail!("CPU vision encoder: cancelled");
+        }
         if rc != 0 {
             bail!("CPU vision encoder: unsupported shape (code {rc})");
         }
@@ -893,11 +924,55 @@ enum Encoder {
     Cpu(CpuEncoder),
 }
 
+/// Interruptible mutual-exclusion gate around `Vision::enc` so cancelled HTTP requests stop waiting before acquiring
+/// the encoder instead of piling up behind a multi-second CPU pass.
+struct EncoderGate {
+    busy: Mutex<bool>,
+    ready: Condvar,
+}
+
+struct GateGuard<'a>(&'a EncoderGate);
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.0.busy.lock() {
+            *busy = false;
+        }
+        self.0.ready.notify_one();
+    }
+}
+
+impl EncoderGate {
+    fn new() -> Self {
+        Self { busy: Mutex::new(false), ready: Condvar::new() }
+    }
+
+    fn acquire(&self, cancel: Option<&dyn Fn() -> bool>) -> Result<GateGuard<'_>> {
+        let mut busy = self.busy.lock().map_err(|_| anyhow!("vision encoder gate poisoned"))?;
+        loop {
+            if cancel.is_some_and(|f| f()) {
+                bail!("vision encoder: cancelled");
+            }
+            if !*busy {
+                *busy = true;
+                return Ok(GateGuard(self));
+            }
+            busy = match cancel {
+                Some(_) => self.ready.wait_timeout(busy, Duration::from_millis(25))
+                    .map_err(|_| anyhow!("vision encoder gate poisoned"))?.0,
+                None => self.ready.wait(busy)
+                    .map_err(|_| anyhow!("vision encoder gate poisoned"))?,
+            };
+        }
+    }
+}
+
 /// Image input of a served model: the processor settings of its checkpoint and the tower, serialized (one image at a
 /// time through the encoder).
 pub struct Vision {
     pub cfg: VisionConfig,
     pub settings: ImageSettings,
+    gate: EncoderGate,
     enc: Mutex<Encoder>,
     pub on_gpu: bool,
     /// one pass of the tower takes images up to this many patches together (an image above it alone), and at most
@@ -991,7 +1066,7 @@ impl TowerPlan {
             "blaze: vision tower: up to {batch_patches} patches{} in one pass",
             if batch_images < usize::MAX { format!(" and {batch_images} images") } else { String::new() }
         );
-        Ok(Vision { cfg, settings, enc: Mutex::new(enc), on_gpu, batch_patches, batch_images })
+        Ok(Vision { cfg, settings, gate: EncoderGate::new(), enc: Mutex::new(enc), on_gpu, batch_patches, batch_images })
     }
 }
 
@@ -1002,9 +1077,19 @@ impl Vision {
 
     /// The embeddings of several images in passes of the tower within its batch limits, in order.
     pub fn encode_many(&self, ps: &[&Patches]) -> Result<Vec<Vec<u16>>> {
+        self.encode_many_cancellable(ps, None)
+    }
+
+    /// Like `encode_many`, aborting before acquiring the encoder (and inside the CPU encoder) when `cancel` fires.
+    pub fn encode_many_cancellable(&self, ps: &[&Patches], cancel: Option<&AtomicI32>) -> Result<Vec<Vec<u16>>> {
         let mut out = Vec::with_capacity(ps.len());
+        let check = || cancel.is_some_and(|c| c.load(Ordering::Acquire) != 0);
+        let gate_cancel = cancel.map(|_| &check as &dyn Fn() -> bool);
         let mut i = 0;
         while i < ps.len() {
+            if check() {
+                bail!("vision encoder: cancelled");
+            }
             // the images that fit one pass (at least one)
             let mut j = i + 1;
             let mut patches = ps[i].grid_h * ps[i].grid_w;
@@ -1016,15 +1101,19 @@ impl Vision {
                 patches += p;
                 j += 1;
             }
+            let _gate = self.gate.acquire(gate_cancel)?;
             let enc = self.enc.lock().map_err(|_| anyhow!("vision encoder poisoned"))?;
             match &*enc {
                 Encoder::Gpu(e) => {
+                    if check() {
+                        bail!("vision encoder: cancelled");
+                    }
                     let items: Vec<(&[u16], usize, usize)> = ps[i..j].iter().map(|p| (p.pixels.as_slice(), p.grid_h, p.grid_w)).collect();
                     out.extend(e.encode_batch(&items, None)?);
                 }
                 Encoder::Cpu(e) => {
                     for p in &ps[i..j] {
-                        out.push(e.encode(&p.pixels, p.grid_h, p.grid_w)?);
+                        out.push(e.encode_inner(&p.pixels, p.grid_h, p.grid_w, None, cancel)?);
                     }
                 }
             }
@@ -1035,10 +1124,27 @@ impl Vision {
 
     /// The embeddings of one image: [tokens, out_hidden] bf16.
     pub fn encode(&self, p: &Patches) -> Result<Vec<u16>> {
+        self.encode_inner(p, None)
+    }
+
+    /// Like `encode`, aborting before acquiring the encoder (and inside the CPU encoder) when `cancel` becomes nonzero.
+    pub fn encode_cancellable(&self, p: &Patches, cancel: &AtomicI32) -> Result<Vec<u16>> {
+        self.encode_inner(p, Some(cancel))
+    }
+
+    fn encode_inner(&self, p: &Patches, cancel: Option<&AtomicI32>) -> Result<Vec<u16>> {
+        let check = || cancel.is_some_and(|c| c.load(Ordering::Acquire) != 0);
+        let gate_cancel = cancel.map(|_| &check as &dyn Fn() -> bool);
+        let _gate = self.gate.acquire(gate_cancel)?;
         let enc = self.enc.lock().map_err(|_| anyhow!("vision encoder poisoned"))?;
         match &*enc {
-            Encoder::Gpu(e) => e.encode(&p.pixels, p.grid_h, p.grid_w),
-            Encoder::Cpu(e) => e.encode(&p.pixels, p.grid_h, p.grid_w),
+            Encoder::Gpu(e) => {
+                if check() {
+                    bail!("vision encoder: cancelled");
+                }
+                e.encode(&p.pixels, p.grid_h, p.grid_w)
+            }
+            Encoder::Cpu(e) => e.encode_inner(&p.pixels, p.grid_h, p.grid_w, None, cancel),
         }
     }
 
@@ -1264,5 +1370,91 @@ mod tests {
         let img = RgbImage { w: 100, h: 80, data: vec![200; 100 * 80 * 3] };
         let out = resize_bicubic(&img, 64, 64);
         assert!(out.iter().all(|&v| v == 200));
+    }
+
+    #[test]
+    fn encoder_gate_aborts_when_cancelled_while_waiting() {
+        use std::sync::Arc;
+        let gate = Arc::new(EncoderGate::new());
+        let cancel = Arc::new(AtomicI32::new(0));
+        let hold = gate.acquire(None).unwrap();
+        let g2 = gate.clone();
+        let c2 = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            let check = || c2.load(Ordering::Acquire) != 0;
+            g2.acquire(Some(&check)).is_err()
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        cancel.store(1, Ordering::Release);
+        assert!(handle.join().unwrap(), "waiter should abort when cancelled");
+        drop(hold);
+        // Gate remains usable after a waiter cancels.
+        let _reacquired = gate.acquire(None).unwrap();
+    }
+
+    #[test]
+    fn cpu_vision_encode_respects_cancel_flag() {
+        let h = 16usize;
+        let inter = 16usize;
+        let out_h = 16usize;
+        let merge = 2usize;
+        let patch = 2usize;
+        let temporal = 1usize;
+        let channels = 3usize;
+        let kpatch = channels * temporal * patch * patch;
+        let mh = h * merge * merge;
+        let gh = 2usize;
+        let gw = 2usize;
+
+        let zeros = vec![0u16; mh * mh.max(out_h).max(3 * h).max(inter).max(kpatch).max(4 * h)];
+        let layer = sys::blz_vis_layer {
+            n1_w: zeros.as_ptr(), n1_b: zeros.as_ptr(),
+            qkv_w: zeros.as_ptr(), qkv_b: zeros.as_ptr(),
+            proj_w: zeros.as_ptr(), proj_b: zeros.as_ptr(),
+            n2_w: zeros.as_ptr(), n2_b: zeros.as_ptr(),
+            fc1_w: zeros.as_ptr(), fc1_b: zeros.as_ptr(),
+            fc2_w: zeros.as_ptr(), fc2_b: zeros.as_ptr(),
+        };
+        let w = sys::blz_vis_weights {
+            cfg: sys::blz_vis_cfg {
+                depth: 1,
+                hidden: h as i32,
+                heads: 4,
+                intermediate: inter as i32,
+                patch: patch as i32,
+                temporal: temporal as i32,
+                merge: merge as i32,
+                channels: channels as i32,
+                side: 2,
+                out_hidden: out_h as i32,
+                eps: 1e-6,
+                theta: 10000.0,
+                act_tanh: 1,
+            },
+            patch_w: zeros.as_ptr(),
+            patch_b: zeros.as_ptr(),
+            pos_table: zeros.as_ptr(),
+            layers: &layer,
+            mrg_norm_w: zeros.as_ptr(),
+            mrg_norm_b: zeros.as_ptr(),
+            mrg_fc1_w: zeros.as_ptr(),
+            mrg_fc1_b: zeros.as_ptr(),
+            mrg_fc2_w: zeros.as_ptr(),
+            mrg_fc2_b: zeros.as_ptr(),
+        };
+        let pixels = vec![0u16; gh * gw * kpatch];
+        let mut out = vec![0u16; (gh * gw / (merge * merge)) * out_h];
+
+        let cancel_on = AtomicI32::new(1);
+        let rc_cancel = unsafe {
+            sys::blz_vis_cpu_encode_cancel(&w, pixels.as_ptr(), gh as i32, gw as i32, 2, out.as_mut_ptr(), std::ptr::null_mut(), cancel_on.as_ptr() as *const i32)
+        };
+        assert_eq!(rc_cancel, 2);
+
+        let cancel_off = AtomicI32::new(0);
+        let rc_ok = unsafe {
+            sys::blz_vis_cpu_encode_cancel(&w, pixels.as_ptr(), gh as i32, gw as i32, 2, out.as_mut_ptr(), std::ptr::null_mut(), cancel_off.as_ptr() as *const i32)
+        };
+        assert_eq!(rc_ok, 0);
     }
 }

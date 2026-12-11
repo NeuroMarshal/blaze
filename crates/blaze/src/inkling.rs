@@ -28,6 +28,8 @@ impl Options {
 
         ensure!(!launch.remote_stage, "this checkpoint requires local pipeline stages");
         ensure!(launch.vision != VisionMode::Cpu, "this checkpoint requires --vision gpu, auto or off");
+        ensure!(launch.host_cache_rows == 0,
+            "--prompt-cache-host-slots {}: relative Attention has no host-RAM prefix state tier", launch.host_cache_rows);
         ensure!(launch.yarn_factor.is_none_or(|factor| factor == 1.0),
             "YaRN cannot scale this checkpoint's relative attention");
         ensure!(launch.speculation != Method::Eagle,

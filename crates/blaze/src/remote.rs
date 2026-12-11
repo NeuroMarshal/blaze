@@ -400,6 +400,8 @@ struct StageOptions {
     max_chunk: usize,
     max_seqs: usize,
     cache_rows: usize,
+    #[serde(default)]
+    host_cache_rows: usize,
     max_verify: usize,
     full_logits: bool,
     graphs: bool,
@@ -413,7 +415,7 @@ impl StageOptions {
             prefill_attention: opts.prefill_attention, verify_attention: opts.verify_attention,
             attn_f16_acc: opts.attn_f16_acc, prefill_a16: opts.prefill_a16, gemm: opts.gemm,
             max_context: opts.max_context, yarn_factor: opts.yarn_factor, max_tokens: opts.max_tokens,
-            max_chunk: opts.max_chunk, max_seqs: opts.max_seqs, cache_rows: opts.cache_rows,
+            max_chunk: opts.max_chunk, max_seqs: opts.max_seqs, cache_rows: opts.cache_rows, host_cache_rows: opts.host_cache_rows,
             max_verify: opts.max_verify, full_logits: opts.full_logits, graphs,
         }
     }
@@ -442,6 +444,7 @@ impl StageOptions {
         opts.max_chunk = self.max_chunk;
         opts.max_seqs = self.max_seqs;
         opts.cache_rows = self.cache_rows;
+        opts.host_cache_rows = self.host_cache_rows;
         opts.max_verify = self.max_verify;
         opts.full_logits = self.full_logits;
         Ok(())

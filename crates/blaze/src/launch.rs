@@ -136,6 +136,7 @@ pub struct LaunchOptions<'a> {
     pub remote_stage: bool,
     pub max_seqs: usize,
     pub cache_rows: usize,
+    pub host_cache_rows: usize,
     pub context: Option<usize>,
     pub yarn_factor: Option<f64>,
     pub chunk: usize,
@@ -560,7 +561,7 @@ mod tests {
 
     fn options() -> LaunchOptions<'static> {
         LaunchOptions {
-            graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, cache_rows: 4,
+            graphs: true, tp: 1, pp: 2, remote_stage: false, max_seqs: 1, cache_rows: 4, host_cache_rows: 0,
             context: Some(8192), yarn_factor: None, chunk: 1024,
             runtime: RuntimeOverrides { kv_dtype: Some(KvDtype::Nvfp4FourOverSix), ..Default::default() }, kv_host: false,
             mtp_window: 0, kv_tokens: None,

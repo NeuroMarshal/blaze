@@ -350,7 +350,12 @@ impl Runner {
             Cmd::CopyState(src, dst) => {
                 self.model.copy_state(src, dst)?;
                 if let Some(d) = &self.draft {
-                    d.copy_state(src, dst, &self.model.stream)?;
+                    let vram_rows = self.model.vram_state_rows();
+                    if src < vram_rows && dst < vram_rows {
+                        d.copy_state(src, dst, &self.model.stream)?;
+                    } else if dst < self.model.opts.max_seqs {
+                        d.reset_state(dst, &self.model.stream)?;
+                    }
                 }
                 Reply::Done
             }
@@ -444,6 +449,7 @@ pub struct Info {
     pub ctx_stride: usize,
     pub vocab: usize,
     pub cache_rows: usize,
+    pub host_cache_rows: usize,
     /// KV slots per page (a sequence takes whole pages; snapshots end on a page boundary)
     pub page: usize,
     /// context above which the step selects (QSA); usize::MAX: never
@@ -465,6 +471,10 @@ pub struct Info {
 impl Info {
     pub(crate) fn step_capacity(&self) -> usize {
         self.max_chunk.max(self.max_seqs).max(self.max_seqs * self.max_verify)
+    }
+
+    pub(crate) fn total_cache_rows(&self) -> usize {
+        self.cache_rows + self.host_cache_rows
     }
 }
 
@@ -515,6 +525,7 @@ pub struct Engine {
     pages: crate::kv::PagePool,
     free_rows: Vec<usize>,
     free_cache_rows: Vec<usize>,
+    free_host_cache_rows: Vec<usize>,
     prefixes: PrefixCache<Snapshot>,
     /// commands sent ahead of the next broadcast
     deferred: std::cell::RefCell<Vec<Deferred>>,
@@ -720,6 +731,7 @@ fn worker_main(
                 ctx_stride: r.model.ctx_stride(),
                 vocab: r.model.cfg.vocab,
                 cache_rows: r.model.opts.cache_rows,
+                host_cache_rows: r.model.opts.host_cache_rows,
                 page: r.model.page_size(),
                 qsa_budget: r.model.qsa_budget(),
                 draft_window: r.draft.as_ref().map_or(0, |d| d.window()),
@@ -734,7 +746,7 @@ fn worker_main(
                                                    info.page as f32, info.qsa_budget.min(1 << 24) as f32,
                                                    info.draft_window as f32, info.tree_levels as f32,
                                                    info.max_verify as f32, info.tree_width as f32, info.max_pen as f32,
-                                                   info.draft_binary_head as u8 as f32])));
+                                                   info.draft_binary_head as u8 as f32, info.host_cache_rows as f32])));
             r
         }
         Err(e) => {
@@ -952,7 +964,10 @@ impl Engine {
                     // every rank (a stage on another machine with its own options too) holds the same pool and context
                     if let Some(i) = &info {
                         let i: &Info = i;
-                        if (i.max_tokens, i.max_seqs, i.ctx_stride, i.page, i.cache_rows) != (v[0] as usize, v[1] as usize, v[3] as usize, v[6] as usize, v[5] as usize) {
+                        let host_cache_rows = v.get(14).copied().unwrap_or(0.0) as usize;
+                        if (i.max_tokens, i.max_seqs, i.ctx_stride, i.page, i.cache_rows, i.host_cache_rows)
+                            != (v[0] as usize, v[1] as usize, v[3] as usize, v[6] as usize, v[5] as usize, host_cache_rows)
+                        {
                             first_err.get_or_insert(anyhow!(
                                 "ranks disagree: KV {} / {} tokens, sequences {} / {}, context {} / {} (give every stage the same options)",
                                 i.max_tokens, v[0], i.max_seqs, v[1], i.ctx_stride, v[3]
@@ -966,6 +981,7 @@ impl Engine {
                         ctx_stride: v[3] as usize,
                         vocab: v[4] as usize,
                         cache_rows: v[5] as usize,
+                        host_cache_rows: v.get(14).copied().unwrap_or(0.0) as usize,
                         page: v[6] as usize,
                         qsa_budget: if v[7] as usize >= 1 << 24 { usize::MAX } else { v[7] as usize },
                         draft_window: v[8] as usize,
@@ -988,6 +1004,7 @@ impl Engine {
         let info = info.unwrap();
         // the first rank of the last stage: its group holds the head
         let lead = if stages > 1 { world - tp } else { 0 };
+        let vram_end = info.max_seqs + info.cache_rows;
         let mut engine = Self {
             lead,
             ple_ranks,
@@ -997,8 +1014,9 @@ impl Engine {
             last_verify: Vec::new(),
             pages: crate::kv::PagePool::with_layout(info.max_tokens, info.page, opts.kv_layout)?,
             free_rows: (0..info.max_seqs).rev().collect(),
-            free_cache_rows: (info.max_seqs..info.max_seqs + info.cache_rows).rev().collect(),
-            prefixes: PrefixCache::new(info.cache_rows),
+            free_cache_rows: (info.max_seqs..vram_end).rev().collect(),
+            free_host_cache_rows: (vram_end..vram_end + info.host_cache_rows).rev().collect(),
+            prefixes: PrefixCache::new(info.total_cache_rows()),
             deferred: Default::default(),
             watch,
             info,
@@ -1145,6 +1163,10 @@ impl Engine {
         self.free_rows.push(seq.row);
     }
 
+    fn is_vram_cache_row(&self, row: usize) -> bool {
+        row >= self.info.max_seqs && row < self.info.max_seqs + self.info.cache_rows
+    }
+
     pub(crate) fn cache_prefix(
         &mut self, seq: &Seq, tokens: Vec<i64>, kind: SnapKind, uncached_branch: bool, draft_history_start: Option<usize>,
     ) -> Result<()> {
@@ -1157,11 +1179,41 @@ impl Engine {
         if let Some(snapshot) = evicted {
             self.release_snapshot(snapshot);
         }
-        let row = self.free_cache_rows.pop().context("missing prefix cache state row")?;
-        if let Err(err) = self.broadcast(|| Cmd::CopyState(seq.row, row)) {
-            self.free_cache_rows.push(row);
-            return Err(err);
-        }
+        let (row, draft_history_start) = if let Some(row) = self.free_cache_rows.pop() {
+            if let Err(err) = self.broadcast(|| Cmd::CopyState(seq.row, row)) {
+                self.free_cache_rows.push(row);
+                return Err(err);
+            }
+            (row, draft_history_start)
+        } else if let Some(host_row) = self.free_host_cache_rows.pop() {
+            let max_seqs = self.info.max_seqs;
+            let vram_end = max_seqs + self.info.cache_rows;
+            if let Some(victim_id) = self.prefixes.lowest_worth_id(|s| s.row >= max_seqs && s.row < vram_end) {
+                let vram_row = self.prefixes.get_by_id(victim_id).expect("VRAM victim exists").row;
+                if let Err(err) = self.broadcast(|| Cmd::CopyState(vram_row, host_row)) {
+                    self.free_host_cache_rows.push(host_row);
+                    return Err(err);
+                }
+                {
+                    let victim = self.prefixes.get_by_id_mut(victim_id).expect("VRAM victim exists");
+                    victim.row = host_row;
+                    victim.draft_history_start = None;
+                }
+                if let Err(err) = self.broadcast(|| Cmd::CopyState(seq.row, vram_row)) {
+                    self.free_cache_rows.push(vram_row);
+                    return Err(err);
+                }
+                (vram_row, draft_history_start)
+            } else {
+                if let Err(err) = self.broadcast(|| Cmd::CopyState(seq.row, host_row)) {
+                    self.free_host_cache_rows.push(host_row);
+                    return Err(err);
+                }
+                (host_row, None)
+            }
+        } else {
+            bail!("missing prefix cache state row");
+        };
         let slots = self.pages.share(&seq.slots);
         self.prefixes.insert(insertion, tokens, Snapshot { row, slots, draft_history_start }, kind);
         Ok(())
@@ -1169,7 +1221,11 @@ impl Engine {
 
     fn release_snapshot(&mut self, snap: Snapshot) {
         self.pages.release(snap.slots);
-        self.free_cache_rows.push(snap.row);
+        if self.is_vram_cache_row(snap.row) {
+            self.free_cache_rows.push(snap.row);
+        } else {
+            self.free_host_cache_rows.push(snap.row);
+        }
     }
 
     fn validate_step(&self, seqs: &[&mut Seq], tokens: &[&[i64]], readout: Readout, pens: Option<&[Penalty]>) -> Result<Vec<Span>> {
@@ -1813,10 +1869,10 @@ mod tests {
             let mut engine = Engine {
                 workers: Vec::new(), input_device: 0, last_verify: Vec::new(),
                 pages: crate::kv::PagePool::with_layout(16, 4, layout).unwrap(),
-                free_rows: Vec::new(), free_cache_rows: Vec::new(), prefixes: PrefixCache::new(0),
+                free_rows: Vec::new(), free_cache_rows: Vec::new(), free_host_cache_rows: Vec::new(), prefixes: PrefixCache::new(0),
                 deferred: Default::default(), ple_ranks: 0..0, lead: 0, watch: Watch::new(0, Vec::new(), 0), pp_chunk: 0,
                 info: Info { max_tokens: 16, max_seqs: 2, max_chunk: 8, ctx_stride: 8, vocab: 32,
-                    cache_rows: 0, page: 4, qsa_budget: usize::MAX, draft_window: 0, draft_binary_head: false, tree_levels: 1,
+                    cache_rows: 0, host_cache_rows: 0, page: 4, qsa_budget: usize::MAX, draft_window: 0, draft_binary_head: false, tree_levels: 1,
                     max_verify: 2, max_pen: 64, tree_width: 2 },
             };
             let mut a = Seq { row: 0, slots: Vec::new(), mm: None, draft_history_start: None };
@@ -1854,5 +1910,124 @@ mod tests {
         assert!(CommitRows::Path(&[0, 1, 3]).validate(4, Some(&parents)).is_ok());
         assert!(CommitRows::Path(&[0, 2]).validate(4, None).is_err());
         assert!(CommitRows::Path(&[0, 1]).validate(4, Some(&parents[..1])).is_err());
+    }
+
+    #[test]
+    fn two_tier_prefix_cache_demotes_to_host_ram_and_restores_cleanly() {
+        use super::{Cmd, Reply, Worker};
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+        use crate::prefix_cache::SnapKind;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (rep_tx, rep_rx) = mpsc::channel();
+        let copies = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+        let copies_w = copies.clone();
+        let handle = thread::spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    Cmd::CopyState(src, dst) => {
+                        copies_w.lock().unwrap().push((src, dst));
+                        let _ = rep_tx.send(Ok(Reply::Done));
+                    }
+                    Cmd::Quit => {
+                        let _ = rep_tx.send(Ok(Reply::Done));
+                        break;
+                    }
+                    _ => {
+                        let _ = rep_tx.send(Ok(Reply::Done));
+                    }
+                }
+            }
+        });
+
+        let max_seqs = 2;
+        let cache_rows = 2;
+        let host_cache_rows = 2;
+        let vram_end = max_seqs + cache_rows;
+        let mut engine = Engine {
+            workers: vec![Worker { tx: cmd_tx, rx: rep_rx, handle: Some(handle) }],
+            ple_ranks: 0..0,
+            input_device: 0,
+            last_verify: Vec::new(),
+            pages: crate::kv::PagePool::with_layout(128, 4, crate::kv::KvLayout::Paged).unwrap(),
+            free_rows: (0..max_seqs).rev().collect(),
+            free_cache_rows: (max_seqs..vram_end).rev().collect(),
+            free_host_cache_rows: (vram_end..vram_end + host_cache_rows).rev().collect(),
+            prefixes: PrefixCache::new(cache_rows + host_cache_rows),
+            deferred: Default::default(),
+            lead: 0,
+            watch: Watch::new(1, Vec::new(), 0),
+            pp_chunk: 0,
+            info: Info {
+                max_tokens: 128, max_seqs, max_chunk: 16, ctx_stride: 32, vocab: 64,
+                cache_rows, host_cache_rows, page: 4, qsa_budget: usize::MAX, draft_window: 16,
+                draft_binary_head: false, tree_levels: 0, max_verify: 2, max_pen: 64, tree_width: 0,
+            },
+        };
+
+        let make_seq = |engine: &mut Engine, rows: usize| -> Seq {
+            let mut s = engine.open_cached(None, true).unwrap();
+            engine.pages.extend(&mut s.slots, rows);
+            s
+        };
+
+        // Insert prefix A (len 4, row 2) and prefix B (len 8, row 3) — fills VRAM tier [2, 3].
+        let seq_a = make_seq(&mut engine, 4);
+        let tok_a = vec![1, 2, 3, 4];
+        engine.cache_prefix(&seq_a, tok_a.clone(), SnapKind::Prompt, true, Some(0)).unwrap();
+        engine.close(seq_a);
+
+        let seq_b = make_seq(&mut engine, 8);
+        let tok_b = vec![10, 11, 12, 13, 14, 15, 16, 17];
+        engine.cache_prefix(&seq_b, tok_b.clone(), SnapKind::Prompt, true, Some(0)).unwrap();
+        engine.close(seq_b);
+
+        assert_eq!(engine.prefixes.len(), 2);
+        assert!(engine.free_cache_rows.is_empty());
+        assert_eq!(engine.free_host_cache_rows.len(), 2);
+        let free_after_ab = engine.free_page_count();
+
+        // Insert prefix C (len 8): VRAM is full -> demotes A (lowest worth: 4 < 8) from VRAM row 2 to Host row 4,
+        // keeps A's KV page pinned, and saves C into freed VRAM row 2.
+        let seq_c = make_seq(&mut engine, 8);
+        let tok_c = vec![20, 21, 22, 23, 24, 25, 26, 27];
+        engine.cache_prefix(&seq_c, tok_c.clone(), SnapKind::Prompt, true, Some(0)).unwrap();
+        engine.close(seq_c);
+
+        assert_eq!(engine.prefixes.len(), 3);
+        assert!(engine.free_cache_rows.is_empty());
+        assert_eq!(engine.free_host_cache_rows.len(), 1);
+        assert_eq!(engine.free_page_count(), free_after_ab - 2, "demoted snapshot A must keep its KV page");
+
+        // Demoted prefix A lives in host row 4 with draft_history_start cleared, and restores cleanly.
+        let hit_a = engine.prefix(&[1, 2, 3, 4, 99]).unwrap();
+        assert_eq!(hit_a.tokens, 4);
+        let snap_a = engine.prefixes.get(hit_a).unwrap();
+        assert_eq!(snap_a.row, 4);
+        assert_eq!(snap_a.draft_history_start, None);
+        let restored = engine.open_cached(Some(hit_a), true).unwrap();
+        assert_eq!(restored.len(), 4);
+        assert_eq!(restored.draft_history_start, None);
+        engine.close(restored);
+
+        // Verify exact CopyState order: A->2, B->3, demote 2->4, C->2, restore 4->0.
+        assert_eq!(*copies.lock().unwrap(), vec![(0, 2), (0, 3), (2, 4), (0, 2), (4, 0)]);
+
+        // Fill the remaining host slot with D (len 8), then force full eviction with E (len 12).
+        let seq_d = make_seq(&mut engine, 8);
+        engine.cache_prefix(&seq_d, vec![30, 31, 32, 33, 34, 35, 36, 37], SnapKind::Prompt, true, Some(0)).unwrap();
+        engine.close(seq_d);
+        assert_eq!(engine.prefixes.len(), 4);
+        assert!(engine.free_host_cache_rows.is_empty());
+
+        let pages_before_e = engine.free_page_count();
+        let seq_e = make_seq(&mut engine, 12);
+        engine.cache_prefix(&seq_e, (40..52).collect(), SnapKind::Prompt, true, Some(0)).unwrap();
+        engine.close(seq_e);
+        assert_eq!(engine.prefixes.len(), 4);
+        assert!(engine.free_cache_rows.is_empty());
+        assert!(engine.free_host_cache_rows.is_empty());
+        assert!(engine.free_page_count() < pages_before_e);
     }
 }

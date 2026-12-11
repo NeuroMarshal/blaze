@@ -336,8 +336,11 @@ pub struct Options {
     pub l2_prefetch_mib: Option<usize>,
     /// Keep the full logits of every step (tensor parallelism otherwise exchanges only each shard's best token).
     pub full_logits: bool,
-    /// Extra recurrent-state rows (GDN, PLE) for prefix-cache snapshots, after the max_seqs rows of live sequences.
+    /// Extra recurrent-state rows (GDN, PLE) in VRAM for hot prefix-cache snapshots, after the max_seqs rows of live sequences.
     pub cache_rows: usize,
+    /// Extra recurrent-state rows in host RAM for warm prefix-cache snapshots, demoted from VRAM when `cache_rows` fills
+    /// (rows `max_seqs + cache_rows .. max_seqs + cache_rows + host_cache_rows`; allocated lazily on demand).
+    pub host_cache_rows: usize,
     /// CPU threads reading PLE n-gram rows from the checkpoint (random reads: more threads, more reads in flight)
     pub ple_threads: usize,
     /// GiB of RAM for the PLE row cache
@@ -931,6 +934,10 @@ pub struct Model {
     img_segs: std::cell::RefCell<Vec<crate::mm::ImgSeg>>,
     /// which position stream (0 temporal, 1 height, 2 width) each rotary frequency takes (M-RoPE)
     mrope_comp: DevBuf,
+    /// Number of VRAM sequence-state rows (`opts.max_seqs + opts.cache_rows`).
+    vram_state_rows: usize,
+    /// Lazy host-RAM snapshots of recurrent state for rows `vram_state_rows .. vram_state_rows + opts.host_cache_rows`.
+    host_state: RefCell<Vec<Option<Vec<u8>>>>,
 }
 
 /// Assign rotary frequencies by stream using interleaved t/h/w frequencies or one contiguous section per stream.
@@ -1581,6 +1588,8 @@ impl Model {
         let (kv, qsa_comp) = alloc_kv(&opts, &cfg, kv_row, n_full, s)?;
         let kv_global = DevBuf::from_slice(&[1.0f32])?;
         let state_rows = opts.max_seqs.checked_add(opts.cache_rows).context("sequence state row count overflows")?;
+        let _total_state_rows = state_rows.checked_add(opts.host_cache_rows).context("host prefix-cache state row count overflows")?;
+        let host_cache_rows = opts.host_cache_rows;
         let mut qsa_ring = Vec::new();
         let (mut qsa_record, mut qsa_ring_save) = (Vec::new(), Vec::new());
         if let Some(q) = &cfg.qsa {
@@ -1884,6 +1893,8 @@ impl Model {
             mrope_step: Cell::new(false),
             img_segs: Default::default(),
             mrope_comp,
+            vram_state_rows: state_rows,
+            host_state: RefCell::new(vec![None; host_cache_rows]),
         };
         // the tensor-core GEMVs' launches for this device and these shapes (cached; measured once per new shape)
         let mut weights = model.lm_head.tune_weights();
@@ -2057,7 +2068,7 @@ impl Model {
         let per_token = self.kv_token_bytes(pool_bytes);
         let positions = self.cfg.max_positions;
         // contexts the pools serve at most: every live sequence and every prompt-cache snapshot at full length
-        let cap = (self.opts.max_seqs + self.opts.cache_rows).max(1) * positions;
+        let cap = (self.opts.max_seqs + self.opts.cache_rows + self.opts.host_cache_rows).max(1) * positions;
         let mut tokens = budget / per_token;
         let host = self.opts.kv_host;
         if host {
@@ -2468,7 +2479,24 @@ impl Model {
         Ok(())
     }
 
+    pub(crate) fn vram_state_rows(&self) -> usize {
+        self.vram_state_rows
+    }
+
+    fn state_row_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let _ = self.state_buffers(|_, bytes| {
+            total += bytes;
+            Ok(())
+        });
+        if self.ple_state.is_some() {
+            total += 16;
+        }
+        total
+    }
+
     pub fn reset_state(&self, slot: usize) -> Result<()> {
+        ensure!(slot < self.vram_state_rows, "reset_state row {slot} exceeds VRAM state rows {}", self.vram_state_rows);
         self.state_buffers(|buffer, bytes| check(unsafe {
             sys::cudaMemsetAsync(buffer.at::<u8>(slot * bytes).cast(), 0, bytes, self.stream.0)
         }, "reset sequence state"))?;
@@ -2920,21 +2948,109 @@ impl Model {
         Ok(unsafe { std::slice::from_raw_parts(staging.host_ptr().cast::<T>(), count) }.to_vec())
     }
 
-    /// Copy the recurrent state (GDN conv and recurrent, PLE conv and n-gram history) of row `src` to row `dst`.
+    /// Copy the recurrent state (GDN conv and recurrent, QSA ring, PLE conv and n-gram history) of row `src` to row
+    /// `dst`. Rows `< vram_state_rows` live in VRAM; rows `>= vram_state_rows` live in host RAM (allocated lazily).
     pub fn copy_state(&self, src: usize, dst: usize) -> Result<()> {
+        let vram = self.vram_state_rows;
+        let total = vram + self.opts.host_cache_rows;
+        ensure!(src < total && dst < total, "state copy row out of range: src={src}, dst={dst}, total={total}");
+        if src == dst {
+            return Ok(());
+        }
+        let row_total = self.state_row_bytes();
+        if row_total == 0 {
+            return Ok(());
+        }
         let s = &self.stream;
-        let copy = |buf: &DevBuf, row_bytes: usize| -> Result<()> {
-            check(
-                unsafe {
-                    sys::cudaMemcpyAsync(buf.at::<u8>(dst * row_bytes).cast(), buf.at::<u8>(src * row_bytes).cast(), row_bytes,
-                                         sys::MEMCPY_D2D, s.0)
-                },
-                "state copy",
-            )
-        };
-        self.state_buffers(&copy)?;
-        if let Some((_, hist)) = &self.ple_state {
-            copy(hist, 16)?;
+        match (src < vram, dst < vram) {
+            (true, true) => {
+                let copy = |buf: &DevBuf, row_bytes: usize| -> Result<()> {
+                    check(
+                        unsafe {
+                            sys::cudaMemcpyAsync(
+                                buf.at::<u8>(dst * row_bytes).cast(),
+                                buf.at::<u8>(src * row_bytes).cast(),
+                                row_bytes,
+                                sys::MEMCPY_D2D,
+                                s.0,
+                            )
+                        },
+                        "state copy",
+                    )
+                };
+                self.state_buffers(&copy)?;
+                if let Some((_, hist)) = &self.ple_state {
+                    copy(hist, 16)?;
+                }
+            }
+            (true, false) => {
+                let mut host = self.host_state.borrow_mut();
+                let slot = host[dst - vram].get_or_insert_with(|| vec![0u8; row_total]);
+                debug_assert_eq!(slot.len(), row_total);
+                let mut off = 0usize;
+                let mut copy_d2h = |buf: &DevBuf, row_bytes: usize| -> Result<()> {
+                    check(
+                        unsafe {
+                            sys::cudaMemcpyAsync(
+                                slot[off..off + row_bytes].as_mut_ptr().cast(),
+                                buf.at::<u8>(src * row_bytes).cast(),
+                                row_bytes,
+                                sys::MEMCPY_D2H,
+                                s.0,
+                            )
+                        },
+                        "state demote D2H",
+                    )?;
+                    off += row_bytes;
+                    Ok(())
+                };
+                self.state_buffers(&mut copy_d2h)?;
+                if let Some((_, hist)) = &self.ple_state {
+                    copy_d2h(hist, 16)?;
+                }
+                debug_assert_eq!(off, row_total);
+                // Complete pageable D2H before returning so the caller may immediately overwrite `src`.
+                s.sync()?;
+            }
+            (false, true) => {
+                let host = self.host_state.borrow();
+                let slot = host[src - vram]
+                    .as_ref()
+                    .with_context(|| format!("host state slot {} was never populated", src - vram))?;
+                debug_assert_eq!(slot.len(), row_total);
+                let mut off = 0usize;
+                let mut copy_h2d = |buf: &DevBuf, row_bytes: usize| -> Result<()> {
+                    check(
+                        unsafe {
+                            sys::cudaMemcpyAsync(
+                                buf.at::<u8>(dst * row_bytes).cast(),
+                                slot[off..off + row_bytes].as_ptr().cast(),
+                                row_bytes,
+                                sys::MEMCPY_H2D,
+                                s.0,
+                            )
+                        },
+                        "state restore H2D",
+                    )?;
+                    off += row_bytes;
+                    Ok(())
+                };
+                self.state_buffers(&mut copy_h2d)?;
+                if let Some((_, hist)) = &self.ple_state {
+                    copy_h2d(hist, 16)?;
+                }
+                debug_assert_eq!(off, row_total);
+                // Complete pageable H2D before `slot` could be overwritten by a subsequent demotion.
+                s.sync()?;
+            }
+            (false, false) => {
+                let mut host = self.host_state.borrow_mut();
+                let src_data = host[src - vram]
+                    .as_ref()
+                    .with_context(|| format!("host state slot {} was never populated", src - vram))?
+                    .clone();
+                host[dst - vram] = Some(src_data);
+            }
         }
         Ok(())
     }

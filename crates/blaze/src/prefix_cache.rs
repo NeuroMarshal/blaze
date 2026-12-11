@@ -175,6 +175,22 @@ impl<S> PrefixCache<S> {
         self.entries.iter().find(|entry| entry.id == hit.id).map(|entry| &entry.snap)
     }
 
+    pub(crate) fn lowest_worth_id(&self, pred: impl Fn(&S) -> bool) -> Option<u64> {
+        self.entries
+            .iter()
+            .filter(|e| pred(&e.snap))
+            .min_by(|a, b| a.worth.total_cmp(&b.worth))
+            .map(|e| e.id)
+    }
+
+    pub(crate) fn get_by_id(&self, id: u64) -> Option<&S> {
+        self.entries.iter().find(|entry| entry.id == id).map(|entry| &entry.snap)
+    }
+
+    pub(crate) fn get_by_id_mut(&mut self, id: u64) -> Option<&mut S> {
+        self.entries.iter_mut().find(|entry| entry.id == id).map(|entry| &mut entry.snap)
+    }
+
     pub(crate) fn touch(&mut self, hit: PrefixHit, refresh_worth: bool) {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == hit.id) else { return };
         entry.last_use_epoch = self.epoch;
@@ -622,5 +638,24 @@ mod tests {
             assert!(cache.iter().any(|e| e.tokens[0] == key_id("main-point")));
             assert!(cache.iter().any(|e| e.tokens[0] == key_id("other-point")));
         }
+    }
+
+    #[test]
+    fn lowest_worth_id_filters_to_vram_tier_and_updates_in_place() {
+        let mut cache = PrefixCache::new(4);
+        // Simulate VRAM rows [2, 3] and Host RAM rows [4, 5].
+        for (tok, row) in [(vec![1, 2], 2usize), (vec![3, 4, 5, 6], 3usize), (vec![7], 4usize)] {
+            let (ins, evicted) = cache.prepare_insert(&tok, SnapKind::Prompt, false).unwrap();
+            assert!(evicted.is_none());
+            cache.insert(ins, tok, row, SnapKind::Prompt);
+        }
+        // Row 4 (host) has fewer tokens (lower worth) than row 2 (VRAM), but predicate restricts to VRAM [2, 4).
+        let victim_id = cache.lowest_worth_id(|&r| (2..4).contains(&r)).unwrap();
+        assert_eq!(cache.get_by_id(victim_id), Some(&2));
+        *cache.get_by_id_mut(victim_id).unwrap() = 5;
+        assert_eq!(cache.get_by_id(victim_id), Some(&5));
+        // Now only row 3 remains in VRAM [2, 4).
+        let next_victim = cache.lowest_worth_id(|&r| (2..4).contains(&r)).unwrap();
+        assert_eq!(cache.get_by_id(next_victim), Some(&3));
     }
 }

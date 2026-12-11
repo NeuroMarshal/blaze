@@ -4,8 +4,174 @@ use super::*;
 use crate::mm::{EmbedCache, ImageEmbeds, MmInput, hash_bytes, image_hash};
 use crate::vision::{ImageSettings, Overrides, RgbImage, Vision, decode_image, preprocess};
 use base64::Engine as _;
+use std::collections::HashMap;
 use std::io::Read;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
+
+type EncodeResult = std::result::Result<Arc<Vec<u16>>, String>;
+
+struct InFlightEntry {
+    waiters: usize,
+    cancel: Arc<AtomicI32>,
+    rx: tokio::sync::watch::Receiver<Option<EncodeResult>>,
+}
+
+struct InFlightTicket {
+    key: u64,
+    cancel: Arc<AtomicI32>,
+    rx: tokio::sync::watch::Receiver<Option<EncodeResult>>,
+}
+
+enum InFlightAcquire {
+    Cached(Arc<Vec<u16>>),
+    Joined(InFlightTicket),
+    Started(InFlightTicket, tokio::sync::watch::Sender<Option<EncodeResult>>),
+}
+
+#[derive(Default)]
+struct InFlightTable {
+    map: std::sync::Mutex<HashMap<u64, InFlightEntry>>,
+}
+
+impl InFlightTable {
+    /// Lock order is always `in_flight` -> `cache` so cache hits and in-flight registration are atomic.
+    fn lookup(&self, cache: &std::sync::Mutex<EmbedCache>, key: u64) -> Option<InFlightAcquire> {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(emb) = cache.lock().ok().and_then(|mut c| c.get(key)) {
+            return Some(InFlightAcquire::Cached(emb));
+        }
+        if let Some(entry) = map.get_mut(&key) {
+            entry.waiters += 1;
+            return Some(InFlightAcquire::Joined(InFlightTicket {
+                key,
+                cancel: entry.cancel.clone(),
+                rx: entry.rx.clone(),
+            }));
+        }
+        None
+    }
+
+    fn acquire(&self, cache: &std::sync::Mutex<EmbedCache>, key: u64) -> InFlightAcquire {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(emb) = cache.lock().ok().and_then(|mut c| c.get(key)) {
+            return InFlightAcquire::Cached(emb);
+        }
+        if let Some(entry) = map.get_mut(&key) {
+            entry.waiters += 1;
+            return InFlightAcquire::Joined(InFlightTicket {
+                key,
+                cancel: entry.cancel.clone(),
+                rx: entry.rx.clone(),
+            });
+        }
+        let cancel = Arc::new(AtomicI32::new(0));
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        map.insert(key, InFlightEntry { waiters: 1, cancel: cancel.clone(), rx: rx.clone() });
+        InFlightAcquire::Started(InFlightTicket { key, cancel, rx }, tx)
+    }
+
+    fn complete(
+        &self,
+        cache: &std::sync::Mutex<EmbedCache>,
+        key: u64,
+        cancel: &Arc<AtomicI32>,
+        tx: &tokio::sync::watch::Sender<Option<EncodeResult>>,
+        res: EncodeResult,
+    ) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(emb) = &res {
+            if let Ok(mut c) = cache.lock() {
+                c.put(key, emb.clone());
+            }
+        }
+        if map.get(&key).is_some_and(|e| Arc::ptr_eq(&e.cancel, cancel)) {
+            map.remove(&key);
+        }
+        drop(map);
+        let _ = tx.send(Some(res));
+    }
+
+    fn release_waiter(&self, key: u64, cancel: &Arc<AtomicI32>) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        let remove = if let Some(entry) = map.get_mut(&key) {
+            if Arc::ptr_eq(&entry.cancel, cancel) {
+                entry.waiters = entry.waiters.saturating_sub(1);
+                if entry.waiters == 0 {
+                    entry.cancel.store(1, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if remove {
+            map.remove(&key);
+        }
+    }
+
+    fn abort_entry(&self, key: u64, cancel: &Arc<AtomicI32>) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&key).is_some_and(|e| Arc::ptr_eq(&e.cancel, cancel)) {
+            map.remove(&key);
+        }
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicI32>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(1, Ordering::Release);
+    }
+}
+
+struct WaiterGuard {
+    table: Arc<InFlightTable>,
+    entries: Vec<(u64, Arc<AtomicI32>)>,
+}
+
+impl WaiterGuard {
+    fn new(table: Arc<InFlightTable>) -> Self {
+        Self { table, entries: Vec::new() }
+    }
+
+    fn track(&mut self, key: u64, cancel: Arc<AtomicI32>) {
+        self.entries.push((key, cancel));
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        for (key, cancel) in self.entries.drain(..) {
+            self.table.release_waiter(key, &cancel);
+        }
+    }
+}
+
+struct OwnedEncode {
+    key: u64,
+    patches: crate::vision::Patches,
+    cancel: Arc<AtomicI32>,
+    tx: tokio::sync::watch::Sender<Option<EncodeResult>>,
+}
+
+struct WorkerCleanup {
+    table: Arc<InFlightTable>,
+    items: Vec<(u64, Arc<AtomicI32>)>,
+}
+
+impl Drop for WorkerCleanup {
+    fn drop(&mut self) {
+        for (key, cancel) in self.items.drain(..) {
+            self.table.abort_entry(key, &cancel);
+        }
+    }
+}
 
 /// Most image downloads of one request at a time.
 const FETCH_PARALLEL: usize = 8;
@@ -29,12 +195,24 @@ pub struct MmConfig {
     /// embeddings of recent images (one entry per image content and settings), so that a conversation that sends its
     /// image again does not run the encoder again
     pub cache: std::sync::Mutex<EmbedCache>,
+    /// in-flight encodes keyed like `cache`, so concurrent requests/retries share one pass and cancel together on 499
+    in_flight: Arc<InFlightTable>,
 }
 
 impl MmConfig {
     pub fn new(vision: Option<Arc<Vision>>, kwargs: Overrides, limit_images: usize, low_detail_pixels: u64, fetch_timeout: Duration,
                fetch_max_bytes: usize, allowed_domains: Vec<String>) -> Self {
-        Self { vision, kwargs, limit_images, low_detail_pixels, fetch_timeout, fetch_max_bytes, allowed_domains, cache: Default::default() }
+        Self {
+            vision,
+            kwargs,
+            limit_images,
+            low_detail_pixels,
+            fetch_timeout,
+            fetch_max_bytes,
+            allowed_domains,
+            cache: Default::default(),
+            in_flight: Arc::new(InFlightTable::default()),
+        }
     }
 }
 
@@ -326,49 +504,137 @@ pub(super) fn expand(st: &AppState, tokens: Vec<i64>, parts: &[Part]) -> Checked
 }
 
 /// Decode, process and encode the images (on a blocking thread: the encoder owns the GPU or the CPU cores for the
-/// image); the embeddings of an image seen recently come from the cache.
+/// image); recent images come from the cache, concurrent identical images share one in-flight pass, and disconnecting
+/// cancels any in-flight encode whose last waiter left.
 pub(super) async fn encode(st: &Arc<AppState>, parts: Vec<Part>, starts: Vec<usize>) -> Checked<Arc<MmInput>> {
-    let st2 = st.clone();
-    tokio::task::spawn_blocking(move || -> std::result::Result<Arc<MmInput>, String> {
-        let vision = st2.mm.vision.clone().ok_or("no vision tower")?;
-        // the images seen recently come from the cache, the rest go through the tower together (in passes within its
-        // batch limits)
-        let mut keyed = Vec::with_capacity(parts.len());
-        let mut todo: Vec<(usize, crate::vision::Patches)> = Vec::new();
-        for (i, p) in parts.iter().enumerate() {
-            let img: RgbImage = decode_image(&p.bytes)?;
-            // the embeddings depend on the pixels and on how they were processed
-            let key = image_hash(&img) ^ hash_bytes(format!("{:?}", p.settings).as_bytes()).rotate_left(17);
-            let cached = st2.mm.cache.lock().ok().and_then(|mut c| c.get(key));
-            if cached.is_none() {
-                todo.push((i, preprocess(&img, &p.settings)?));
-            }
-            keyed.push((key, cached));
-        }
-        if !todo.is_empty() {
-            let refs: Vec<&crate::vision::Patches> = todo.iter().map(|(_, p)| p).collect();
-            let embs = vision.encode_many(&refs).map_err(|e| format!("{e:#}"))?;
-            for ((i, _), e) in todo.iter().zip(embs) {
-                let e = Arc::new(e);
-                if let Ok(mut c) = st2.mm.cache.lock() {
-                    c.put(keyed[*i].0, e.clone());
+    enum Slot {
+        Ready(u64, Arc<Vec<u16>>),
+        Pending(u64, tokio::sync::watch::Receiver<Option<EncodeResult>>),
+    }
+
+    let vision = st.mm.vision.clone().ok_or_else(|| bad_param("messages", "no vision tower"))?;
+    let req_cancel = Arc::new(AtomicI32::new(0));
+    let _req_guard = CancelOnDrop(req_cancel.clone());
+    let parts_meta: Vec<(usize, (usize, usize))> = parts.iter().map(|p| (p.tokens(), p.grid)).collect();
+
+    let st_prep = st.clone();
+    let prep_cancel = req_cancel.clone();
+    let (slots, owned, _waiters) = tokio::task::spawn_blocking(
+        move || -> std::result::Result<(Vec<Slot>, Vec<OwnedEncode>, WaiterGuard), String> {
+            let mut slots = Vec::with_capacity(parts.len());
+            let mut owned = Vec::new();
+            let mut waiters = WaiterGuard::new(st_prep.mm.in_flight.clone());
+            for p in &parts {
+                if prep_cancel.load(Ordering::Acquire) != 0 {
+                    return Err("image encoding cancelled".into());
                 }
-                keyed[*i].1 = Some(e);
+                let img: RgbImage = decode_image(&p.bytes)?;
+                // the embeddings depend on the pixels and on how they were processed
+                let key = image_hash(&img) ^ hash_bytes(format!("{:?}", p.settings).as_bytes()).rotate_left(17);
+                if let Some(hit) = st_prep.mm.in_flight.lookup(&st_prep.mm.cache, key) {
+                    match hit {
+                        InFlightAcquire::Cached(emb) => slots.push(Slot::Ready(key, emb)),
+                        InFlightAcquire::Joined(t) => {
+                            waiters.track(t.key, t.cancel);
+                            slots.push(Slot::Pending(key, t.rx));
+                        }
+                        InFlightAcquire::Started(_, _) => unreachable!(),
+                    }
+                    continue;
+                }
+                if prep_cancel.load(Ordering::Acquire) != 0 {
+                    return Err("image encoding cancelled".into());
+                }
+                let patches = preprocess(&img, &p.settings)?;
+                if prep_cancel.load(Ordering::Acquire) != 0 {
+                    return Err("image encoding cancelled".into());
+                }
+                match st_prep.mm.in_flight.acquire(&st_prep.mm.cache, key) {
+                    InFlightAcquire::Cached(emb) => slots.push(Slot::Ready(key, emb)),
+                    InFlightAcquire::Joined(t) => {
+                        waiters.track(t.key, t.cancel);
+                        slots.push(Slot::Pending(key, t.rx));
+                    }
+                    InFlightAcquire::Started(t, tx) => {
+                        waiters.track(t.key, t.cancel.clone());
+                        slots.push(Slot::Pending(key, t.rx));
+                        owned.push(OwnedEncode { key: t.key, patches, cancel: t.cancel, tx });
+                    }
+                }
             }
-        }
-        let mut images = Vec::with_capacity(parts.len());
-        for ((p, start), (key, emb)) in parts.iter().zip(starts).zip(keyed) {
-            let emb = emb.ok_or("an image was not encoded")?;
-            if emb.len() != p.tokens() * vision.cfg.out_hidden {
-                return Err(format!("the encoder returned {} values for {} tokens", emb.len(), p.tokens()));
-            }
-            images.push(ImageEmbeds { start, grid_h: p.grid.0, grid_w: p.grid.1, hash: key, emb });
-        }
-        Ok(Arc::new(MmInput::new(images, vision.cfg.out_hidden)))
-    })
+            Ok((slots, owned, waiters))
+        },
+    )
     .await
     .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("image encoding failed: {e}")))?
-    .map_err(|e| bad_param("messages", e))
+    .map_err(|e| bad_param("messages", e))?;
+
+    if !owned.is_empty() {
+        let st_work = st.clone();
+        let vis_work = vision.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut cleanup = WorkerCleanup {
+                table: st_work.mm.in_flight.clone(),
+                items: owned.iter().map(|o| (o.key, o.cancel.clone())).collect(),
+            };
+            if vis_work.on_gpu && owned.len() > 1 {
+                let mut live = Vec::with_capacity(owned.len());
+                for item in owned {
+                    if item.cancel.load(Ordering::Acquire) != 0 {
+                        st_work.mm.in_flight.complete(&st_work.mm.cache, item.key, &item.cancel, &item.tx, Err("vision encoder: cancelled".into()));
+                    } else {
+                        live.push(item);
+                    }
+                }
+                if !live.is_empty() {
+                    let refs: Vec<&crate::vision::Patches> = live.iter().map(|o| &o.patches).collect();
+                    let single_cancel = (live.len() == 1).then(|| live[0].cancel.as_ref());
+                    match vis_work.encode_many_cancellable(&refs, single_cancel) {
+                        Ok(embs) => {
+                            for (item, emb) in live.into_iter().zip(embs) {
+                                st_work.mm.in_flight.complete(&st_work.mm.cache, item.key, &item.cancel, &item.tx, Ok(Arc::new(emb)));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            for item in live {
+                                st_work.mm.in_flight.complete(&st_work.mm.cache, item.key, &item.cancel, &item.tx, Err(msg.clone()));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for item in owned {
+                    let res = if item.cancel.load(Ordering::Acquire) != 0 {
+                        Err("vision encoder: cancelled".into())
+                    } else {
+                        vis_work.encode_cancellable(&item.patches, &item.cancel).map(Arc::new).map_err(|e| format!("{e:#}"))
+                    };
+                    st_work.mm.in_flight.complete(&st_work.mm.cache, item.key, &item.cancel, &item.tx, res);
+                }
+            }
+            cleanup.items.clear();
+        });
+    }
+
+    let mut images = Vec::with_capacity(slots.len());
+    for (((tokens, grid), start), slot) in parts_meta.into_iter().zip(starts).zip(slots) {
+        let (key, emb) = match slot {
+            Slot::Ready(key, emb) => (key, emb),
+            Slot::Pending(key, mut rx) => {
+                let res = match rx.wait_for(|v| v.is_some()).await {
+                    Ok(v) => v.as_ref().unwrap().clone(),
+                    Err(_) => Err("image encoding cancelled".into()),
+                };
+                (key, res.map_err(|e| bad_param("messages", e))?)
+            }
+        };
+        if emb.len() != tokens * vision.cfg.out_hidden {
+            return Err(bad_param("messages", format!("the encoder returned {} values for {} tokens", emb.len(), tokens)));
+        }
+        images.push(ImageEmbeds { start, grid_h: grid.0, grid_w: grid.1, hash: key, emb });
+    }
+    Ok(Arc::new(MmInput::new(images, vision.cfg.out_hidden)))
 }
 
 #[cfg(test)]
@@ -488,5 +754,53 @@ mod tests {
         assert_eq!(parse_limit("{\"image\": {\"count\": 5, \"width\": 512}}").unwrap(), 5);
         assert_eq!(parse_limit("{\"video\": 1}").unwrap(), 999);
         assert!(parse_limit("image=x").is_err());
+    }
+
+    #[test]
+    fn in_flight_dedup_and_cancel_when_last_waiter_drops() {
+        let table = Arc::new(InFlightTable::default());
+        let cache = std::sync::Mutex::new(EmbedCache::default());
+
+        // First requester starts key 42; second requester joins the same in-flight entry.
+        let (t1, tx1) = match table.acquire(&cache, 42) {
+            InFlightAcquire::Started(t, tx) => (t, tx),
+            _ => panic!("expected Started"),
+        };
+        let t2 = match table.acquire(&cache, 42) {
+            InFlightAcquire::Joined(t) => t,
+            _ => panic!("expected Joined"),
+        };
+        assert!(Arc::ptr_eq(&t1.cancel, &t2.cancel));
+
+        let mut g1 = WaiterGuard::new(table.clone());
+        g1.track(t1.key, t1.cancel.clone());
+        let mut g2 = WaiterGuard::new(table.clone());
+        g2.track(t2.key, t2.cancel.clone());
+
+        // Dropping the first waiter must keep the encode alive for the second waiter.
+        drop(g1);
+        assert_eq!(t1.cancel.load(Ordering::Acquire), 0);
+
+        // Dropping the last waiter cancels the in-flight pass and removes the entry so a retry starts fresh.
+        drop(g2);
+        assert_eq!(t1.cancel.load(Ordering::Acquire), 1);
+
+        let (t3, tx3) = match table.acquire(&cache, 42) {
+            InFlightAcquire::Started(t, tx) => (t, tx),
+            _ => panic!("expected fresh Started after cancellation"),
+        };
+        assert!(!Arc::ptr_eq(&t1.cancel, &t3.cancel));
+
+        // The old cancelled worker finishing with Err must not clobber the fresh entry.
+        table.complete(&cache, 42, &t1.cancel, &tx1, Err("cancelled".into()));
+        assert!(matches!(table.lookup(&cache, 42), Some(InFlightAcquire::Joined(_))));
+
+        // Completing the fresh worker populates the cache and serves subsequent callers directly.
+        let emb = Arc::new(vec![1u16, 2, 3]);
+        table.complete(&cache, 42, &t3.cancel, &tx3, Ok(emb.clone()));
+        match table.acquire(&cache, 42) {
+            InFlightAcquire::Cached(got) => assert_eq!(*got, *emb),
+            _ => panic!("expected Cached"),
+        }
     }
 }

@@ -39,6 +39,11 @@ typedef struct blz_vis_weights {
 int blz_vis_cpu_encode(const blz_vis_weights* w, const uint16_t* pixels, int grid_h, int grid_w, int threads, uint16_t* out,
                        float* stages);
 
+/// \brief Same as `blz_vis_cpu_encode`, except a nonzero value written atomically to `*cancel` (when non-NULL) aborts
+/// encoding across all worker threads and returns 2.
+int blz_vis_cpu_encode_cancel(const blz_vis_weights* w, const uint16_t* pixels, int grid_h, int grid_w, int threads,
+                              uint16_t* out, float* stages, const int* cancel);
+
 #ifdef __cplusplus
 }
 #endif

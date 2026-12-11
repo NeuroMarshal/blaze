@@ -82,10 +82,14 @@ struct EngineArgs {
     /// Disable reusable prompt snapshots
     #[arg(long, alias = "disable-radix-cache")]
     disable_prefix_caching: bool,
-    /// prompt-cache snapshots of the recurrent state (each holds the GDN state of one prefix; their KV pages are shared
-    /// with the pool); an agent's conversation needs about one for itself and one per kind of side request; 0: off
+    /// prompt-cache snapshots of the recurrent state in VRAM (each holds the GDN/PLE state of one prefix; their KV pages
+    /// are shared with the pool); an agent's conversation needs about one for itself and one per kind of side request; 0: off
     #[arg(long, default_value_t = 4)]
     prompt_cache_slots: usize,
+    /// extra warm prompt-cache snapshots in host RAM (demoted from VRAM via D2H when --prompt-cache-slots fills, keeping
+    /// their KV pages intact and restoring on H2D when an inactive session resumes; allocated lazily on demand; 0: off)
+    #[arg(long, default_value_t = 0)]
+    prompt_cache_host_slots: usize,
     /// CPU threads reading PLE n-gram rows from the checkpoint
     #[arg(long)]
     ple_threads: Option<usize>,
@@ -186,6 +190,10 @@ impl EngineArgs {
         if self.disable_prefix_caching { 0 } else { self.prompt_cache_slots }
     }
 
+    fn host_cache_rows(&self) -> usize {
+        if self.disable_prefix_caching { 0 } else { self.prompt_cache_host_slots }
+    }
+
     fn validate(&self) -> Result<()> {
         anyhow::ensure!(self.tp > 0 && self.pp > 0 && self.max_seqs > 0 && self.chunk > 0,
                         "--tp, --pp, --max-seqs and --chunk must be positive");
@@ -267,6 +275,7 @@ impl EngineArgs {
             remote_stage: !self.pp_remote.is_empty(),
             max_seqs: self.max_seqs,
             cache_rows: self.cache_rows(),
+            host_cache_rows: self.host_cache_rows(),
             context: self.max_model_len,
             yarn_factor: self.yarn_factor,
             chunk: self.chunk,
@@ -356,6 +365,7 @@ impl EngineArgs {
                 full_logits,
                 capture_layers: Vec::new(),
                 cache_rows: self.cache_rows(),
+                host_cache_rows: self.host_cache_rows(),
                 ple_threads: runtime.ple_threads,
                 ple_cache_gib: runtime.ple_cache_gib,
                 max_verify,
@@ -644,7 +654,11 @@ fn startup_summary(engine: &EngineArgs, runtime: blaze::launch::RuntimeDefaults,
                                          runtime.attention)),
         ("batching".to_string(), format!("{} sequence{} · prefill chunk {} · step {} tokens · prefix cache {} snapshots",
                                          engine.max_seqs, if engine.max_seqs == 1 { "" } else { "s" }, engine.chunk, step_tokens,
-                                         engine.cache_rows())),
+                                         if engine.host_cache_rows() > 0 {
+                                             format!("{} VRAM + {} RAM", engine.cache_rows(), engine.host_cache_rows())
+                                         } else {
+                                             engine.cache_rows().to_string()
+                                         })),
         ("speculation".to_string(), spec_method.to_string()),
     ];
     if engine.expert_gpu1_gib.unwrap_or_default() > 0.0 || engine.expert_defer >= 0 || !engine.expert_cores.is_empty() {

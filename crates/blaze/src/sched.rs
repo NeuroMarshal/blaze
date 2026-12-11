@@ -2319,7 +2319,7 @@ impl Loop {
             let (i, mut rows) = pick_prefill_candidate(&candidates, &mut self.short_prefill_streak);
             let a = &self.active[i];
             let fed = a.fed;
-            if self.engine.info.cache_rows > 0 && let Some(&point) = a.points.front() {
+            if self.engine.info.total_cache_rows() > 0 && let Some(&point) = a.points.front() {
                 rows = rows.min(point - fed);
             }
             // Keep the parked decoders' verify rows available. If a slice cannot fit, let them generate.
@@ -2372,7 +2372,7 @@ impl Loop {
         if let Some((i, budget)) = prefill {
             let a = &self.active[i];
             chunk_len = (a.req.tokens.len() - a.fed).min(budget).min(self.engine.info.max_chunk);
-            if self.engine.info.cache_rows > 0
+            if self.engine.info.total_cache_rows() > 0
                 && let Some(&p) = a.points.front()
             {
                 chunk_len = chunk_len.min(p - a.fed);
