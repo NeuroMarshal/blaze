@@ -61,8 +61,6 @@ pub struct ServeConfig {
     pub defaults: SamplingParams,
     /// defaults of chat requests with thinking off (None: `defaults`)
     pub instruct_defaults: Option<SamplingParams>,
-    /// ignore per-request sampling distribution overrides and enforce `defaults` / `instruct_defaults`
-    pub lock_sampling: bool,
     pub default_max_tokens: usize,
     pub tool_parser: Option<String>,
     pub reasoning_parser: Option<String>,
@@ -574,27 +572,17 @@ fn n_of(body: &Value) -> usize {
 
 /// Sampling parameters of a request body: the OpenAI fields, vLLM / SGLang extras (top_k, min_p, repetition_penalty,
 /// min_tokens, bad_words), server defaults.
-fn sampling_of(body: &Value, d: &SamplingParams, encode: impl Fn(&str) -> Vec<u32>, locked: bool) -> Checked<SamplingParams> {
-    let pipeline = if locked {
-        d.samplers.clone()
-    } else {
-        let p = body.get("samplers").filter(|v| !v.is_null())
-            .map(crate::sampler::SamplingPipeline::from_value).transpose()
-            .map_err(|e| bad_param("samplers", e.to_string()))?.unwrap_or_else(|| d.samplers.clone());
-        crate::service::validate_pipeline_fields(body, &p).map_err(|e| bad_param("samplers", e.to_string()))?;
-        p
-    };
-    let f = |k: &str| (!locked).then(|| body.get(k).and_then(Value::as_f64).map(|x| x as f32)).flatten();
+fn sampling_of(body: &Value, d: &SamplingParams, text: &Text) -> Checked<SamplingParams> {
+    let pipeline = body.get("samplers").filter(|v| !v.is_null())
+        .map(crate::sampler::SamplingPipeline::from_value).transpose()
+        .map_err(|e| bad_param("samplers", e.to_string()))?.unwrap_or_else(|| d.samplers.clone());
+    crate::service::validate_pipeline_fields(body, &pipeline).map_err(|e| bad_param("samplers", e.to_string()))?;
+    let f = |k: &str| body.get(k).and_then(Value::as_f64).map(|x| x as f32);
     let logit_bias = body
         .get("logit_bias")
         .and_then(Value::as_object)
         .map(|m| m.iter().filter_map(|(k, v)| Some((k.parse::<i32>().ok()?, v.as_f64()? as f32))).collect())
         .unwrap_or_default();
-    if locked && body.get("logit_bias").and_then(Value::as_object).is_some_and(|v| !v.is_empty())
-        && !pipeline.contains(crate::sampler::Stage::LogitBias)
-    {
-        return Err(bad_param("samplers", "logit_bias is active but its stage is missing from samplers"));
-    }
     let bad_words = body
         .get("bad_words")
         .and_then(Value::as_array)
@@ -602,7 +590,7 @@ fn sampling_of(body: &Value, d: &SamplingParams, encode: impl Fn(&str) -> Vec<u3
             a.iter()
                 .filter_map(Value::as_str)
                 .flat_map(|w| [w.to_string(), format!(" {w}")])
-                .map(|w| encode(&w))
+                .filter_map(|w| text.encode(&w).ok())
                 .filter(|t| !t.is_empty())
                 .map(|t| t.into_iter().map(|x| x as i32).collect())
                 .collect()
@@ -620,7 +608,7 @@ fn sampling_of(body: &Value, d: &SamplingParams, encode: impl Fn(&str) -> Vec<u3
         top_h: f("top_h").unwrap_or(d.top_h),
         temperature: f("temperature").unwrap_or(d.temperature),
         top_p: f("top_p").unwrap_or(d.top_p),
-        top_k: (!locked).then(|| body.get("top_k").and_then(Value::as_i64).map(|x| x as i32)).flatten().unwrap_or(d.top_k),
+        top_k: body.get("top_k").and_then(Value::as_i64).map(|x| x as i32).unwrap_or(d.top_k),
         min_p: f("min_p").unwrap_or(d.min_p),
         presence_penalty: f("presence_penalty").unwrap_or(d.presence_penalty),
         frequency_penalty: f("frequency_penalty").unwrap_or(d.frequency_penalty),
@@ -674,7 +662,7 @@ impl Spec {
     fn of(st: &AppState, body: &Value, max_tokens: usize, think: Option<ThinkBudget>, instruct: bool) -> Checked<Self> {
         let defaults = st.cfg.instruct_defaults.as_ref().filter(|_| instruct).unwrap_or(&st.cfg.defaults);
         Ok(Self {
-            params: sampling_of(body, defaults, |w| st.text.encode(w).unwrap_or_default(), st.cfg.lock_sampling)?,
+            params: sampling_of(body, defaults, &st.text)?,
             max_tokens,
             stops: stop_strings(body),
             include_stop: ["include_stop_str_in_output", "no_stop_trim"].iter().any(|k| body.get(*k).and_then(Value::as_bool) == Some(true)),
@@ -1178,18 +1166,5 @@ mod tests {
     #[test]
     fn no_stops_pass_through() {
         assert_eq!(cut(&[], false, &["a", "b"]), ("ab".into(), false));
-    }
-
-    #[test]
-    fn lock_sampling_ignores_client_distribution_overrides() {
-        let d = SamplingParams { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 1.5, ..Default::default() };
-        let body = json!({"temperature": 0.2, "top_p": 0.85, "top_k": 0, "min_p": 0.1, "presence_penalty": 0.0, "repetition_penalty": 1.2, "seed": 42, "logprobs": true});
-        let locked = sampling_of(&body, &d, |_| Vec::new(), true).unwrap();
-        assert_eq!((locked.temperature, locked.top_p, locked.top_k, locked.min_p, locked.presence_penalty, locked.repetition_penalty),
-                   (1.0, 0.95, 20, 0.0, 1.5, d.repetition_penalty));
-        assert_eq!(locked.seed, Some(42));
-        assert_eq!(locked.logprobs, Some(0));
-        let unlocked = sampling_of(&body, &d, |_| Vec::new(), false).unwrap();
-        assert_eq!((unlocked.temperature, unlocked.top_p, unlocked.top_k), (0.2, 0.85, 0));
     }
 }
