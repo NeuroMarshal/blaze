@@ -65,8 +65,12 @@ cudaError_t blz_wide_plan_resident(const int32_t* ids, int routes, int topk, int
 /// match the CPU's approximate kernels bit for bit.
 cudaError_t blz_wide_to_a8(uint8_t* planes, int rows, int k_dim, cudaStream_t stream);
 cudaError_t blz_wide_gate_up(const blz_wide_batch* batch, cudaStream_t stream);
+// v2 accepts a positive cap for UpDown with clamped ReLU squared. Zero preserves GateUpDown.
+cudaError_t blz_wide_gate_up_v2(float relu2_cap, const blz_wide_batch* batch, cudaStream_t stream);
 cudaError_t blz_wide_h_encode(const blz_wide_batch* batch, cudaStream_t stream);
 cudaError_t blz_wide_down(const blz_wide_batch* batch, cudaStream_t stream);
+// v2 accepts a positive cap for UpDown with clamped ReLU squared. Zero preserves GateUpDown.
+cudaError_t blz_wide_down_v2(float relu2_cap, const blz_wide_batch* batch, cudaStream_t stream);
 /// \brief out[t] (BF16 bits, [T][H]) from y ([routes][H]) and route_of / w ([T][K]).
 cudaError_t blz_wide_combine(const int32_t* route_of, const float* w, const uint16_t* y, int tokens, int topk,
                              int hidden, uint16_t* out, cudaStream_t stream);

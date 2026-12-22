@@ -1,0 +1,171 @@
+//! Per-token FP8 index shared by paged attention layers. The index lives at the
+//! physical KV address, so prefix reuse and page ownership follow the KV table.
+use super::*;
+
+const DIM: usize = 128;
+const TILE: usize = 16;
+pub(super) const ROW_BYTES: usize = DIM + 4;
+
+pub(super) struct Index {
+    query: Linear,
+    key: Linear,
+    weights: Linear,
+    q_norm: [DevBuf; 2],
+    k_norm: [DevBuf; 2],
+    eps: f32,
+}
+
+pub(super) struct Cache {
+    layers: Vec<[DevBuf; 2]>,
+    normed: DevBuf,
+    key: DevBuf,
+    query: DevBuf,
+    weights: DevBuf,
+    scores: DevBuf,
+}
+
+impl Cache {
+    pub(super) fn bytes(&self) -> usize {
+        self.layers.iter().flatten().map(DevBuf::bytes).sum::<usize>()
+            + self.normed.bytes()
+            + self.key.bytes()
+            + self.query.bytes()
+            + self.weights.bytes()
+            + self.scores.bytes()
+    }
+
+    pub(super) fn alloc(
+        cfg: &ModelConfig,
+        rows: usize,
+        capacity: usize,
+        count: usize,
+        s: &Stream,
+    ) -> Result<Option<Self>> {
+        let Some(p) = &cfg.mistral else {
+            return Ok(None);
+        };
+        let alloc = |n| DevBuf::zeroed(n, s);
+        let mut layers = Vec::with_capacity(count);
+        for _ in 0..count {
+            layers.push([alloc(capacity * DIM)?, alloc(capacity * 4)?]);
+        }
+        Ok(Some(Self {
+            layers,
+            normed: alloc(rows * cfg.hidden * 2)?,
+            key: alloc(rows * DIM * 2)?,
+            query: alloc(rows * p.index_heads * DIM * 2)?,
+            weights: alloc(rows * p.index_heads * 2)?,
+            scores: alloc(TILE * capacity.min(cfg.max_positions) * 4)?,
+        }))
+    }
+}
+
+impl Index {
+    pub(super) fn load(
+        c: &Checkpoint,
+        q: &QuantConfig,
+        base: &str,
+        eps: f32,
+        s: &Stream,
+    ) -> Result<Self> {
+        let name = |n: &str| format!("{base}.indexer.{n}");
+        let projection = |n: &str| Linear::load(c, q, &[(name(n), Cut::All)], s);
+        let norm = |n: &str| -> Result<_> {
+            Ok([
+                load_vec(c, &name(&format!("{n}.weight")))?,
+                load_vec(c, &name(&format!("{n}.bias")))?,
+            ])
+        };
+        Ok(Self {
+            query: projection("wq_b")?,
+            key: projection("wk")?,
+            weights: projection("weights_proj")?,
+            q_norm: norm("q_input_norm")?,
+            k_norm: norm("k_norm")?,
+            eps,
+        })
+    }
+
+    pub(super) fn run(&self, m: &Model, slot: usize, t: usize, sparse: bool) -> Result<()> {
+        let (w, s, h) = (&m.work, &m.stream, m.cfg.hidden);
+        let cache = m.dsa.as_ref().context("missing DSA state")?;
+        let [keys, scales] = &cache.layers[slot];
+        let norm = |x: *const u16, n: &[DevBuf; 2], dim: usize, y: *mut u16| {
+            check(
+                unsafe {
+                    sys::blz_vis_layernorm(
+                        x,
+                        n[0].ptr(),
+                        n[1].ptr(),
+                        self.eps,
+                        t as i32,
+                        dim as i32,
+                        y,
+                        s.0,
+                    )
+                },
+                "index layer norm",
+            )
+        };
+        self.key
+            .run(&m.lin, w.normed.ptr(), h, t, cache.key.ptr(), DIM, s)?;
+        norm(cache.key.ptr(), &self.k_norm, DIM, cache.key.ptr())?;
+        check(
+            unsafe {
+                sys::blz_dsa_store(
+                    cache.key.ptr(),
+                    keys.ptr(),
+                    scales.ptr(),
+                    m.meta_ptr(m.meta.locs),
+                    t as i32,
+                    s.0,
+                )
+            },
+            "store FP8 index",
+        )?;
+        if !sparse {
+            return Ok(());
+        }
+        norm(w.normed.ptr(), &self.q_norm, h, cache.normed.ptr())?;
+        wide::round_mx(cache.normed.ptr(), t * h, s)?;
+        let heads = self.weights.n;
+        self.query.run(
+            &m.lin,
+            cache.normed.ptr(),
+            h,
+            t,
+            cache.query.ptr(),
+            heads * DIM,
+            s,
+        )?;
+        self.weights
+            .run(&m.lin, w.normed.ptr(), h, t, cache.weights.ptr(), heads, s)?;
+        let budget = m.qsa_budget();
+        for r in (0..t).step_by(TILE) {
+            check(
+                unsafe {
+                    sys::blz_dsa_select(
+                        cache.query.at(r * heads * DIM),
+                        cache.weights.at(r * heads),
+                        heads as i32,
+                        keys.ptr(),
+                        scales.ptr(),
+                        m.req_to_token.ptr(),
+                        m.ctx_stride() as i32,
+                        m.meta_ptr::<i32>(m.meta.tok_row).add(r),
+                        m.meta_ptr::<i64>(m.meta.positions).add(r),
+                        budget as i32,
+                        cache.scores.ptr(),
+                        w.qsa_table.as_ref().unwrap().at(r * QSA_TABLE_STRIDE),
+                        QSA_TABLE_STRIDE as i32,
+                        w.qsa_counts.as_ref().unwrap().at(r),
+                        (t - r).min(TILE) as i32,
+                        s.0,
+                    )
+                },
+                "causal top-k token selection",
+            )?;
+        }
+        Ok(())
+    }
+}

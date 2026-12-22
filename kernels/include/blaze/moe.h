@@ -114,6 +114,9 @@ cudaError_t blz_moe_gpu_route(const blz_moe_layer* layer, const uint16_t* x, int
                               const blz_moe_workspace* ws, cudaStream_t stream);
 cudaError_t blz_moe_gpu_route_layer(const blz_moe_layer* layer, int layer_id, const uint16_t* x, int tokens,
                                     const int32_t* topk_ids, const blz_moe_workspace* ws, cudaStream_t stream);
+// v2 accepts a positive cap for UpDown with clamped ReLU squared. Zero preserves GateUpDown.
+cudaError_t blz_moe_gpu_route_layer_v2(float relu2_cap, const blz_moe_layer* layer, int layer_id, const uint16_t* x, int tokens,
+                                    const int32_t* topk_ids, const blz_moe_workspace* ws, cudaStream_t stream);
 
 /// \brief Wait (on the GPU) for the CPU engine's result of the current layer call, if it has CPU items.
 cudaError_t blz_moe_wait_cpu(const blz_moe_workspace* ws, cudaStream_t stream);
@@ -134,6 +137,9 @@ cudaError_t blz_moe_gpu_route_timed(const blz_moe_layer* layer, const uint16_t* 
 /// `layer` describes the helper's pool; its mult covers every layer ([num_layers * num_experts][3]); `mail` is the
 /// mailbox's device address on this GPU. Graph-capturable per token count.
 cudaError_t blz_moe_gpu1_route(const blz_moe_layer* layer, const blz_moe_workspace* ws, uint8_t* mail, int tokens,
+                               cudaStream_t stream);
+// v2 accepts a positive cap for UpDown with clamped ReLU squared. Zero preserves GateUpDown.
+cudaError_t blz_moe_gpu1_route_v2(float relu2_cap, const blz_moe_layer* layer, const blz_moe_workspace* ws, uint8_t* mail, int tokens,
                                cudaStream_t stream);
 
 /// \brief Weighted sum of the expert outputs in fixed k order. y_cpu: [cpu items][cols][H] BF16 bits, used only

@@ -18,7 +18,7 @@ class Gpu1Service {
   /// \param device     helper GPU ordinal
   /// \param layer      helper pool description (slot1 pool, mult table of every layer)
   /// \param mail_host  mailbox host address; its device address on `device` is looked up
-  Gpu1Service(int device, const blz_moe_layer& layer, uint8_t* mail_host);
+  Gpu1Service(int device, const blz_moe_layer& layer, uint8_t* mail_host, float relu2_cap = 0);
   ~Gpu1Service();
   Gpu1Service(const Gpu1Service&) = delete;
   Gpu1Service& operator=(const Gpu1Service&) = delete;
@@ -31,6 +31,7 @@ class Gpu1Service {
 
   int device_;
   blz_moe_layer layer_;
+  float relu2_cap_;
   uint8_t* mail_host_;
   uint8_t* mail_dev_ = nullptr;
   void* ws_mem_ = nullptr;

@@ -675,6 +675,7 @@ fn worker_main(
     draft_head: Option<Arc<HostMapped>>,
     use_graphs: bool,
     barrier: Arc<RankBarrier>,
+    shared_graph_rows: Arc<std::sync::atomic::AtomicUsize>,
     rx: Receiver<Cmd>,
     tx: Sender<Result<Reply>>,
     watch: Option<Arc<Watch>>,
@@ -696,7 +697,15 @@ fn worker_main(
         let collective = gpu::Collective::open(tp_rank, tp_world, group, ar_bytes, || barrier.wait())?;
         let tp = Tp { rank: tp_rank, world: tp_world, collective, ar_bytes };
         let draft_dir = opts.draft.clone();
-        let model = Model::load(&dir, &metadata, &walk, opts, tp, embed)?;
+        let mut model = Model::load(&dir, &metadata, &walk, opts, tp, embed)?;
+        // All TP/PP ranks must agree on graph capture eligibility so collective all-reduces never split capture/eager.
+        let local_graph_rows = if use_graphs { model.graph_row_limit() } else { 0 };
+        shared_graph_rows.fetch_min(local_graph_rows, std::sync::atomic::Ordering::SeqCst);
+        barrier.wait().context("graph eligibility sync")?;
+        let graph_rows = shared_graph_rows.load(std::sync::atomic::Ordering::SeqCst);
+        if graph_rows == 0 {
+            model.opts.draft_graphs = false;
+        }
         let slots = 1 + usize::from(model.opts.pp_stages > 1 && model.opts.pp_chunk > 0);
         let staging = (0..slots).map(|_| HostMapped::new(model.meta.bytes)).collect::<Result<Vec<_>>>()?;
         let stage = |what: String| if rank == 0 { crate::logging::stage(what) } else { crate::logging::Stage::none() };
@@ -719,7 +728,6 @@ fn worker_main(
             _ => None,
         };
         let graph_log = std::env::var("BLAZE_GRAPH_LOG").ok().and_then(|v| v.parse().ok()).filter(|&n: &usize| n > 0 && rank == 0).map(|n| (n, [0; 4]));
-        let graph_rows = if use_graphs { model.graph_row_limit() } else { 0 };
         Ok(Runner { model, draft, staging, staging_slot: 0, watch: watch.clone().map(|w| (w, rank)), meta_copied: [None, None], graphs: StageGraphs::default(), graph_rows, graph_log })
     };
     let mut runner = match start() {
@@ -867,6 +875,7 @@ impl Engine {
             _ => None,
         };
         let barrier = Arc::new(RankBarrier::new(world));
+        let shared_graph_rows = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
         // pipeline stages: a GPU each, the layers split evenly, a link of pinned host memory between neighbours (the
         // rows of the largest step: a prefill chunk or a verify of every sequence)
         // Captured drafter rows use full-step offsets. Splitting a step would overwrite aux from
@@ -925,6 +934,7 @@ impl Engine {
             let (ctx, crx) = channel();
             let (rtx, rrx) = channel();
             let (dir, mut opts, embed, barrier) = (dir.to_path_buf(), opts.clone(), embed.clone(), barrier.clone());
+            let shared_graph_rows = shared_graph_rows.clone();
             opts.pp = ranks[rank].clone();
             let (draft_head, watch) = (draft_head.clone(), Some(watch.clone()));
             let devices = devices.clone();
@@ -932,7 +942,7 @@ impl Engine {
             let walk = walk.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("blaze-rank{rank}"))
-                .spawn(move || worker_main(rank, devices, dir, metadata, walk, opts, embed, draft_head, use_graphs, barrier, crx, rtx, watch))?;
+                .spawn(move || worker_main(rank, devices, dir, metadata, walk, opts, embed, draft_head, use_graphs, barrier, shared_graph_rows, crx, rtx, watch))?;
             workers.push(Worker { tx: ctx, rx: rrx, handle: Some(handle) });
         }
         let mut info = None;
@@ -1281,8 +1291,8 @@ impl Engine {
         } else {
             Vec::new()
         };
-        // image rows in the step need the three M-RoPE position streams for every row
-        m.mrope = seqs.iter().zip(tokens).any(|(s, t)| s.mm.as_ref().is_some_and(|mm| mm.touches_image(s.len(), t.len())));
+        // image rows in the step need the three M-RoPE position streams for every row (only for M-RoPE architectures)
+        m.mrope = seqs.iter().zip(tokens).any(|(s, t)| s.mm.as_ref().is_some_and(|mm| mm.uses_mrope() && mm.touches_image(s.len(), t.len())));
         for ((seq, t), &span) in seqs.iter_mut().zip(tokens).zip(&m.spans) {
             let offset = span.offset;
             let kv_len = span.kv_len;

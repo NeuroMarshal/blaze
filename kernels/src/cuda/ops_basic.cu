@@ -94,7 +94,8 @@ __global__ void gated_rmsnorm_kernel(const uint16_t* __restrict__ x, int64_t ld_
   const uint16_t* zr = z + t * ld_z + int64_t(h) * dim;
   float ss = 0.0f;
   for (int i = lane; i < dim; i += 32) {
-    const float v = bf(xr[i]);
+    float v = bf(xr[i]);
+    if (act == 2) v *= siluf(bf(zr[i]));
     ss += v * v;
   }
 #pragma unroll
@@ -103,7 +104,8 @@ __global__ void gated_rmsnorm_kernel(const uint16_t* __restrict__ x, int64_t ld_
   for (int i = lane; i < dim; i += 32) {
     const float zv = bf(zr[i]);
     const float sg = 1.0f / (1.0f + __expf(-zv));
-    out[row * dim + i] = to_bf(bf(xr[i]) * inv * bf(w[i]) * (act == 1 ? sg : zv * sg));
+    if (act == 2) out[row * dim + i] = to_bf(bf(xr[i]) * (zv * sg) * inv * bf(w[h * dim + i]));
+    else out[row * dim + i] = to_bf(bf(xr[i]) * inv * bf(w[i]) * (act == 1 ? sg : zv * sg));
   }
 }
 

@@ -341,7 +341,7 @@ impl EngineArgs {
         } else if self.mtp_window > 0 {
             let b = blaze::mtp::vram_estimate(&self.model, self.mtp_model.as_deref(), world, self.mtp_window,
                                               self.max_seqs.checked_add(self.cache_rows()).ok_or_else(|| anyhow::anyhow!("MTP KV slot count overflows"))?,
-                                              self.mtp_head_vocab, runtime.mtp_head)?;
+                                              self.mtp_head_vocab, runtime.mtp_head, runtime.kv_dtype)?;
             later_vram.iter_mut().for_each(|x| *x += b);
         }
         let blaze::launch::DraftLimits { verify: max_verify, tree_width, .. } = limits;
@@ -418,7 +418,12 @@ enum Command {
         listen: String,
     },
     /// Describe a checkpoint: architecture, layers, weight formats per module.
-    Inspect { model: PathBuf },
+    Inspect {
+        model: PathBuf,
+        /// Prepare a combined target and draft expert cache, validating packed weights on the CPU.
+        #[arg(long)]
+        prepare_experts: bool,
+    },
     /// Teacher-forced scoring of a text file: per position the log-probability of the next token and the argmax,
     /// as JSON lines (for comparisons against a reference engine).
     Score {
@@ -516,10 +521,10 @@ enum Command {
         /// loaded, else suffix
         #[arg(long, value_enum, default_value_t = Method::Auto)]
         spec_method: Method,
-        #[arg(long, default_value = "qwen3_coder")]
-        tool_call_parser: String,
-        #[arg(long, default_value = "qwen3")]
-        reasoning_parser: String,
+        #[arg(long)]
+        tool_call_parser: Option<String>,
+        #[arg(long)]
+        reasoning_parser: Option<String>,
         /// default thinking budget in tokens of chat requests (requests override it with thinking_token_budget)
         #[arg(long)]
         thinking_budget: Option<usize>,
@@ -687,7 +692,7 @@ fn main() -> Result<()> {
             let (opts, _) = engine.options(None, false, 0, false, runtime, engine.draft_limits(runtime)?)?;
             blaze::engine::remote::serve(&listen, &engine.model, opts, !engine.no_graphs)
         }
-        Command::Inspect { model } => blaze::inspect::run(&model),
+        Command::Inspect { model, prepare_experts } => blaze::inspect::inspect(&model, prepare_experts),
         Command::VisionCheck { model, reference, gpu, cpu, threads, image } => {
             blaze::vision::check_reference(&model, &reference, gpu, cpu, threads, image.as_deref())
         }
@@ -755,7 +760,7 @@ fn main() -> Result<()> {
                 let lo = c0.max(n.saturating_sub(window));
                 if lo < c1 {
                     let tokens: Vec<i64> = (lo..c1).map(|p| if p + 1 < n { ids[p + 1] } else { first }).collect();
-                    let item = blaze::eagle::DraftItem { row: seq.row, history_start: n.saturating_sub(window), aux_row: lo - c0, tokens, pos0: lo };
+                    let item = blaze::eagle::DraftItem { row: seq.row, history_start: n.saturating_sub(window), aux_row: lo - c0, tokens, pos0: lo, mm: None };
                     let k = if c1 == n { draft } else { 0 };
                     if c1 == n && shape.is_some() {
                         tree = Some(e.draft_tree(blaze::eagle::DraftPlan { items: vec![item], k: 0, tree: shape, ..Default::default() })?.remove(0));
@@ -802,7 +807,7 @@ fn main() -> Result<()> {
                 rounds += 1;
                 drafted += nodes.len();
                 accepted_total += path.len() - 1;
-                let item = blaze::eagle::DraftItem { row: seq.row, history_start: n.saturating_sub(window), aux_row: 0, tokens: emitted, pos0: start };
+                let item = blaze::eagle::DraftItem { row: seq.row, history_start: n.saturating_sub(window), aux_row: 0, tokens: emitted, pos0: start, mm: None };
                 let td = Instant::now();
                 tree = Some(e.draft_tree(blaze::eagle::DraftPlan { items: vec![item], k: 0, tree: shape, ..Default::default() })?.remove(0));
                 t_draft += td.elapsed().as_secs_f64();
@@ -829,7 +834,7 @@ fn main() -> Result<()> {
                 rounds += 1;
                 drafted += d.len();
                 accepted_total += m;
-                let item = blaze::eagle::DraftItem { row: seq.row, history_start: n.saturating_sub(window), aux_row: 0, tokens: emitted, pos0: start };
+                let item = blaze::eagle::DraftItem { row: seq.row, history_start: n.saturating_sub(window), aux_row: 0, tokens: emitted, pos0: start, mm: None };
                 let td = Instant::now();
                 drafts = e.draft(blaze::eagle::DraftPlan { items: vec![item], k: draft, tree: None, ..Default::default() })?.remove(0);
                 t_draft += td.elapsed().as_secs_f64();
@@ -956,6 +961,9 @@ fn main() -> Result<()> {
             let cli_sampling = serde_json::json!({"temperature":temperature,"top_p":top_p,"top_k":top_k,"min_p":min_p,"presence_penalty":presence_penalty});
             let defaults = service.sampling(&engine.model, &cli_sampling)?;
             let mut plan = engine.launch_plan(spec_method, spec_ngram, vision)?;
+            let (tools, reasoning) = plan.chat_parsers();
+            let tool_call_parser = tool_call_parser.unwrap_or_else(||tools.to_owned());
+            let reasoning_parser = reasoning_parser.unwrap_or_else(||reasoning.to_owned());
             let limits = plan.draft_limits;
             let spec_method = plan.speculation;
             effective["sampling"] = serde_json::to_value(&defaults)?;

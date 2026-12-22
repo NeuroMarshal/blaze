@@ -22,12 +22,22 @@ pub fn linear_modules(ckpt: &Checkpoint) -> Vec<String> {
 }
 
 pub fn run(dir: &Path) -> Result<()> {
+    inspect(dir, false)
+}
+
+pub fn inspect(dir: &Path, prepare_experts: bool) -> Result<()> {
     let root = ModelConfig::read_json(dir)?;
     let cfg = ModelConfig::from_json(&root)?;
     let ckpt = Checkpoint::open(dir)?;
     let hf_quant = std::fs::read_to_string(dir.join("hf_quant_config.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
     let quant = QuantConfig::from_model_config(&root, hf_quant.as_ref())?;
 
+    if let Some(plan) = &cfg.mistral { plan.validate(&ckpt, &cfg, true)?; }
+    if prepare_experts {
+        let plan = cfg.mistral.as_ref().ok_or_else(|| anyhow::anyhow!("no combined UpDown expert store in this architecture"))?;
+        let cache = plan.prepare(&ckpt,&cfg,cfg.mtp_layers > 0)?;
+        println!("expert cache {}",cache.display());
+    }
     let full = cfg.full_layers();
     println!("{} ({}), {} tensors in {} files", dir.display(), cfg.architecture, ckpt.tensors.len(), ckpt.files.len());
     println!("execution: {}{}",
@@ -68,8 +78,9 @@ pub fn run(dir: &Path) -> Result<()> {
         MlpConfig::Dense { intermediate } => println!("mlp: dense, intermediate {intermediate}"),
         MlpConfig::Moe { experts, top_k, intermediate, shared_intermediate, .. } => {
             let routed = cfg.routed_layers(&ckpt)?.len();
-            println!("mlp: {routed} routed layers and {} dense, {experts} experts, top {top_k}, intermediate {intermediate}, shared expert {shared_intermediate}",
-                cfg.layers.len() - routed);
+            let skipped = cfg.mistral.as_ref().map_or(0, |p| p.blocks.iter().filter(|b| b.ffn.is_none()).count());
+            println!("mlp: {routed} routed layers, {} dense, {skipped} without FFN, {experts} experts, top {top_k}, intermediate {intermediate}, shared expert {shared_intermediate}",
+                cfg.layers.len() - routed - skipped);
         }
     }
     println!("mtp layers {}, quantization: {}", cfg.mtp_layers, quant.method());

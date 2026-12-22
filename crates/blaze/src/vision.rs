@@ -1,4 +1,4 @@
-//! Qwen image preprocessing and vision towers with BF16 checkpoint weights.
+//! Image preprocessing and vision towers (Qwen3.5/Qwen4 ViT and Mistral Pixtral) with BF16 checkpoint weights.
 //! The GPU path uses CUDA/cuBLAS; the CPU path uses AVX2/FMA with FP32 activations.
 
 use crate::gpu::{self, DevBuf, Stream, check};
@@ -13,9 +13,16 @@ use std::time::{Duration, Instant};
 
 // configuration
 
-/// The vision tower's shape (`vision_config` of config.json).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionKind {
+    Qwen,
+    Pixtral,
+}
+
+/// The vision tower's shape (`vision_config` of config.json or `vision_encoder` of params.json).
 #[derive(Clone, Debug)]
 pub struct VisionConfig {
+    pub kind: VisionKind,
     pub depth: usize,
     pub hidden: usize,
     pub heads: usize,
@@ -25,61 +32,153 @@ pub struct VisionConfig {
     pub merge: usize,
     pub channels: usize,
     pub num_pos: usize,
+    /// longest-edge cap for Pixtral resizing (0 for Qwen)
+    pub max_image_size: usize,
     /// width of the merged embeddings: the language model's hidden size
     pub out_hidden: usize,
-    /// block MLP activation: GELU with the tanh approximation (else exact)
+    /// Qwen block MLP / Pixtral projector activation: GELU with the tanh approximation (else exact)
     pub act_tanh: bool,
+    pub eps: f32,
     pub theta: f32,
-    /// tensor name prefix ("model.visual.")
+    /// tensor name prefix ("model.visual." for Qwen, "vision_encoder." for Pixtral)
     pub prefix: String,
     pub image_token_id: i64,
+    /// Pixtral row break / end token IDs (-1 when unused, e.g. Qwen)
+    pub image_break_token_id: i64,
+    pub image_end_token_id: i64,
+    pub pre_projector_norm: bool,
+    pub adapter_bias: bool,
 }
 
 impl VisionConfig {
+    /// Parse a Pixtral `vision_encoder` block from consolidated `params.json` (or a root JSON carrying `vision_encoder`).
+    pub fn from_pixtral_json(root: &Value) -> Result<Option<Self>> {
+        let Some(v) = root.get("vision_encoder").filter(|x| x.is_object()) else {
+            return Ok(None);
+        };
+        let n = |k: &str| v.get(k).and_then(Value::as_u64).map(|x| x as usize).ok_or_else(|| anyhow!("vision_encoder: missing `{k}`"));
+        let depth = n("num_hidden_layers")?;
+        let hidden = n("hidden_size")?;
+        let heads = n("num_attention_heads")?;
+        let intermediate = n("intermediate_size")?;
+        let patch = n("patch_size")?;
+        let merge = v.get("spatial_merge_size").and_then(Value::as_u64).unwrap_or(1) as usize;
+        let channels = v.get("num_channels").and_then(Value::as_u64).unwrap_or(3) as usize;
+        let max_image_size = v.get("max_image_size").or_else(|| v.get("image_size")).and_then(Value::as_u64)
+            .map(|x| x as usize).ok_or_else(|| anyhow!("vision_encoder: missing `image_size`"))?;
+        let out_hidden = root.get("dim").or_else(|| root.pointer("/text_config/hidden_size")).or_else(|| root.get("hidden_size"))
+            .and_then(Value::as_u64).map(|x| x as usize)
+            .ok_or_else(|| anyhow!("vision_encoder: missing language model hidden dimension `dim`"))?;
+        let mm_proj = v.get("mm_projector_id").and_then(Value::as_str).unwrap_or("");
+        if merge > 1 && mm_proj != "patch_merge" {
+            bail!("vision_encoder: spatial_merge_size {merge} requires mm_projector_id='patch_merge', got '{mm_proj}'");
+        }
+        if heads == 0 || hidden % heads != 0 || !matches!(hidden / heads, 64 | 72 | 128) {
+            bail!("vision_encoder: unsupported head geometry hidden={hidden} heads={heads}");
+        }
+        if merge == 0 || patch == 0 || max_image_size < patch * merge {
+            bail!("vision_encoder: invalid patch={patch}, merge={merge}, image_size={max_image_size}");
+        }
+        let eps = root.get("norm_eps").or_else(|| root.pointer("/text_config/rms_norm_eps"))
+            .and_then(Value::as_f64).unwrap_or(1e-5) as f32;
+        let theta = v.get("rope_theta").and_then(Value::as_f64).unwrap_or(10000.0) as f32;
+        Ok(Some(Self {
+            kind: VisionKind::Pixtral,
+            depth,
+            hidden,
+            heads,
+            intermediate,
+            patch,
+            temporal: 1,
+            merge,
+            channels,
+            num_pos: 0,
+            max_image_size,
+            out_hidden,
+            act_tanh: v.get("projector_gelu_tanh_approximate").and_then(Value::as_bool).unwrap_or(false),
+            eps,
+            theta,
+            prefix: "vision_encoder.".into(),
+            image_token_id: v.get("image_token_id").and_then(Value::as_i64).unwrap_or(-1),
+            image_break_token_id: v.get("image_break_token_id").and_then(Value::as_i64).unwrap_or(-1),
+            image_end_token_id: v.get("image_end_token_id").and_then(Value::as_i64).unwrap_or(-1),
+            pre_projector_norm: v.get("add_pre_mm_projector_layer_norm").and_then(Value::as_bool).unwrap_or(false),
+            adapter_bias: v.get("adapter_bias").and_then(Value::as_bool).unwrap_or(true),
+        }))
+    }
+
     /// None for a checkpoint without a vision tower.
     pub fn load(dir: &Path) -> Result<Option<Self>> {
-        let path = dir.join("config.json");
-        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?)?;
-        let Some(v) = root.get("vision_config") else { return Ok(None) };
-        let kind = v.get("model_type").and_then(Value::as_str).unwrap_or("");
-        // Qwen3.5 / 3.6 / 3.8 (qwen3_5_vision) and Qwen4 / Qwen4-Exp (qwen4_moe_vision, qwen4_exp_vision, qwen4_vision)
-        // carry the same tower: patch embedding of temporal pairs, learned position table, pre-norm ViT blocks, 2x2 patch merger
-        if !(kind.starts_with("qwen3_5") || matches!(kind, "qwen4_exp_vision" | "qwen4_moe_vision" | "qwen4_vision")) {
-            bail!("vision tower of type '{kind}' is not supported (qwen3_5_vision, qwen4_moe_vision, qwen4_exp_vision)");
+        let config_path = dir.join("config.json");
+        if config_path.is_file() {
+            let root: Value = serde_json::from_str(&std::fs::read_to_string(&config_path).with_context(|| format!("reading {}", config_path.display()))?)?;
+            if let Some(v) = root.get("vision_config") {
+                let kind = v.get("model_type").and_then(Value::as_str).unwrap_or("");
+                // Qwen3.5 / 3.6 / 3.8 (qwen3_5_vision) and Qwen4 / Qwen4-Exp (qwen4_moe_vision, qwen4_exp_vision, qwen4_vision)
+                // carry the same tower: patch embedding of temporal pairs, learned position table, pre-norm ViT blocks, 2x2 patch merger
+                if !(kind.starts_with("qwen3_5") || matches!(kind, "qwen4_exp_vision" | "qwen4_moe_vision" | "qwen4_vision")) {
+                    bail!("vision tower of type '{kind}' is not supported (qwen3_5_vision, qwen4_moe_vision, qwen4_exp_vision)");
+                }
+                if v.get("deepstack_visual_indexes").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+                    bail!("vision tower with deepstack features is not supported");
+                }
+                let n = |k: &str| v.get(k).and_then(Value::as_u64).map(|x| x as usize).ok_or_else(|| anyhow!("vision_config: missing `{k}`"));
+                let act_tanh = match v.get("hidden_act").and_then(Value::as_str).unwrap_or("gelu_pytorch_tanh") {
+                    "gelu_pytorch_tanh" | "gelu_tanh" | "gelu_new" => true,
+                    "gelu" => false,
+                    other => bail!("vision_config: activation '{other}' is not supported"),
+                };
+                let theta = v.pointer("/rope_parameters/rope_theta").and_then(Value::as_f64).unwrap_or(10000.0) as f32;
+                let ckpt_prefix = if std::fs::read_dir(dir)?.filter_map(|e| e.ok()).any(|e| e.path().extension().is_some_and(|x| x == "safetensors")) {
+                    // both layouts exist in the wild: "model.visual." (transformers 5) and "visual."
+                    let c = Checkpoint::open(dir)?;
+                    if c.tensors.contains_key("model.visual.patch_embed.proj.weight") { "model.visual." } else { "visual." }
+                } else {
+                    "model.visual."
+                };
+                return Ok(Some(Self {
+                    kind: VisionKind::Qwen,
+                    depth: n("depth")?,
+                    hidden: n("hidden_size")?,
+                    heads: n("num_heads")?,
+                    intermediate: n("intermediate_size")?,
+                    patch: n("patch_size")?,
+                    temporal: n("temporal_patch_size")?,
+                    merge: n("spatial_merge_size")?,
+                    channels: n("in_channels").unwrap_or(3),
+                    num_pos: n("num_position_embeddings")?,
+                    max_image_size: 0,
+                    out_hidden: n("out_hidden_size")?,
+                    act_tanh,
+                    eps: 1e-6,
+                    theta,
+                    prefix: ckpt_prefix.into(),
+                    image_token_id: root.get("image_token_id").and_then(Value::as_i64).unwrap_or(-1),
+                    image_break_token_id: -1,
+                    image_end_token_id: -1,
+                    pre_projector_norm: false,
+                    adapter_bias: false,
+                }));
+            }
+            if root.get("vision_encoder").is_some() {
+                return Self::from_pixtral_json(&root);
+            }
+            return Ok(None);
         }
-        if v.get("deepstack_visual_indexes").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
-            bail!("vision tower with deepstack features is not supported");
+        let params_path = dir.join("params.json");
+        if params_path.is_file() {
+            let root: Value = serde_json::from_str(&std::fs::read_to_string(&params_path).with_context(|| format!("reading {}", params_path.display()))?)?;
+            return Self::from_pixtral_json(&root);
         }
-        let n = |k: &str| v.get(k).and_then(Value::as_u64).map(|x| x as usize).ok_or_else(|| anyhow!("vision_config: missing `{k}`"));
-        let act_tanh = match v.get("hidden_act").and_then(Value::as_str).unwrap_or("gelu_pytorch_tanh") {
-            "gelu_pytorch_tanh" | "gelu_tanh" | "gelu_new" => true,
-            "gelu" => false,
-            other => bail!("vision_config: activation '{other}' is not supported"),
-        };
-        let theta = v.pointer("/rope_parameters/rope_theta").and_then(Value::as_f64).unwrap_or(10000.0) as f32;
-        let ckpt_prefix = if std::fs::read_dir(dir)?.filter_map(|e| e.ok()).any(|e| e.path().extension().is_some_and(|x| x == "safetensors")) {
-            // both layouts exist in the wild: "model.visual." (transformers 5) and "visual."
-            let c = Checkpoint::open(dir)?;
-            if c.tensors.contains_key("model.visual.patch_embed.proj.weight") { "model.visual." } else { "visual." }
-        } else {
-            "model.visual."
-        };
-        Ok(Some(Self {
-            depth: n("depth")?,
-            hidden: n("hidden_size")?,
-            heads: n("num_heads")?,
-            intermediate: n("intermediate_size")?,
-            patch: n("patch_size")?,
-            temporal: n("temporal_patch_size")?,
-            merge: n("spatial_merge_size")?,
-            channels: n("in_channels").unwrap_or(3),
-            num_pos: n("num_position_embeddings")?,
-            out_hidden: n("out_hidden_size")?,
-            act_tanh,
-            theta,
-            prefix: ckpt_prefix.into(),
-            image_token_id: root.get("image_token_id").and_then(Value::as_i64).unwrap_or(-1),
-        }))
+        Ok(None)
+    }
+
+    pub fn has_row_breaks(&self) -> bool {
+        self.image_break_token_id >= 0 && self.image_end_token_id >= 0
+    }
+
+    pub fn uses_mrope(&self) -> bool {
+        self.kind == VisionKind::Qwen
     }
 
     /// Values per patch row of the encoder's input.
@@ -90,9 +189,20 @@ impl VisionConfig {
     /// Bytes of the tower's weights (BF16).
     pub fn weight_bytes(&self) -> usize {
         let (h, i) = (self.hidden, self.intermediate);
-        let block = 3 * h * h + 3 * h + h * h + h + h * i + i + i * h + h + 4 * h;
-        let merger = 2 * h + 4 * h * 4 * h + 4 * h + self.out_hidden * 4 * h + self.out_hidden;
-        2 * (self.depth * block + merger + self.patch_dim() * h + h + self.num_pos * h)
+        match self.kind {
+            VisionKind::Qwen => {
+                let block = 3 * h * h + 3 * h + h * h + h + h * i + i + i * h + h + 4 * h;
+                let merger = 2 * h + 4 * h * 4 * h + 4 * h + self.out_hidden * 4 * h + self.out_hidden;
+                2 * (self.depth * block + merger + self.patch_dim() * h + h + self.num_pos * h)
+            }
+            VisionKind::Pixtral => {
+                let block = 2 * h + 4 * h * h + 3 * h * i;
+                let pre_norm = if self.pre_projector_norm { h } else { 0 };
+                let merger = if self.merge > 1 { h * h * self.merge * self.merge } else { 0 };
+                let adapter = self.out_hidden * h + self.out_hidden * self.out_hidden + if self.adapter_bias { 2 * self.out_hidden } else { 0 };
+                2 * (self.patch_dim() * h + h + self.depth * block + pre_norm + merger + adapter)
+            }
+        }
     }
 }
 
@@ -100,6 +210,8 @@ impl VisionConfig {
 /// the request's `mm_processor_kwargs` on top).
 #[derive(Clone, Debug)]
 pub struct ImageSettings {
+    pub kind: VisionKind,
+    pub max_image_size: usize,
     pub min_pixels: u64,
     pub max_pixels: u64,
     pub patch: usize,
@@ -222,9 +334,16 @@ impl ImageSettings {
             <[f32; 3]>::try_from(a).unwrap_or(default)
         };
         let us = |key: &str, d: usize| j.get(key).and_then(Value::as_u64).map(|x| x as usize).unwrap_or(d);
+        let factor = (cfg.patch * cfg.merge) as u64;
+        let (default_min, default_max) = match cfg.kind {
+            VisionKind::Qwen => (56 * 56, 28 * 28 * 1280),
+            VisionKind::Pixtral => (factor * factor, (cfg.max_image_size as u64).saturating_mul(cfg.max_image_size as u64)),
+        };
         let s = Self {
-            min_pixels: pick("shortest_edge", "min_pixels", 56 * 56),
-            max_pixels: pick("longest_edge", "max_pixels", 28 * 28 * 1280),
+            kind: cfg.kind,
+            max_image_size: cfg.max_image_size,
+            min_pixels: pick("shortest_edge", "min_pixels", default_min),
+            max_pixels: pick("longest_edge", "max_pixels", default_max),
             patch: us("patch_size", cfg.patch),
             merge: us("merge_size", cfg.merge),
             temporal: us("temporal_patch_size", cfg.temporal),
@@ -255,8 +374,7 @@ impl ImageSettings {
         }
     }
 
-    /// The size an image of `w` x `h` is resized to, as the processor's `smart_resize` (HF Qwen2VL): both sides multiples
-    /// of patch * merge, the pixel count within [min_pixels, max_pixels], the aspect ratio kept as well as the grid allows.
+    /// The size an image of `w` x `h` is resized to: `smart_resize` for Qwen, or longest-edge cap + ceil-to-grid for Pixtral.
     pub fn target_size(&self, w: usize, h: usize) -> std::result::Result<(usize, usize), String> {
         let factor = self.patch.checked_mul(self.merge).filter(|&n| n > 0).ok_or("invalid image patch size")?;
         if w == 0 || h == 0 {
@@ -268,6 +386,31 @@ impl ImageSettings {
             }
             return Ok((h, w));
         }
+        if self.max_pixels < (factor as u64).saturating_mul(factor as u64) {
+            return Err("max_pixels is smaller than one merged patch".into());
+        }
+        if self.kind == VisionKind::Pixtral {
+            let max_edge = self.max_image_size.max(factor);
+            let ratio = (w as f64 / max_edge as f64).max(h as f64 / max_edge as f64);
+            let (mut sw, mut sh) = if ratio > 1.0 {
+                (((w as f64 / ratio).floor() as usize).max(1), ((h as f64 / ratio).floor() as usize).max(1))
+            } else {
+                (w, h)
+            };
+            let mut th = sh.div_ceil(factor) * factor;
+            let mut tw = sw.div_ceil(factor) * factor;
+            if (th as u64).saturating_mul(tw as u64) > self.max_pixels {
+                let beta = ((sh as f64 * sw as f64) / self.max_pixels as f64).sqrt().max(1.0);
+                sh = ((sh as f64 / beta).floor() as usize).max(1);
+                sw = ((sw as f64 / beta).floor() as usize).max(1);
+                th = factor.max((sh / factor) * factor);
+                tw = factor.max((sw / factor) * factor);
+            }
+            if (th as u64).saturating_mul(tw as u64) > MAX_DECODE_PIXELS {
+                return Err("resized image exceeds the maximum pixel count".into());
+            }
+            return Ok((th, tw));
+        }
         if w.max(h) as f64 / w.min(h) as f64 > 200.0 {
             return Err(format!("absolute aspect ratio must be smaller than 200, got {}", w.max(h) as f64 / w.min(h) as f64));
         }
@@ -275,9 +418,6 @@ impl ImageSettings {
         let (hf, wf) = (h as f64, w as f64);
         let mut hb = ((hf / f).round_ties_even() * f) as u64;
         let mut wb = ((wf / f).round_ties_even() * f) as u64;
-        if self.max_pixels < (factor as u64).saturating_mul(factor as u64) {
-            return Err("max_pixels is smaller than one merged patch".into());
-        }
         if hb.saturating_mul(wb) > self.max_pixels {
             let beta = (hf * wf / self.max_pixels as f64).sqrt();
             hb = factor.max(((hf / beta / f).floor() * f) as usize) as u64;
@@ -485,8 +625,13 @@ pub fn preprocess(img: &RgbImage, s: &ImageSettings) -> std::result::Result<Patc
     let mut out = vec![0u16; gh * gw * dim];
     let bw = gw / m;
     for i in 0..gh * gw {
-        let (blk, j) = (i / (m * m), i % (m * m));
-        let (row, col) = ((blk / bw) * m + j / m, (blk % bw) * m + j % m);
+        let (row, col) = match s.kind {
+            VisionKind::Qwen => {
+                let (blk, j) = (i / (m * m), i % (m * m));
+                ((blk / bw) * m + j / m, (blk % bw) * m + j % m)
+            }
+            VisionKind::Pixtral => (i / gw, i % gw),
+        };
         let dst = &mut out[i * dim..(i + 1) * dim];
         for c in 0..3 {
             for y in 0..p {
@@ -559,19 +704,49 @@ impl Names {
 
 // GPU encoder
 
-struct GpuLayer {
+struct QwenGpuLayer {
     w: [DevBuf; 12],
+}
+
+struct QwenGpuWeights {
+    patch_w: DevBuf,
+    patch_b: DevBuf,
+    pos: DevBuf,
+    layers: Vec<QwenGpuLayer>,
+    merger: [DevBuf; 6],
+}
+
+struct PixtralGpuLayer {
+    n1_w: DevBuf,
+    qkv_w: DevBuf,
+    wo_w: DevBuf,
+    n2_w: DevBuf,
+    w13_w: DevBuf,
+    w2_w: DevBuf,
+}
+
+struct PixtralGpuWeights {
+    patch_w: DevBuf,
+    ln_pre_w: DevBuf,
+    layers: Vec<PixtralGpuLayer>,
+    pre_proj_norm_w: Option<DevBuf>,
+    merging_w: Option<DevBuf>,
+    w_in_w: DevBuf,
+    w_in_b: Option<DevBuf>,
+    w_out_w: DevBuf,
+    w_out_b: Option<DevBuf>,
+}
+
+enum GpuWeights {
+    Qwen(QwenGpuWeights),
+    Pixtral(PixtralGpuWeights),
 }
 
 /// The tower on one GPU: BF16 weights resident, activations allocated per image.
 pub struct GpuEncoder {
     cfg: VisionConfig,
     device: i32,
-    patch_w: DevBuf,
-    patch_b: DevBuf,
-    pos: DevBuf,
-    layers: Vec<GpuLayer>,
-    merger: [DevBuf; 6],
+    weights: GpuWeights,
     gemm: *mut sys::blz_gemm,
     stream: Stream,
     /// activation bytes of the last image
@@ -586,10 +761,8 @@ struct Work {
     cap: usize,
     x: DevBuf,
     xn: DevBuf,
-    q: DevBuf,
-    k: DevBuf,
-    v: DevBuf,
-    o: DevBuf,
+    /// 4 * cap * h (q, k, v, o in attention; also SwiGLU act / unfolded patches in Pixtral when sized >= cap * inter)
+    aux: DevBuf,
     big: DevBuf,
     out: DevBuf,
 }
@@ -603,27 +776,96 @@ unsafe impl Send for GpuEncoder {}
 impl GpuEncoder {
     pub fn load(ckpt: &Checkpoint, cfg: &VisionConfig, device: i32) -> Result<Self> {
         gpu::set_device(device)?;
-        let names = Names::new(cfg);
         let up = |name: &str, numel: usize| -> Result<DevBuf> { DevBuf::from_slice::<u8>(tensor(ckpt, name, numel)?.1) };
-        let (h, k) = (cfg.hidden, cfg.patch_dim());
-        let patch_w = up(&names.patch_w, h * k)?;
-        let patch_b = up(&names.patch_b, h)?;
-        let pos = up(&names.pos, cfg.num_pos * h)?;
-        let numel = Names::block_numel(cfg);
-        let mut layers = Vec::with_capacity(cfg.depth);
-        for b in &names.blocks {
-            let w = std::array::from_fn::<_, 12, _>(|i| up(&b[i], numel[i]));
-            let mut it = Vec::with_capacity(12);
-            for x in w {
-                it.push(x?);
+        let stack = |parts: &[(&str, usize)]| -> Result<DevBuf> {
+            let total: usize = parts.iter().map(|&(_, n)| n * 2).sum();
+            let buf = DevBuf::new(total)?;
+            let mut off = 0;
+            for &(name, numel) in parts {
+                let bytes = tensor(ckpt, name, numel)?.1;
+                buf.upload_at(off, bytes)?;
+                off += bytes.len();
             }
-            layers.push(GpuLayer { w: it.try_into().map_err(|_| anyhow!("block tensors"))? });
-        }
-        let mn = Names::merger_numel(cfg);
-        let mut m = Vec::with_capacity(6);
-        for i in 0..6 {
-            m.push(up(&names.merger[i], mn[i])?);
-        }
+            Ok(buf)
+        };
+        let (h, i, k) = (cfg.hidden, cfg.intermediate, cfg.patch_dim());
+        let weights = match cfg.kind {
+            VisionKind::Qwen => {
+                let names = Names::new(cfg);
+                let patch_w = up(&names.patch_w, h * k)?;
+                let patch_b = up(&names.patch_b, h)?;
+                let pos = up(&names.pos, cfg.num_pos * h)?;
+                let numel = Names::block_numel(cfg);
+                let mut layers = Vec::with_capacity(cfg.depth);
+                for b in &names.blocks {
+                    let w = std::array::from_fn::<_, 12, _>(|j| up(&b[j], numel[j]));
+                    let mut it = Vec::with_capacity(12);
+                    for x in w {
+                        it.push(x?);
+                    }
+                    layers.push(QwenGpuLayer { w: it.try_into().map_err(|_| anyhow!("block tensors"))? });
+                }
+                let mn = Names::merger_numel(cfg);
+                let mut m = Vec::with_capacity(6);
+                for j in 0..6 {
+                    m.push(up(&names.merger[j], mn[j])?);
+                }
+                GpuWeights::Qwen(QwenGpuWeights {
+                    patch_w,
+                    patch_b,
+                    pos,
+                    layers,
+                    merger: m.try_into().map_err(|_| anyhow!("merger tensors"))?,
+                })
+            }
+            VisionKind::Pixtral => {
+                let p = &cfg.prefix;
+                let patch_w = up(&format!("{p}patch_conv.weight"), h * k)?;
+                let ln_pre_w = up(&format!("{p}ln_pre.weight"), h)?;
+                let mut layers = Vec::with_capacity(cfg.depth);
+                for l in 0..cfg.depth {
+                    let lp = format!("{p}transformer.layers.{l}");
+                    let wq = format!("{lp}.attention.wq.weight");
+                    let wk = format!("{lp}.attention.wk.weight");
+                    let wv = format!("{lp}.attention.wv.weight");
+                    let w1 = format!("{lp}.feed_forward.w1.weight");
+                    let w3 = format!("{lp}.feed_forward.w3.weight");
+                    layers.push(PixtralGpuLayer {
+                        n1_w: up(&format!("{lp}.attention_norm.weight"), h)?,
+                        qkv_w: stack(&[(&wq, h * h), (&wk, h * h), (&wv, h * h)])?,
+                        wo_w: up(&format!("{lp}.attention.wo.weight"), h * h)?,
+                        n2_w: up(&format!("{lp}.ffn_norm.weight"), h)?,
+                        w13_w: stack(&[(&w1, i * h), (&w3, i * h)])?,
+                        w2_w: up(&format!("{lp}.feed_forward.w2.weight"), h * i)?,
+                    });
+                }
+                let pre_proj_norm_w = if cfg.pre_projector_norm {
+                    Some(up("pre_mm_projector_norm.weight", h)?)
+                } else {
+                    None
+                };
+                let merging_w = if cfg.merge > 1 {
+                    Some(up("patch_merger.merging_layer.weight", h * h * cfg.merge * cfg.merge)?)
+                } else {
+                    None
+                };
+                let w_in_w = up("vision_language_adapter.w_in.weight", cfg.out_hidden * h)?;
+                let w_in_b = if cfg.adapter_bias { Some(up("vision_language_adapter.w_in.bias", cfg.out_hidden)?) } else { None };
+                let w_out_w = up("vision_language_adapter.w_out.weight", cfg.out_hidden * cfg.out_hidden)?;
+                let w_out_b = if cfg.adapter_bias { Some(up("vision_language_adapter.w_out.bias", cfg.out_hidden)?) } else { None };
+                GpuWeights::Pixtral(PixtralGpuWeights {
+                    patch_w,
+                    ln_pre_w,
+                    layers,
+                    pre_proj_norm_w,
+                    merging_w,
+                    w_in_w,
+                    w_in_b,
+                    w_out_w,
+                    w_out_b,
+                })
+            }
+        };
         let mut gemm = std::ptr::null_mut();
         if unsafe { sys::blz_gemm_create(&mut gemm) } != 0 {
             bail!("cuBLAS handle for the vision tower");
@@ -632,11 +874,7 @@ impl GpuEncoder {
         Ok(Self {
             cfg: cfg.clone(),
             device,
-            patch_w,
-            patch_b,
-            pos,
-            layers,
-            merger: m.try_into().map_err(|_| anyhow!("merger tensors"))?,
+            weights,
             gemm,
             stream: Stream::new()?,
             scratch_bytes: std::cell::Cell::new(0),
@@ -644,10 +882,24 @@ impl GpuEncoder {
         })
     }
 
+    fn aux_cols(cfg: &VisionConfig) -> usize {
+        match cfg.kind {
+            VisionKind::Qwen => 4 * cfg.hidden,
+            VisionKind::Pixtral => (4 * cfg.hidden).max(cfg.intermediate),
+        }
+    }
+
+    fn big_cols(cfg: &VisionConfig) -> usize {
+        match cfg.kind {
+            VisionKind::Qwen => (3 * cfg.hidden).max(cfg.intermediate).max(cfg.patch_dim()),
+            VisionKind::Pixtral => (3 * cfg.hidden).max(2 * cfg.intermediate).max(cfg.patch_dim()).max(cfg.out_hidden),
+        }
+    }
+
     /// Allocated activation bytes for `n` patches, including the workspace's minimum capacity.
     pub fn scratch_for(cfg: &VisionConfig, n: usize) -> usize {
         let cap = n.max(1024);
-        cap * (6 * cfg.hidden + (3 * cfg.hidden).max(cfg.intermediate).max(cfg.patch_dim())) * 2
+        cap * (2 * cfg.hidden + Self::aux_cols(cfg) + Self::big_cols(cfg)) * 2
             + cap / (cfg.merge * cfg.merge) * cfg.out_hidden * 2
     }
 
@@ -655,7 +907,7 @@ impl GpuEncoder {
         self.encode_stages(px, gh, gw, None)
     }
 
-    /// `stages`: receives the activations after the position embedding, the first block and the last block (bf16, debugging).
+    /// `stages`: receives the activations after the position embedding / ln_pre, the first block and the last block (bf16, debugging).
     pub fn encode_stages(&self, px: &[u16], gh: usize, gw: usize, stages: Option<&mut Vec<Vec<u16>>>) -> Result<Vec<u16>> {
         Ok(self.encode_batch(&[(px, gh, gw)], stages)?.pop().unwrap())
     }
@@ -671,8 +923,8 @@ impl GpuEncoder {
         let mut n = 0;
         for &(px, gh, gw) in items {
             let ni = gh * gw;
-            if px.len() != ni * c.patch_dim() || ni % mm != 0 {
-                bail!("{} pixel values for {ni} patches", px.len());
+            if px.len() != ni * c.patch_dim() || ni % mm != 0 || gh % c.merge != 0 || gw % c.merge != 0 {
+                bail!("{} pixel values for {gh}x{gw} patches", px.len());
             }
             rows.push((n, ni, gh, gw));
             n += ni;
@@ -695,32 +947,24 @@ impl GpuEncoder {
                 cap,
                 x: b(cap * h)?,
                 xn: b(cap * h)?,
-                q: b(cap * h)?,
-                k: b(cap * h)?,
-                v: b(cap * h)?,
-                o: b(cap * h)?,
-                big: b(cap * (3 * h).max(i).max(c.patch_dim()))?,
+                aux: b(cap * Self::aux_cols(c))?,
+                big: b(cap * Self::big_cols(c))?,
                 out: b(cap / mm * c.out_hidden)?,
             });
         }
         let w_ = slot.as_ref().unwrap();
-        let (x, xn, q, k, v, o, big, out) = (&w_.x, &w_.xn, &w_.q, &w_.k, &w_.v, &w_.o, &w_.big, &w_.out);
+        let (x, xn, aux, big, out) = (&w_.x, &w_.xn, &w_.aux, &w_.big, &w_.out);
+        let cap = w_.cap;
+        let q_at = |r0: usize| aux.at::<u16>(r0 * h);
+        let k_at = |r0: usize| aux.at::<u16>((cap + r0) * h);
+        let v_at = |r0: usize| aux.at::<u16>((2 * cap + r0) * h);
+        let o_at = |r0: usize| aux.at::<u16>((3 * cap + r0) * h);
         for (&(px, ..), &(r0, ..)) in items.iter().zip(&rows) {
             big.upload_at(r0 * c.patch_dim() * 2, px)?;
         }
-        let g = |a: &DevBuf, lda: usize, w: &DevBuf, dst: &DevBuf, ldo: usize, m: usize, nn: usize, kk: usize| -> Result<()> {
-            check(unsafe { sys::blz_gemm_bf16(self.gemm, a.ptr(), lda as i64, w.ptr(), dst.ptr(), ldo as i64, m as i32, nn as i32, kk as i32, s) }, "vision gemm")
+        let g = |a: *const u16, lda: usize, w: &DevBuf, dst: *mut u16, ldo: usize, m: usize, nn: usize, kk: usize| -> Result<()> {
+            check(unsafe { sys::blz_gemm_bf16(self.gemm, a, lda as i64, w.ptr(), dst, ldo as i64, m as i32, nn as i32, kk as i32, s) }, "vision gemm")
         };
-        g(big, c.patch_dim(), &self.patch_w, x, h, n, h, c.patch_dim())?;
-        for &(r0, _, gh, gw) in &rows {
-            check(
-                unsafe {
-                    sys::blz_vis_embed_pos(x.at::<u16>(r0 * h), self.patch_b.ptr(), self.pos.ptr(), (c.num_pos as f64).sqrt() as i32, gh as i32,
-                                           gw as i32, c.merge as i32, h as i32, s)
-                },
-                "vision pos embed",
-            )?;
-        }
         let snap = |x: &DevBuf, stages: &mut Option<&mut Vec<Vec<u16>>>| -> Result<()> {
             if let Some(st) = stages.as_deref_mut() {
                 self.stream.sync()?;
@@ -728,45 +972,120 @@ impl GpuEncoder {
             }
             Ok(())
         };
-        snap(x, &mut stages)?;
         let hd = h / c.heads;
-        for (li, l) in self.layers.iter().enumerate() {
-            let w = &l.w;
-            check(unsafe { sys::blz_vis_layernorm(x.ptr(), w[0].ptr(), w[1].ptr(), 1e-6, n as i32, h as i32, xn.ptr(), s) }, "vision ln1")?;
-            g(xn, h, &w[2], big, 3 * h, n, 3 * h, h)?;
-            for &(r0, ni, gh, gw) in &rows {
-                check(
-                    unsafe {
-                        sys::blz_vis_qkv_rope(big.at::<u16>(r0 * 3 * h), w[3].ptr(), gh as i32, gw as i32, c.merge as i32, c.heads as i32, hd as i32,
-                                              c.theta, q.at::<u16>(r0 * h), k.at::<u16>(r0 * h), v.at::<u16>(r0 * h), s)
-                    },
-                    "vision qkv",
-                )?;
-                check(
-                    unsafe {
-                        sys::blz_vis_attention(q.at::<u16>(r0 * h), k.at::<u16>(r0 * h), v.at::<u16>(r0 * h), ni as i32, c.heads as i32, hd as i32,
-                                               o.at::<u16>(r0 * h), s)
-                    },
-                    "vision attention",
-                )?;
-            }
-            g(o, h, &w[4], xn, h, n, h, h)?;
-            check(unsafe { sys::blz_vis_bias_residual(xn.ptr(), w[5].ptr(), x.ptr(), n as i32, h as i32, x.ptr(), s) }, "vision proj residual")?;
-            check(unsafe { sys::blz_vis_layernorm(x.ptr(), w[6].ptr(), w[7].ptr(), 1e-6, n as i32, h as i32, xn.ptr(), s) }, "vision ln2")?;
-            g(xn, h, &w[8], big, i, n, i, h)?;
-            check(unsafe { sys::blz_vis_bias_act(big.ptr(), w[9].ptr(), n as i32, i as i32, if c.act_tanh { 1 } else { 2 }, s) }, "vision gelu")?;
-            g(big, i, &w[10], xn, h, n, h, i)?;
-            check(unsafe { sys::blz_vis_bias_residual(xn.ptr(), w[11].ptr(), x.ptr(), n as i32, h as i32, x.ptr(), s) }, "vision mlp residual")?;
-            if li == 0 || li + 1 == self.layers.len() {
+        match &self.weights {
+            GpuWeights::Qwen(qw) => {
+                g(big.ptr(), c.patch_dim(), &qw.patch_w, x.ptr(), h, n, h, c.patch_dim())?;
+                for &(r0, _, gh, gw) in &rows {
+                    check(
+                        unsafe {
+                            sys::blz_vis_embed_pos(x.at::<u16>(r0 * h), qw.patch_b.ptr(), qw.pos.ptr(), (c.num_pos as f64).sqrt() as i32, gh as i32,
+                                                   gw as i32, c.merge as i32, h as i32, s)
+                        },
+                        "vision pos embed",
+                    )?;
+                }
                 snap(x, &mut stages)?;
+                for (li, l) in qw.layers.iter().enumerate() {
+                    let w = &l.w;
+                    check(unsafe { sys::blz_vis_layernorm(x.ptr(), w[0].ptr(), w[1].ptr(), c.eps, n as i32, h as i32, xn.ptr(), s) }, "vision ln1")?;
+                    g(xn.ptr(), h, &w[2], big.ptr(), 3 * h, n, 3 * h, h)?;
+                    for &(r0, ni, gh, gw) in &rows {
+                        check(
+                            unsafe {
+                                sys::blz_vis_qkv_rope(big.at::<u16>(r0 * 3 * h), w[3].ptr(), gh as i32, gw as i32, c.merge as i32, c.heads as i32, hd as i32,
+                                                      c.theta, q_at(r0), k_at(r0), v_at(r0), s)
+                            },
+                            "vision qkv",
+                        )?;
+                        check(
+                            unsafe {
+                                sys::blz_vis_attention(q_at(r0), k_at(r0), v_at(r0), ni as i32, c.heads as i32, hd as i32,
+                                                       o_at(r0), s)
+                            },
+                            "vision attention",
+                        )?;
+                    }
+                    g(o_at(0), h, &w[4], xn.ptr(), h, n, h, h)?;
+                    check(unsafe { sys::blz_vis_bias_residual(xn.ptr(), w[5].ptr(), x.ptr(), n as i32, h as i32, x.ptr(), s) }, "vision proj residual")?;
+                    check(unsafe { sys::blz_vis_layernorm(x.ptr(), w[6].ptr(), w[7].ptr(), c.eps, n as i32, h as i32, xn.ptr(), s) }, "vision ln2")?;
+                    g(xn.ptr(), h, &w[8], big.ptr(), i, n, i, h)?;
+                    check(unsafe { sys::blz_vis_bias_act(big.ptr(), w[9].ptr(), n as i32, i as i32, if c.act_tanh { 1 } else { 2 }, s) }, "vision gelu")?;
+                    g(big.ptr(), i, &w[10], xn.ptr(), h, n, h, i)?;
+                    check(unsafe { sys::blz_vis_bias_residual(xn.ptr(), w[11].ptr(), x.ptr(), n as i32, h as i32, x.ptr(), s) }, "vision mlp residual")?;
+                    if li == 0 || li + 1 == qw.layers.len() {
+                        snap(x, &mut stages)?;
+                    }
+                }
+                let m = &qw.merger;
+                check(unsafe { sys::blz_vis_layernorm(x.ptr(), m[0].ptr(), m[1].ptr(), c.eps, n as i32, h as i32, xn.ptr(), s) }, "vision merger norm")?;
+                g(xn.ptr(), mh, &m[2], big.ptr(), mh, nm, mh, mh)?;
+                check(unsafe { sys::blz_vis_bias_act(big.ptr(), m[3].ptr(), nm as i32, mh as i32, 2, s) }, "vision merger gelu")?;
+                g(big.ptr(), mh, &m[4], out.ptr(), c.out_hidden, nm, c.out_hidden, mh)?;
+                check(unsafe { sys::blz_vis_bias_act(out.ptr(), m[5].ptr(), nm as i32, c.out_hidden as i32, 0, s) }, "vision merger bias")?;
+            }
+            GpuWeights::Pixtral(pw) => {
+                g(big.ptr(), c.patch_dim(), &pw.patch_w, xn.ptr(), h, n, h, c.patch_dim())?;
+                check(unsafe { sys::blz_rmsnorm(xn.ptr(), std::ptr::null_mut(), pw.ln_pre_w.ptr(), c.eps, n as i32, h as i32, 0, x.ptr(), s) }, "pixtral ln_pre")?;
+                snap(x, &mut stages)?;
+                for (li, l) in pw.layers.iter().enumerate() {
+                    check(unsafe { sys::blz_rmsnorm(x.ptr(), std::ptr::null_mut(), l.n1_w.ptr(), c.eps, n as i32, h as i32, 0, xn.ptr(), s) }, "pixtral attn norm")?;
+                    g(xn.ptr(), h, &l.qkv_w, big.ptr(), 3 * h, n, 3 * h, h)?;
+                    for &(r0, ni, gh, gw) in &rows {
+                        check(
+                            unsafe {
+                                sys::blz_vis_pixtral_qkv_rope(big.at::<u16>(r0 * 3 * h), gh as i32, gw as i32, c.heads as i32, hd as i32,
+                                                              c.theta, q_at(r0), k_at(r0), v_at(r0), s)
+                            },
+                            "pixtral qkv rope",
+                        )?;
+                        check(
+                            unsafe { sys::blz_vis_attention(q_at(r0), k_at(r0), v_at(r0), ni as i32, c.heads as i32, hd as i32, o_at(r0), s) },
+                            "pixtral attention",
+                        )?;
+                    }
+                    g(o_at(0), h, &l.wo_w, xn.ptr(), h, n, h, h)?;
+                    check(unsafe { sys::blz_add(x.ptr(), xn.ptr(), (n * h) as i64, x.ptr(), s) }, "pixtral attn residual")?;
+                    check(unsafe { sys::blz_rmsnorm(x.ptr(), std::ptr::null_mut(), l.n2_w.ptr(), c.eps, n as i32, h as i32, 0, xn.ptr(), s) }, "pixtral ffn norm")?;
+                    g(xn.ptr(), h, &l.w13_w, big.ptr(), 2 * i, n, 2 * i, h)?;
+                    check(unsafe { sys::blz_silu_mul(big.ptr(), (2 * i) as i64, big.at::<u16>(i), (2 * i) as i64, n as i32, i as i32, aux.ptr(), s) }, "pixtral swiglu")?;
+                    g(aux.ptr(), i, &l.w2_w, xn.ptr(), h, n, h, i)?;
+                    check(unsafe { sys::blz_add(x.ptr(), xn.ptr(), (n * h) as i64, x.ptr(), s) }, "pixtral mlp residual")?;
+                    if li == 0 || li + 1 == pw.layers.len() {
+                        snap(x, &mut stages)?;
+                    }
+                }
+                let feat: *const u16 = if let Some(norm) = &pw.pre_proj_norm_w {
+                    check(unsafe { sys::blz_rmsnorm(x.ptr(), std::ptr::null_mut(), norm.ptr(), c.eps, n as i32, h as i32, 0, xn.ptr(), s) }, "pixtral pre_proj_norm")?;
+                    xn.ptr()
+                } else {
+                    x.ptr()
+                };
+                let merged: *const u16 = if let Some(mw) = &pw.merging_w {
+                    for &(r0, _, gh, gw) in &rows {
+                        check(
+                            unsafe { sys::blz_vis_pixtral_merge(feat.add(r0 * h), gh as i32, gw as i32, c.merge as i32, h as i32, aux.at::<u16>((r0 / mm) * mh), s) },
+                            "pixtral patch merge",
+                        )?;
+                    }
+                    g(aux.ptr(), mh, mw, x.ptr(), h, nm, h, mh)?;
+                    x.ptr()
+                } else {
+                    feat
+                };
+                g(merged, h, &pw.w_in_w, big.ptr(), c.out_hidden, nm, c.out_hidden, h)?;
+                check(
+                    unsafe {
+                        sys::blz_vis_bias_act(big.ptr(), pw.w_in_b.as_ref().map_or(std::ptr::null(), |b| b.ptr::<u16>().cast_const()), nm as i32, c.out_hidden as i32, if c.act_tanh { 1 } else { 2 }, s)
+                    },
+                    "pixtral adapter gelu",
+                )?;
+                g(big.ptr(), c.out_hidden, &pw.w_out_w, out.ptr(), c.out_hidden, nm, c.out_hidden, c.out_hidden)?;
+                if let Some(b) = &pw.w_out_b {
+                    check(unsafe { sys::blz_vis_bias_act(out.ptr(), b.ptr(), nm as i32, c.out_hidden as i32, 0, s) }, "pixtral adapter bias")?;
+                }
             }
         }
-        let m = &self.merger;
-        check(unsafe { sys::blz_vis_layernorm(x.ptr(), m[0].ptr(), m[1].ptr(), 1e-6, n as i32, h as i32, xn.ptr(), s) }, "vision merger norm")?;
-        g(xn, mh, &m[2], big, mh, nm, mh, mh)?;
-        check(unsafe { sys::blz_vis_bias_act(big.ptr(), m[3].ptr(), nm as i32, mh as i32, 2, s) }, "vision merger gelu")?;
-        g(big, mh, &m[4], out, c.out_hidden, nm, c.out_hidden, mh)?;
-        check(unsafe { sys::blz_vis_bias_act(out.ptr(), m[5].ptr(), nm as i32, c.out_hidden as i32, 0, s) }, "vision merger bias")?;
         self.stream.sync()?;
         let all = out.download::<u16>(nm * c.out_hidden)?;
         if n > KEEP_PATCHES {
@@ -784,13 +1103,17 @@ impl Drop for GpuEncoder {
 
 // CPU encoder
 
+enum CpuWeights {
+    Qwen { w: sys::blz_vis_weights, _layers: Vec<sys::blz_vis_layer> },
+    Pixtral { w: sys::blz_vis_pixtral_weights, _layers: Vec<sys::blz_vis_pixtral_layer> },
+}
+
 /// The tower on the CPU: reads the checkpoint's BF16 tensors in place.
 pub struct CpuEncoder {
     cfg: VisionConfig,
     threads: usize,
     // the weight table points into `_ckpt`'s maps and `_layers`' heap buffer
-    w: sys::blz_vis_weights,
-    _layers: Vec<sys::blz_vis_layer>,
+    weights: CpuWeights,
     _ckpt: Checkpoint,
 }
 
@@ -800,43 +1123,91 @@ unsafe impl Send for CpuEncoder {}
 impl CpuEncoder {
     pub fn load(dir: &Path, cfg: &VisionConfig, threads: usize) -> Result<Self> {
         let ckpt = Checkpoint::open(dir)?;
-        let names = Names::new(cfg);
         let p = |name: &str, numel: usize| -> Result<*const u16> { Ok(tensor(&ckpt, name, numel)?.1.as_ptr().cast()) };
-        let (h, k) = (cfg.hidden, cfg.patch_dim());
-        let numel = Names::block_numel(cfg);
-        let mut layers = Vec::with_capacity(cfg.depth);
-        for b in &names.blocks {
-            let t: Vec<*const u16> = (0..12).map(|i| p(&b[i], numel[i])).collect::<Result<_>>()?;
-            layers.push(sys::blz_vis_layer {
-                n1_w: t[0], n1_b: t[1], qkv_w: t[2], qkv_b: t[3], proj_w: t[4], proj_b: t[5], n2_w: t[6], n2_b: t[7],
-                fc1_w: t[8], fc1_b: t[9], fc2_w: t[10], fc2_b: t[11],
-            });
-        }
-        let mn = Names::merger_numel(cfg);
-        let m: Vec<*const u16> = (0..6).map(|i| p(&names.merger[i], mn[i])).collect::<Result<_>>()?;
-        let w = sys::blz_vis_weights {
-            cfg: sys::blz_vis_cfg {
-                depth: cfg.depth as i32,
-                hidden: h as i32,
-                heads: cfg.heads as i32,
-                intermediate: cfg.intermediate as i32,
-                patch: cfg.patch as i32,
-                temporal: cfg.temporal as i32,
-                merge: cfg.merge as i32,
-                channels: cfg.channels as i32,
-                side: (cfg.num_pos as f64).sqrt() as i32,
-                out_hidden: cfg.out_hidden as i32,
-                eps: 1e-6,
-                theta: cfg.theta,
-                act_tanh: cfg.act_tanh as i32,
-            },
-            patch_w: p(&names.patch_w, h * k)?,
-            patch_b: p(&names.patch_b, h)?,
-            pos_table: p(&names.pos, cfg.num_pos * h)?,
-            layers: layers.as_ptr(),
-            mrg_norm_w: m[0], mrg_norm_b: m[1], mrg_fc1_w: m[2], mrg_fc1_b: m[3], mrg_fc2_w: m[4], mrg_fc2_b: m[5],
+        let (h, i, k) = (cfg.hidden, cfg.intermediate, cfg.patch_dim());
+        let weights = match cfg.kind {
+            VisionKind::Qwen => {
+                let names = Names::new(cfg);
+                let numel = Names::block_numel(cfg);
+                let mut layers = Vec::with_capacity(cfg.depth);
+                for b in &names.blocks {
+                    let t: Vec<*const u16> = (0..12).map(|j| p(&b[j], numel[j])).collect::<Result<_>>()?;
+                    layers.push(sys::blz_vis_layer {
+                        n1_w: t[0], n1_b: t[1], qkv_w: t[2], qkv_b: t[3], proj_w: t[4], proj_b: t[5], n2_w: t[6], n2_b: t[7],
+                        fc1_w: t[8], fc1_b: t[9], fc2_w: t[10], fc2_b: t[11],
+                    });
+                }
+                let mn = Names::merger_numel(cfg);
+                let m: Vec<*const u16> = (0..6).map(|j| p(&names.merger[j], mn[j])).collect::<Result<_>>()?;
+                let w = sys::blz_vis_weights {
+                    cfg: sys::blz_vis_cfg {
+                        depth: cfg.depth as i32,
+                        hidden: h as i32,
+                        heads: cfg.heads as i32,
+                        intermediate: i as i32,
+                        patch: cfg.patch as i32,
+                        temporal: cfg.temporal as i32,
+                        merge: cfg.merge as i32,
+                        channels: cfg.channels as i32,
+                        side: (cfg.num_pos as f64).sqrt() as i32,
+                        out_hidden: cfg.out_hidden as i32,
+                        eps: cfg.eps,
+                        theta: cfg.theta,
+                        act_tanh: cfg.act_tanh as i32,
+                    },
+                    patch_w: p(&names.patch_w, h * k)?,
+                    patch_b: p(&names.patch_b, h)?,
+                    pos_table: p(&names.pos, cfg.num_pos * h)?,
+                    layers: layers.as_ptr(),
+                    mrg_norm_w: m[0], mrg_norm_b: m[1], mrg_fc1_w: m[2], mrg_fc1_b: m[3], mrg_fc2_w: m[4], mrg_fc2_b: m[5],
+                };
+                CpuWeights::Qwen { w, _layers: layers }
+            }
+            VisionKind::Pixtral => {
+                let pr = &cfg.prefix;
+                let mut layers = Vec::with_capacity(cfg.depth);
+                for l in 0..cfg.depth {
+                    let lp = format!("{pr}transformer.layers.{l}");
+                    layers.push(sys::blz_vis_pixtral_layer {
+                        n1_w: p(&format!("{lp}.attention_norm.weight"), h)?,
+                        wq_w: p(&format!("{lp}.attention.wq.weight"), h * h)?,
+                        wk_w: p(&format!("{lp}.attention.wk.weight"), h * h)?,
+                        wv_w: p(&format!("{lp}.attention.wv.weight"), h * h)?,
+                        wo_w: p(&format!("{lp}.attention.wo.weight"), h * h)?,
+                        n2_w: p(&format!("{lp}.ffn_norm.weight"), h)?,
+                        w1_w: p(&format!("{lp}.feed_forward.w1.weight"), i * h)?,
+                        w3_w: p(&format!("{lp}.feed_forward.w3.weight"), i * h)?,
+                        w2_w: p(&format!("{lp}.feed_forward.w2.weight"), h * i)?,
+                    });
+                }
+                let w = sys::blz_vis_pixtral_weights {
+                    cfg: sys::blz_vis_pixtral_cfg {
+                        depth: cfg.depth as i32,
+                        hidden: h as i32,
+                        heads: cfg.heads as i32,
+                        intermediate: i as i32,
+                        patch: cfg.patch as i32,
+                        merge: cfg.merge as i32,
+                        channels: cfg.channels as i32,
+                        out_hidden: cfg.out_hidden as i32,
+                        eps: cfg.eps,
+                        theta: cfg.theta,
+                        act_tanh: cfg.act_tanh as i32,
+                    },
+                    patch_w: p(&format!("{pr}patch_conv.weight"), h * k)?,
+                    ln_pre_w: p(&format!("{pr}ln_pre.weight"), h)?,
+                    layers: layers.as_ptr(),
+                    pre_proj_norm_w: if cfg.pre_projector_norm { p("pre_mm_projector_norm.weight", h)? } else { std::ptr::null() },
+                    merging_w: if cfg.merge > 1 { p("patch_merger.merging_layer.weight", h * h * cfg.merge * cfg.merge)? } else { std::ptr::null() },
+                    w_in_w: p("vision_language_adapter.w_in.weight", cfg.out_hidden * h)?,
+                    w_in_b: if cfg.adapter_bias { p("vision_language_adapter.w_in.bias", cfg.out_hidden)? } else { std::ptr::null() },
+                    w_out_w: p("vision_language_adapter.w_out.weight", cfg.out_hidden * cfg.out_hidden)?,
+                    w_out_b: if cfg.adapter_bias { p("vision_language_adapter.w_out.bias", cfg.out_hidden)? } else { std::ptr::null() },
+                };
+                CpuWeights::Pixtral { w, _layers: layers }
+            }
         };
-        Ok(Self { cfg: cfg.clone(), threads: threads.max(1), w, _layers: layers, _ckpt: ckpt })
+        Ok(Self { cfg: cfg.clone(), threads: threads.max(1), weights, _ckpt: ckpt })
     }
 
     pub fn encode(&self, px: &[u16], gh: usize, gw: usize) -> Result<Vec<u16>> {
@@ -847,7 +1218,7 @@ impl CpuEncoder {
         self.encode_inner(px, gh, gw, None, Some(cancel))
     }
 
-    /// `stages`: receives the activations after the position embedding, the first block and the last block (fp32).
+    /// `stages`: receives the activations after the position embedding / ln_pre, the first block and the last block (fp32).
     pub fn encode_stages(&self, px: &[u16], gh: usize, gw: usize, stages: Option<&mut Vec<f32>>) -> Result<Vec<u16>> {
         self.encode_inner(px, gh, gw, stages, None)
     }
@@ -873,17 +1244,13 @@ impl CpuEncoder {
             None => std::ptr::null_mut(),
         };
         let cancel_ptr = cancel.map_or(std::ptr::null(), |flag| flag.as_ptr() as *const std::ffi::c_int);
-        let rc = unsafe {
-            sys::blz_vis_cpu_encode_cancel(
-                &self.w,
-                px.as_ptr(),
-                gh as i32,
-                gw as i32,
-                self.threads as i32,
-                out.as_mut_ptr(),
-                dbg,
-                cancel_ptr,
-            )
+        let rc = match &self.weights {
+            CpuWeights::Qwen { w, .. } => unsafe {
+                sys::blz_vis_cpu_encode_cancel(w, px.as_ptr(), gh as i32, gw as i32, self.threads as i32, out.as_mut_ptr(), dbg, cancel_ptr)
+            },
+            CpuWeights::Pixtral { w, .. } => unsafe {
+                sys::blz_vis_pixtral_cpu_encode_cancel(w, px.as_ptr(), gh as i32, gw as i32, self.threads as i32, out.as_mut_ptr(), dbg, cancel_ptr)
+            },
         };
         if rc == 2 {
             bail!("CPU vision encoder: cancelled");
@@ -1288,9 +1655,10 @@ mod tests {
 
     #[test]
     fn gpu_workspace_plan_includes_minimum_capacity_and_patch_staging() {
-        let cfg = VisionConfig { depth: 1, hidden: 32, heads: 4, intermediate: 64, patch: 16,
-            temporal: 2, merge: 2, channels: 3, num_pos: 1024, out_hidden: 128,
-            act_tanh: true, theta: 10000.0, prefix: String::new(), image_token_id: 1 };
+        let cfg = VisionConfig { kind: VisionKind::Qwen, depth: 1, hidden: 32, heads: 4, intermediate: 64, patch: 16,
+            temporal: 2, merge: 2, channels: 3, num_pos: 1024, max_image_size: 0, out_hidden: 128,
+            act_tanh: true, eps: 1e-6, theta: 10000.0, prefix: String::new(), image_token_id: 1,
+            image_break_token_id: -1, image_end_token_id: -1, pre_projector_norm: false, adapter_bias: false };
         // Six hidden buffers, the larger pixel staging buffer, and the merged output.
         let bytes_per_patch = (6 * 32 + 1536) * 2 + 128 * 2 / 4;
         assert_eq!(GpuEncoder::scratch_for(&cfg, 16), 1024 * bytes_per_patch);
@@ -1300,6 +1668,8 @@ mod tests {
 
     fn settings() -> ImageSettings {
         ImageSettings {
+            kind: VisionKind::Qwen,
+            max_image_size: 0,
             min_pixels: 65536,
             max_pixels: 16777216,
             patch: 16,
@@ -1454,6 +1824,86 @@ mod tests {
         let cancel_off = AtomicI32::new(0);
         let rc_ok = unsafe {
             sys::blz_vis_cpu_encode_cancel(&w, pixels.as_ptr(), gh as i32, gw as i32, 2, out.as_mut_ptr(), std::ptr::null_mut(), cancel_off.as_ptr() as *const i32)
+        };
+        assert_eq!(rc_ok, 0);
+    }
+
+    #[test]
+    fn pixtral_config_resize_preprocess_and_cpu_cancel() {
+        let root: Value = serde_json::from_str(include_str!("../tests/fixtures/nano-params.json")).unwrap();
+        let cfg = VisionConfig::from_pixtral_json(&root).unwrap().unwrap();
+        assert_eq!(cfg.kind, VisionKind::Pixtral);
+        assert_eq!((cfg.depth, cfg.hidden, cfg.heads, cfg.intermediate), (30, 2048, 16, 6144));
+        assert_eq!((cfg.patch, cfg.merge, cfg.temporal, cfg.out_hidden), (14, 2, 1, 3072));
+        assert_eq!((cfg.image_token_id, cfg.image_break_token_id, cfg.image_end_token_id), (10, 12, 13));
+        assert!(cfg.has_row_breaks() && !cfg.uses_mrope() && cfg.act_tanh && cfg.pre_projector_norm && !cfg.adapter_bias);
+        assert!(cfg.weight_bytes() > 3_300_000_000 && cfg.weight_bytes() < 3_400_000_000);
+
+        // Pixtral target_size: longest edge <= 1540, ceil to 28, respects low-detail max_pixels.
+        let s = ImageSettings {
+            kind: VisionKind::Pixtral,
+            max_image_size: 1540,
+            min_pixels: 28 * 28,
+            max_pixels: 1540 * 1540,
+            patch: 14,
+            merge: 2,
+            temporal: 1,
+            mean: [0.481_454_66, 0.457_827_5, 0.408_210_73],
+            std: [0.268_629_54, 0.261_302_58, 0.275_777_11],
+            rescale: 1.0 / 255.0,
+            do_resize: true,
+            do_rescale: true,
+            do_normalize: true,
+        };
+        assert_eq!(s.target_size(100, 100), Ok((112, 112)));
+        assert_eq!(s.target_size(3080, 1540), Ok((784, 1540)));
+        let low = s.apply(&Overrides { max_pixels: Some(512 * 512), ..Default::default() });
+        let (lh, lw) = low.target_size(1540, 1540).unwrap();
+        assert!(lh * lw <= 512 * 512 && lh % 28 == 0 && lw % 28 == 0);
+
+        // Row-major patch layout for 56x56 (4x4 patches of 14x14): patch 1 is col=1 (x=14), patch 4 is row=1 (y=14).
+        let img = RgbImage { w: 56, h: 56, data: (0..56 * 56 * 3).map(|i| (i / 3 % 56 + i / 3 / 56) as u8).collect() };
+        let mut s_raw = s.clone();
+        s_raw.do_resize = false;
+        s_raw.do_normalize = false;
+        s_raw.do_rescale = false;
+        let p = preprocess(&img, &s_raw).unwrap();
+        assert_eq!((p.grid_h, p.grid_w), (4, 4));
+        let dim = 3 * 14 * 14;
+        let at = |idx: usize| f32::from_bits(u32::from(p.pixels[idx * dim]) << 16);
+        assert!((at(0) - 0.0).abs() < 1e-3);
+        assert!((at(1) - 14.0).abs() < 1e-3);
+        assert!((at(4) - 14.0).abs() < 1e-3);
+
+        // Pixtral CPU encoder smoke & cancellation check.
+        let (h, inter, out_h, merge, patch, gh, gw) = (16usize, 16usize, 16usize, 2usize, 2usize, 2usize, 2usize);
+        let kpatch = 3 * patch * patch;
+        let zeros = vec![0u16; (h * merge * merge).max(out_h) * (h * merge * merge).max(out_h)];
+        let layer = sys::blz_vis_pixtral_layer {
+            n1_w: zeros.as_ptr(), wq_w: zeros.as_ptr(), wk_w: zeros.as_ptr(), wv_w: zeros.as_ptr(),
+            wo_w: zeros.as_ptr(), n2_w: zeros.as_ptr(), w1_w: zeros.as_ptr(), w3_w: zeros.as_ptr(), w2_w: zeros.as_ptr(),
+        };
+        let pw = sys::blz_vis_pixtral_weights {
+            cfg: sys::blz_vis_pixtral_cfg {
+                depth: 1, hidden: h as i32, heads: 4, intermediate: inter as i32,
+                patch: patch as i32, merge: merge as i32, channels: 3, out_hidden: out_h as i32,
+                eps: 1e-5, theta: 10000.0, act_tanh: 1,
+            },
+            patch_w: zeros.as_ptr(), ln_pre_w: zeros.as_ptr(), layers: &layer,
+            pre_proj_norm_w: zeros.as_ptr(), merging_w: zeros.as_ptr(),
+            w_in_w: zeros.as_ptr(), w_in_b: std::ptr::null(),
+            w_out_w: zeros.as_ptr(), w_out_b: std::ptr::null(),
+        };
+        let pixels = vec![0u16; gh * gw * kpatch];
+        let mut out = vec![0u16; (gh * gw / (merge * merge)) * out_h];
+        let cancel_on = AtomicI32::new(1);
+        let rc_cancel = unsafe {
+            sys::blz_vis_pixtral_cpu_encode_cancel(&pw, pixels.as_ptr(), gh as i32, gw as i32, 2, out.as_mut_ptr(), std::ptr::null_mut(), cancel_on.as_ptr() as *const i32)
+        };
+        assert_eq!(rc_cancel, 2);
+        let cancel_off = AtomicI32::new(0);
+        let rc_ok = unsafe {
+            sys::blz_vis_pixtral_cpu_encode_cancel(&pw, pixels.as_ptr(), gh as i32, gw as i32, 2, out.as_mut_ptr(), std::ptr::null_mut(), cancel_off.as_ptr() as *const i32)
         };
         assert_eq!(rc_ok, 0);
     }

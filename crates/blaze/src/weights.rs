@@ -81,11 +81,30 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     pub fn open(dir: &Path) -> Result<Self> {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        let index = dir.join("consolidated.safetensors.index.json");
+        let mut expected = if !dir.join("config.json").try_exists()? && index.try_exists()? {
+            #[derive(serde::Deserialize)]
+            struct Index { weight_map: BTreeMap<String, String> }
+            let index: Index = serde_json::from_reader(File::open(index)?)?;
+            Some(index.weight_map)
+        } else { None };
+        let mut files: Vec<PathBuf> = if let Some(map) = &expected {
+            let mut paths = std::collections::BTreeSet::new();
+            for name in map.values() {
+                let path = Path::new(name);
+                if path.file_name() != Some(path.as_os_str()) || !name.ends_with(".safetensors") {
+                    bail!("invalid consolidated shard name {name:?}");
+                }
+                paths.insert(dir.join(path));
+            }
+            paths.into_iter().collect()
+        } else {
+            std::fs::read_dir(dir)
             .with_context(|| format!("listing {}", dir.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
-            .collect();
+            .collect()
+        };
         files.sort();
         if files.is_empty() {
             bail!("no *.safetensors in {}", dir.display());
@@ -104,9 +123,16 @@ impl Checkpoint {
                 .ok_or_else(|| anyhow!("{}: header extends beyond the file", path.display()))?;
             let header: Value = serde_json::from_slice(&map[8..base])
                 .with_context(|| format!("{}: bad header", path.display()))?;
+            let mut ranges = Vec::new();
             for (name, v) in header.as_object().ok_or_else(|| anyhow!("{}: header is not an object", path.display()))? {
                 if name == "__metadata__" {
                     continue;
+                }
+                if let Some(map) = &mut expected {
+                    let shard = map.remove(name).with_context(|| format!("{name}: not in consolidated index"))?;
+                    if path.file_name() != Some(shard.as_ref()) {
+                        bail!("{name}: index specifies {shard}, found in {}", path.display());
+                    }
                 }
                 let offsets = v["data_offsets"].as_array().ok_or_else(|| anyhow!("{name}: no data_offsets"))?;
                 if offsets.len() != 2 { bail!("{name}: data_offsets must contain two integers"); }
@@ -129,11 +155,24 @@ impl Checkpoint {
                 if bytes != Some(info.bytes()) {
                     bail!("{name}: header range does not match its shape and dtype");
                 }
+                if expected.is_some() { ranges.push((a, b)); }
                 if tensors.insert(name.clone(), info).is_some() {
                     bail!("{name}: duplicate tensor across checkpoint files");
                 }
             }
+            if expected.is_some() {
+                ranges.sort_unstable();
+                let mut end = 0;
+                for (a, b) in ranges {
+                    if a != end { bail!("{}: overlapping or discontiguous tensors", path.display()); }
+                    end = b;
+                }
+                if end != map.len() - base { bail!("{}: unindexed trailing bytes", path.display()); }
+            }
             maps.push(map);
+        }
+        if let Some((name, shard)) = expected.and_then(|m| m.into_iter().next()) {
+            bail!("{name}: missing from {shard}");
         }
         Ok(Self { dir: dir.to_path_buf(), files, maps, tensors })
     }

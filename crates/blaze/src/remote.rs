@@ -639,9 +639,10 @@ pub fn serve(listen: &str, dir: &Path, mut opts: Options, use_graphs: bool) -> R
     let (rtx, rrx) = channel::<Result<Reply>>();
     let dir2 = dir.to_path_buf();
     let barrier = Arc::new(RankBarrier::new(1));
+    let shared_graph_rows = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
     let worker = std::thread::Builder::new()
         .name("blaze-rank0".into())
-        .spawn(move || worker_main(0, devices, dir2, metadata, walk, opts, embed, None, use_graphs, barrier, crx, rtx, None))?;
+        .spawn(move || worker_main(0, devices, dir2, metadata, walk, opts, embed, None, use_graphs, barrier, shared_graph_rows, crx, rtx, None))?;
     // the load result, then command by command
     let first = rrx.recv().map_err(|_| anyhow!("the stage exited while loading"))?;
     let mut w = W::default();

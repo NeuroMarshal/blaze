@@ -318,6 +318,11 @@ pub struct ServingOptions<'a> {
 }
 
 impl LaunchPlan {
+    pub fn chat_parsers(&self) -> (&'static str,&'static str) {
+        if self.checkpoint.metadata.model.mistral.is_some() { ("tekken", "mistral") }
+        else { ("qwen3_coder", "qwen3") }
+    }
+
     fn start_worker(
         self, runtime: &tokio::runtime::Runtime, path: &Path, text: Arc<Text>,
         queue: usize, step_tokens: Option<usize>, fair: crate::sched::FairShare, fair_explicit: bool, adaptive: bool,

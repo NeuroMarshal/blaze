@@ -45,11 +45,11 @@ void host_alloc(T** p, size_t n, const char* what) {
   check(cudaHostAlloc(reinterpret_cast<void**>(p), std::max<size_t>(1, n) * sizeof(T), cudaHostAllocPortable), what);
 }
 
-void project_experts(const blz_wide_batch& batch, cudaStream_t stream) {
-  check(blz_wide_gate_up(&batch, stream), "gate_up");
+void project_experts(float cap, const blz_wide_batch& batch, cudaStream_t stream) {
+  check(blz_wide_gate_up_v2(cap, &batch, stream), "gate_up");
   check(blz_wide_h_encode(&batch, stream), "h_encode");
   if (batch.a8) check(blz_wide_to_a8(batch.h_planes, batch.n_routes, batch.inter, stream), "h to a8");
-  check(blz_wide_down(&batch, stream), "down");
+  check(blz_wide_down_v2(cap, &batch, stream), "down");
 }
 
 }  // namespace
@@ -279,7 +279,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
       bt.h = local.h, bt.h_planes = local.h_planes, bt.h_emax = local.h_emax, bt.y = local.y;
       bt.native_fp4 = native(0), bt.a8 = cfg_.wide_a8 && !bt.native_fp4, bt.tokens = T;
       bt.gate_cap = cfg_.gate_cap, bt.up_cap = cfg_.up_cap;
-      project_experts(bt, stream);
+      project_experts(geo.relu2_cap, bt, stream);
       check(blz_wide_combine(local.route_of, wts, local.y, T, K, H, out, stream), "combine");
       check(cudaEventRecord(local.kernels_done, stream), "wide pass done");
       return cudaSuccess;
@@ -565,7 +565,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
           bt.y = d.y + size_t(y_half) * kBatchRoutes * H;
           check(cudaStreamWaitEvent(cs, d.y_exported[y_half], 0), "wait y half");
         }
-        project_experts(bt, cs);
+        project_experts(geo.relu2_cap, bt, cs);
         if (b.streamed) check(cudaEventRecord(d.freed[b.half], cs), "freed");
         if (g == 1) {
           Wide::Gpu& d0 = W.gpu[0];

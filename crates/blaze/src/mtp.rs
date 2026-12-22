@@ -4,19 +4,23 @@
 use crate::eagle::MAX_CHAIN;
 use crate::graph::WarmGraphCache;
 use crate::gpu::{DevBuf, HostMapped, Stream, check};
+use crate::kv::{self, KvDtype, KvRow};
 use crate::linear::{Cut, Linear};
 use crate::model::{HcBlock, Model, load_hc};
 use crate::quant::QuantConfig;
 use crate::speculation::{DraftPlan, DraftReadback};
 use crate::weights::{Checkpoint, Dtype};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use blaze_sys as sys;
 use std::ffi::c_int;
 use std::path::Path;
+use std::ptr::null_mut;
 
 /// Rows of one draft forward.
 const ROWS: usize = 512;
 const MAX_GRAPHS: usize = 192;
+const DSA_DIM: usize = 128;
+const DSA_TILE: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct MtpConfig {
@@ -37,8 +41,10 @@ struct Fwd {
     /// (item, rows) spans in order
     spans: Vec<(usize, usize)>,
     pos: usize,
+    ring_pos: usize,
     loc: usize,
     tok: usize,
+    row_owner: usize,
     req: usize,
     kvl: usize,
 }
@@ -47,6 +53,7 @@ struct Fwd {
 enum Body {
     Dense(Box<Dense>),
     Hyper(Box<Hyper>),
+    Mistral(Box<Mistral>),
 }
 
 /// Qwen3.5: x = fc(concat(norm_e(embed), norm_h(hidden))), pre-norm attention and MLP, the final norm.
@@ -120,6 +127,70 @@ struct Hyper {
     last_streams: DevBuf,
 }
 
+/// Mistral Large 5 (NemoChonk) sequential MTP layer (`mtp_layers.0`): standard RMSNorm (`zero_centered=0`),
+/// MXFP8 `mtp_linear` over `[norm_e(embed), norm_h(hidden)]` (TP-sharded by columns), single residual stream,
+/// plain MQA + FP8 DSA lightning indexer over the MTP ring, and shortcut-routed latent MoE (expert slot 28)
+/// plus ungated clamped-ReLU² shared expert.
+struct Mistral {
+    pre_emb: DevBuf,
+    pre_hid: DevBuf,
+    fc: Linear,
+    attn_norm: DevBuf,
+    ffn_norm: DevBuf,
+    norm: DevBuf,
+    shortcut_norm: DevBuf,
+    idx_q_norm: [DevBuf; 2],
+    idx_k_norm: [DevBuf; 2],
+    idx_wq_b: Linear,
+    idx_wk: Linear,
+    idx_weights_proj: Linear,
+    gate: Linear,
+    router_bias: DevBuf,
+    routed_down: Linear,
+    routed_norm: DevBuf,
+    routed_up: Linear,
+    shared_w1: Linear,
+    shared_w2: Linear,
+    /// expert engine layer index (Some(28) on rank 0; None on TP rank > 0)
+    moe_layer: Option<usize>,
+    experts: usize,
+    top_k: usize,
+    latent: usize,
+    inter: usize,
+    routed_scale: f32,
+    cap: f32,
+    idx_heads: usize,
+    idx_topk: usize,
+    idx_eps: f32,
+    idx_score_stride: usize,
+    // FP8 DSA indexer ring [slots * ring_len, ...]
+    idx_keys: DevBuf,
+    idx_scales: DevBuf,
+    // work buffers
+    emb: DevBuf,
+    cat: DevBuf,
+    hin: DevBuf,
+    attn_in: DevBuf,
+    ffn_in: DevBuf,
+    idx_normed: DevBuf,
+    idx_key: DevBuf,
+    idx_query: DevBuf,
+    idx_weights: DevBuf,
+    idx_scores: DevBuf,
+    idx_table: DevBuf,
+    idx_counts: DevBuf,
+    idx_rows: DevBuf,
+    routed_in: DevBuf,
+    router: DevBuf,
+    ids: DevBuf,
+    weights: DevBuf,
+    latent_in: DevBuf,
+    moe_out: DevBuf,
+    routed_out: DevBuf,
+    sact: DevBuf,
+    shared: DevBuf,
+}
+
 struct BinHead {
     bits: DevBuf,
     scales: DevBuf,
@@ -130,8 +201,8 @@ struct BinHead {
 pub struct Mtp {
     pub cfg: MtpConfig,
     body: Body,
-    q_norm: DevBuf,
-    k_norm: DevBuf,
+    q_norm: Option<DevBuf>,
+    k_norm: Option<DevBuf>,
     q_proj: Linear,
     kv_proj: Linear,
     o: Linear,
@@ -145,8 +216,8 @@ pub struct Mtp {
     /// candidate head: ids per item and rank (cap per call), the target's BF16 head shard, logits of the candidates
     cand_cap: usize,
     table: Option<*const u16>,
-    /// optional 1-bit sign sketch over the full vocabulary shard (~61 MiB for 248K x 2048): screens all tokens in
-    /// ~80 us on GPU and reranks top candidates with exact BF16 `table` (zero language presets, zero OOV misses).
+    /// optional 1-bit sign sketch over the full vocabulary shard: screens all tokens on GPU and reranks top
+    /// candidates with exact BF16 `table` (zero language presets, zero OOV misses).
     bin_head: Option<BinHead>,
     cand_logits: DevBuf,
     /// this call scores the candidates (the plan carries them) rather than the whole shard
@@ -156,9 +227,9 @@ pub struct Mtp {
     kv_heads: usize,
     collective: crate::gpu::Collective,
     one: DevBuf,
-    no_scales: DevBuf,
-    k_pool: DevBuf,
-    v_pool: DevBuf,
+    kv_dtype: KvDtype,
+    kv_row: KvRow,
+    kv_pool: [DevBuf; 4],
     r2t: DevBuf,
     stride: usize,
     ring_len: usize,
@@ -184,7 +255,7 @@ pub struct Mtp {
     readback: DraftReadback,
     staging: HostMapped,
     meta: DevBuf,
-    graphs: WarmGraphCache<(usize, usize, bool, usize)>,
+    graphs: WarmGraphCache<(usize, usize, bool, usize, bool)>,
     dumped: bool,
 }
 
@@ -195,28 +266,36 @@ unsafe impl Send for Mtp {}
 /// for `--kv-tokens auto` and expert-slot sizing (`later_vram`). `mtp`: the MTP checkpoint (None: the target's); routed
 /// experts go to the expert engine's tiers, not counted here.
 pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize, slots: usize, head_vocab: usize,
-                     head: crate::model::MtpHead) -> Result<usize> {
+                     head: crate::model::MtpHead, kv_dtype: KvDtype) -> Result<usize> {
     let ckpt = Checkpoint::open(mtp.unwrap_or(dir))?;
     let world = world.max(1);
     let cfg = crate::config::ModelConfig::load(dir)?;
     let kv_parts = world.min(cfg.attn.kv_heads).max(1);
     let mut bytes = 0usize;
     for (name, t) in &ckpt.tensors {
-        if name.starts_with("mtp.") && !name.contains(".mlp.experts.") {
-            // fc and the norms are on every rank, the layer's projections split
-            let parts = if name == "mtp.fc.weight" || name.contains("norm") { 1 }
-                else if name.contains(".k_proj.") || name.contains(".v_proj.") { kv_parts }
+        let is_mtp = name.starts_with("mtp.") || name.starts_with("mtp_");
+        if is_mtp && !name.contains(".experts.") {
+            // scaled BF16 linear weights convert to 1-byte MXFP8 in VRAM (skipping qscale_weight)
+            if name.ends_with(".qscale_weight") {
+                continue;
+            }
+            let scaled = name.ends_with(".weight")
+                && ckpt.get(&format!("{}.qscale_weight", name.trim_end_matches(".weight"))).is_some();
+            let raw = if scaled { t.numel() + t.numel() / 32 } else { t.bytes() };
+            let parts = if name == "mtp.fc.weight" || name.contains("norm") || name.contains(".indexer.")
+                || name.contains("router_biases") || name.contains(".gate.") || name.contains("routed_expert_") { 1 }
+                else if name.contains(".k_proj.") || name.contains(".v_proj.") || name.contains(".wk.") || name.contains(".wv.") { kv_parts }
                 else { world };
-            bytes += t.bytes().div_ceil(parts);
+            bytes += raw.div_ceil(parts);
         }
     }
     if head_vocab > 0
-        && let Some(lm) = ckpt.get("lm_head.weight")
+        && let Some(lm) = ckpt.get("lm_head.weight").or_else(|| ckpt.get("output.weight"))
     {
         bytes += lm.bytes() / lm.shape[0].max(1) * head_vocab.div_ceil(world);
     }
     let h = cfg.hidden;
-    if head == crate::model::MtpHead::Binary && head_vocab == 0 && h % 32 == 0 && h <= 2048 {
+    if head == crate::model::MtpHead::Binary && head_vocab == 0 && h % 32 == 0 && h <= 4096 {
         // Reserve the 1-bit FWHT binary screening sketch ahead of KV cache and expert slots.
         let shard = cfg.vocab.div_ceil(world);
         let n_tiles = shard.div_ceil(32);
@@ -225,19 +304,20 @@ pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize
         let cands_bytes = slots.max(1) * 2240 * 4;
         bytes += bits_bytes + scales_bytes + cands_bytes;
     }
-    let kv = cfg.attn.kv_heads.div_ceil(world) * cfg.attn.head_dim * 2;
-    // two BF16 pools, the metadata and the work buffers of ROWS rows (about 14 hidden-wide buffers, the qkv and MLP ones;
-    // five of the streams' width with hyper-connections)
+    let eff_kv = if kv_dtype == KvDtype::Tq3 { KvDtype::Bf16 } else { kv_dtype };
+    let kv_row = KvRow::new(eff_kv, cfg.attn.kv_heads.div_ceil(world), cfg.attn.head_dim)?;
+    let dsa_row = if cfg.mistral.is_some() { DSA_DIM + 4 } else { 0 };
+    // KV pools + optional DSA FP8 index ring + work buffers of ROWS rows
     let streams = cfg.hc.as_ref().map_or(0, |hc| 5 * hc.count * h);
     let work = ROWS * (14 * h + streams + 3 * cfg.attn.heads * cfg.attn.head_dim + 4 * 17408usize.min(h * 4)) * 2 / world.max(1);
     let pool_bytes = window.checked_add(MAX_CHAIN).and_then(|n| n.checked_mul(slots))
-        .and_then(|n| n.checked_mul(2 * kv)).context("MTP KV pool size overflows")?;
+        .and_then(|n| n.checked_mul(kv_row.paired_bytes().ok()? + dsa_row)).context("MTP KV pool size overflows")?;
     Ok(bytes + pool_bytes + work + (96 << 20))
 }
 
-/// Does the checkpoint in `dir` carry an MTP head (`mtp.*` tensors)?
+/// Does the checkpoint in `dir` carry an MTP head (`mtp.*` or `mtp_layers.*` tensors)?
 pub fn has_head(dir: &Path) -> Result<bool> {
-    Ok(Checkpoint::open(dir)?.tensors.keys().any(|k| k.starts_with("mtp.")))
+    Ok(Checkpoint::open(dir)?.tensors.keys().any(|k| k.starts_with("mtp.") || k.starts_with("mtp_layers.")))
 }
 
 impl Mtp {
@@ -249,10 +329,11 @@ impl Mtp {
         let tc = &model.cfg;
         let (h, hd) = (tc.hidden, tc.attn.head_dim);
         let hyper = tc.hc.is_some();
-        let inter = match (&tc.mlp, hyper) {
+        let mistral = tc.mistral.is_some();
+        let inter = match (&tc.mlp, hyper || mistral) {
             (crate::config::MlpConfig::Dense { intermediate }, false) => *intermediate,
             (crate::config::MlpConfig::Moe { shared_intermediate, .. }, true) => *shared_intermediate,
-            _ => bail!("MTP head: the Qwen3.5 dense layer or the Qwen4-Exp routed one between hyper-connection streams only"),
+            _ => bail!("MTP head: Qwen3.5 dense, Qwen4-Exp hyper-connection, or Mistral5 routed layers only"),
         };
         let cfg = MtpConfig {
             hidden: h,
@@ -277,7 +358,9 @@ impl Mtp {
         if hyper && world > 1 {
             bail!("MTP head of a hyper-connection model with tensor parallelism: not supported");
         }
-        let need: &[&str] = if hyper {
+        let need: &[&str] = if mistral {
+            &["mtp_linear.weight", "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_norm.weight", "mtp_layers.0.attention.wq.weight"]
+        } else if hyper {
             &["mtp.fc_hidden.weight", "mtp.fc_embedding.weight", "mtp.layers.0.self_attn.q_proj.weight", "mtp.hyper_connection_mixer.hc_norm.weight"]
         } else {
             &["mtp.fc.weight", "mtp.layers.0.self_attn.q_proj.weight", "mtp.norm.weight"]
@@ -296,13 +379,12 @@ impl Mtp {
             b.upload(ckpt.bytes(name)?)?;
             Ok(b)
         };
-        // the MTP tensors are BF16 in the NVFP4 checkpoints (hf_quant_config excludes `mtp*`; an MTP checkpoint's routed
-        // experts are the expert engine's): no quantization rules
+        // the MTP tensors are BF16 in Qwen NVFP4 checkpoints (and ScaledBf16/BF16 in Mistral5, auto-detected via qscale_weight)
         let quant = QuantConfig::from_model_config(&serde_json::json!({}), None)?;
         let lin = |mods: Vec<(&str, Cut)>| Linear::load(&ckpt, &quant, &mods.into_iter().map(|(n, c)| (n.to_string(), c)).collect::<Vec<_>>(), s);
         // BF16 projections give higher recursive MTP acceptance (+17 tok/s measured on math) at ~75 MiB VRAM;
         // opt-in BLAZE_MTP_FP8=1 halves MTP projection weights (~38 MiB) for tight-VRAM GPUs.
-        let fp8_mtp = std::env::var_os("BLAZE_MTP_FP8").is_some();
+        let fp8_mtp = !mistral && std::env::var_os("BLAZE_MTP_FP8").is_some();
         let lin_fast = |mods: Vec<(&str, Cut)>| {
             let owned: Vec<(String, Cut)> = mods.into_iter().map(|(n, c)| (n.to_string(), c)).collect();
             if fp8_mtp {
@@ -315,9 +397,10 @@ impl Mtp {
         let (heads, kv_heads, inter_r) = (query.len(), kv.len(), mlp.len());
         let kv_channels = tensor_channels(&kv, hd);
         let (qd, kvd) = (heads * hd, kv_heads * hd);
-        let ldq = 2 * qd + 2 * kvd;
+        let ldq = if mistral { qd + 2 * kvd } else { 2 * qd + 2 * kvd };
         let b = |n: usize| DevBuf::zeroed(n, s);
-        let kv_row = kv_heads * hd * 2;
+        let kv_dtype = if model.opts.kv_dtype == KvDtype::Tq3 { KvDtype::Bf16 } else { model.opts.kv_dtype };
+        let kv_row = KvRow::new(kv_dtype, kv_heads, hd)?;
         anyhow::ensure!(slots >= max_items, "MTP KV slot pool ({slots}) < max_items ({max_items})");
         let ring_len = window.checked_add(MAX_CHAIN).context("MTP KV window overflows")?;
         let ring = slots.checked_mul(ring_len).context("MTP KV pool size overflows")?;
@@ -333,8 +416,9 @@ impl Mtp {
         let per_rank = head_vocab.div_ceil(world);
         let head_first = if head_vocab == 0 { r * shard } else { r * per_rank };
         let head_rows = if head_vocab == 0 { shard } else { head_vocab.saturating_sub(r * per_rank).min(per_rank) };
+        let head_name = if mistral { "output" } else { "lm_head" };
         let head_lin = if head_vocab > 0 && head_rows > 0 {
-            Some(lin(vec![("lm_head", Cut::Rows(vec![head_first..head_first + head_rows]))])?)
+            Some(lin(vec![(head_name, Cut::Rows(vec![head_first..head_first + head_rows]))])?)
         } else {
             None
         };
@@ -353,8 +437,8 @@ impl Mtp {
                     "--mtp-head binary: requires a plain BF16 target LM head and --mtp-head-vocab 0"
                 ))?;
                 anyhow::ensure!(
-                    h % 32 == 0 && h <= 2048,
-                    "--mtp-head binary: requires hidden_size divisible by 32 and <= 2048 (got {h})"
+                    h % 32 == 0 && h <= 4096,
+                    "--mtp-head binary: requires hidden_size divisible by 32 and <= 4096 (got {h})"
                 );
                 let c_stride = unsafe { sys::blz_binary_lm_head_cand_stride(shard as c_int) } as usize;
                 anyhow::ensure!(c_stride > 0, "--mtp-head binary: invalid vocabulary shard {shard}");
@@ -374,12 +458,93 @@ impl Mtp {
             }
         };
         let no_pairs: Vec<f32> = (0..max_items).flat_map(|_| [-3.0e38f32, 0.0]).collect();
-        // metadata of one call (prepare): every item's candidate ids, the extend over at most one step's rows (a prefill
-        // chunk and every item's chain plus one) in forwards of ROWS rows, the chain steps
-        let fwd_meta = 3 * ROWS * 8 + 2 * ((max_items + 1) * 4).next_multiple_of(64);
+        // metadata of one call (prepare): candidate ids + extend/chain Fwd arrays (pos, ring_pos, loc, tok, row_owner, req, kvl)
+        let fwd_meta = 4 * ROWS * 8 + ROWS * 4 + 2 * ((max_items + 1) * 4).next_multiple_of(64) + 512;
         let ext_fwds = (model.opts.max_chunk + max_items * (MAX_CHAIN + 1)).div_ceil(ROWS) + 2;
         let meta_bytes = (max_items * cand_cap * 4).next_multiple_of(64) + (ext_fwds + MAX_CHAIN) * fwd_meta + 4096;
-        let body = if let Some(hc) = &tc.hc {
+        let body = if let Some(plan) = &tc.mistral {
+            let crate::config::MlpConfig::Moe { experts, top_k, .. } = tc.mlp else { unreachable!() };
+            if r == 0 {
+                ensure!(model.mtp_moe_layer.is_some(), "Mistral5 MTP head: the expert engine holds no MTP layer");
+            }
+            let p = "mtp_layers.0";
+            let dsa_cfg = &tc.raw["mtp"]["dsa"];
+            let idx_heads = dsa_cfg["n_heads"].as_u64().map(|v| v as usize).unwrap_or(plan.index_heads);
+            let idx_topk = dsa_cfg["topk"].as_u64().map(|v| v as usize).unwrap_or(plan.topk);
+            let idx_eps = dsa_cfg["norm_eps"].as_f64().map(|v| v as f32).unwrap_or(plan.index_eps);
+            ensure!(idx_topk <= crate::config::QSA_TABLE_STRIDE, "MTP DSA topk {idx_topk} exceeds table stride");
+            ensure!((2 * h).is_multiple_of(world), "MTP mtp_linear width {} not divisible by TP={world}", 2 * h);
+            let fc_cut = if world == 1 {
+                Cut::All
+            } else {
+                let slice = 2 * h / world;
+                Cut::Cols(r * slice..(r + 1) * slice)
+            };
+            let idx_norm = |stem: &str, dim: usize| -> Result<[DevBuf; 2]> {
+                Ok([vec(&format!("{p}.attention.indexer.{stem}.weight"), dim)?, vec(&format!("{p}.attention.indexer.{stem}.bias"), dim)?])
+            };
+            let router_bias_info = ckpt.info(&format!("{p}.router_biases"))?;
+            ensure!(router_bias_info.dtype == Dtype::F32 && router_bias_info.shape == [experts], "MTP router_biases shape/dtype mismatch");
+            let router_bias = DevBuf::from_slice(ckpt.bytes(&format!("{p}.router_biases"))?)?;
+            let idx_score_stride = window.min(stride);
+            let idx_rows_host: Vec<i32> = (0..max_items as i32).collect();
+            Body::Mistral(Box::new(Mistral {
+                pre_emb: vec("mtp_norm_e.weight", h)?,
+                pre_hid: vec("mtp_norm_h.weight", h)?,
+                fc: lin(vec![("mtp_linear", fc_cut)])?,
+                attn_norm: vec(&format!("{p}.attention_norm.weight"), h)?,
+                ffn_norm: vec(&format!("{p}.ffn_norm.weight"), h)?,
+                norm: vec("mtp_norm.weight", h)?,
+                shortcut_norm: vec(&format!("{p}.shortcut_moe_pre_norm.weight"), h)?,
+                idx_q_norm: idx_norm("q_input_norm", h)?,
+                idx_k_norm: idx_norm("k_norm", DSA_DIM)?,
+                idx_wq_b: lin(vec![(&format!("{p}.attention.indexer.wq_b"), Cut::All)])?,
+                idx_wk: lin(vec![(&format!("{p}.attention.indexer.wk"), Cut::All)])?,
+                idx_weights_proj: lin(vec![(&format!("{p}.attention.indexer.weights_proj"), Cut::All)])?,
+                gate: lin(vec![(&format!("{p}.gate"), Cut::All)])?,
+                router_bias,
+                routed_down: lin(vec![(&format!("{p}.routed_expert_down_proj"), Cut::All)])?,
+                routed_norm: vec(&format!("{p}.routed_expert_norm.weight"), plan.latent)?,
+                routed_up: lin(vec![(&format!("{p}.routed_expert_up_proj"), Cut::All)])?,
+                shared_w1: lin(vec![(&format!("{p}.shared_experts.w1"), rows(mlp.clone()))])?,
+                shared_w2: lin(vec![(&format!("{p}.shared_experts.w2"), Cut::Cols(mlp))])?,
+                moe_layer: model.mtp_moe_layer,
+                experts,
+                top_k,
+                latent: plan.latent,
+                inter: inter_r,
+                routed_scale: plan.routed_scale,
+                cap: plan.cap,
+                idx_heads,
+                idx_topk,
+                idx_eps,
+                idx_score_stride,
+                idx_keys: b(ring * DSA_DIM)?,
+                idx_scales: b(ring * 4)?,
+                emb: b(ROWS * h * 2)?,
+                cat: b(ROWS * 2 * h * 2)?,
+                hin: b(ROWS * h * 2)?,
+                attn_in: b(ROWS * h * 2)?,
+                ffn_in: b(ROWS * h * 2)?,
+                idx_normed: b(ROWS * h * 2)?,
+                idx_key: b(ROWS * DSA_DIM * 2)?,
+                idx_query: b(max_items * idx_heads * DSA_DIM * 2)?,
+                idx_weights: b(max_items * idx_heads * 2)?,
+                idx_scores: b(max_items.min(DSA_TILE).max(1) * idx_score_stride * 4)?,
+                idx_table: b(max_items * crate::config::QSA_TABLE_STRIDE * 4)?,
+                idx_counts: b(max_items * 4)?,
+                idx_rows: DevBuf::from_slice(&idx_rows_host)?,
+                routed_in: b(max_items * h * 2)?,
+                router: b(max_items * experts * 4)?,
+                ids: b(max_items * top_k * 4)?,
+                weights: b(max_items * top_k * 4)?,
+                latent_in: b(max_items * plan.latent * 2)?,
+                moe_out: b(max_items * plan.latent * 2)?,
+                routed_out: b(max_items * h * 2)?,
+                sact: b(max_items * inter_r * 2)?,
+                shared: b(max_items * h * 2)?,
+            }))
+        } else if let Some(hc) = &tc.hc {
             let crate::config::MlpConfig::Moe { experts, top_k, norm_topk, .. } = tc.mlp else { unreachable!() };
             let moe_layer = model.mtp_moe_layer.ok_or_else(|| anyhow!("MTP head with routed experts: the expert engine holds no MTP layer"))?;
             let (count, lowrank) = (hc.count, hc.lowrank);
@@ -452,6 +617,36 @@ impl Mtp {
             }))
         };
         let width = tc.hc.as_ref().map_or(h, |hc| hc.count * h);
+        let (q_norm, k_norm, q_proj, kv_proj, o) = if mistral {
+            let a = "mtp_layers.0.attention";
+            (
+                None,
+                None,
+                lin(vec![(&format!("{a}.wq"), rows(tensor_channels(&query, hd)))])?,
+                lin(vec![
+                    (&format!("{a}.wk"), rows(kv_channels.clone())),
+                    (&format!("{a}.wv"), rows(kv_channels)),
+                ])?,
+                lin(vec![(&format!("{a}.wo"), Cut::Cols(tensor_channels(&query, hd)))])?,
+            )
+        } else {
+            (
+                Some(vec("mtp.layers.0.self_attn.q_norm.weight", hd)?),
+                Some(vec("mtp.layers.0.self_attn.k_norm.weight", hd)?),
+                lin_fast(vec![("mtp.layers.0.self_attn.q_proj", rows(tensor_channels(&query, 2 * hd)))])?,
+                lin_fast(vec![
+                    ("mtp.layers.0.self_attn.k_proj", rows(kv_channels.clone())),
+                    ("mtp.layers.0.self_attn.v_proj", rows(kv_channels)),
+                ])?,
+                lin_fast(vec![("mtp.layers.0.self_attn.o_proj", Cut::Cols(tensor_channels(&query, hd)))])?,
+            )
+        };
+        let kv_pool = [
+            b(ring * kv_row.codes)?,
+            b(ring * kv_row.codes)?,
+            b((ring * kv_row.scales).max(16))?,
+            b((ring * kv_row.scales).max(16))?,
+        ];
         let m = Self {
             head_lin,
             head_rows,
@@ -463,21 +658,18 @@ impl Mtp {
             use_cands: false,
             no_pairs: DevBuf::from_slice(&no_pairs)?,
             body,
-            q_norm: vec("mtp.layers.0.self_attn.q_norm.weight", hd)?,
-            k_norm: vec("mtp.layers.0.self_attn.k_norm.weight", hd)?,
-            q_proj: lin_fast(vec![("mtp.layers.0.self_attn.q_proj", rows(tensor_channels(&query, 2 * hd)))])?,
-            kv_proj: lin_fast(vec![
-                ("mtp.layers.0.self_attn.k_proj", rows(kv_channels.clone())),
-                ("mtp.layers.0.self_attn.v_proj", rows(kv_channels)),
-            ])?,
-            o: lin_fast(vec![("mtp.layers.0.self_attn.o_proj", Cut::Cols(tensor_channels(&query, hd)))])?,
+            q_norm,
+            k_norm,
+            q_proj,
+            kv_proj,
+            o,
             heads,
             kv_heads,
             collective: model.tp.collective.clone(),
             one: DevBuf::from_slice(&[1.0f32])?,
-            no_scales: b(16)?,
-            k_pool: b(ring * kv_row)?,
-            v_pool: b(ring * kv_row)?,
+            kv_dtype,
+            kv_row,
+            kv_pool,
             r2t: DevBuf::from_slice(&table)?,
             stride,
             ring_len,
@@ -486,7 +678,7 @@ impl Mtp {
             hid: b(ROWS * width * 2)?,
             qkv_out: b(ROWS * ldq * 2)?,
             q_out: b(ROWS * qd * 2)?,
-            gate: b(ROWS * qd * 2)?,
+            gate: b(if mistral { 16 } else { ROWS * qd * 2 })?,
             attn: b(ROWS * qd * 2)?,
             o_out: b(ROWS * h * 2)?,
             normed: b(ROWS * h * 2)?,
@@ -519,6 +711,10 @@ impl Mtp {
         match &self.body {
             Body::Dense(d) => v.extend([&d.fc, &d.gu, &d.down]),
             Body::Hyper(y) => v.extend([&y.fc_emb, &y.fc_hid, &y.gate, &y.shared_gu, &y.shared_down]),
+            Body::Mistral(ms) => v.extend([
+                &ms.fc, &ms.idx_wq_b, &ms.idx_wk, &ms.idx_weights_proj,
+                &ms.gate, &ms.routed_down, &ms.routed_up, &ms.shared_w1, &ms.shared_w2,
+            ]),
         }
         v
     }
@@ -526,7 +722,7 @@ impl Mtp {
     /// Values of a draft row's hidden input: the target's final normed hidden state, or its final streams.
     fn width(&self) -> usize {
         match &self.body {
-            Body::Dense(_) => self.cfg.hidden,
+            Body::Dense(_) | Body::Mistral(_) => self.cfg.hidden,
             Body::Hyper(y) => y.count * self.cfg.hidden,
         }
     }
@@ -549,26 +745,36 @@ impl Mtp {
         };
         let routed = match &self.body {
             Body::Hyper(y) => format!(", its routed experts in the expert engine (layer {})", y.moe_layer),
+            Body::Mistral(ms) => match ms.moe_layer {
+                Some(l) => format!(", DSA top-{} + routed experts (layer {l})", ms.idx_topk),
+                None => format!(", DSA top-{} (routed experts on rank 0)", ms.idx_topk),
+            },
             Body::Dense(_) => String::new(),
         };
+        let kv_bytes: usize = self.kv_pool.iter().map(DevBuf::bytes).sum::<usize>()
+            + match &self.body {
+                Body::Mistral(ms) => ms.idx_keys.bytes() + ms.idx_scales.bytes(),
+                _ => 0,
+            };
         format!(
-            "MTP head: window {}{head}, BF16 weights {:.0} MiB on this rank{routed}, KV ring {:.0} MiB",
+            "MTP head: window {}{head}, weights {:.0} MiB on this rank{routed}, KV ring ({}) {:.1} MiB",
             self.cfg.window,
             self.linears().iter().flat_map(|l| l.regions()).map(|r| r.1).sum::<usize>() as f64 / (1u64 << 20) as f64,
-            (self.k_pool.bytes() * 2) as f64 / (1u64 << 20) as f64,
+            self.kv_dtype.name(),
+            kv_bytes as f64 / (1u64 << 20) as f64,
         )
     }
 
     pub fn copy_state(&self, src: usize, dst: usize, s: &Stream) -> Result<()> {
         anyhow::ensure!(src < self.slots && dst < self.slots, "MTP KV state row out of range");
-        let row_bytes = self.ring_len * self.kv_heads * self.cfg.head_dim * 2;
-        for pool in [&self.k_pool, &self.v_pool] {
+        let code_bytes = self.ring_len * self.kv_row.codes;
+        for pool in [&self.kv_pool[0], &self.kv_pool[1]] {
             check(
                 unsafe {
                     sys::cudaMemcpyAsync(
-                        pool.at::<u8>(dst * row_bytes).cast(),
-                        pool.at::<u8>(src * row_bytes).cast(),
-                        row_bytes,
+                        pool.at::<u8>(dst * code_bytes).cast(),
+                        pool.at::<u8>(src * code_bytes).cast(),
+                        code_bytes,
                         sys::MEMCPY_D2D,
                         s.0,
                     )
@@ -576,17 +782,65 @@ impl Mtp {
                 "MTP copy_state",
             )?;
         }
+        if self.kv_row.scales > 0 {
+            let scale_bytes = self.ring_len * self.kv_row.scales;
+            for pool in [&self.kv_pool[2], &self.kv_pool[3]] {
+                check(
+                    unsafe {
+                        sys::cudaMemcpyAsync(
+                            pool.at::<u8>(dst * scale_bytes).cast(),
+                            pool.at::<u8>(src * scale_bytes).cast(),
+                            scale_bytes,
+                            sys::MEMCPY_D2D,
+                            s.0,
+                        )
+                    },
+                    "MTP copy_state scales",
+                )?;
+            }
+        }
+        if let Body::Mistral(ms) = &self.body {
+            let kbytes = self.ring_len * DSA_DIM;
+            let sbytes = self.ring_len * 4;
+            check(
+                unsafe {
+                    sys::cudaMemcpyAsync(ms.idx_keys.at::<u8>(dst * kbytes).cast(), ms.idx_keys.at::<u8>(src * kbytes).cast(), kbytes, sys::MEMCPY_D2D, s.0)
+                },
+                "MTP copy_state DSA keys",
+            )?;
+            check(
+                unsafe {
+                    sys::cudaMemcpyAsync(ms.idx_scales.at::<u8>(dst * sbytes).cast(), ms.idx_scales.at::<u8>(src * sbytes).cast(), sbytes, sys::MEMCPY_D2D, s.0)
+                },
+                "MTP copy_state DSA scales",
+            )?;
+        }
         Ok(())
     }
 
     pub fn reset_state(&self, slot: usize, s: &Stream) -> Result<()> {
         anyhow::ensure!(slot < self.slots, "MTP KV state row out of range");
-        let row_bytes = self.ring_len * self.kv_heads * self.cfg.head_dim * 2;
-        for pool in [&self.k_pool, &self.v_pool] {
+        let code_bytes = self.ring_len * self.kv_row.codes;
+        for pool in [&self.kv_pool[0], &self.kv_pool[1]] {
             check(
-                unsafe { sys::cudaMemsetAsync(pool.at::<u8>(slot * row_bytes).cast(), 0, row_bytes, s.0) },
+                unsafe { sys::cudaMemsetAsync(pool.at::<u8>(slot * code_bytes).cast(), 0, code_bytes, s.0) },
                 "MTP reset_state",
             )?;
+        }
+        if self.kv_row.scales > 0 {
+            let scale_bytes = self.ring_len * self.kv_row.scales;
+            for pool in [&self.kv_pool[2], &self.kv_pool[3]] {
+                check(
+                    unsafe { sys::cudaMemsetAsync(pool.at::<u8>(slot * scale_bytes).cast(), 0, scale_bytes, s.0) },
+                    "MTP reset_state scales",
+                )?;
+            }
+        }
+        if let Body::Mistral(ms) = &self.body {
+            let kbytes = self.ring_len * DSA_DIM;
+            let sbytes = self.ring_len * 4;
+            check(unsafe { sys::cudaMemsetAsync(ms.idx_keys.at::<u8>(slot * kbytes).cast(), 0, kbytes, s.0) }, "MTP reset DSA keys")?;
+            check(unsafe { sys::cudaMemsetAsync(ms.idx_scales.at::<u8>(slot * sbytes).cast(), 0, sbytes, s.0) }, "MTP reset DSA scales")?;
         }
         Ok(())
     }
@@ -602,7 +856,7 @@ impl Mtp {
     /// extend row per item (`last_fwd`) and all chain steps sit first at shape-invariant offsets so a single CUDA graph
     /// captures them together, followed by earlier `kv_only` context rows; when `plan.k == 0`, all context rows run as
     /// `kv_only`. Rows before an item's last `window` are skipped: no draft position reads them.
-    fn prepare(&mut self, model: &Model, plan: &DraftPlan) -> Result<(Vec<Fwd>, usize, Vec<Vec<usize>>)> {
+    fn prepare(&mut self, model: &Model, plan: &DraftPlan) -> Result<(Vec<Fwd>, usize, Vec<Vec<usize>>, bool)> {
         let n_items = plan.items.len();
         anyhow::ensure!(plan.items.iter().all(|it| it.row < self.max_items), "MTP draft row outside KV pool");
         if plan.k > 0 {
@@ -619,7 +873,16 @@ impl Mtp {
         let layout = |spans: Vec<(usize, usize)>, alloc: &mut dyn FnMut(usize, usize) -> usize| {
             let rows: usize = spans.iter().map(|s| s.1).sum();
             let n = spans.len();
-            Fwd { pos: alloc(rows, 8), loc: alloc(rows, 8), tok: alloc(rows, 8), req: alloc(n, 4), kvl: alloc(n, 4), spans }
+            Fwd {
+                pos: alloc(rows, 8),
+                ring_pos: alloc(rows, 8),
+                loc: alloc(rows, 8),
+                tok: alloc(rows, 8),
+                row_owner: alloc(rows, 4),
+                req: alloc(n, 4),
+                kvl: alloc(n, 4),
+                spans,
+            }
         };
         // the candidate ids of every item at the start of the metadata: their address depends on the shape only
         self.use_cands = self.bin_head.is_none() && self.cand_cap > 0 && plan.k > 0 && plan.cands.len() == n_items && plan.cands.iter().all(|c| !c.is_empty());
@@ -670,8 +933,10 @@ impl Mtp {
             }
             self.put(cand_at, &ids);
         }
+        let mut max_kvl = 0usize;
         for (f, fwd) in fwds.iter().enumerate() {
-            let (mut pos, mut loc, mut tok, mut req, mut kvl) = (vec![], vec![], vec![], vec![], vec![]);
+            let (mut pos, mut ring_pos, mut loc, mut tok, mut row_owner, mut req, mut kvl) =
+                (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
             for (si, &(i, len)) in fwd.spans.iter().enumerate() {
                 let it = &plan.items[i];
                 let history = it.history_offset()?;
@@ -679,7 +944,8 @@ impl Mtp {
                 let first = if f < n_chain {
                     if f == 0 {
                         let r0 = it.tokens.len() - 1;
-                        tok.push(it.tokens[r0]);
+                        let t = it.tokens[r0];
+                        tok.push(if crate::mm::is_image_key(t) { 0 } else { t });
                         it.pos0 + r0
                     } else {
                         // chain step j = f: the row at the position after the extend's last, plus j - 1
@@ -687,25 +953,34 @@ impl Mtp {
                     }
                 } else {
                     let r0 = kv_start[f - n_chain][si];
-                    tok.extend_from_slice(&it.tokens[r0..r0 + len]);
+                    tok.extend(it.tokens[r0..r0 + len].iter().map(|&t| if crate::mm::is_image_key(t) { 0 } else { t }));
                     it.pos0 + r0
                 };
                 let offset = history + (first - it.pos0);
                 for j in 0..len {
                     pos.push((first + j) as i64);
+                    ring_pos.push((offset + j) as i64);
                     loc.push((it.row * self.ring_len + (offset + j) % self.ring_len) as i64);
+                    row_owner.push(it.row as i32);
                 }
                 req.push(it.row as i32);
-                kvl.push((offset + len) as i32);
+                let end_kvl = offset + len;
+                kvl.push(end_kvl as i32);
+                if f < n_chain {
+                    max_kvl = max_kvl.max(end_kvl.min(w));
+                }
             }
             self.put(fwd.pos, &pos);
+            self.put(fwd.ring_pos, &ring_pos);
             self.put(fwd.loc, &loc);
             self.put(fwd.tok, &tok);
+            self.put(fwd.row_owner, &row_owner);
             self.put(fwd.req, &req);
             self.put(fwd.kvl, &kvl);
         }
         unsafe { self.staging.upload_regions(&self.meta, [(0, off)], &model.stream) }?;
-        Ok((fwds, n_chain, kv_start))
+        let sparse = matches!(&self.body, Body::Mistral(ms) if max_kvl > ms.idx_topk);
+        Ok((fwds, n_chain, kv_start, sparse))
     }
 
     /// Extend over `plan.items` (the last target step's rows, their final hidden states captured by `model`), then draft
@@ -718,12 +993,13 @@ impl Mtp {
         if n_items > self.max_items || plan.k > MAX_CHAIN || plan.tree.is_some() {
             bail!("MTP draft of {n_items} items x {} tokens (max {} x {MAX_CHAIN}, chains only)", plan.k, self.max_items);
         }
-        let (fwds, n_chain, kv_start) = self.prepare(model, plan)?;
+        let (fwds, n_chain, kv_start, sparse) = self.prepare(model, plan)?;
         let s = &model.stream;
         let dump = std::env::var_os("BLAZE_MTP_DUMP").filter(|_| !self.dumped && model.tp.rank == 0 && matches!(self.body, Body::Dense(_)));
         // When drafting with a single small kv_only batch (the common decode-verify case: 1..3 accepted tokens),
         // fuse extend_kv_only into the same CUDA graph as layer+chain to eliminate ~15 eager kernel launches per step.
-        let fused_kv = if plan.k > 0 && dump.is_none() && fwds.len() == n_chain + 1 {
+        let has_mm_kv = plan.items.iter().any(|it| it.mm.is_some());
+        let fused_kv = if plan.k > 0 && dump.is_none() && !has_mm_kv && fwds.len() == n_chain + 1 {
             let n_kv: usize = fwds[n_chain].spans.iter().map(|sp| sp.1).sum();
             if n_kv > 0 && n_kv <= 16 && 16 + n_items <= ROWS { n_kv } else { 0 }
         } else {
@@ -749,9 +1025,9 @@ impl Mtp {
                 let _ = s.sync();
                 return Err(error);
             }
-            let key = (plan.k, n_items, self.use_cands, fused_kv);
+            let key = (plan.k, n_items, self.use_cands, fused_kv, sparse);
             let enqueue = self.graphs.launch(key, &model.stream, || {
-                self.extend_kv_only_from_hid(model, &fwds[n_chain], fused_kv)?;
+                self.extend_kv_only_from_hid(model, &fwds[n_chain], fused_kv, &[])?;
                 check(
                     unsafe {
                         sys::cudaMemcpyAsync(self.hid.ptr(), self.hid.at::<u16>(16 * wd).cast(), n_items * wd * 2, sys::MEMCPY_D2D, s.0)
@@ -759,11 +1035,11 @@ impl Mtp {
                     "MTP stage last hidden",
                 )?;
                 let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
-                self.layer(model, &fwds[0], last_tok)?;
+                self.layer(model, &fwds[0], last_tok, sparse)?;
                 for i in 0..n_items {
                     self.keep_last(i, i, s)?;
                 }
-                self.chain(model, n_items, &fwds[1..n_chain])
+                self.chain(model, n_items, &fwds[1..n_chain], sparse)
             });
             if let Err(error) = enqueue {
                 let _ = s.sync();
@@ -797,20 +1073,20 @@ impl Mtp {
         if let Some(dir) = dump {
             self.dumped = true;
             let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
-            self.layer(model, &fwds[0], last_tok)?;
+            self.layer(model, &fwds[0], last_tok, sparse)?;
             for i in 0..n_items {
                 self.keep_last(i, i, s)?;
             }
             return self.run_dump(model, plan, &fwds[1..n_chain], Path::new(&dir));
         }
-        let key = (plan.k, n_items, self.use_cands, 0);
+        let key = (plan.k, n_items, self.use_cands, 0, sparse);
         let enqueue = self.graphs.launch(key, &model.stream, || {
             let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
-            self.layer(model, &fwds[0], last_tok)?;
+            self.layer(model, &fwds[0], last_tok, sparse)?;
             for i in 0..n_items {
                 self.keep_last(i, i, s)?;
             }
-            self.chain(model, n_items, &fwds[1..n_chain])
+            self.chain(model, n_items, &fwds[1..n_chain], sparse)
         });
         if let Err(error) = enqueue {
             let _ = s.sync();
@@ -837,7 +1113,7 @@ impl Mtp {
         let mut normed = vec![self.last_normed.download::<u16>(n_items * h)?[..h].to_vec()];
         for (j, fwd) in steps.iter().enumerate() {
             self.next_hidden(n_items, s)?;
-            self.layer(model, fwd, self.tok.ptr())?;
+            self.layer(model, fwd, self.tok.ptr(), false)?;
             for i in 0..n_items {
                 self.keep_last(i, i, s)?;
             }
@@ -856,6 +1132,27 @@ impl Mtp {
         Ok(drafts)
     }
 
+    fn overlay_image_embeds(emb: &DevBuf, segs: &[crate::mm::ImgSeg], n: usize, h: usize, s: &Stream) -> Result<()> {
+        for seg in segs {
+            if (seg.row0 + seg.count) * h > seg.emb.len() || seg.at + seg.count > n {
+                bail!("MTP image rows {}..{} do not fit their embedding or step", seg.row0, seg.row0 + seg.count);
+            }
+            check(
+                unsafe {
+                    sys::cudaMemcpyAsync(
+                        emb.at::<u16>(seg.at * h).cast(),
+                        seg.emb.as_ptr().add(seg.row0 * h).cast(),
+                        seg.count * h * 2,
+                        sys::MEMCPY_H2D,
+                        s.0,
+                    )
+                },
+                "MTP image embeddings",
+            )?;
+        }
+        Ok(())
+    }
+
     /// Populate KV cache slots for context rows that are never read by the current step's query row(s),
     /// skipping Q/attention/o_proj/MoE/shared/mixer completely.
     fn extend_kv_only(&self, model: &Model, plan: &DraftPlan, fwds: &[Fwd], kv_start: &[Vec<usize>]) -> Result<()> {
@@ -866,28 +1163,137 @@ impl Mtp {
         let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without captured hidden states"))?;
         for (f, fwd) in fwds.iter().enumerate() {
             let mut row = 0;
+            let mut segs = Vec::new();
             for (si, &(i, len)) in fwd.spans.iter().enumerate() {
-                let a: *const u16 = aux.at((plan.items[i].aux_row + kv_start[f][si]) * wd);
+                let it = &plan.items[i];
+                let r0 = kv_start[f][si];
+                let a: *const u16 = aux.at((it.aux_row + r0) * wd);
                 check(unsafe { sys::cudaMemcpyAsync(self.hid.at::<u16>(row * wd).cast(), a.cast(), len * wd * 2, sys::MEMCPY_D2D, s.0) }, "MTP extend hidden")?;
+                if let Some(mm) = &it.mm {
+                    segs.extend(mm.segments(it.pos0 + r0 + 1, len, row));
+                }
                 row += len;
             }
             let n: usize = fwd.spans.iter().map(|s| s.1).sum();
-            self.extend_kv_only_from_hid(model, fwd, n)?;
+            self.extend_kv_only_from_hid(model, fwd, n, &segs)?;
         }
         Ok(())
     }
 
-    /// Run KV-only projection for `n` rows already copied into `self.hid[0..n]` (CUDA-graph capturable).
-    fn extend_kv_only_from_hid(&self, model: &Model, fwd: &Fwd, n: usize) -> Result<()> {
+    fn round_mx(x: *mut u16, n: usize, s: &Stream) -> Result<()> {
+        check(unsafe { sys::blz_round_mxfp8(x, i32::try_from(n)?, s.0) }, "MTP MXFP8 activation")
+    }
+
+    /// Mistral5 MTP input fusion: `hin = mtp_linear(round_mx(cat(norm_e(embed(tok)), norm_h(hid))))`,
+    /// sharded across TP ranks per `_shard_eagle_inputs`.
+    fn mistral_fuse(&self, model: &Model, ms: &Mistral, tok: *const i64, n: usize, segs: &[crate::mm::ImgSeg]) -> Result<()> {
+        let (c, s, lin) = (&self.cfg, &model.stream, model.lin_ctx());
+        let h = c.hidden;
+        let (rank, world) = (model.tp.rank, model.tp.world);
+        if world == 1 {
+            check(
+                unsafe { sys::blz_embed_gather(tok, n as i64, model.embed_table().dev_ptr(), c.vocab as i64, (h * 2) as i64, ms.emb.ptr(), s.0) },
+                "MTP embed",
+            )?;
+            Self::overlay_image_embeds(&ms.emb, segs, n, h, s)?;
+            check(
+                unsafe { sys::blz_rmsnorm_ld(ms.emb.ptr(), h as i64, ms.pre_emb.ptr(), c.eps, n as c_int, h as c_int, ms.cat.ptr(), (2 * h) as i64, s.0) },
+                "MTP norm_e",
+            )?;
+            check(
+                unsafe { sys::blz_rmsnorm_ld(self.hid.ptr(), h as i64, ms.pre_hid.ptr(), c.eps, n as c_int, h as c_int, ms.cat.at::<u16>(h), (2 * h) as i64, s.0) },
+                "MTP norm_h",
+            )?;
+            Self::round_mx(ms.cat.ptr(), n * 2 * h, s)?;
+            ms.fc.run(lin, ms.cat.ptr(), 2 * h, n, ms.hin.ptr(), h, s)?;
+        } else if world == 2 {
+            // Rank 0 projects norm_e(embed); rank 1 projects norm_h(hid); one all-reduce sums them.
+            if rank == 0 {
+                check(
+                    unsafe { sys::blz_embed_gather(tok, n as i64, model.embed_table().dev_ptr(), c.vocab as i64, (h * 2) as i64, ms.emb.ptr(), s.0) },
+                    "MTP embed",
+                )?;
+                Self::overlay_image_embeds(&ms.emb, segs, n, h, s)?;
+                check(
+                    unsafe { sys::blz_rmsnorm(ms.emb.ptr(), null_mut(), ms.pre_emb.ptr(), c.eps, n as c_int, h as c_int, 0, ms.attn_in.ptr(), s.0) },
+                    "MTP norm_e",
+                )?;
+            } else {
+                check(
+                    unsafe { sys::blz_rmsnorm(self.hid.ptr(), null_mut(), ms.pre_hid.ptr(), c.eps, n as c_int, h as c_int, 0, ms.attn_in.ptr(), s.0) },
+                    "MTP norm_h",
+                )?;
+            }
+            Self::round_mx(ms.attn_in.ptr(), n * h, s)?;
+            ms.fc.run(lin, ms.attn_in.ptr(), h, n, ms.hin.ptr(), h, s)?;
+            self.collective.sum_bf16(ms.hin.ptr(), n * h, s)?;
+        } else {
+            check(
+                unsafe { sys::blz_embed_gather(tok, n as i64, model.embed_table().dev_ptr(), c.vocab as i64, (h * 2) as i64, ms.emb.ptr(), s.0) },
+                "MTP embed",
+            )?;
+            Self::overlay_image_embeds(&ms.emb, segs, n, h, s)?;
+            check(
+                unsafe { sys::blz_rmsnorm_ld(ms.emb.ptr(), h as i64, ms.pre_emb.ptr(), c.eps, n as c_int, h as c_int, ms.cat.ptr(), (2 * h) as i64, s.0) },
+                "MTP norm_e",
+            )?;
+            check(
+                unsafe { sys::blz_rmsnorm_ld(self.hid.ptr(), h as i64, ms.pre_hid.ptr(), c.eps, n as c_int, h as c_int, ms.cat.at::<u16>(h), (2 * h) as i64, s.0) },
+                "MTP norm_h",
+            )?;
+            Self::round_mx(ms.cat.ptr(), n * 2 * h, s)?;
+            let slice = 2 * h / world;
+            ms.fc.run(lin, ms.cat.at::<u16>(rank * slice), 2 * h, n, ms.hin.ptr(), h, s)?;
+            self.collective.sum_bf16(ms.hin.ptr(), n * h, s)?;
+        }
+        Ok(())
+    }
+
+    fn mistral_dsa_store(&self, model: &Model, ms: &Mistral, x: *const u16, loc: *const i64, n: usize) -> Result<()> {
+        let (s, h, lin) = (&model.stream, self.cfg.hidden, model.lin_ctx());
+        ms.idx_wk.run(lin, x, h, n, ms.idx_key.ptr(), DSA_DIM, s)?;
+        check(
+            unsafe {
+                sys::blz_vis_layernorm(ms.idx_key.ptr(), ms.idx_k_norm[0].ptr(), ms.idx_k_norm[1].ptr(), ms.idx_eps, n as i32, DSA_DIM as i32, ms.idx_key.ptr(), s.0)
+            },
+            "MTP DSA k_norm",
+        )?;
+        check(
+            unsafe { sys::blz_dsa_store(ms.idx_key.ptr(), ms.idx_keys.ptr(), ms.idx_scales.ptr(), loc, n as i32, s.0) },
+            "MTP DSA store",
+        )
+    }
+
+    /// Run KV-only projection for `n` rows already copied into `self.hid[0..n]` (CUDA-graph capturable when `segs` is empty).
+    fn extend_kv_only_from_hid(&self, model: &Model, fwd: &Fwd, n: usize, segs: &[crate::mm::ImgSeg]) -> Result<()> {
         let (c, s, lin) = (&self.cfg, &model.stream, model.lin_ctx());
         let (h, hd) = (c.hidden, c.head_dim);
         let tok: *const i64 = self.meta.at::<u8>(fwd.tok).cast();
         let pos: *const i64 = self.meta.at::<u8>(fwd.pos).cast();
         let loc: *const i64 = self.meta.at::<u8>(fwd.loc).cast();
+        if let Body::Mistral(ms) = &self.body {
+            self.mistral_fuse(model, ms, tok, n, segs)?;
+            check(
+                unsafe { sys::blz_rmsnorm(ms.hin.ptr(), null_mut(), ms.attn_norm.ptr(), c.eps, n as c_int, h as c_int, 0, ms.attn_in.ptr(), s.0) },
+                "MTP attn norm",
+            )?;
+            self.mistral_dsa_store(model, ms, ms.attn_in.ptr(), loc, n)?;
+            Self::round_mx(ms.attn_in.ptr(), n * h, s)?;
+            let kvd = self.kv_heads * hd;
+            let ld = 2 * kvd;
+            self.kv_proj.run(lin, ms.attn_in.ptr(), h, n, self.qkv_out.ptr(), ld, s)?;
+            let k: *const u16 = self.qkv_out.ptr();
+            let v: *const u16 = self.qkv_out.at(kvd);
+            let slots = sys::blz_index_ptr { ptr: loc.cast(), kind: sys::BLZ_I64 };
+            return unsafe {
+                kv::store(self.kv_dtype, [k, v], ld, slots, n, self.kv_heads, hd, self.kv_pool.each_ref().map(DevBuf::ptr), self.one.ptr(), s)
+            };
+        }
         let x_in: *const u16 = match &self.body {
             Body::Hyper(y) => {
                 let hw = y.count * h;
                 check(unsafe { sys::blz_embed_gather(tok, n as i64, model.embed_table().dev_ptr(), c.vocab as i64, (h * 2) as i64, y.emb.ptr(), s.0) }, "MTP embed")?;
+                Self::overlay_image_embeds(&y.emb, segs, n, h, s)?;
                 check(unsafe { sys::blz_rmsnorm_ld_zc(y.emb.ptr(), h as i64, y.pre_emb.ptr(), c.eps, n as c_int, h as c_int, y.block.ptr(), h as i64, s.0) }, "MTP embedding norm")?;
                 y.fc_emb.run(lin, y.block.ptr(), h, n, y.eproj.ptr(), h, s)?;
                 check(unsafe { sys::blz_rmsnorm_ld_zc(self.hid.ptr(), hw as i64, y.pre_hid.ptr(), c.eps, n as c_int, hw as c_int, y.hnorm.ptr(), hw as i64, s.0) }, "MTP hidden norm")?;
@@ -899,12 +1305,14 @@ impl Mtp {
             }
             Body::Dense(d) => {
                 check(unsafe { sys::blz_embed_gather(tok, n as i64, model.embed_table().dev_ptr(), c.vocab as i64, (h * 2) as i64, d.emb.ptr(), s.0) }, "MTP embed")?;
+                Self::overlay_image_embeds(&d.emb, segs, n, h, s)?;
                 check(unsafe { sys::blz_rmsnorm_ld_zc(d.emb.ptr(), h as i64, d.pre_emb.ptr(), c.eps, n as c_int, h as c_int, d.cat.ptr(), (2 * h) as i64, s.0) }, "MTP embedding norm")?;
                 check(unsafe { sys::blz_rmsnorm_ld_zc(self.hid.ptr(), h as i64, d.pre_hid.ptr(), c.eps, n as c_int, h as c_int, d.cat.at::<u16>(h), (2 * h) as i64, s.0) }, "MTP hidden norm")?;
                 d.fc.run(lin, d.cat.ptr(), 2 * h, n, d.hin.ptr(), h, s)?;
-                check(unsafe { sys::blz_rmsnorm(d.hin.ptr(), std::ptr::null_mut(), d.input_ln.ptr(), c.eps, n as c_int, h as c_int, 1, d.normed1.ptr(), s.0) }, "MTP input norm")?;
+                check(unsafe { sys::blz_rmsnorm(d.hin.ptr(), null_mut(), d.input_ln.ptr(), c.eps, n as c_int, h as c_int, 1, d.normed1.ptr(), s.0) }, "MTP input norm")?;
                 d.normed1.ptr()
             }
+            Body::Mistral(_) => unreachable!(),
         };
         let kvd = self.kv_heads * hd;
         let ld = 2 * kvd;
@@ -914,31 +1322,26 @@ impl Mtp {
         let v: *const u16 = self.qkv_out.at(kvd);
         check(
             unsafe {
-                sys::blz_attn_prep(k, ld as i64, k, ld as i64, pos, std::ptr::null(), self.k_norm.ptr(), c.eps, 1, n as c_int,
+                sys::blz_attn_prep(k, ld as i64, k, ld as i64, pos, std::ptr::null(), self.k_norm.as_ref().unwrap().ptr(), c.eps, 1, n as c_int,
                                    0, self.kv_heads as c_int, hd as c_int, c.rotary_dim as c_int, inv_freq, rope_scale,
-                                   std::ptr::null_mut(), std::ptr::null_mut(), s.0)
+                                   null_mut(), null_mut(), s.0)
             },
             "MTP kv prep",
         )?;
-        check(
-            unsafe {
-                sys::blz_kv_store_dense(k.cast(), v.cast(), ld as i64, ld as i64, loc.cast(), sys::BLZ_I64, n as i64,
-                                        self.kv_heads as c_int, hd as c_int, sys::BLZ_KV_BF16, self.k_pool.ptr(), self.v_pool.ptr(),
-                                        self.one.ptr(), self.one.ptr(), s.0)
-            },
-            "MTP kv store only",
-        )?;
-        Ok(())
+        let slots = sys::blz_index_ptr { ptr: loc.cast(), kind: sys::BLZ_I64 };
+        unsafe {
+            kv::store(self.kv_dtype, [k.cast_const(), v], ld, slots, n, self.kv_heads, hd, self.kv_pool.each_ref().map(DevBuf::ptr), self.one.ptr(), s)
+        }
     }
 
     /// The head on the extend's last rows, then every chain step: the previous row's output and the token just picked
     /// through the layer, the head again.
-    fn chain(&self, model: &Model, items: usize, steps: &[Fwd]) -> Result<()> {
+    fn chain(&self, model: &Model, items: usize, steps: &[Fwd], sparse: bool) -> Result<()> {
         let s = &model.stream;
         self.head(model, items, 0)?;
         for (j, fwd) in steps.iter().enumerate() {
             self.next_hidden(items, s)?;
-            self.layer(model, fwd, self.tok.ptr())?;
+            self.layer(model, fwd, self.tok.ptr(), sparse)?;
             for i in 0..items {
                 self.keep_last(i, i, s)?;
             }
@@ -968,7 +1371,7 @@ impl Mtp {
     /// The hidden inputs of a chain step: every item's kept output.
     fn next_hidden(&self, items: usize, s: &crate::gpu::Stream) -> Result<()> {
         let (src, wd) = match &self.body {
-            Body::Dense(_) => (self.last_normed.ptr::<u16>(), self.cfg.hidden),
+            Body::Dense(_) | Body::Mistral(_) => (self.last_normed.ptr::<u16>(), self.cfg.hidden),
             Body::Hyper(y) => (y.last_streams.ptr::<u16>(), y.count * self.cfg.hidden),
         };
         check(unsafe { sys::cudaMemcpyAsync(self.hid.ptr(), src.cast_const().cast(), items * wd * 2, sys::MEMCPY_D2D, s.0) }, "MTP chain hidden")
@@ -976,11 +1379,182 @@ impl Mtp {
 
     /// The draft layer over the forward's rows: hidden inputs in `hid`, tokens at `tok`; every row's head input in
     /// `normed` (and its streams in the hyper body's `streams`).
-    fn layer(&self, model: &Model, fwd: &Fwd, tok: *const i64) -> Result<()> {
+    fn layer(&self, model: &Model, fwd: &Fwd, tok: *const i64, sparse: bool) -> Result<()> {
         match &self.body {
             Body::Dense(d) => self.layer_dense(model, d, fwd, tok),
             Body::Hyper(y) => self.layer_hyper(model, y, fwd, tok),
+            Body::Mistral(ms) => self.layer_mistral(model, ms, fwd, tok, sparse),
         }
+    }
+
+    fn layer_mistral(&self, model: &Model, ms: &Mistral, fwd: &Fwd, tok: *const i64, sparse: bool) -> Result<()> {
+        let (c, s, lin) = (&self.cfg, &model.stream, model.lin_ctx());
+        let h = c.hidden;
+        let n: usize = fwd.spans.iter().map(|s| s.1).sum();
+        // 1. x = mtp_linear(cat(norm_e(embed(tok)), norm_h(hid)))
+        self.mistral_fuse(model, ms, tok, n, &[])?;
+        // 2. Launch shortcut-routed MoE BEFORE attention (reads pre-attention `hin`), overlapping CPU/GPU1 experts
+        //    with DSA + attention + shared expert.
+        let mut split_moe = false;
+        if let Some(moe_layer) = ms.moe_layer {
+            check(
+                unsafe { sys::blz_rmsnorm(ms.hin.ptr(), null_mut(), ms.shortcut_norm.ptr(), c.eps, n as c_int, h as c_int, 0, ms.routed_in.ptr(), s.0) },
+                "MTP shortcut norm",
+            )?;
+            check(
+                unsafe {
+                    sys::blz_gemm_bf16_f32(
+                        lin.gemm, ms.routed_in.ptr(), h as i64, ms.gate.bf16_rows().context("expected BF16 MTP router")?,
+                        ms.router.ptr(), ms.experts as i64, n as i32, ms.experts as i32, h as i32, s.0,
+                    )
+                },
+                "MTP router logits",
+            )?;
+            check(
+                unsafe {
+                    sys::blz_router_sigmoid_topk(
+                        ms.router.ptr(), ms.router_bias.ptr(), n as i32, ms.experts as i32, ms.top_k as i32,
+                        ms.routed_scale, ms.ids.ptr(), ms.weights.ptr(), s.0,
+                    )
+                },
+                "MTP sigmoid routing",
+            )?;
+            ms.routed_down.run(lin, ms.routed_in.ptr(), h, n, ms.latent_in.ptr(), ms.latent, s)?;
+            Self::round_mx(ms.latent_in.ptr(), n * ms.latent, s)?;
+            split_moe = model.moe_can_split_narrow(n);
+            if split_moe {
+                model.moe_forward_begin(moe_layer, ms.latent_in.ptr(), n, ms.ids.ptr(), ms.weights.ptr())?;
+            } else {
+                model.moe_forward(moe_layer, ms.latent_in.ptr(), n, ms.ids.ptr(), ms.weights.ptr(), ms.moe_out.ptr())?;
+            }
+        }
+        // 3. Attention: attention_norm(hin) -> DSA indexer + plain MQA (NVFP4 4over6 KV) -> o_out
+        check(
+            unsafe { sys::blz_rmsnorm(ms.hin.ptr(), null_mut(), ms.attn_norm.ptr(), c.eps, n as c_int, h as c_int, 0, ms.attn_in.ptr(), s.0) },
+            "MTP attn norm",
+        )?;
+        self.attention_mistral(model, ms, fwd, sparse)?;
+        // 4. hin += all_reduce(o_out); ffn_in = ffn_norm(hin)
+        self.collective.sum_rmsnorm(self.o_out.ptr(), ms.hin.ptr(), ms.ffn_norm.ptr(), c.eps, n, h, false, ms.ffn_in.ptr(), s)?;
+        // 5. Shared expert: w2(round_mx(clamped_relu2(w1(round_mx(ffn_in)))))
+        Self::round_mx(ms.ffn_in.ptr(), n * h, s)?;
+        ms.shared_w1.run(lin, ms.ffn_in.ptr(), h, n, ms.sact.ptr(), ms.inter, s)?;
+        check(unsafe { sys::blz_clamped_relu2_mx(ms.sact.ptr(), n as i32, ms.inter as i32, ms.cap, s.0) }, "MTP clamped ReLU2 + MXFP8")?;
+        ms.shared_w2.run(lin, ms.sact.ptr(), ms.inter, n, ms.shared.ptr(), h, s)?;
+        // 6. Join routed MoE on rank 0: latent RMSNorm -> up_proj -> add into shared
+        if let Some(moe_layer) = ms.moe_layer {
+            if split_moe {
+                model.moe_forward_end(moe_layer, n, ms.weights.ptr(), ms.moe_out.ptr())?;
+            }
+            check(
+                unsafe { sys::blz_rmsnorm(ms.moe_out.ptr(), null_mut(), ms.routed_norm.ptr(), c.eps, n as c_int, ms.latent as c_int, 0, ms.latent_in.ptr(), s.0) },
+                "MTP latent norm",
+            )?;
+            ms.routed_up.run(lin, ms.latent_in.ptr(), ms.latent, n, ms.routed_out.ptr(), h, s)?;
+            check(unsafe { sys::blz_add(ms.shared.ptr(), ms.routed_out.ptr(), (n * h) as i64, ms.shared.ptr(), s.0) }, "MTP shared + routed")?;
+        }
+        // 7. hin += all_reduce(shared + routed); normed = mtp_norm(hin)
+        self.collective.sum_rmsnorm(ms.shared.ptr(), ms.hin.ptr(), ms.norm.ptr(), c.eps, n, h, false, self.normed.ptr(), s)
+    }
+
+    fn attention_mistral(&self, model: &Model, ms: &Mistral, fwd: &Fwd, sparse: bool) -> Result<()> {
+        let (c, s, lin) = (&self.cfg, &model.stream, model.lin_ctx());
+        let (h, hd) = (c.hidden, c.head_dim);
+        let (heads, kv_heads) = (self.heads, self.kv_heads);
+        let (qd, kvd) = (heads * hd, kv_heads * hd);
+        let ldq = qd + 2 * kvd;
+        let n: usize = fwd.spans.iter().map(|s| s.1).sum();
+        let loc: *const i64 = self.meta.at::<u8>(fwd.loc).cast();
+        // Always populate FP8 DSA indexer keys at `loc`.
+        self.mistral_dsa_store(model, ms, ms.attn_in.ptr(), loc, n)?;
+        if sparse {
+            check(
+                unsafe {
+                    sys::blz_vis_layernorm(ms.attn_in.ptr(), ms.idx_q_norm[0].ptr(), ms.idx_q_norm[1].ptr(), ms.idx_eps, n as i32, h as i32, ms.idx_normed.ptr(), s.0)
+                },
+                "MTP DSA q_norm",
+            )?;
+            Self::round_mx(ms.idx_normed.ptr(), n * h, s)?;
+            ms.idx_wq_b.run(lin, ms.idx_normed.ptr(), h, n, ms.idx_query.ptr(), ms.idx_heads * DSA_DIM, s)?;
+            ms.idx_weights_proj.run(lin, ms.attn_in.ptr(), h, n, ms.idx_weights.ptr(), ms.idx_heads, s)?;
+            let owners: *const i32 = self.meta.at::<u8>(fwd.row_owner).cast();
+            let ring_pos: *const i64 = self.meta.at::<u8>(fwd.ring_pos).cast();
+            for r in (0..n).step_by(DSA_TILE) {
+                let take = (n - r).min(DSA_TILE);
+                check(
+                    unsafe {
+                        sys::blz_dsa_select_window(
+                            ms.idx_query.at(r * ms.idx_heads * DSA_DIM),
+                            ms.idx_weights.at(r * ms.idx_heads),
+                            ms.idx_heads as i32,
+                            ms.idx_keys.ptr(),
+                            ms.idx_scales.ptr(),
+                            self.r2t.ptr(),
+                            self.stride as i32,
+                            owners.add(r),
+                            ring_pos.add(r),
+                            ms.idx_topk as i32,
+                            c.window as i32,
+                            ms.idx_score_stride as i32,
+                            ms.idx_scores.ptr(),
+                            ms.idx_table.at(r * crate::config::QSA_TABLE_STRIDE),
+                            crate::config::QSA_TABLE_STRIDE as i32,
+                            ms.idx_counts.at(r),
+                            take as i32,
+                            s.0,
+                        )
+                    },
+                    "MTP DSA select",
+                )?;
+            }
+        }
+        // Plain MQA projections with MXFP8 activation rounding
+        Self::round_mx(ms.attn_in.ptr(), n * h, s)?;
+        self.q_proj.run(lin, ms.attn_in.ptr(), h, n, self.qkv_out.ptr(), ldq, s)?;
+        self.kv_proj.run(lin, ms.attn_in.ptr(), h, n, self.qkv_out.at(qd), ldq, s)?;
+        let q_bytes = qd * 2;
+        check(
+            unsafe { sys::cudaMemcpy2DAsync(self.q_out.ptr(), q_bytes, self.qkv_out.ptr(), ldq * 2, q_bytes, n, sys::MEMCPY_D2D, s.0) },
+            "MTP extract plain Q",
+        )?;
+        let k: *const u16 = self.qkv_out.at(qd);
+        let v: *const u16 = self.qkv_out.at(qd + kvd);
+        let slots = sys::blz_index_ptr { ptr: loc.cast(), kind: sys::BLZ_I64 };
+        unsafe {
+            kv::store(self.kv_dtype, [k, v], ldq, slots, n, kv_heads, hd, self.kv_pool.each_ref().map(DevBuf::ptr), self.one.ptr(), s)?;
+        }
+        let pool = kv::pool_view(self.kv_pool.each_ref().map(DevBuf::ptr), self.one.ptr(), kv_heads, hd, self.kv_dtype.format());
+        if sparse {
+            let group = heads / kv_heads;
+            let mt = group.div_ceil(16).min(3);
+            let tiles = 1usize.div_ceil((16 * mt / group).max(1));
+            let cap = self.partial_o.bytes() / (heads * hd * 4);
+            let max_splits = (ms.idx_topk / 64).clamp(1, 16);
+            let mut splits = (4 * model.sms() / (n * tiles * kv_heads)).clamp(1, max_splits);
+            while splits > 1
+                && n * unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, kv_heads as c_int, 1, splits as c_int) } as usize > cap
+            {
+                splits /= 2;
+            }
+            check(
+                unsafe {
+                    sys::blz_mha_decode_window(
+                        self.q_out.ptr(), qd as i64, hd as i64, heads as c_int, pool,
+                        ms.idx_table.ptr(), crate::config::QSA_TABLE_STRIDE as i64,
+                        sys::blz_index_ptr { ptr: ms.idx_rows.ptr::<i32>().cast(), kind: sys::BLZ_I32 },
+                        sys::blz_index_ptr { ptr: ms.idx_counts.ptr::<i32>().cast(), kind: sys::BLZ_I32 },
+                        n as c_int, 1, splits as c_int, 1.0 / (hd as f32).sqrt(), 0, 1,
+                        self.partial_o.ptr(), self.partial_ml.ptr(), sys::BLZ_BF16,
+                        self.attn.ptr(), qd as i64, hd as i64, s.0,
+                    )
+                },
+                "MTP DSA sparse attention",
+            )?;
+        } else {
+            self.run_dense_attention(model, fwd, pool, qd, hd)?;
+        }
+        Self::round_mx(self.attn.ptr(), n * qd, s)?;
+        self.o.run(lin, self.attn.ptr(), qd, n, self.o_out.ptr(), h, s)
     }
 
     fn layer_dense(&self, model: &Model, d: &Dense, fwd: &Fwd, tok: *const i64) -> Result<()> {
@@ -1146,30 +1720,27 @@ impl Mtp {
         let v: *const u16 = self.qkv_out.at(2 * qd + kvd);
         check(
             unsafe {
-                sys::blz_attn_prep(self.qkv_out.ptr(), ldq as i64, k, ldq as i64, pos, self.q_norm.ptr(), self.k_norm.ptr(), c.eps, 1, n as c_int,
+                sys::blz_attn_prep(self.qkv_out.ptr(), ldq as i64, k, ldq as i64, pos, self.q_norm.as_ref().unwrap().ptr(),
+                                   self.k_norm.as_ref().unwrap().ptr(), c.eps, 1, n as c_int,
                                    heads as c_int, kv_heads as c_int, hd as c_int, c.rotary_dim as c_int, inv_freq, rope_scale,
                                    self.q_out.ptr(), self.gate.ptr(), s.0)
             },
             "MTP attention prep",
         )?;
-        check(
-            unsafe {
-                sys::blz_kv_store_dense(k.cast(), v.cast(), ldq as i64, ldq as i64, loc.cast(), sys::BLZ_I64, n as i64, kv_heads as c_int, hd as c_int,
-                                        sys::BLZ_KV_BF16, self.k_pool.ptr(), self.v_pool.ptr(), self.one.ptr(), self.one.ptr(), s.0)
-            },
-            "MTP kv store",
-        )?;
-        let pool = sys::blz_nvfp4_pool {
-            k_data: self.k_pool.ptr(),
-            v_data: self.v_pool.ptr(),
-            k_scale: self.no_scales.ptr(),
-            v_scale: self.no_scales.ptr(),
-            k_g: self.one.ptr(),
-            v_g: self.one.ptr(),
-            heads: kv_heads as c_int,
-            dim: hd as c_int,
-            format: sys::BLZ_KV_BF16,
-        };
+        let slots = sys::blz_index_ptr { ptr: loc.cast(), kind: sys::BLZ_I64 };
+        unsafe {
+            kv::store(self.kv_dtype, [k.cast_const(), v], ldq, slots, n, kv_heads, hd, self.kv_pool.each_ref().map(DevBuf::ptr), self.one.ptr(), s)?;
+        }
+        let pool = kv::pool_view(self.kv_pool.each_ref().map(DevBuf::ptr), self.one.ptr(), kv_heads, hd, self.kv_dtype.format());
+        self.run_dense_attention(model, fwd, pool, qd, hd)?;
+        check(unsafe { sys::blz_mul_sigmoid(self.attn.ptr(), self.gate.ptr(), (n * qd) as i64, s.0) }, "MTP attention gate")?;
+        self.o.run(lin, self.attn.ptr(), qd, n, self.o_out.ptr(), h, s)?;
+        Ok(())
+    }
+
+    fn run_dense_attention(&self, model: &Model, fwd: &Fwd, pool: sys::blz_nvfp4_pool, qd: usize, hd: usize) -> Result<()> {
+        let (c, s) = (&self.cfg, &model.stream);
+        let (heads, kv_heads) = (self.heads, self.kv_heads);
         // leading one-row spans in one call, every longer span on its own
         let n1 = fwd.spans.iter().take_while(|sp| sp.1 == 1).count();
         let mut calls: Vec<(usize, usize, usize, usize)> = Vec::new(); // (first span, spans, q_len, first row)
@@ -1224,8 +1795,6 @@ impl Mtp {
                 "MTP attention",
             )?;
         }
-        check(unsafe { sys::blz_mul_sigmoid(self.attn.ptr(), self.gate.ptr(), (n * qd) as i64, s.0) }, "MTP attention gate")?;
-        self.o.run(lin, self.attn.ptr(), qd, n, self.o_out.ptr(), h, s)?;
         Ok(())
     }
 

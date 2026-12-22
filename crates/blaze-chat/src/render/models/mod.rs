@@ -5,6 +5,7 @@ mod deepseek_v41;
 mod glm53;
 mod kimi_k25;
 mod kimi_k3;
+pub(super) mod mistral;
 mod qwen38;
 mod schema_types;
 

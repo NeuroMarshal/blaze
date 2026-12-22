@@ -1,3 +1,4 @@
+pub(crate) mod mistral;
 mod qwen;
 
 use crate::config::{AttnConfig, GdnConfig, HcConfig, InklingLoop, LayerKind, MlpConfig, PleConfig, QsaConfig, RopeConfig, usize_of};
@@ -21,6 +22,7 @@ pub(crate) enum VisionBinding {
 }
 
 pub(crate) struct Composition {
+    pub mistral: Option<mistral::Plan>,
     pub layers: Vec<LayerKind>,
     pub walk: LayerWalk,
     pub inkling_loop: Option<InklingLoop>,
@@ -168,7 +170,22 @@ const RELATIVE_DECODER: Architecture = Architecture {
     ..INKLING
 };
 
-const REGISTERED: &[&Architecture] = &[&QWEN35, &QWEN4_EXP, &QWEN4, &STANDARD_LOOP, &INKLING, &RELATIVE_DECODER];
+const MISTRAL_LARGE5: Architecture = Architecture {
+    identifiers: &["mistral_large5", "MistralLarge5ForConditionalGeneration"],
+    compose: mistral::compose,
+    chat: |_,_,_|crate::server::ChatAdapters::tekken(),
+    routed_layers: |_, _| bail!("Mistral routed layers require the hybrid block plan"),
+    defaults: || RuntimeDefaults {
+        kv_dtype: crate::kv::KvDtype::Nvfp4FourOverSix,
+        kv_rotate: crate::model::KvRotate::Off,
+        draft_tokens: Some(3),
+        mtp_head: crate::model::MtpHead::Binary,
+        ..Default::default()
+    },
+    ..QWEN35
+};
+
+const REGISTERED: &[&Architecture] = &[&QWEN35, &QWEN4_EXP, &QWEN4, &STANDARD_LOOP, &INKLING, &RELATIVE_DECODER, &MISTRAL_LARGE5];
 
 impl Architecture {
     pub(crate) fn resolve(root: &Value) -> Result<(&'static Self, &str)> {

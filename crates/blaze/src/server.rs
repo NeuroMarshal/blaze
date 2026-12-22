@@ -271,6 +271,10 @@ pub(crate) struct ChatAdapters {
 }
 
 impl ChatAdapters {
+    pub(crate) fn tekken() -> Self {
+        Self { formatter: Some(blaze_chat::ChatFormatter::Tekken), token_chat: None, developer_as_system: true }
+    }
+
     pub(crate) fn standard(model_dir: &std::path::Path) -> Self {
         let template = model_dir.join("chat_template.jinja");
         let config = model_dir.join("tokenizer_config.json");
@@ -682,8 +686,10 @@ fn think_budget(st: &AppState, body: &Value, starts_inside: bool) -> Option<Thin
         .find_map(|k| body.get(*k).and_then(Value::as_u64))
         .map(|x| x as usize)
         .or(st.cfg.thinking_budget)?;
-    let start_id = st.text.token_id("<think>")? as i32;
-    let end_id = st.text.token_id("</think>")? as i32;
+    let (start_id, end_id) = match (st.text.token_id("<think>"), st.text.token_id("</think>")) {
+        (Some(s), Some(e)) => (s as i32, e as i32),
+        _ => (st.text.token_id("[THINK]")? as i32, st.text.token_id("[/THINK]")? as i32),
+    };
     let mut force: Vec<i32> = st
         .text
         .encode("\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n")
@@ -991,10 +997,11 @@ fn submit(st: &Arc<AppState>, tokens: &[i64], spec: &Spec, choice: usize, constr
     let (tx, rx) = unbounded_channel();
     let cancel = Arc::new(AtomicBool::new(false));
     // Prompt-cache point before the last turn header: the next turn of a chat repeats everything up to it.
-    let cache_points = st
-        .text
-        .token_id("<|im_start|>")
-        .and_then(|h| tokens.iter().rposition(|&t| t == h as i64))
+    let cache_points = ["<|im_start|>", "[INST]", "[TOOL_RESULTS]"]
+        .iter()
+        .filter_map(|&m| st.text.token_id(m))
+        .filter_map(|h| tokens.iter().rposition(|&t| t == h as i64))
+        .max()
         .filter(|&p| p > 0)
         .into_iter()
         .collect();

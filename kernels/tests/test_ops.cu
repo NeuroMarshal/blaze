@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "blaze/ops.h"
+#include "blaze/vision.h"
 
 #define CHECK_CUDA(x)                                                                    \
   do {                                                                                   \
@@ -427,6 +428,122 @@ static void test_gdn() {
       std::printf("gdn chunked WY T=%d (partial chunk): out rel %.2e, state rel %.2e\n", cT, oe / om, se / sm);
     }
   }
+
+  // GDP multi-update (U=3) chunked WY prefill parity + batched commit parity (Mistral5 Nano shape: 24h x 128d)
+  for (int cT : {21, 22, 65, 256, 2048}) {
+    const int U = 3, cKH = 24, cVH = 24, cDK = 128, cDV = 128;
+    const int cLD = (1 + U) * cKH * cDK + U * cVH * cDV;
+    auto qkv_h = rand_bf(cT * cLD, 0.5f);
+    std::uniform_real_distribution<float> gd(-0.4f, -0.01f), bd(0.05f, 0.9f);
+    std::vector<float> g_h(cT * cVH), b_h(cT * cVH * U), st_h(cVH * cDK * cDV);
+    for (auto& v : g_h) v = gd(rng);
+    for (auto& v : b_h) v = bd(rng);
+    for (auto& v : st_h) v = nd(rng);
+    Dev<uint16_t> dqkv(qkv_h), dout_ref(cT * cVH * cDV), dout_wy(cT * cVH * cDV);
+    Dev<float> dg_c(g_h), db_c(b_h), dst_ref(st_h), dst_wy(st_h);
+    Dev<int32_t> dstarts(std::vector<int32_t>{0, cT}), dslots(std::vector<int32_t>{0});
+    const size_t ws_bytes = blz_gdn_prefill_workspace_bytes(cT * U, cVH, cDV);
+    Dev<uint8_t> dws(ws_bytes > 0 ? ws_bytes : 1);
+    CHECK_CUDA(blz_gdn_multi_update(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, cKH, cVH, cDK, cDV, U,
+                                    dst_ref.p, dout_ref.p, 1, 0));
+    CHECK_CUDA(blz_gdn_multi_update_ws(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, cT, cKH, cVH, cDK, cDV, U,
+                                       dst_wy.p, dout_wy.p, 1, dws.p, ws_bytes, 0));
+    const auto oref = dout_ref.down(), owy = dout_wy.down();
+    const auto sref = dst_ref.down(), swy = dst_wy.down();
+    double oe = 0, om = 1e-30, se = 0, sm = 1e-30;
+    for (size_t i = 0; i < oref.size(); ++i) {
+      double a = bf(oref[i]), b = bf(owy[i]);
+      oe = std::max(oe, std::fabs(a - b));
+      om = std::max(om, std::fabs(a));
+    }
+    for (size_t i = 0; i < sref.size(); ++i) {
+      se = std::max(se, std::fabs(double(sref[i]) - double(swy[i])));
+      sm = std::max(sm, std::fabs(double(sref[i])));
+    }
+    EXPECT(oe / om < 2.5e-2 && se / sm < 2.5e-2, "gdp U=3 chunked WY T=%d: out rel %.2e, state rel %.2e", cT,
+           oe / om, se / sm);
+    if (cT == 2048) {
+      cudaEvent_t e0, e1;
+      cudaEventCreate(&e0);
+      cudaEventCreate(&e1);
+      const int iters = 5;
+      cudaEventRecord(e0);
+      for (int it = 0; it < iters; ++it)
+        CHECK_CUDA(blz_gdn_multi_update(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, cKH, cVH, cDK, cDV, U,
+                                        dst_ref.p, dout_ref.p, 1, 0));
+      cudaEventRecord(e1);
+      cudaEventSynchronize(e1);
+      float ms_ref = 0;
+      cudaEventElapsedTime(&ms_ref, e0, e1);
+      cudaEventRecord(e0);
+      for (int it = 0; it < iters; ++it)
+        CHECK_CUDA(blz_gdn_multi_update_ws(dqkv.p, dg_c.p, db_c.p, dstarts.p, dslots.p, 1, cT, cKH, cVH, cDK, cDV, U,
+                                           dst_wy.p, dout_wy.p, 1, dws.p, ws_bytes, 0));
+      cudaEventRecord(e1);
+      cudaEventSynchronize(e1);
+      float ms_wy = 0;
+      cudaEventElapsedTime(&ms_wy, e0, e1);
+      cudaEventDestroy(e0);
+      cudaEventDestroy(e1);
+      std::printf("gdp U=3 chunked WY T=%d (24h x 128d): out rel %.2e, state rel %.2e | scalar %.2f ms -> WY %.2f ms (%.2fx)\n",
+                  cT, oe / om, se / sm, ms_ref / iters, ms_wy / iters, ms_ref / ms_wy);
+    } else {
+      std::printf("gdp U=3 chunked WY T=%d: out rel %.2e, state rel %.2e\n", cT, oe / om, se / sm);
+    }
+  }
+
+  // Batched GDP multi-update commit (U=3): bit-exact parity vs sequential blz_gdn_conv_ex + blz_gdn_multi_update
+  {
+    const int L = 3, U = 3, bKH = 2, bVH = 4, bDK = 128, bDV = 64, bKER = 4;
+    const int bC = (1 + U) * bKH * bDK + U * bVH * bDV;
+    const int rows = 10, offset = 2, accepted = 4, slot = 1, nslots = 3;
+    std::vector<Dev<uint16_t>> ref_qkv, ref_w, ref_cs, bat_qkv, bat_w, bat_cs;
+    std::vector<Dev<float>> ref_g, ref_b, ref_st, bat_g, bat_b, bat_st;
+    ref_qkv.reserve(L); ref_w.reserve(L); ref_cs.reserve(L);
+    bat_qkv.reserve(L); bat_w.reserve(L); bat_cs.reserve(L);
+    ref_g.reserve(L); ref_b.reserve(L); ref_st.reserve(L);
+    bat_g.reserve(L); bat_b.reserve(L); bat_st.reserve(L);
+    std::vector<uint16_t*> p_qkv(L), p_cs(L);
+    std::vector<const uint16_t*> p_qkv_c(L), p_w(L);
+    std::vector<const float*> p_g(L), p_b(L);
+    std::vector<float*> p_st(L);
+    for (int l = 0; l < L; ++l) {
+      auto v_qkv = rand_bf(rows * bC, 1.0f), v_w = rand_bf(bC * bKER, 0.5f);
+      auto v_cs = rand_bf(nslots * bC * (bKER - 1), 1.0f);
+      std::vector<float> v_g(rows * bVH), v_b(rows * bVH * U), v_st(nslots * bVH * bDK * bDV);
+      for (auto& v : v_g) v = -0.05f - 0.1f * std::fabs(nd(rng));
+      for (auto& v : v_b) v = 0.2f + 0.5f * std::fabs(nd(rng));
+      for (auto& v : v_st) v = nd(rng);
+      ref_qkv.emplace_back(v_qkv); ref_w.emplace_back(v_w); ref_cs.emplace_back(v_cs);
+      bat_qkv.emplace_back(v_qkv); bat_w.emplace_back(v_w); bat_cs.emplace_back(v_cs);
+      ref_g.emplace_back(v_g); ref_b.emplace_back(v_b); ref_st.emplace_back(v_st);
+      bat_g.emplace_back(v_g); bat_b.emplace_back(v_b); bat_st.emplace_back(v_st);
+      p_qkv[l] = bat_qkv[l].p; p_qkv_c[l] = bat_qkv[l].p; p_w[l] = bat_w[l].p; p_cs[l] = bat_cs[l].p;
+      p_g[l] = bat_g[l].p; p_b[l] = bat_b[l].p; p_st[l] = bat_st[l].p;
+    }
+    Dev<int32_t> meta(std::vector<int32_t>{offset, offset + accepted, slot});
+    Dev<int32_t> ref_starts(std::vector<int32_t>{offset, offset + accepted}), ref_slots(std::vector<int32_t>{slot});
+    Dev<uint16_t> tmp_conv(rows * bC), tmp_out(rows * bVH * bDV);
+    for (int l = 0; l < L; ++l) {
+      CHECK_CUDA(blz_gdn_conv_ex(ref_qkv[l].p, bC, ref_starts.p, ref_slots.p, 1, bC, bKER, ref_w[l].p, ref_cs[l].p,
+                                 tmp_conv.p, 1, 0));
+      CHECK_CUDA(blz_gdn_multi_update(tmp_conv.p, ref_g[l].p, ref_b[l].p, ref_starts.p, ref_slots.p, 1, bKH, bVH,
+                                      bDK, bDV, U, ref_st[l].p, tmp_out.p, 1, 0));
+    }
+    Dev<uint16_t*> d_qkv(p_qkv), d_cs(p_cs);
+    Dev<const uint16_t*> d_qkv_c(p_qkv_c), d_w(p_w);
+    Dev<const float*> d_g(p_g), d_b(p_b);
+    Dev<float*> d_st(p_st);
+    CHECK_CUDA(blz_gdn_conv_commit_batch(d_qkv.p, d_w.p, d_cs.p, L, meta.p, bC, bKER, 0));
+    CHECK_CUDA(blz_gdn_recurrent_commit_batch_ex(d_qkv_c.p, d_g.p, d_b.p, d_st.p, L, meta.p, bKH, bVH, bDK, bDV, U, 0));
+    int bad_layers = 0;
+    for (int l = 0; l < L; ++l) {
+      bad_layers += ref_cs[l].down() != bat_cs[l].down();
+      bad_layers += ref_st[l].down() != bat_st[l].down();
+    }
+    EXPECT(bad_layers == 0, "gdp U=3 commit batch: %d mismatched layers", bad_layers);
+    std::printf("gdp U=3 commit batch (3 layers, offset=2, accepted=4): bit-exact (%d mismatched layers)\n", bad_layers);
+  }
 }
 
 static void test_gemm() {
@@ -469,6 +586,154 @@ static void test_fp8_dequant() {
   std::printf("fp8 block dequant: %d mismatches\n", bad);
 }
 
+static void test_pixtral_vision() {
+  // 1. Pixtral 2D complex RoPE + QKV split
+  {
+    const int gh = 4, gw = 6, n = gh * gw, heads = 4, hd = 128, width = heads * hd;
+    const float theta = 10000.0f;
+    auto qkv = rand_bf(n * 3 * width, 1.0f);
+    Dev<uint16_t> dqkv(qkv), dq(n * width), dk(n * width), dv(n * width);
+    CHECK_CUDA(blz_vis_pixtral_qkv_rope(dqkv.p, gh, gw, heads, hd, theta, dq.p, dk.p, dv.p, 0));
+    auto got_q = dq.down(), got_k = dk.down(), got_v = dv.down();
+    std::vector<float> ref_q(n * width), ref_k(n * width), ref_v(n * width);
+    for (int i = 0; i < n; ++i) {
+      const int row = i / gw, col = i % gw;
+      for (int h = 0; h < heads; ++h) {
+        for (int p = 0; p < hd / 2; ++p) {
+          const bool is_row = p < hd / 4;
+          const float pos = float(is_row ? row : col);
+          const int freq_idx = is_row ? (4 * p) : (4 * (p - hd / 4) + 2);
+          const double inv = 1.0 / std::pow(double(theta), double(freq_idx) / double(hd));
+          const float c = float(std::cos(pos * inv)), s = float(std::sin(pos * inv));
+          for (int t = 0; t < 2; ++t) {
+            const int base = i * 3 * width + t * width + h * hd;
+            const float re = bf(qkv[base + 2 * p]), im = bf(qkv[base + 2 * p + 1]);
+            auto& ref = (t == 0 ? ref_q : ref_k);
+            ref[i * width + h * hd + 2 * p] = re * c - im * s;
+            ref[i * width + h * hd + 2 * p + 1] = re * s + im * c;
+          }
+        }
+        for (int d = 0; d < hd; ++d) ref_v[i * width + h * hd + d] = bf(qkv[i * 3 * width + 2 * width + h * hd + d]);
+      }
+    }
+    const double eq = max_rel(got_q, ref_q), ek = max_rel(got_k, ref_k), ev = max_rel(got_v, ref_v);
+    EXPECT(eq < 1e-2 && ek < 1e-2 && ev == 0.0, "pixtral qkv_rope: q=%.2e k=%.2e v=%.2e", eq, ek, ev);
+    std::printf("pixtral qkv_rope (4x6, 4h x 128d): q=%.2e k=%.2e v=%.2e\n", eq, ek, ev);
+  }
+  // 2. Vision bidirectional attention at head_dim = 128 (kBK = 32)
+  {
+    const int n = 77, heads = 4, hd = 128, width = heads * hd;
+    auto q = rand_bf(n * width, 0.5f), k = rand_bf(n * width, 0.5f), v = rand_bf(n * width, 0.5f);
+    Dev<uint16_t> dq(q), dk(k), dv(v), dout(n * width);
+    CHECK_CUDA(blz_vis_attention(dq.p, dk.p, dv.p, n, heads, hd, dout.p, 0));
+    auto got = dout.down();
+    std::vector<float> ref(n * width, 0.0f);
+    const double scale = 1.0 / std::sqrt(double(hd));
+    for (int h = 0; h < heads; ++h) {
+      for (int qi = 0; qi < n; ++qi) {
+        std::vector<double> sc(n);
+        double mx = -1e30;
+        for (int ki = 0; ki < n; ++ki) {
+          double dot = 0.0;
+          for (int d = 0; d < hd; ++d) dot += double(bf(q[qi * width + h * hd + d])) * bf(k[ki * width + h * hd + d]);
+          sc[ki] = dot * scale;
+          mx = std::max(mx, sc[ki]);
+        }
+        double sum = 0.0;
+        for (int ki = 0; ki < n; ++ki) { sc[ki] = std::exp(sc[ki] - mx); sum += sc[ki]; }
+        for (int d = 0; d < hd; ++d) {
+          double acc = 0.0;
+          for (int ki = 0; ki < n; ++ki) acc += (sc[ki] / sum) * double(bf(v[ki * width + h * hd + d]));
+          ref[qi * width + h * hd + d] = float(acc);
+        }
+      }
+    }
+    const double e = max_rel(got, ref);
+    EXPECT(e < 2e-2, "vision attention hd=128: rel err %.2e", e);
+    std::printf("vision attention hd=128 (n=77, 4h): rel err %.2e\n", e);
+  }
+  // 3. Pixtral channel-major patch merge + biasless GELU tanh
+  {
+    const int gh = 4, gw = 6, merge = 2, dim = 32, n = gh * gw;
+    const int nm = (gh / merge) * (gw / merge), mm = merge * merge;
+    auto x = rand_bf(n * dim, 1.0f);
+    Dev<uint16_t> dx(x), dout(n * dim);
+    CHECK_CUDA(blz_vis_pixtral_merge(dx.p, gh, gw, merge, dim, dout.p, 0));
+    auto got = dout.down();
+    int bad = 0;
+    for (int br = 0; br < gh / merge; ++br)
+      for (int bc = 0; bc < gw / merge; ++bc) {
+        const int m = br * (gw / merge) + bc;
+        for (int d = 0; d < dim; ++d)
+          for (int mr = 0; mr < merge; ++mr)
+            for (int mc = 0; mc < merge; ++mc) {
+              const uint16_t want = x[((br * merge + mr) * gw + (bc * merge + mc)) * dim + d];
+              bad += got[m * (dim * mm) + d * mm + mr * merge + mc] != want;
+            }
+      }
+    EXPECT(bad == 0, "pixtral merge: %d mismatches", bad);
+    // biasless GELU tanh
+    CHECK_CUDA(blz_vis_bias_act(dout.p, nullptr, nm, dim * mm, 1, 0));
+    auto act = dout.down();
+    std::vector<float> ref(n * dim);
+    for (int i = 0; i < n * dim; ++i) {
+      const float v = bf(got[i]);
+      ref[i] = 0.5f * v * (1.0f + std::tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+    }
+    const double e = max_rel(act, ref);
+    EXPECT(e < 1e-2, "biasless gelu_tanh: rel err %.2e", e);
+    std::printf("pixtral merge + biasless gelu_tanh: %d merge mismatches, gelu rel err %.2e\n", bad, e);
+  }
+}
+
+static void test_wide_seam() {
+  const int T = 7, C = 3, H = 3072;
+  const float eps = 1e-5f;
+  auto streams = rand_bf(T * C * H, 1.0f);
+  auto update = rand_bf(T * H, 0.5f);
+  auto norm_w = rand_bf(H, 1.0f);
+  std::vector<float> w_coeff = {0.8f, 1.1f, 0.5f, 0.95f, 0.98f, 0.92f};
+  std::vector<float> r_coeff = {0.4f, 0.35f, 0.25f};
+
+  // Unfused reference: write -> read -> rmsnorm -> round_mxfp8
+  Dev<uint16_t> ds_ref(streams), du(update), dnw(norm_w), dres(T * H), dout_ref(T * H);
+  Dev<float> dwc(w_coeff), drc(r_coeff);
+  CHECK_CUDA(blz_stream_write(ds_ref.p, du.p, dwc.p, T, C, H, 0));
+  CHECK_CUDA(blz_stream_read(ds_ref.p, drc.p, T, C, H, dres.p, 0));
+  CHECK_CUDA(blz_rmsnorm(dres.p, nullptr, dnw.p, eps, T, H, 0, dout_ref.p, 0));
+  CHECK_CUDA(blz_round_mxfp8(dout_ref.p, T * H, 0));
+
+  // Fused write + read + rmsnorm + round_mxfp8
+  Dev<uint16_t> ds_fus(streams), dout_fus(T * H);
+  CHECK_CUDA(blz_stream_write_read_rmsnorm(ds_fus.p, du.p, dwc.p, drc.p, dnw.p, eps, T, C, H, 1, dout_fus.p, 0));
+  const int bad_s = ds_ref.down() != ds_fus.down();
+  auto a = dout_ref.down(), b = dout_fus.down();
+  std::vector<float> af(T * H);
+  for (int i = 0; i < T * H; ++i) af[i] = bf(a[i]);
+  const double err_wrm = max_rel(b, af);
+  EXPECT(bad_s == 0 && err_wrm < 1e-2, "wide fused write_read_rmsnorm: streams=%d rel=%.2e", bad_s, err_wrm);
+
+  // Fused read + rmsnorm (no mx)
+  Dev<uint16_t> dr_ref(T * H), dr_fus(T * H);
+  CHECK_CUDA(blz_stream_read(ds_ref.p, drc.p, T, C, H, dres.p, 0));
+  CHECK_CUDA(blz_rmsnorm(dres.p, nullptr, dnw.p, eps, T, H, 0, dr_ref.p, 0));
+  CHECK_CUDA(blz_stream_read_rmsnorm(ds_ref.p, drc.p, dnw.p, eps, T, C, H, 0, dr_fus.p, 0));
+  auto ra = dr_ref.down(), rb = dr_fus.down();
+  for (int i = 0; i < T * H; ++i) af[i] = bf(ra[i]);
+  const double err_rm = max_rel(rb, af);
+  EXPECT(err_rm < 1e-2, "wide fused read_rmsnorm: rel=%.2e", err_rm);
+
+  // Fused clamped_relu2 + mx_round
+  auto act_in = rand_bf(T * 4096, 2.0f);
+  Dev<uint16_t> da_ref(act_in), da_fus(act_in);
+  CHECK_CUDA(blz_clamped_relu2(da_ref.p, T, 4096, 16.0f, 0));
+  CHECK_CUDA(blz_round_mxfp8(da_ref.p, T * 4096, 0));
+  CHECK_CUDA(blz_clamped_relu2_mx(da_fus.p, T, 4096, 16.0f, 0));
+  const int bad_act = da_ref.down() != da_fus.down();
+  EXPECT(bad_act == 0, "clamped_relu2_mx: mismatched");
+  std::printf("wide fused seams: streams bit-exact, write_read_rmsnorm rel=%.2e, read_rmsnorm rel=%.2e, relu2_mx bit-exact\n", err_wrm, err_rm);
+}
+
 int main() {
   test_rmsnorm();
   test_attn_prep();
@@ -477,6 +742,8 @@ int main() {
   test_gdn();
   test_gemm();
   test_fp8_dequant();
+  test_pixtral_vision();
+  test_wide_seam();
   std::printf(g_fail ? "FAILED (%d)\n" : "PASSED\n", g_fail);
   return g_fail ? 1 : 0;
 }

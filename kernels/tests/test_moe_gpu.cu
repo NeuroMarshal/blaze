@@ -90,7 +90,7 @@ static Run run_layer(const Bank& bank, const std::vector<int32_t>& slot_of, int 
   blz_moe_workspace_carve(wsmem, H, bank.geo.inter, &ws);
   const blz_moe_layer layer{H, bank.geo.inter, bank.n, K, dslot, nullptr, bank.dev, int64_t(bank.stride), bank.dmult};
 
-  CHECK_CUDA(blz_moe_gpu_route(&layer, dx, T, dids, &ws, nullptr));
+  CHECK_CUDA(blz_moe_gpu_route_layer_v2(bank.geo.relu2_cap, &layer, 0, dx, T, dids, &ws, nullptr));
   // CPU side: read the plan, compute the CPU items with the reference, upload their outputs.
   blz_moe_plan plan;
   CHECK_CUDA(cudaMemcpy(&plan, ws.plan, sizeof(plan), cudaMemcpyDeviceToHost));
@@ -242,6 +242,11 @@ int main() {
     Bank small = make_bank({256, 64}, 24, rng);
     test_correctness(small, rng);
     cudaFree(small.dev), cudaFree(small.dmult);
+  }
+  {
+    Bank nano = make_bank({768, 4096, expert::Layout::UpDown, 16}, 12, rng);
+    test_correctness(nano, rng);
+    cudaFree(nano.dev), cudaFree(nano.dmult);
   }
   Bank bank = make_bank(expert::kFlashNext, 48, rng);
   test_correctness(bank, rng);

@@ -24,12 +24,22 @@ constexpr int kRowGroup = 16;
 constexpr int kUnitBytes = 144;
 constexpr int kUnitCodeBytes = 128;
 
+enum class Layout : int { GateUpDown, UpDown };
+
 /// \brief Shape of one expert: hidden size H and intermediate size I (both multiples of 16).
 struct Geometry {
   int hidden;
   int inter;
+  Layout layout = Layout::GateUpDown;
+  float relu2_cap = 0.f;
 
-  BLZ_HD constexpr int gu_rows() const { return 2 * inter; }
+  // Positive cap selects the two-projection clamped ReLU² operation.
+  BLZ_HD static constexpr Geometry from_cap(int h, int i, float cap) {
+    return {h, i, cap == 0 ? Layout::GateUpDown : Layout::UpDown, cap};
+  }
+  BLZ_HD constexpr bool ungated() const { return layout == Layout::UpDown; }
+
+  BLZ_HD constexpr int gu_rows() const { return ungated() ? inter : 2 * inter; }
   BLZ_HD constexpr int gu_groups() const { return gu_rows() / kRowGroup; }
   BLZ_HD constexpr int gu_blocks() const { return hidden / 16; }
   BLZ_HD constexpr int d_groups() const { return hidden / kRowGroup; }
@@ -37,12 +47,16 @@ struct Geometry {
   BLZ_HD constexpr size_t gu_bytes() const { return size_t(gu_groups()) * gu_blocks() * kUnitBytes; }
   BLZ_HD constexpr size_t d_bytes() const { return size_t(d_groups()) * d_blocks() * kUnitBytes; }
   BLZ_HD constexpr size_t record_bytes() const { return gu_bytes() + d_bytes(); }
-  BLZ_HD constexpr bool valid() const { return hidden > 0 && inter > 0 && hidden % 16 == 0 && inter % 16 == 0; }
+  BLZ_HD constexpr bool valid() const { return (layout == Layout::GateUpDown || (ungated() && relu2_cap > 0.f && relu2_cap <= 3.40282346e38f)) && hidden > 0 && inter > 0 && hidden % 16 == 0 && inter % 16 == 0; }
 };
 
 constexpr Geometry kFlashNext{2560, 640};
 static_assert(kFlashNext.record_bytes() == 2764800);
 
+static_assert(Geometry{768, 4096, Layout::UpDown, 16}.gu_bytes() == 1769472);
+static_assert(Geometry{768, 4096, Layout::UpDown, 16}.record_bytes() == 3538944);
+
+// UpDown stores the first projection multiplier in gate and sets up to 1.
 /// \brief Per-matrix FP32 multipliers m = fl32(1 / global weight scale).
 struct Multipliers {
   float gate, up, down;
@@ -92,6 +106,11 @@ inline void pack_record(const Geometry& geo, const uint8_t* gate_codes, const ui
                         const uint8_t* down_scales, uint8_t* record) {
   uint8_t* gu = record;
   uint8_t* dn = record + geo.gu_bytes();
+  if (geo.ungated()) {
+    pack_matrix(gate_codes, gate_scales, geo.inter, geo.hidden, gu, [](int r) { return r; });
+    pack_matrix(down_codes, down_scales, geo.hidden, geo.inter, dn, [](int r) { return r; });
+    return;
+  }
   pack_matrix(gate_codes, gate_scales, geo.inter, geo.hidden, gu, [](int r) { return 2 * r; });
   pack_matrix(up_codes, up_scales, geo.inter, geo.hidden, gu, [](int r) { return 2 * r + 1; });
   pack_matrix(down_codes, down_scales, geo.hidden, geo.inter, dn, [](int r) { return r; });
@@ -134,6 +153,11 @@ inline void forward_ref(const Geometry& geo, const uint8_t* record, const Multip
   for (int j = 0; j < geo.hidden; ++j) xi[j] = canon::a16_encode(x[j], emax);
   std::vector<uint16_t> h(geo.inter);
   for (int i = 0; i < geo.inter; ++i) {
+    if (geo.ungated()) {
+      const auto x1 = canon::a16_row_output(row_sum_ref(gu, geo.hidden, i, xi.data()), emax, m.gate);
+      h[i] = canon::clamped_relu2_bf16(x1, geo.relu2_cap);
+      continue;
+    }
     const uint16_t g = canon::a16_row_output(row_sum_ref(gu, geo.hidden, 2 * i, xi.data()), emax, m.gate);
     const uint16_t u = canon::a16_row_output(row_sum_ref(gu, geo.hidden, 2 * i + 1, xi.data()), emax, m.up);
     h[i] = canon::swiglu_bf16(g, u);

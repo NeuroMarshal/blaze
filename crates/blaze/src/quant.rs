@@ -28,6 +28,10 @@ pub enum Format {
     Fp8Channel { per_tensor: bool },
     /// MXFP8 (OCP microscaling, ModelOpt MXFP8): E4M3 codes with an E8M0 scale (uint8) per 32 values of a row.
     Mxfp8,
+    /// E2M1 nibbles (low nibble first) with a UE8M0 scale per 32 values.
+    Mxfp4,
+    /// BF16 values with explicit FP32 power-of-two scales for MXFP8 conversion.
+    ScaledBf16,
     /// MXFP6 codes packed low-bit first, with an E8M0 scale per 32 values.
     Mxfp6(Mxfp6),
     /// NVFP4: E2M1 codes two per byte, an E4M3 scale per `group` values, an FP32 global scale.
@@ -145,6 +149,13 @@ fn act_of(group: &Value) -> ActQuant {
 impl QuantConfig {
     pub fn from_model_config(root: &Value, hf_quant: Option<&Value>) -> Result<Self> {
         let q = root.get("quantization_config").cloned().or_else(|| hf_quant.and_then(|h| h.get("quantization").cloned()));
+        let mx = &root["quantization"];
+        if q.is_none() && mx["qformat_weight"] == "fp8_e4m3" && mx["use_ue8m0_for_qscales"] == true {
+            if mx["block_size_out"] != 1 || mx["block_size_in"] != 32 || mx["qdynamic_act"] != true
+                || mx["qformat_act"] != "fp8_e4m3" { bail!("unsupported MXFP8 block or activation configuration"); }
+            return Ok(Self { method: "mxfp8".into(), block: None, rules: vec![], ignore: vec![],
+                default_act: ActQuant::Fp8Dynamic { group: Some(32) }, mxfp6: None });
+        }
         let Some(q) = q else {
             return Ok(Self { method: "none".into(), block: None, rules: vec![], ignore: vec![], default_act: ActQuant::None, mxfp6: None });
         };
@@ -251,6 +262,20 @@ impl QuantConfig {
                 bail!("{module}: MXFP6 expects 24 packed bytes for every 32-value scale");
             }
             (Format::Mxfp6(encoding), WeightNames { weight: name("weight"), scale: Some(name("weight_scale")), global: None, input_scale })
+        } else if has("weight") == Some(Dtype::U8) && has("weight_scale") == Some(Dtype::U8) {
+            let (n, packed) = matrix("weight")?;
+            let (sn, sk) = matrix("weight_scale")?;
+            if sn != n || sk.checked_mul(16) != Some(packed) {
+                bail!("{module}: MXFP4 requires 16 packed bytes per UE8M0 scale");
+            }
+            (Format::Mxfp4, WeightNames { weight: name("weight"), scale: Some(name("weight_scale")), global: None, input_scale })
+        } else if has("weight") == Some(Dtype::Bf16) && has("qscale_weight").is_some() {
+            let (n, k) = matrix("weight")?;
+            let (sn, sk) = matrix("qscale_weight")?;
+            if sn != n || sk.checked_mul(32) != Some(k) || has("qscale_weight") != Some(Dtype::F32) {
+                bail!("{module}: expected FP32 qscale_weight with block size 1x32");
+            }
+            (Format::ScaledBf16, WeightNames { weight: name("weight"), scale: Some(name("qscale_weight")), global: None, input_scale })
         } else if has("weight") == Some(Dtype::F8E4m3) && has("weight_scale") == Some(Dtype::U8) {
             let (n, k) = matrix("weight")?;
             let (scale_n, scale_k) = matrix("weight_scale")?;
@@ -291,9 +316,59 @@ impl QuantConfig {
     }
 }
 
+/// Every E2M1 value is exactly representable in E4M3, including signed zeros.
+/// The original UE8M0 scales pass through unchanged.
+pub(crate) fn widen_mxfp4(packed: &[u8]) -> Vec<u8> {
+    const LEVEL: [u8; 8] = [0, 0x30, 0x38, 0x3c, 0x40, 0x44, 0x48, 0x4c];
+    let code = |n: u8| LEVEL[(n & 7) as usize] | ((n & 8) << 4);
+    packed.iter().flat_map(|&v| [code(v), code(v >> 4)]).collect()
+}
+
+pub(crate) fn scaled_bf16_to_mxfp8(weights: &[u8], scales: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    if !scales.len().is_multiple_of(4) || weights.len() != scales.len() * 16 {
+        bail!("invalid BF16 / FP32 scale lengths");
+    }
+    let mut codes = Vec::with_capacity(weights.len() / 2);
+    let mut exponents = Vec::with_capacity(scales.len() / 4);
+    for (block, bytes) in weights.chunks_exact(64).zip(scales.chunks_exact(4)) {
+        let scale = f32::from_le_bytes(bytes.try_into()?);
+        if !scale.is_normal() || scale <= 0.0 || scale.to_bits() & 0x7fffff != 0 {
+            bail!("invalid MXFP8 scale {scale} at block {}", exponents.len());
+        }
+        exponents.push((scale.to_bits() >> 23) as u8);
+        for pair in block.chunks_exact(2) {
+            let x = half::bf16::from_le_bytes(pair.try_into()?).to_f32();
+            if !x.is_finite() { bail!("nonfinite BF16 weight at {}", codes.len()); }
+            let v = (x.abs() / scale).min(448.);
+            // Normal E4M3 step is 2^(floor(log2(v))-3), subnormals have step 2^-9.
+            let exp = (v.to_bits() >> 23).max(121);
+            let step = f32::from_bits((exp - 3) << 23);
+            let mag = (exp - 121) * 8 + (v / step).round_ties_even() as u32;
+            codes.push(mag as u8 | ((x.to_bits() >> 24) as u8 & 128));
+        }
+    }
+    Ok((codes, exponents))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mx_formats_preserve_codes_and_scales() -> Result<()> {
+        let codes = widen_mxfp4(&[0x10,0x32,0x54,0x76,0x98,0xba,0xdc,0xfe]);
+        assert_eq!(codes, [0,48,56,60,64,68,72,76,128,176,184,188,192,196,200,204]);
+        let values = [0., -0., 0.5, 1., 1.0625, 1.1875, 448., -512., 1./512., 1./1024.];
+        let mut bytes = values.into_iter().flat_map(|x| half::bf16::from_f32(x * 2.).to_le_bytes()).collect::<Vec<_>>();
+        bytes.resize(64, 0);
+        let (c,s) = scaled_bf16_to_mxfp8(&bytes, &2f32.to_le_bytes())?;
+        assert_eq!(&c[..10], &[0,128,48,56,56,58,126,254,1,0]);
+        assert_eq!(s,[128]);
+        for v in [0., -1., 3., f32::INFINITY, f32::NAN] {
+            assert!(scaled_bf16_to_mxfp8(&bytes,&v.to_le_bytes()).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn malformed_packed_weight_scale_is_reported() -> Result<()> {
@@ -356,6 +431,8 @@ impl Format {
             Format::Fp8Block { block_n, block_k, .. } => format!("fp8 block {block_n}x{block_k}"),
             Format::Fp8Channel { per_tensor: true } => "fp8 per-tensor".into(),
             Format::Fp8Channel { per_tensor: false } => "fp8 per-channel".into(),
+            Format::Mxfp4 => "mxfp4".into(),
+            Format::ScaledBf16 => "bf16 -> mxfp8".into(),
             Format::Mxfp8 => "mxfp8".into(),
             Format::Mxfp6(encoding) => format!("mxfp6 {encoding:?}"),
             Format::Nvfp4 { group, .. } => format!("nvfp4 g{group}"),

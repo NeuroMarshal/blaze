@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 pub(crate) enum Packing {
     Nvfp4,
     Mxfp8,
+    Mxfp4,
 }
 
 pub(crate) struct PackedMatrix {
@@ -30,6 +31,7 @@ impl PackedMatrix {
         let w = ckpt.info(&weight)?;
         let s = ckpt.info(&scale)?;
         let (packing, divisor, block) = match (w.dtype, s.dtype) {
+            (Dtype::U8, Dtype::U8) => (Packing::Mxfp4, 2, 32),
             (Dtype::U8, Dtype::F8E4m3) => (Packing::Nvfp4, 2, 16),
             (Dtype::F8E4m3, Dtype::U8) => (Packing::Mxfp8, 1, 32),
             _ => anyhow::bail!(
@@ -74,6 +76,7 @@ impl PackedMatrix {
     pub fn expert<'a>(&self, ckpt: &'a Checkpoint, id: usize) -> Result<ExpertSlice<'a>> {
         let (divisor, block) = match self.packing {
             Packing::Nvfp4 => (2, 16),
+            Packing::Mxfp4 => (2, 32),
             Packing::Mxfp8 => (1, 32),
         };
         let weight_stride = self.rows * (self.cols / divisor);
@@ -116,6 +119,9 @@ impl Experts {
     pub fn to_rg16(&self, ckpt: &Checkpoint, id: usize, record: &mut [u8]) -> Result<[f32; 3]> {
         let pack = |matrix: &PackedMatrix, output: &mut [u8]| {
             let src = matrix.expert(ckpt, id)?;
+            if matrix.packing == Packing::Mxfp4 {
+                return crate::expert_rg16::mxfp4::Matrix::new(src.codes, src.scales, matrix.rows, matrix.cols)?.pack(output);
+            }
             crate::expert_rg16::convert_matrix(src.codes, src.scales, src.alpha, matrix.rows, matrix.cols, output)
         };
         let split = crate::expert_rg16::matrix_bytes(self.gate_up.rows, self.gate_up.cols);

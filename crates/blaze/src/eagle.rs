@@ -534,7 +534,8 @@ impl Draft {
                 let first = if f < n_ext {
                     let r0 = ext_start[f][si];
                     for r in r0..r0 + len {
-                        tok.push(it.tokens[r]);
+                        let t = it.tokens[r];
+                        tok.push(if crate::mm::is_image_key(t) { 0 } else { t });
                     }
                     it.pos0 + r0
                 } else {

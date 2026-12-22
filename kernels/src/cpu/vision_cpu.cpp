@@ -276,21 +276,79 @@ void layernorm(Pool& pool, const float* x, const uint16_t* g, const uint16_t* b,
   });
 }
 
-// x[r][c] += bias[c]; optionally gelu.
+// x[r][c] += bias[c] (when bias != nullptr); optionally gelu.
 void bias_act(Pool& pool, float* x, const uint16_t* bias, int n, int dim, int act /*0 none, 1 tanh, 2 erf*/) {
-  std::vector<float> bf(dim);
-  for (int i = 0; i < dim; ++i) bf[i] = bf2f(bias[i]);
+  std::vector<float> bf;
+  if (bias) {
+    bf.resize(dim);
+    for (int i = 0; i < dim; ++i) bf[i] = bf2f(bias[i]);
+  }
   rows(pool, n, 16, [&](int64_t r0, int64_t r1) {
     for (int64_t r = r0; r < r1; ++r) {
       float* xr = x + r * dim;
       for (int i = 0; i < dim; ++i) {
-        float v = xr[i] + bf[i];
+        float v = bias ? (xr[i] + bf[i]) : xr[i];
         if (act == 1) {
           v = 0.5f * v * (1.0f + std::tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
         } else if (act == 2) {
           v = 0.5f * v * (1.0f + std::erf(v * 0.7071067811865476f));
         }
         xr[i] = v;
+      }
+    }
+  });
+}
+
+void rmsnorm(Pool& pool, const float* x, const uint16_t* w, float eps, int n, int dim, float* out) {
+  std::vector<float> wf(dim);
+  for (int i = 0; i < dim; ++i) wf[i] = bf2f(w[i]);
+  rows(pool, n, 16, [&](int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      const float* xr = x + r * dim;
+      double q = 0.0;
+      for (int i = 0; i < dim; ++i) q += double(xr[i]) * double(xr[i]);
+      const float inv = 1.0f / std::sqrt(float(q / dim) + eps);
+      float* o = out + r * dim;
+      for (int i = 0; i < dim; ++i) o[i] = xr[i] * inv * wf[i];
+    }
+  });
+}
+
+void add_residual(Pool& pool, float* x, const float* g, int n, int dim) {
+  rows(pool, n, 16, [&](int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r)
+      for (int i = 0; i < dim; ++i) x[r * dim + i] += g[r * dim + i];
+  });
+}
+
+void silu_mul(Pool& pool, const float* gate, const float* up, int n, int dim, float* out) {
+  rows(pool, n, 16, [&](int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1; ++r) {
+      const float* gr = gate + r * dim;
+      const float* ur = up + r * dim;
+      float* orow = out + r * dim;
+      for (int i = 0; i < dim; ++i) {
+        const float g = gr[i];
+        orow[i] = (g / (1.0f + std::exp(-g))) * ur[i];
+      }
+    }
+  });
+}
+
+void pixtral_merge(Pool& pool, const float* x, int gh, int gw, int merge, int dim, float* out) {
+  const int mh = gh / merge, mw = gw / merge, mm = merge * merge;
+  const int nm = mh * mw;
+  const int64_t out_cols = int64_t(dim) * mm;
+  rows(pool, nm, 8, [&](int64_t m0, int64_t m1) {
+    for (int64_t m = m0; m < m1; ++m) {
+      const int br = int(m / mw), bc = int(m % mw);
+      float* dst = out + m * out_cols;
+      for (int mr = 0; mr < merge; ++mr) {
+        for (int mc = 0; mc < merge; ++mc) {
+          const int sub = mr * merge + mc;
+          const float* src = x + (int64_t(br * merge + mr) * gw + (bc * merge + mc)) * dim;
+          for (int d = 0; d < dim; ++d) dst[d * mm + sub] = src[d];
+        }
       }
     }
   });
@@ -390,6 +448,45 @@ void qkv_rope(Pool& pool, const AttnLayout& L, const float* qkv, const uint16_t*
           }
         }
         for (int d = 0; d < hd; ++d) vp[L.vp(h, int(i), d)] = src[2 * width + d] + bf[2 * width + int64_t(h) * hd + d];
+      }
+    }
+  });
+}
+
+// Pixtral 2D complex RoPE (row-major patches, adjacent pairs (2p, 2p+1)) into q and attention panel layouts kp/vp.
+void pixtral_qkv_rope(Pool& pool, const AttnLayout& L, const float* q_in, const float* k_in, const float* v_in, int gw,
+                      float theta, float* q, float* kp, float* vp) {
+  const int hd = L.hd, half = hd / 2, quarter = hd / 4, heads = L.heads;
+  const int64_t width = int64_t(heads) * hd;
+  std::vector<float> inv_row(quarter), inv_col(quarter);
+  for (int p = 0; p < quarter; ++p) {
+    inv_row[p] = 1.0f / std::pow(theta, float(4 * p) / float(hd));
+    inv_col[p] = 1.0f / std::pow(theta, float(4 * p + 2) / float(hd));
+  }
+  rows(pool, L.n, 4, [&](int64_t i0, int64_t i1) {
+    for (int64_t i = i0; i < i1; ++i) {
+      const int row = int(i / gw), col = int(i % gw);
+      float cs[64], sn[64];  // hd <= 128 => half <= 64
+      for (int p = 0; p < quarter; ++p) {
+        const float ar = float(row) * inv_row[p];
+        const float ac = float(col) * inv_col[p];
+        cs[p] = std::cos(ar), sn[p] = std::sin(ar);
+        cs[quarter + p] = std::cos(ac), sn[quarter + p] = std::sin(ac);
+      }
+      for (int h = 0; h < heads; ++h) {
+        const float* sq = q_in + i * width + int64_t(h) * hd;
+        const float* sk = k_in + i * width + int64_t(h) * hd;
+        const float* sv = v_in + i * width + int64_t(h) * hd;
+        float* dq = q + i * width + int64_t(h) * hd;
+        for (int p = 0; p < half; ++p) {
+          const float q0 = sq[2 * p], q1 = sq[2 * p + 1];
+          dq[2 * p] = q0 * cs[p] - q1 * sn[p];
+          dq[2 * p + 1] = q0 * sn[p] + q1 * cs[p];
+          const float k0 = sk[2 * p], k1 = sk[2 * p + 1];
+          kp[L.kp(h, int(i), 2 * p)] = k0 * cs[p] - k1 * sn[p];
+          kp[L.kp(h, int(i), 2 * p + 1)] = k0 * sn[p] + k1 * cs[p];
+        }
+        for (int d = 0; d < hd; ++d) vp[L.vp(h, int(i), d)] = sv[d];
       }
     }
   });
@@ -533,4 +630,95 @@ extern "C" int blz_vis_cpu_encode_cancel(const blz_vis_weights* w, const uint16_
 extern "C" int blz_vis_cpu_encode(const blz_vis_weights* w, const uint16_t* pixels, int gh, int gw, int threads, uint16_t* out,
                                   float* stages) {
   return blz_vis_cpu_encode_cancel(w, pixels, gh, gw, threads, out, stages, nullptr);
+}
+
+extern "C" int blz_vis_pixtral_cpu_encode_cancel(const blz_vis_pixtral_weights* w, const uint16_t* pixels, int gh, int gw,
+                                                 int threads, uint16_t* out, float* stages, const int* cancel) {
+  const blz_vis_pixtral_cfg& c = w->cfg;
+  const int H = c.hidden, heads = c.heads, hd = H / heads, merge = c.merge;
+  if (H <= 0 || heads <= 0 || H % heads || hd % 4 || hd > 128 || merge <= 0 || gh <= 0 || gw <= 0 || gh % merge ||
+      gw % merge || c.intermediate % 16 || H % 16 || c.out_hidden % 16) {
+    return 1;
+  }
+  if (cancel && __atomic_load_n(cancel, __ATOMIC_RELAXED) != 0) return 2;
+  const int n = gh * gw;
+  const int kpatch = c.channels * c.patch * c.patch;
+  const int unit = merge * merge, nm = n / unit, mh = H * unit;
+  Pool pool(threads, cancel);
+  std::vector<Scratch> sc(pool.size());
+  AttnLayout L{n, (n + KB - 1) / KB * KB, 0, heads, hd, (hd + 15) / 16};
+  L.nkb = L.nk / KB;
+  for (auto& s : sc) {
+    s.b.resize(size_t(KC) * NC);
+    s.s.resize(size_t(QB) * KB);
+    s.o.resize(size_t(QB) * L.npv * 16);
+    s.m.resize(QB);
+    s.l.resize(QB);
+  }
+  const int64_t nh = int64_t(n) * H;
+  std::vector<float> x(nh), xn(nh), q(nh), ob(nh);
+  std::vector<float> qin(nh), kin(nh), vin(nh);
+  std::vector<float> gate(int64_t(n) * c.intermediate), up(int64_t(n) * c.intermediate);
+  std::vector<float> kp(int64_t(heads) * L.nk * hd, 0.0f), vp(int64_t(heads) * L.nk * L.npv * 16, 0.0f);
+
+  {
+    std::vector<float> px(int64_t(n) * kpatch);
+    rows(pool, int64_t(n) * kpatch, 1 << 16, [&](int64_t a, int64_t b) {
+      for (int64_t i = a; i < b; ++i) px[i] = bf2f(pixels[i]);
+    });
+    gemm(pool, sc, px.data(), kpatch, w->patch_w, n, H, kpatch, xn.data(), H);
+    rmsnorm(pool, xn.data(), w->ln_pre_w, c.eps, n, H, x.data());
+  }
+  if (pool.cancelled()) return 2;
+  if (stages) std::memcpy(stages, x.data(), sizeof(float) * nh);
+
+  for (int l = 0; l < c.depth; ++l) {
+    if (pool.cancelled()) return 2;
+    const blz_vis_pixtral_layer& y = w->layers[l];
+    rmsnorm(pool, x.data(), y.n1_w, c.eps, n, H, xn.data());
+    gemm(pool, sc, xn.data(), H, y.wq_w, n, H, H, qin.data(), H);
+    gemm(pool, sc, xn.data(), H, y.wk_w, n, H, H, kin.data(), H);
+    gemm(pool, sc, xn.data(), H, y.wv_w, n, H, H, vin.data(), H);
+    if (pool.cancelled()) return 2;
+    pixtral_qkv_rope(pool, L, qin.data(), kin.data(), vin.data(), gw, c.theta, q.data(), kp.data(), vp.data());
+    attention(pool, sc, L, q.data(), kp.data(), vp.data(), ob.data());
+    if (pool.cancelled()) return 2;
+    gemm(pool, sc, ob.data(), H, y.wo_w, n, H, H, xn.data(), H);
+    add_residual(pool, x.data(), xn.data(), n, H);
+
+    rmsnorm(pool, x.data(), y.n2_w, c.eps, n, H, xn.data());
+    gemm(pool, sc, xn.data(), H, y.w1_w, n, c.intermediate, H, gate.data(), c.intermediate);
+    gemm(pool, sc, xn.data(), H, y.w3_w, n, c.intermediate, H, up.data(), c.intermediate);
+    if (pool.cancelled()) return 2;
+    silu_mul(pool, gate.data(), up.data(), n, c.intermediate, gate.data());
+    gemm(pool, sc, gate.data(), c.intermediate, y.w2_w, n, H, c.intermediate, xn.data(), H);
+    add_residual(pool, x.data(), xn.data(), n, H);
+    if (pool.cancelled()) return 2;
+    if (stages && l == 0) std::memcpy(stages + nh, x.data(), sizeof(float) * nh);
+    if (stages && l == c.depth - 1) std::memcpy(stages + 2 * nh, x.data(), sizeof(float) * nh);
+  }
+  if (pool.cancelled()) return 2;
+
+  const float* feat = x.data();
+  if (w->pre_proj_norm_w) {
+    rmsnorm(pool, x.data(), w->pre_proj_norm_w, c.eps, n, H, xn.data());
+    feat = xn.data();
+  }
+  const float* merged = feat;
+  if (w->merging_w && merge > 1) {
+    pixtral_merge(pool, feat, gh, gw, merge, H, q.data());
+    gemm(pool, sc, q.data(), mh, w->merging_w, nm, H, mh, ob.data(), H);
+    merged = ob.data();
+  }
+  if (pool.cancelled()) return 2;
+  std::vector<float> mid(int64_t(nm) * c.out_hidden), res(int64_t(nm) * c.out_hidden);
+  gemm(pool, sc, merged, H, w->w_in_w, nm, c.out_hidden, H, mid.data(), c.out_hidden);
+  bias_act(pool, mid.data(), w->w_in_b, nm, c.out_hidden, c.act_tanh ? 1 : 2);
+  if (pool.cancelled()) return 2;
+  gemm(pool, sc, mid.data(), c.out_hidden, w->w_out_w, nm, c.out_hidden, c.out_hidden, res.data(), c.out_hidden);
+  if (w->w_out_b) bias_act(pool, res.data(), w->w_out_b, nm, c.out_hidden, 0);
+  rows(pool, int64_t(nm) * c.out_hidden, 1 << 16, [&](int64_t a, int64_t b) {
+    for (int64_t i = a; i < b; ++i) out[i] = f2bf(res[i]);
+  });
+  return pool.cancelled() ? 2 : 0;
 }

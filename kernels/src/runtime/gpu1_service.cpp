@@ -23,8 +23,8 @@ int bucket(int tokens) { return tokens <= 5 ? (tokens < 1 ? 1 : tokens) : tokens
 
 }  // namespace
 
-Gpu1Service::Gpu1Service(int device, const blz_moe_layer& layer, uint8_t* mail_host)
-    : device_(device), layer_(layer), mail_host_(mail_host) {
+Gpu1Service::Gpu1Service(int device, const blz_moe_layer& layer, uint8_t* mail_host, float relu2_cap)
+    : device_(device), layer_(layer), relu2_cap_(relu2_cap), mail_host_(mail_host) {
   auto* hdr = reinterpret_cast<blz_mail_header*>(mail_host_);
   initial_seq_ = blz_req_seq(__atomic_load_n(&hdr->req, __ATOMIC_ACQUIRE));
   check(cudaSetDevice(device_), "set device");
@@ -59,7 +59,7 @@ cudaGraphExec_t Gpu1Service::graph_for(int tokens) {
   if (!graphs_[b]) {
     cudaGraph_t g;
     check(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal), "capture");
-    check(blz_moe_gpu1_route(&layer_, &ws_, mail_dev_, b, stream_), "gpu1 route");
+    check(blz_moe_gpu1_route_v2(relu2_cap_, &layer_, &ws_, mail_dev_, b, stream_), "gpu1 route");
     check(cudaStreamEndCapture(stream_, &g), "end capture");
     check(cudaGraphInstantiate(&graphs_[b], g, 0), "instantiate");
     cudaGraphDestroy(g);

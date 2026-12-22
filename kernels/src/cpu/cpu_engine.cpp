@@ -336,6 +336,11 @@ void Engine::finalize_item_impl(Job& job, int item) {
         h[i] = canon::kCanonicalNaN;
         continue;
       }
+      if (cfg_.geo.ungated()) {
+        const auto x1 = canon::a16_row_output(sums[size_t(i) * it.ncols + c], emax, m[0]);
+        h[i] = canon::clamped_relu2_bf16(x1, cfg_.geo.relu2_cap);
+        continue;
+      }
       const uint16_t gv = canon::a16_row_output(sums[size_t(2 * i) * it.ncols + c], emax, m[0]);
       const uint16_t uv = canon::a16_row_output(sums[size_t(2 * i + 1) * it.ncols + c], emax, m[1]);
       if constexpr (Capped) h[i] = canon::capped_swiglu_bf16(gv, uv, cfg_.gate_cap, cfg_.up_cap);

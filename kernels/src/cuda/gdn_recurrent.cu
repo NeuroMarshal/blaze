@@ -26,13 +26,14 @@ __device__ __forceinline__ uint16_t to_bf(float f) {
   return *reinterpret_cast<const uint16_t*>(&h);
 }
 
+template <bool Multi = false>
 __global__ void __launch_bounds__(128) gdn_recurrent_kernel(const uint16_t* __restrict__ qkv,
                                                             const float* __restrict__ g,
                                                             const float* __restrict__ beta,
                                                             const int32_t* __restrict__ seq_start,
                                                             const int32_t* __restrict__ slots, int k_heads,
                                                             int v_heads, int dv, float* __restrict__ state,
-                                                            uint16_t* __restrict__ out, int write_state) {
+                                                            uint16_t* __restrict__ out, int write_state, int updates = 1) {
   __shared__ float sq[4 * kPad], sk[4 * kPad], sv[kSlice], sgb[2];
   __shared__ float s_st[16][kSlice + 1];
   const int s = blockIdx.x, vh = blockIdx.y, slice = blockIdx.z;
@@ -40,7 +41,8 @@ __global__ void __launch_bounds__(128) gdn_recurrent_kernel(const uint16_t* __re
   const int col = warp * 8 + (lane & 7), rg = lane >> 3;
   const int j = slice * kSlice + col;
   const int kh = vh / (v_heads / k_heads);
-  const int64_t ld = int64_t(2) * k_heads * kDk + int64_t(v_heads) * dv;
+  const int steps = Multi ? updates : 1;
+  const int64_t ld = int64_t(1 + steps) * k_heads * kDk + int64_t(steps) * v_heads * dv;
   float* st = state + (int64_t(slots[s]) * v_heads + vh) * kDk * dv;
 
   // Coalesced 128B warp-row loads into shared memory, then unpack into register slice S[kRows].
@@ -66,47 +68,57 @@ __global__ void __launch_bounds__(128) gdn_recurrent_kernel(const uint16_t* __re
   const int t0 = seq_start[s], t1 = seq_start[s + 1];
   for (int t = t0; t < t1; ++t) {
     const uint16_t* row = qkv + int64_t(t) * ld;
-    __syncthreads();  // the previous token's reads are done
-    sq[(tid / kRows) * kPad + tid % kRows] = bf(row[kh * kDk + tid]);
-    sk[(tid / kRows) * kPad + tid % kRows] = bf(row[k_heads * kDk + kh * kDk + tid]);
-    if (tid < kSlice) sv[tid] = bf(row[2 * k_heads * kDk + vh * dv + slice * kSlice + tid]);
-    if (tid == 0) {
-      sgb[0] = __expf(g[int64_t(t) * v_heads + vh]);
-      sgb[1] = beta[int64_t(t) * v_heads + vh];
-    }
-    __syncthreads();
+    for (int step = 0; step < steps; ++step) {
+      const bool emit = !Multi || (step + 1 == steps);
+      __syncthreads();  // the previous token's reads are done
+      if (emit) sq[(tid / kRows) * kPad + tid % kRows] = bf(row[kh * kDk + tid]);
+      sk[(tid / kRows) * kPad + tid % kRows] = bf(row[k_heads * kDk + (kh * steps + step) * kDk + tid]);
+      if (tid < kSlice) sv[tid] = bf(row[(steps + 1) * k_heads * kDk + (vh * steps + step) * dv + slice * kSlice + tid]);
+      if (tid == 0) {
+        sgb[0] = step == 0 ? __expf(g[int64_t(t) * v_heads + vh]) : 1.f;
+        sgb[1] = beta[(int64_t(t) * v_heads + vh) * steps + step];
+      }
+      __syncthreads();
 
-    const float* q = sq + rg * kPad;
-    const float* k = sk + rg * kPad;
-    float qq = 0.0f, kk = 0.0f;
+      const float* k = sk + rg * kPad;
+      float kk = 0.0f;
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) qq += q[r] * q[r], kk += k[r] * k[r];
-    qq += __shfl_xor_sync(0xffffffffu, qq, 8);
-    qq += __shfl_xor_sync(0xffffffffu, qq, 16);
-    kk += __shfl_xor_sync(0xffffffffu, kk, 8);
-    kk += __shfl_xor_sync(0xffffffffu, kk, 16);
-    const float inv_q = rsqrtf(qq + 1e-6f) * q_scale, inv_k = rsqrtf(kk + 1e-6f);
-    const float decay = sgb[0], b = sgb[1];
+      for (int r = 0; r < kRows; ++r) kk += k[r] * k[r];
+      kk += __shfl_xor_sync(0xffffffffu, kk, 8);
+      kk += __shfl_xor_sync(0xffffffffu, kk, 16);
+      const float inv_k = rsqrtf(kk + 1e-6f);
+      const float decay = sgb[0], b = sgb[1];
 
-    float kv = 0.0f;
+      float kv = 0.0f;
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      S[r] *= decay;
-      kv += S[r] * k[r];
-    }
-    kv += __shfl_xor_sync(0xffffffffu, kv, 8);
-    kv += __shfl_xor_sync(0xffffffffu, kv, 16);
-    const float delta = (sv[col] - kv * inv_k) * b;
-    const float dk_scaled = delta * inv_k;
-    float o = 0.0f;
+      for (int r = 0; r < kRows; ++r) {
+        S[r] *= decay;
+        kv += S[r] * k[r];
+      }
+      kv += __shfl_xor_sync(0xffffffffu, kv, 8);
+      kv += __shfl_xor_sync(0xffffffffu, kv, 16);
+      const float delta = (sv[col] - kv * inv_k) * b;
+      const float dk_scaled = delta * inv_k;
+      if (emit) {
+        const float* q = sq + rg * kPad;
+        float qq = 0.0f, o = 0.0f;
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      S[r] += k[r] * dk_scaled;
-      o += S[r] * q[r];
+        for (int r = 0; r < kRows; ++r) {
+          qq += q[r] * q[r];
+          S[r] += k[r] * dk_scaled;
+          o += S[r] * q[r];
+        }
+        qq += __shfl_xor_sync(0xffffffffu, qq, 8);
+        qq += __shfl_xor_sync(0xffffffffu, qq, 16);
+        o += __shfl_xor_sync(0xffffffffu, o, 8);
+        o += __shfl_xor_sync(0xffffffffu, o, 16);
+        const float inv_q = rsqrtf(qq + 1e-6f) * q_scale;
+        if (rg == 0) out[(int64_t(t) * v_heads + vh) * dv + j] = to_bf(o * inv_q);
+      } else {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) S[r] += k[r] * dk_scaled;
+      }
     }
-    o += __shfl_xor_sync(0xffffffffu, o, 8);
-    o += __shfl_xor_sync(0xffffffffu, o, 16);
-    if (rg == 0) out[(int64_t(t) * v_heads + vh) * dv + j] = to_bf(o * inv_q);
   }
   if (write_state) {
 #pragma unroll
@@ -127,10 +139,11 @@ __global__ void __launch_bounds__(128) gdn_recurrent_kernel(const uint16_t* __re
   }
 }
 
+template <bool Multi = false>
 __global__ void __launch_bounds__(128) gdn_recurrent_commit_batch_kernel(
     const uint16_t* const* __restrict__ qkv_ptrs, const float* const* __restrict__ g_ptrs,
     const float* const* __restrict__ beta_ptrs, float* const* __restrict__ state_ptrs,
-    const int32_t* __restrict__ meta, int k_heads, int v_heads, int dv) {
+    const int32_t* __restrict__ meta, int k_heads, int v_heads, int dv, int updates = 1) {
   __shared__ float sk[4 * kPad], sv[kSlice], sgb[2];
   __shared__ float s_st[16][kSlice + 1];
   const int l = blockIdx.x, vh = blockIdx.y, slice = blockIdx.z;
@@ -139,7 +152,8 @@ __global__ void __launch_bounds__(128) gdn_recurrent_commit_batch_kernel(
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int col = warp * 8 + (lane & 7), rg = lane >> 3;
   const int kh = vh / (v_heads / k_heads);
-  const int64_t ld = int64_t(2) * k_heads * kDk + int64_t(v_heads) * dv;
+  const int steps = Multi ? updates : 1;
+  const int64_t ld = int64_t(1 + steps) * k_heads * kDk + int64_t(steps) * v_heads * dv;
   const uint16_t* qkv = qkv_ptrs[l];
   const float* g = g_ptrs[l];
   const float* beta = beta_ptrs[l];
@@ -165,36 +179,38 @@ __global__ void __launch_bounds__(128) gdn_recurrent_commit_batch_kernel(
 
   for (int t = t0; t < t1; ++t) {
     const uint16_t* row = qkv + int64_t(t) * ld;
-    __syncthreads();
-    sk[(tid / kRows) * kPad + tid % kRows] = bf(row[k_heads * kDk + kh * kDk + tid]);
-    if (tid < kSlice) sv[tid] = bf(row[2 * k_heads * kDk + vh * dv + slice * kSlice + tid]);
-    if (tid == 0) {
-      sgb[0] = __expf(g[int64_t(t) * v_heads + vh]);
-      sgb[1] = beta[int64_t(t) * v_heads + vh];
-    }
-    __syncthreads();
+    for (int step = 0; step < steps; ++step) {
+      __syncthreads();
+      sk[(tid / kRows) * kPad + tid % kRows] = bf(row[k_heads * kDk + (kh * steps + step) * kDk + tid]);
+      if (tid < kSlice) sv[tid] = bf(row[(steps + 1) * k_heads * kDk + (vh * steps + step) * dv + slice * kSlice + tid]);
+      if (tid == 0) {
+        sgb[0] = step == 0 ? __expf(g[int64_t(t) * v_heads + vh]) : 1.0f;
+        sgb[1] = beta[(int64_t(t) * v_heads + vh) * steps + step];
+      }
+      __syncthreads();
 
-    const float* k = sk + rg * kPad;
-    float kk = 0.0f;
+      const float* k = sk + rg * kPad;
+      float kk = 0.0f;
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) kk += k[r] * k[r];
-    kk += __shfl_xor_sync(0xffffffffu, kk, 8);
-    kk += __shfl_xor_sync(0xffffffffu, kk, 16);
-    const float inv_k = rsqrtf(kk + 1e-6f);
-    const float decay = sgb[0], b = sgb[1];
+      for (int r = 0; r < kRows; ++r) kk += k[r] * k[r];
+      kk += __shfl_xor_sync(0xffffffffu, kk, 8);
+      kk += __shfl_xor_sync(0xffffffffu, kk, 16);
+      const float inv_k = rsqrtf(kk + 1e-6f);
+      const float decay = sgb[0], b = sgb[1];
 
-    float kv = 0.0f;
+      float kv = 0.0f;
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      S[r] *= decay;
-      kv += S[r] * k[r];
+      for (int r = 0; r < kRows; ++r) {
+        S[r] *= decay;
+        kv += S[r] * k[r];
+      }
+      kv += __shfl_xor_sync(0xffffffffu, kv, 8);
+      kv += __shfl_xor_sync(0xffffffffu, kv, 16);
+      const float delta = (sv[col] - kv * inv_k) * b;
+      const float dk_scaled = delta * inv_k;
+#pragma unroll
+      for (int r = 0; r < kRows; ++r) S[r] += k[r] * dk_scaled;
     }
-    kv += __shfl_xor_sync(0xffffffffu, kv, 8);
-    kv += __shfl_xor_sync(0xffffffffu, kv, 16);
-    const float delta = (sv[col] - kv * inv_k) * b;
-    const float dk_scaled = delta * inv_k;
-#pragma unroll
-    for (int r = 0; r < kRows; ++r) S[r] += k[r] * dk_scaled;
   }
 #pragma unroll
   for (int base = 0; base < kDk; base += 16) {
@@ -262,11 +278,13 @@ __device__ __forceinline__ uint32_t pack_bf2(float lo, float hi) {
 //   ws_Kdec  : [strip_chunks, v_heads, 64, 128] bf16  = K * exp(G[63] - G)
 //   ws_Attn  : [strip_chunks, v_heads, 64, 64]  bf16  = tril(Q @ K^T * exp(G_i - G_j))
 //   ws_Decay : [strip_chunks, v_heads]          f32   = exp(G[63])
+template <bool Multi = false>
 __global__ void __launch_bounds__(128) gdn_chunk_wy_kernel(
     const uint16_t* __restrict__ qkv, const float* __restrict__ g_in, const float* __restrict__ beta_in,
     const int32_t* __restrict__ seq_start, int chunk0, int k_heads, int v_heads, int dv,
     uint16_t* __restrict__ ws_W, uint16_t* __restrict__ ws_U, uint16_t* __restrict__ ws_Qdec,
-    uint16_t* __restrict__ ws_Kdec, uint16_t* __restrict__ ws_Attn, float* __restrict__ ws_Decay) {
+    uint16_t* __restrict__ ws_Kdec, uint16_t* __restrict__ ws_Attn, float* __restrict__ ws_Decay,
+    int updates = 1) {
   constexpr int kStrD = 136;   // 128 + 8 bf16 padding (16B aligned, bank-conflict free)
   constexpr int kStrC = 72;    // 64 + 8 bf16 padding
   constexpr int kStrL = 65;    // 64 + 1 f32 padding
@@ -287,20 +305,25 @@ __global__ void __launch_bounds__(128) gdn_chunk_wy_kernel(
   const int gq = lane >> 2;
   const int tq = lane & 3;
   const int kh = vh / (v_heads / k_heads);
-  const int64_t ld = int64_t(2) * k_heads * kDk + int64_t(v_heads) * dv;
+  const int steps = Multi ? updates : 1;
+  const int64_t ld = int64_t(1 + steps) * k_heads * kDk + int64_t(steps) * v_heads * dv;
 
   const int t_start = seq_start[0];
   const int t_end = seq_start[1];
-  const int t_base = t_start + (chunk0 + c_loc) * kChunk;
-  const int valid = max(0, min(kChunk, t_end - t_base));
+  const int n_steps = Multi ? (t_end - t_start) * steps : (t_end - t_start);
+  const int e_base = (chunk0 + c_loc) * kChunk;
+  const int valid = max(0, min(kChunk, n_steps - e_base));
   const int64_t ch_idx = int64_t(c_loc) * v_heads + vh;
 
   // 1. Load g and beta, compute cumulative log-decay sG[0..63] and sExpG[0..63].
   if (tid < kChunk) {
     if (tid < valid) {
-      const int64_t tg = int64_t(t_base + tid) * v_heads + vh;
-      sG[tid] = g_in[tg];
-      sBeta[tid] = beta_in[tg];
+      const int e = e_base + tid;
+      const int orig_t = Multi ? (t_start + e / steps) : (t_start + e);
+      const int step = Multi ? (e % steps) : 0;
+      const int64_t tg = int64_t(orig_t) * v_heads + vh;
+      sG[tid] = (!Multi || step == 0) ? g_in[tg] : 0.0f;
+      sBeta[tid] = Multi ? beta_in[tg * steps + step] : beta_in[tg];
     } else {
       sG[tid] = 0.0f;
       sBeta[tid] = 0.0f;
@@ -326,26 +349,37 @@ __global__ void __launch_bounds__(128) gdn_chunk_wy_kernel(
   for (int r = warp; r < kChunk; r += 4) {
     float qv[4] = {0, 0, 0, 0}, kv[4] = {0, 0, 0, 0};
     if (r < valid) {
-      const uint16_t* row = qkv + int64_t(t_base + r) * ld;
-      const uint16_t* qp = row + kh * kDk + lane * 4;
-      const uint16_t* kp = row + (k_heads + kh) * kDk + lane * 4;
+      const int e = e_base + r;
+      const int orig_t = Multi ? (t_start + e / steps) : (t_start + e);
+      const int step = Multi ? (e % steps) : 0;
+      const uint16_t* row = qkv + int64_t(orig_t) * ld;
+      const uint16_t* kp = Multi
+          ? (row + k_heads * kDk + (kh * steps + step) * kDk + lane * 4)
+          : (row + (k_heads + kh) * kDk + lane * 4);
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        qv[e] = bf(qp[e]);
-        kv[e] = bf(kp[e]);
-      }
-      float qq = 0.0f, kk = 0.0f;
+      for (int i = 0; i < 4; ++i) kv[i] = bf(kp[i]);
+      float kk = 0.0f;
 #pragma unroll
-      for (int e = 0; e < 4; ++e) qq += qv[e] * qv[e], kk += kv[e] * kv[e];
+      for (int i = 0; i < 4; ++i) kk += kv[i] * kv[i];
 #pragma unroll
-      for (int o = 16; o > 0; o >>= 1) {
-        qq += __shfl_xor_sync(0xffffffffu, qq, o);
-        kk += __shfl_xor_sync(0xffffffffu, kk, o);
-      }
-      const float iq = rsqrtf(qq + 1e-6f) * q_scale;
+      for (int o = 16; o > 0; o >>= 1) kk += __shfl_xor_sync(0xffffffffu, kk, o);
       const float ik = rsqrtf(kk + 1e-6f);
 #pragma unroll
-      for (int e = 0; e < 4; ++e) qv[e] *= iq, kv[e] *= ik;
+      for (int i = 0; i < 4; ++i) kv[i] *= ik;
+
+      if (!Multi || step + 1 == steps) {
+        const uint16_t* qp = row + kh * kDk + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qv[i] = bf(qp[i]);
+        float qq = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qq += qv[i] * qv[i];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) qq += __shfl_xor_sync(0xffffffffu, qq, o);
+        const float iq = rsqrtf(qq + 1e-6f) * q_scale;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) qv[i] *= iq;
+      }
     }
     const float eg = sExpG[r];
     const float ek = expf(g_last - sG[r]);
@@ -564,7 +598,13 @@ __global__ void __launch_bounds__(128) gdn_chunk_wy_kernel(
       const int r = idx / d_len, d = idx % d_len;
       float v = 0.0f;
       if (r < valid) {
-        v = bf(qkv[int64_t(t_base + r) * ld + 2 * k_heads * kDk + vh * dv + dv0 + d]) * sBeta[r];
+        const int e = e_base + r;
+        const int orig_t = Multi ? (t_start + e / steps) : (t_start + e);
+        const int step = Multi ? (e % steps) : 0;
+        const int64_t v_off = Multi
+            ? (int64_t(steps + 1) * k_heads * kDk + int64_t(vh * steps + step) * dv + dv0 + d)
+            : (int64_t(2) * k_heads * kDk + int64_t(vh) * dv + dv0 + d);
+        v = bf(qkv[int64_t(orig_t) * ld + v_off]) * sBeta[r];
       }
       u1.smT[d][r] = to_bf(v);
     }
@@ -605,11 +645,12 @@ __global__ void __launch_bounds__(128) gdn_chunk_wy_kernel(
 // Kernel 2: Inter-chunk recurrent state scan over a strip of chunks using BF16 Tensor-Core MMAs
 // while holding S[128, 32] in FP32 registers (aligned directly with MMA output fragments!).
 // Grid: (v_heads, dv / 32), Block: 128 (4 warps).
+template <bool Multi = false>
 __global__ void __launch_bounds__(128) gdn_chunk_scan_kernel(
     const int32_t* __restrict__ seq_start, const int32_t* __restrict__ slots, int chunk0, int strip_chunks,
     int v_heads, int dv, const uint16_t* __restrict__ ws_W, const uint16_t* __restrict__ ws_U,
     const uint16_t* __restrict__ ws_Qdec, const uint16_t* __restrict__ ws_Kdec, const uint16_t* __restrict__ ws_Attn,
-    const float* __restrict__ ws_Decay, float* __restrict__ state, uint16_t* __restrict__ out) {
+    const float* __restrict__ ws_Decay, float* __restrict__ state, uint16_t* __restrict__ out, int updates = 1) {
   constexpr int kStrD = 136;
   constexpr int kStrC = 72;
   constexpr int kStrV = 40;
@@ -634,6 +675,8 @@ __global__ void __launch_bounds__(128) gdn_chunk_scan_kernel(
   const int tq = lane & 3;
   const int t_start = seq_start[0];
   const int t_end = seq_start[1];
+  const int steps = Multi ? updates : 1;
+  const int n_steps = Multi ? (t_end - t_start) * steps : (t_end - t_start);
   float* st = state + (int64_t(slots[0]) * v_heads + vh) * kDk * dv;
 
   // State S[128, 32] in FP32 registers, aligned to MMA output layout:
@@ -670,8 +713,8 @@ __global__ void __launch_bounds__(128) gdn_chunk_scan_kernel(
 
   for (int c_loc = 0; c_loc < strip_chunks; ++c_loc) {
     const int64_t ch_idx = int64_t(c_loc) * v_heads + vh;
-    const int t_base = t_start + (chunk0 + c_loc) * kChunk;
-    const int valid = max(0, min(kChunk, t_end - t_base));
+    const int e_base = (chunk0 + c_loc) * kChunk;
+    const int valid = max(0, min(kChunk, n_steps - e_base));
 
     // 1. Pack FP32 S[128, 32] into uB.smST[32, 128] (BF16 transposed).
 #pragma unroll
@@ -805,15 +848,20 @@ __global__ void __launch_bounds__(128) gdn_chunk_scan_kernel(
       }
     }
     const int r0 = m0 + gq, r1 = m0 + gq + 8;
+    const int e0 = e_base + r0, e1 = e_base + r1;
+    const bool w0 = (r0 < valid) && (!Multi || (e0 % steps == steps - 1));
+    const bool w1 = (r1 < valid) && (!Multi || (e1 % steps == steps - 1));
+    const int ot0 = Multi ? (t_start + e0 / steps) : (t_start + e0);
+    const int ot1 = Multi ? (t_start + e1 / steps) : (t_start + e1);
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       const int j = slice * kSlice + nt * 8 + 2 * tq;
-      if (r0 < valid) {
-        *reinterpret_cast<uint32_t*>(out + (int64_t(t_base + r0) * v_heads + vh) * dv + j) =
+      if (w0) {
+        *reinterpret_cast<uint32_t*>(out + (int64_t(ot0) * v_heads + vh) * dv + j) =
             pack_bf2(o_acc[nt][0], o_acc[nt][1]);
       }
-      if (r1 < valid) {
-        *reinterpret_cast<uint32_t*>(out + (int64_t(t_base + r1) * v_heads + vh) * dv + j) =
+      if (w1) {
+        *reinterpret_cast<uint32_t*>(out + (int64_t(ot1) * v_heads + vh) * dv + j) =
             pack_bf2(o_acc[nt][2], o_acc[nt][3]);
       }
     }
@@ -906,12 +954,14 @@ ChunkWsSizes chunk_ws_sizes(int strip, int v_heads, int dv) {
   return z;
 }
 
+template <bool Multi = false>
 cudaError_t launch_gdn_chunked_prefill(const uint16_t* qkv, const float* g, const float* beta,
                                        const int32_t* seq_start, const int32_t* slots, int tokens, int k_heads,
                                        int v_heads, int dv, float* state, uint16_t* out, void* workspace,
-                                       size_t workspace_bytes, cudaStream_t stream) {
-  const int total_chunks = (tokens + kChunk - 1) / kChunk;
-  int strip = strip_chunks_for(tokens);
+                                       size_t workspace_bytes, cudaStream_t stream, int updates = 1) {
+  const int n_steps = Multi ? tokens * updates : tokens;
+  const int total_chunks = (n_steps + kChunk - 1) / kChunk;
+  int strip = strip_chunks_for(n_steps);
   ChunkWsSizes z = chunk_ws_sizes(strip, v_heads, dv);
   while (strip > 1 && z.total > workspace_bytes) {
     strip /= 2;
@@ -928,10 +978,10 @@ cudaError_t launch_gdn_chunked_prefill(const uint16_t* qkv, const float* g, cons
 
   for (int c0 = 0; c0 < total_chunks; c0 += strip) {
     const int n_cur = (total_chunks - c0) < strip ? (total_chunks - c0) : strip;
-    gdn_chunk_wy_kernel<<<dim3(unsigned(n_cur), unsigned(v_heads)), 128, 0, stream>>>(
-        qkv, g, beta, seq_start, c0, k_heads, v_heads, dv, ws_W, ws_U, ws_Q, ws_K, ws_A, ws_D);
-    gdn_chunk_scan_kernel<<<dim3(unsigned(v_heads), unsigned(dv / kSlice)), 128, 0, stream>>>(
-        seq_start, slots, c0, n_cur, v_heads, dv, ws_W, ws_U, ws_Q, ws_K, ws_A, ws_D, state, out);
+    gdn_chunk_wy_kernel<Multi><<<dim3(unsigned(n_cur), unsigned(v_heads)), 128, 0, stream>>>(
+        qkv, g, beta, seq_start, c0, k_heads, v_heads, dv, ws_W, ws_U, ws_Q, ws_K, ws_A, ws_D, updates);
+    gdn_chunk_scan_kernel<Multi><<<dim3(unsigned(v_heads), unsigned(dv / kSlice)), 128, 0, stream>>>(
+        seq_start, slots, c0, n_cur, v_heads, dv, ws_W, ws_U, ws_Q, ws_K, ws_A, ws_D, state, out, updates);
   }
   return cudaGetLastError();
 }
@@ -952,11 +1002,11 @@ extern "C" cudaError_t blz_gdn_recurrent_ws(const uint16_t* qkv, const float* g,
   if (seqs == 0) return cudaSuccess;
   if (dk != blaze::kDk || dv % blaze::kSlice || v_heads % k_heads) return cudaErrorInvalidValue;
   if (write_state && seqs == 1 && tokens >= blaze::kChunk && dv <= 256 && workspace != nullptr) {
-    return blaze::launch_gdn_chunked_prefill(qkv, g, beta, seq_start, slots, tokens, k_heads, v_heads, dv, state, out,
-                                             workspace, workspace_bytes, stream);
+    return blaze::launch_gdn_chunked_prefill<false>(qkv, g, beta, seq_start, slots, tokens, k_heads, v_heads, dv, state, out,
+                                                    workspace, workspace_bytes, stream, 1);
   }
   const dim3 grid(unsigned(seqs), unsigned(v_heads), unsigned(dv / blaze::kSlice));
-  blaze::gdn_recurrent_kernel<<<grid, 128, 0, stream>>>(qkv, g, beta, seq_start, slots, k_heads, v_heads, dv, state,
+  blaze::gdn_recurrent_kernel<false><<<grid, 128, 0, stream>>>(qkv, g, beta, seq_start, slots, k_heads, v_heads, dv, state,
                                                         out, write_state);
   return cudaGetLastError();
 }
@@ -977,14 +1027,51 @@ extern "C" cudaError_t blz_gdn_recurrent(const uint16_t* qkv, const float* g, co
                               stream);
 }
 
+extern "C" cudaError_t blz_gdn_recurrent_commit_batch_ex(const uint16_t* const* qkv_ptrs, const float* const* g_ptrs,
+                                                         const float* const* beta_ptrs, float* const* state_ptrs,
+                                                         int layers, const int32_t* meta, int k_heads, int v_heads,
+                                                         int dk, int dv, int updates, cudaStream_t stream) {
+  if (layers == 0) return cudaSuccess;
+  if (dk != blaze::kDk || dv % blaze::kSlice || v_heads % k_heads || updates < 1) return cudaErrorInvalidValue;
+  const dim3 grid(unsigned(layers), unsigned(v_heads), unsigned(dv / blaze::kSlice));
+  if (updates == 1) {
+    blaze::gdn_recurrent_commit_batch_kernel<false><<<grid, 128, 0, stream>>>(
+        qkv_ptrs, g_ptrs, beta_ptrs, state_ptrs, meta, k_heads, v_heads, dv, 1);
+  } else {
+    blaze::gdn_recurrent_commit_batch_kernel<true><<<grid, 128, 0, stream>>>(
+        qkv_ptrs, g_ptrs, beta_ptrs, state_ptrs, meta, k_heads, v_heads, dv, updates);
+  }
+  return cudaGetLastError();
+}
+
 extern "C" cudaError_t blz_gdn_recurrent_commit_batch(const uint16_t* const* qkv_ptrs, const float* const* g_ptrs,
                                                       const float* const* beta_ptrs, float* const* state_ptrs,
                                                       int layers, const int32_t* meta, int k_heads, int v_heads, int dk,
                                                       int dv, cudaStream_t stream) {
-  if (layers == 0) return cudaSuccess;
-  if (dk != blaze::kDk || dv % blaze::kSlice || v_heads % k_heads) return cudaErrorInvalidValue;
-  const dim3 grid(unsigned(layers), unsigned(v_heads), unsigned(dv / blaze::kSlice));
-  blaze::gdn_recurrent_commit_batch_kernel<<<grid, 128, 0, stream>>>(qkv_ptrs, g_ptrs, beta_ptrs, state_ptrs, meta,
-                                                                     k_heads, v_heads, dv);
+  return blz_gdn_recurrent_commit_batch_ex(qkv_ptrs, g_ptrs, beta_ptrs, state_ptrs, layers, meta, k_heads, v_heads, dk,
+                                           dv, 1, stream);
+}
+
+extern "C" cudaError_t blz_gdn_multi_update_ws(const uint16_t* qkv, const float* g, const float* beta,
+    const int32_t* starts, const int32_t* slots, int seqs, int tokens, int kh, int vh, int dk, int dv, int updates,
+    float* state, uint16_t* out, int commit, void* workspace, size_t workspace_bytes, cudaStream_t stream) {
+  if (seqs == 0) return cudaSuccess;
+  if (dk != blaze::kDk || dv <= 0 || dv % blaze::kSlice || kh <= 0 || vh <= 0 || vh % kh || updates < 1)
+    return cudaErrorInvalidValue;
+  if (commit && seqs == 1 && tokens > 0 && int64_t(tokens) * updates >= blaze::kChunk && dv <= 256 &&
+      workspace != nullptr) {
+    return blaze::launch_gdn_chunked_prefill<true>(qkv, g, beta, starts, slots, tokens, kh, vh, dv, state, out,
+                                                   workspace, workspace_bytes, stream, updates);
+  }
+  const dim3 grid(unsigned(seqs), unsigned(vh), unsigned(dv / blaze::kSlice));
+  blaze::gdn_recurrent_kernel<true><<<grid, 128, 0, stream>>>(qkv, g, beta, starts, slots, kh, vh, dv,
+                                                             state, out, commit, updates);
   return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_gdn_multi_update(const uint16_t* qkv, const float* g, const float* beta,
+    const int32_t* starts, const int32_t* slots, int seqs, int kh, int vh, int dk, int dv, int updates,
+    float* state, uint16_t* out, int commit, cudaStream_t stream) {
+  return blz_gdn_multi_update_ws(qkv, g, beta, starts, slots, seqs, 0, kh, vh, dk, dv, updates, state, out, commit,
+                                 nullptr, 0, stream);
 }

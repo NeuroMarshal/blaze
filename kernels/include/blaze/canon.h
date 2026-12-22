@@ -145,6 +145,13 @@ BLZ_HD float tanh_c(float x) {
   return x < 0.0f ? -y : y;
 }
 
+BLZ_HD uint16_t clamped_relu2_bf16(uint16_t input, float cap) {
+  const float x = bf16_to_f32(input);
+  if (x <= 0.f) return 0;
+  const float u = BLZ_MUL(cap, tanh_c(BLZ_DIV(x, cap)));
+  return bf16_rn(BLZ_MUL(u, u));
+}
+
 BLZ_HD uint16_t capped_swiglu_bf16(uint16_t gate, uint16_t up, float gate_cap, float up_cap) {
   const float g = bf16_to_f32(gate), u = bf16_to_f32(up);
   const float numerator = BLZ_MUL(BLZ_MUL(gate_cap, tanh_c(BLZ_DIV(g, gate_cap))),

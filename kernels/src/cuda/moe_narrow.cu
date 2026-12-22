@@ -15,6 +15,8 @@
 namespace blaze::moe {
 namespace {
 
+struct NarrowLayer : blz_moe_layer { float relu2_cap; };
+
 constexpr int kMaxItems = BLZ_MOE_MAX_TOKENS * BLZ_MOE_MAX_TOPK;
 constexpr int kMaxCols = BLZ_MOE_MAX_TOKENS;
 constexpr int kWarpsPerBlock = 4;
@@ -366,7 +368,7 @@ __global__ void plan_resident_decode(blz_moe_layer layer, const uint16_t* x,
 }
 
 template <bool Capped>
-__global__ void __launch_bounds__(128) finalize_kernel(blz_moe_layer layer, blz_moe_workspace ws) {
+__global__ void __launch_bounds__(128) finalize_kernel(NarrowLayer layer, blz_moe_workspace ws) {
   const blz_moe_plan* plan = ws.plan;
   const int item_idx = blockIdx.x;
   const int c = blockIdx.y;
@@ -379,7 +381,7 @@ __global__ void __launch_bounds__(128) finalize_kernel(blz_moe_layer layer, blz_
   const int tid = threadIdx.x;
   const int xe = ws.x_emax[it.cols[c]];
   const size_t rslot = size_t(it.route0) + c;
-  const longlong2* sums2 = reinterpret_cast<const longlong2*>(ws.gu_sums + rslot * 2 * I);
+  const auto* sums = ws.gu_sums + rslot * (layer.relu2_cap > 0 ? I : 2 * I);
   constexpr int kMaxSharedInter = 4096;
   __shared__ uint16_t s_h[kMaxSharedInter];
   __shared__ int s_warp_emax[4];
@@ -388,8 +390,10 @@ __global__ void __launch_bounds__(128) finalize_kernel(blz_moe_layer layer, blz_
   bool nonfinite = false;
   for (int p = tid; p < I; p += blockDim.x) {
     uint16_t v = canon::kCanonicalNaN;
-    if (xe >= 0) {
-      const longlong2 s = sums2[p];
+    if (xe >= 0 && layer.relu2_cap > 0) {
+      v = canon::clamped_relu2_bf16(canon::a16_row_output(sums[p], xe, mg), layer.relu2_cap);
+    } else if (xe >= 0) {
+      const longlong2 s = reinterpret_cast<const longlong2*>(sums)[p];
       const uint16_t gv = canon::a16_row_output(s.x, xe, mg);
       const uint16_t uv = canon::a16_row_output(s.y, xe, mu);
       if constexpr (Capped) v = canon::capped_swiglu_bf16(gv, uv, layer.gate_cap, layer.up_cap);
@@ -641,7 +645,7 @@ __device__ __forceinline__ void mma_s8s8(int32_t (&d)[4], uint32_t a0, uint32_t 
 }
 
 template <bool kDown, bool kExtra = false, int kSplit = kKSplit, bool kMultiTile = false, bool kExport = false>
-__global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(blz_moe_layer layer, blz_moe_workspace ws,
+__global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(NarrowLayer layer, blz_moe_workspace ws,
                                                                uint16_t* __restrict__ y1_mail = nullptr,
                                                                uint8_t* __restrict__ mail_hdr = nullptr) {
   __shared__ int64_t red[kSplit - 1][32][4];
@@ -650,7 +654,7 @@ __global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(blz_moe_layer lay
   const int item_idx = blockIdx.y;
   if (item_idx >= plan->n_gpu) return;
   const blz_moe_item& it = plan->gpu[item_idx];
-  const expert::Geometry geo{layer.hidden, layer.inter};
+  const auto geo = expert::Geometry::from_cap(layer.hidden, layer.inter, layer.relu2_cap);
   const int g = blockIdx.x;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int ncols = it.ncols;
@@ -786,7 +790,7 @@ __global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(blz_moe_layer lay
 // Columns per item never exceed the token count: use kSplit=2 for multi-token verify (higher block occupancy,
 // less shared memory & sync overhead) and kSplit=4 for single-token decode (more warps per block).
 template <bool kDown, bool kExport = false>
-void launch_rows(int groups, int max_items, int tokens, const blz_moe_layer& layer, const blz_moe_workspace& ws,
+void launch_rows(int groups, int max_items, int tokens, const NarrowLayer& layer, const blz_moe_workspace& ws,
                  cudaStream_t stream, uint16_t* y1_mail = nullptr, uint8_t* mail_hdr = nullptr) {
   if (tokens > 8) {
     if (layer.extra_pool)
@@ -869,14 +873,16 @@ extern "C" cudaError_t blz_moe_wait_cpu(const blz_moe_workspace* ws, cudaStream_
   return cudaGetLastError();
 }
 
-static cudaError_t route_impl(const blz_moe_layer* layer, int layer_id, const uint16_t* x, int tokens,
+static cudaError_t route_impl(const blz_moe_layer* base, int layer_id, const uint16_t* x, int tokens,
                               const int32_t* topk_ids, const blz_moe_workspace* ws, cudaStream_t stream,
-                              float* kernel_ms) {
+                              float* kernel_ms, float cap = 0) {
+  const NarrowLayer desc{*base, cap};
+  const auto* layer = &desc;
   if (tokens < 1 || tokens > BLZ_MOE_MAX_TOKENS || layer->topk < 1 || layer->topk > BLZ_MOE_MAX_TOPK ||
-      !blaze::expert::Geometry{layer->hidden, layer->inter}.valid()) {
+      !blaze::expert::Geometry::from_cap(layer->hidden, layer->inter, cap).valid()) {
     return cudaErrorInvalidValue;
   }
-  const blaze::expert::Geometry geo{layer->hidden, layer->inter};
+  const auto geo = blaze::expert::Geometry::from_cap(layer->hidden, layer->inter, cap);
   cudaEvent_t ev[5];
   if (kernel_ms) {
     for (auto& e : ev) cudaEventCreate(&e);
@@ -918,6 +924,11 @@ extern "C" cudaError_t blz_moe_gpu_route_layer(const blz_moe_layer* layer, int l
   return route_impl(layer, layer_id, x, tokens, topk_ids, ws, stream, nullptr);
 }
 
+extern "C" cudaError_t blz_moe_gpu_route_layer_v2(float cap, const blz_moe_layer* layer, int layer_id,
+    const uint16_t* x, int tokens, const int32_t* ids, const blz_moe_workspace* ws, cudaStream_t stream) {
+  return route_impl(layer, layer_id, x, tokens, ids, ws, stream, nullptr, cap);
+}
+
 extern "C" cudaError_t blz_moe_gpu_route_timed(const blz_moe_layer* layer, const uint16_t* x, int tokens,
                                                const int32_t* topk_ids, const blz_moe_workspace* ws,
                                                cudaStream_t stream, float* kernel_ms) {
@@ -926,8 +937,15 @@ extern "C" cudaError_t blz_moe_gpu_route_timed(const blz_moe_layer* layer, const
 
 extern "C" cudaError_t blz_moe_gpu1_route(const blz_moe_layer* layer, const blz_moe_workspace* ws, uint8_t* mail,
                                           int tokens, cudaStream_t stream) {
-  if (tokens < 1 || tokens > BLZ_MOE_MAX_TOKENS) return cudaErrorInvalidValue;
-  const blaze::expert::Geometry geo{layer->hidden, layer->inter};
+  return blz_moe_gpu1_route_v2(0, layer, ws, mail, tokens, stream);
+}
+
+extern "C" cudaError_t blz_moe_gpu1_route_v2(float cap, const blz_moe_layer* base, const blz_moe_workspace* ws,
+                                             uint8_t* mail, int tokens, cudaStream_t stream) {
+  const NarrowLayer desc{*base, cap};
+  const auto* layer = &desc;
+  const auto geo = blaze::expert::Geometry::from_cap(layer->hidden, layer->inter, cap);
+  if (!geo.valid() || tokens < 1 || tokens > BLZ_MOE_MAX_TOKENS) return cudaErrorInvalidValue;
   const blz_mail_layout ml = blz_mail_layout_for(layer->hidden);
   const int max_items = tokens * layer->topk;
   const bool exact = tokens <= 5;

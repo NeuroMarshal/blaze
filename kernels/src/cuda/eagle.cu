@@ -4,6 +4,7 @@
 #include <cfloat>
 
 #include "blaze/eagle.h"
+#include "blaze/smem_attr.cuh"
 
 namespace {
 
@@ -241,30 +242,37 @@ __global__ void __launch_bounds__(128) binary_lm_head_pack_kernel(
     return;
   }
   const uint16_t* row = table + size_t(v) * dim;
-  const bool use_fwht = (dim > 0) && ((dim & (dim - 1)) == 0) && (dim <= 2048);
+  const int fwht_blk = ((dim > 0) && ((dim & (dim - 1)) == 0) && (dim <= 2048))
+                           ? dim
+                           : ((dim > 2048 && dim <= 4096 && (dim % 1024) == 0) ? 1024 : 0);
   float sum_abs = 0.0f;
-  if (use_fwht) {
-    float* sr = sm_pack + warp * dim;
-    for (int d = lane; d < dim; d += 32) sr[d] = bf(__ldg(row + d));
-    __syncwarp();
-    const int half = dim >> 1;
-    for (int h = 1; h < dim; h <<= 1) {
-      const int mask = h - 1;
-      for (int p = lane; p < half; p += 32) {
-        const int i0 = ((p & ~mask) << 1) | (p & mask);
-        const int i1 = i0 + h;
-        const float a = sr[i0], b = sr[i1];
-        sr[i0] = a + b;
-        sr[i1] = a - b;
-      }
+  if (fwht_blk > 0) {
+    float* sr = sm_pack + warp * fwht_blk;
+    const float inv_sq = rsqrtf(float(fwht_blk));
+    const int n_blk = dim / fwht_blk;
+    const int blk_words = fwht_blk >> 5;
+    const int half = fwht_blk >> 1;
+    for (int blk = 0; blk < n_blk; ++blk) {
+      const uint16_t* bro = row + blk * fwht_blk;
+      for (int d = lane; d < fwht_blk; d += 32) sr[d] = bf(__ldg(bro + d));
       __syncwarp();
-    }
-    const float inv_sq = rsqrtf(float(dim));
-    for (int w = 0; w < words; ++w) {
-      const float val = sr[w * 32 + lane] * inv_sq;
-      sum_abs += fabsf(val);
-      const uint32_t mask = __ballot_sync(0xffffffffu, val >= 0.0f);
-      if (lane == 0) bits_out[(size_t(tile) * words + w) * 32 + t_lane] = mask;
+      for (int h = 1; h < fwht_blk; h <<= 1) {
+        const int mask = h - 1;
+        for (int p = lane; p < half; p += 32) {
+          const int i0 = ((p & ~mask) << 1) | (p & mask);
+          const int i1 = i0 + h;
+          const float a = sr[i0], b = sr[i1];
+          sr[i0] = a + b;
+          sr[i1] = a - b;
+        }
+        __syncwarp();
+      }
+      for (int bw = 0; bw < blk_words; ++bw) {
+        const float val = sr[bw * 32 + lane] * inv_sq;
+        sum_abs += fabsf(val);
+        const uint32_t mask = __ballot_sync(0xffffffffu, val >= 0.0f);
+        if (lane == 0) bits_out[(size_t(tile) * words + blk * blk_words + bw) * 32 + t_lane] = mask;
+      }
     }
   } else {
     for (int w = 0; w < words; ++w) {
@@ -278,43 +286,49 @@ __global__ void __launch_bounds__(128) binary_lm_head_pack_kernel(
   if (lane == 0) scales_out[size_t(tile) * 32 + t_lane] = sum_abs / float(dim);
 }
 
-// Stage 1: Grid (g_blocks, rows), Block 256 (8 warps). Applies matching orthonormal FWHT to hidden[r] (when dim is a
-// power of two <= 2048), builds a 4-bit sign-combination FP32 LUT [dim/4][16] in SMEM, streams all strided 1-bit tiles
-// coalesced across warps, and emits exact top-2 per warp into cand_out[r][0..out_c).
+// Stage 1: Grid (g_blocks, rows), Block 256 (8 warps). Applies matching orthonormal FWHT to hidden[r] (full for power-of-two
+// dim <= 2048, block-1024 for dim <= 4096 divisible by 1024), builds a 4-bit sign-combination FP32 LUT [dim/4][16] in SMEM,
+// streams all strided 1-bit tiles coalesced across warps, and emits exact top-2 per warp into cand_out[r][0..out_c).
 __global__ void __launch_bounds__(256) binary_lm_head_screen_kernel(
     const uint16_t* __restrict__ hidden, int64_t ld_hidden, int vocab, int dim,
     const uint32_t* __restrict__ bits, const float* __restrict__ scales, int32_t* __restrict__ cand_out) {
-  extern __shared__ float lut[];  // (dim / 4) * 16 floats (32 KiB for dim = 2048)
+  extern __shared__ float lut[];  // (dim / 4) * 16 floats (32 KiB for 2048, 48 KiB for 3072, 64 KiB for 4096)
   const int r = blockIdx.y;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int n_groups = dim >> 2;
   const uint16_t* hrow = hidden + size_t(r) * ld_hidden;
-  const bool use_fwht = (dim > 0) && ((dim & (dim - 1)) == 0) && (dim <= 2048);
+  const int fwht_blk = ((dim > 0) && ((dim & (dim - 1)) == 0) && (dim <= 2048))
+                           ? dim
+                           : ((dim > 2048 && dim <= 4096 && (dim % 1024) == 0) ? 1024 : 0);
 
-  if (use_fwht) {
-    // Stage hidden[r] into lut[0..dim-1], apply 11-stage FWHT in place (~1.5 us), cache each thread's groups in regs,
+  if (fwht_blk > 0) {
+    // Stage hidden[r] into lut[0..dim-1], apply matching FWHT in place per block, cache each thread's groups in regs,
     // then expand into the 4-bit LUT across lut[0..dim*4-1] with zero extra SMEM.
     for (int d = tid; d < dim; d += 256) lut[d] = bf(hrow[d]);
     __syncthreads();
-    const int half = dim >> 1;
-    for (int h = 1; h < dim; h <<= 1) {
-      const int mask = h - 1;
-      for (int p = tid; p < half; p += 256) {
-        const int i0 = ((p & ~mask) << 1) | (p & mask);
-        const int i1 = i0 + h;
-        const float a = lut[i0], b = lut[i1];
-        lut[i0] = a + b;
-        lut[i1] = a - b;
+    const int n_blk = dim / fwht_blk;
+    const int half = fwht_blk >> 1;
+    for (int blk = 0; blk < n_blk; ++blk) {
+      float* blut = lut + blk * fwht_blk;
+      for (int h = 1; h < fwht_blk; h <<= 1) {
+        const int mask = h - 1;
+        for (int p = tid; p < half; p += 256) {
+          const int i0 = ((p & ~mask) << 1) | (p & mask);
+          const int i1 = i0 + h;
+          const float a = blut[i0], b = blut[i1];
+          blut[i0] = a + b;
+          blut[i1] = a - b;
+        }
+        __syncthreads();
       }
-      __syncthreads();
     }
-    // For dim <= 2048, n_groups <= 512 => at most 2 groups per thread (256 threads).
-    float g_h[2][4];
-    const float inv_sq = rsqrtf(float(dim));
+    // For dim <= 4096, n_groups <= 1024 => at most 4 groups per thread (256 threads).
+    float g_h[4][4];
+    const float inv_sq = rsqrtf(float(fwht_blk));
 #pragma unroll
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 4; ++k) {
       const int g = tid + k * 256;
       if (g < n_groups) {
         g_h[k][0] = lut[g * 4 + 0] * inv_sq;
@@ -325,7 +339,7 @@ __global__ void __launch_bounds__(256) binary_lm_head_screen_kernel(
     }
     __syncthreads();
 #pragma unroll
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 4; ++k) {
       const int g = tid + k * 256;
       if (g < n_groups) {
         const float h0 = g_h[k][0], h1 = g_h[k][1], h2 = g_h[k][2], h3 = g_h[k][3];
@@ -740,12 +754,12 @@ extern "C" cudaError_t blz_candidate_argmax(const uint16_t* hidden, int64_t ld_h
 
 extern "C" cudaError_t blz_binary_lm_head_pack(const uint16_t* table, int vocab, int dim, uint32_t* bits_out,
                                                float* scales_out, cudaStream_t stream) {
-  if (vocab <= 0 || dim <= 0 || (dim % 32) != 0) return cudaErrorInvalidValue;
+  if (vocab <= 0 || dim <= 0 || (dim % 32) != 0 || dim > 4096) return cudaErrorInvalidValue;
   const int n_tiles = (vocab + 31) >> 5;
   const int padded_rows = n_tiles * 32;
   const unsigned blocks = unsigned((padded_rows + 3) / 4);
-  const bool use_fwht = ((dim & (dim - 1)) == 0) && (dim <= 2048);
-  const size_t smem = use_fwht ? size_t(4) * dim * sizeof(float) : 0;
+  const int fwht_blk = ((dim & (dim - 1)) == 0 && dim <= 2048) ? dim : ((dim > 2048 && (dim % 1024) == 0) ? 1024 : 0);
+  const size_t smem = fwht_blk > 0 ? size_t(4) * fwht_blk * sizeof(float) : 0;
   binary_lm_head_pack_kernel<<<blocks, 128, smem, stream>>>(table, vocab, dim, bits_out, scales_out);
   return cudaGetLastError();
 }
@@ -764,7 +778,7 @@ extern "C" cudaError_t blz_binary_lm_head_argmax(const uint16_t* hidden, int64_t
                                                  float* pairs, int64_t* tok_out, int64_t* record_out,
                                                  cudaStream_t stream) {
   if (rows <= 0 || vocab <= 0) return cudaSuccess;
-  if ((dim % 32) != 0 || (ld_hidden % 8) != 0 || dim > 2048 || !bits || !scales || !table || !cand_buf || !scratch) {
+  if ((dim % 32) != 0 || (ld_hidden % 8) != 0 || dim > 4096 || !bits || !scales || !table || !cand_buf || !scratch) {
     return cudaErrorInvalidValue;
   }
   const int n_tiles = (vocab + 31) >> 5;
@@ -772,6 +786,10 @@ extern "C" cudaError_t blz_binary_lm_head_argmax(const uint16_t* hidden, int64_t
   const int g_blocks = g < kBinMaxBlocks ? (g > 0 ? g : 1) : kBinMaxBlocks;
   const int out_c = g_blocks * kBinWarps * kBinPerWarp;
   const size_t smem = size_t(dim >> 2) * 16 * sizeof(float);
+  if (smem > 48 * 1024) {
+    const cudaError_t err = BLZ_ENSURE_MAX_DYNAMIC_SMEM(binary_lm_head_screen_kernel, smem);
+    if (err != cudaSuccess) return err;
+  }
   binary_lm_head_screen_kernel<<<dim3(unsigned(g_blocks), unsigned(rows)), 256, smem, stream>>>(
       hidden, ld_hidden, vocab, dim, bits, scales, cand_buf);
   return blz_candidate_argmax(hidden, ld_hidden, rows, dim, table, cand_buf, out_c, col0, scratch, pairs, tok_out,

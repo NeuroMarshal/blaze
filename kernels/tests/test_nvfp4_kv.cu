@@ -127,6 +127,13 @@ static void test_store_case(Case c, bool four_over_six, std::mt19937& rng) {
   const int T = c.tokens, H = c.heads, D = c.dim;
   const int slots = T + 7;
   auto kx = make_rows(c, rng), vx = make_rows(c, rng);
+  if (c.dist == 4) {
+    for (size_t j = 0; j < kx.size(); ++j) {
+      const float x = float(int(j % 16) - 8) * 0.125f;
+      if ((j / D) % 2 == 0) kx[j] = x;
+      else vx[j] = x;
+    }
+  }
   if (c.g == 0.0f) {
     float amax = 0;
     for (float x : kx) amax = std::fmax(amax, std::fabs(x));
@@ -172,6 +179,13 @@ static void test_store_case(Case c, bool four_over_six, std::mt19937& rng) {
         for (int b = 0; b < D / 16; ++b) {
           const bool same = gs[base * (D / 16) + b] == rs[b] &&
                             std::equal(rp.begin() + b * 8, rp.begin() + b * 8 + 8, gd.begin() + base * (D / 2) + b * 8);
+          if (c.dist == 4 && t % 2 == side) {
+            constexpr uint8_t plain[] = {0xff,0xee,0xcd,0x9b,0x10,0x43,0x65,0x76};
+            constexpr uint8_t search[] = {0xee,0xdd,0xbc,0x9a,0x10,0x32,0x54,0x65};
+            EXPECT(same && rs[b] == (four_over_six ? 0x27 : 0x23) &&
+                   std::equal(rp.begin()+8*b, rp.begin()+8*b+8, four_over_six ? search : plain),
+                   "4over6 fixture side=%d row=%d block=%d", side, t, b);
+          }
           if (same) continue;
           const double er = stored_err(row + b * 16, &rp[b * 8], rs[b], c.g);
           const double eg = stored_err(row + b * 16, &gd[base * (D / 2) + b * 8], gs[base * (D / 16) + b], c.g);
@@ -289,6 +303,7 @@ int main() {
   const Case cases[] = {
       {"gaussian", 257, 2, 256, 1.0f, 0},  {"outliers", 129, 2, 256, 1.0f, 1}, {"tiny", 65, 2, 256, 1.0f, 2},
       {"zero-rows", 97, 8, 128, 1.0f, 3},  {"calib-g", 64, 2, 256, 0.0f, 1},
+      {"scale-search", 9, 1, 256, 1.0f, 4},
       {"dim64", 33, 4, 64, 1.0f, 0},
   };
   for (const auto& c : cases) {

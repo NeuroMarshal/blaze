@@ -228,6 +228,10 @@ impl Part {
     pub fn tokens(&self) -> usize {
         self.grid.0 * self.grid.1
     }
+
+    pub fn prompt_tokens(&self, row_breaks: bool) -> usize {
+        if row_breaks { self.grid.0 * (self.grid.1 + 1) } else { self.tokens() }
+    }
 }
 
 /// `--limit-mm-per-prompt`: JSON ({"image": 4} or {"image": {"count": 4}}) or `image=4` pairs; 999 for what it leaves out.
@@ -449,6 +453,7 @@ pub(super) async fn gather(st: &Arc<AppState>, body: &Value) -> Checked<Vec<Part
     if base.min_pixels > base.max_pixels {
         return Err(bad_param("mm_processor_kwargs", format!("min_pixels {} is above max_pixels {}", base.min_pixels, base.max_pixels)));
     }
+    let row_breaks = vision.cfg.has_row_breaks();
     load_for_prompt(st, urls, cfg.fetch_timeout * 4, move |st, loaded| {
         let cfg = &st.mm;
         let mut parts = Vec::new();
@@ -467,12 +472,13 @@ pub(super) async fn gather(st: &Arc<AppState>, body: &Value) -> Checked<Vec<Part
                 settings.min_pixels = settings.min_pixels.min(settings.max_pixels);
             }
             let grid = settings.merged_grid(w as usize, h as usize).map_err(|e| bad_param("messages", e))?;
-            tokens += grid.0 * grid.1;
+            let part = Part { bytes, settings, grid };
+            tokens += part.prompt_tokens(row_breaks);
             // the image tokens alone must fit the context: refuse before decoding
             if tokens + 1 > st.max_context {
                 return Err(too_long(tokens, st.max_context));
             }
-            parts.push(Part { bytes, settings, grid });
+            parts.push(part);
         }
         Ok(parts)
     }).await
@@ -484,18 +490,31 @@ pub(super) fn expand(st: &AppState, tokens: Vec<i64>, parts: &[Part]) -> Checked
     if parts.is_empty() {
         return Ok((tokens, Vec::new()));
     }
-    let pad = st.mm.vision.as_ref().map(|v| v.cfg.image_token_id).filter(|&id| id >= 0)
+    let vis_cfg = st.mm.vision.as_ref().map(|v| &v.cfg);
+    let pad = vis_cfg.map(|c| c.image_token_id).filter(|&id| id >= 0)
         .or_else(|| st.text.image_placeholder.map(i64::from)).unwrap_or(-1);
+    let row_breaks = vis_cfg.is_some_and(|c| c.has_row_breaks());
+    let brk = vis_cfg.map_or(-1, |c| c.image_break_token_id);
+    let end = vis_cfg.map_or(-1, |c| c.image_end_token_id);
     let found = tokens.iter().filter(|&&t| t == pad).count();
     if found != parts.len() {
         return Err(bad_param("messages", format!("the chat template wrote {found} image placeholders for {} images", parts.len())));
     }
-    let mut out = Vec::with_capacity(tokens.len() + parts.iter().map(Part::tokens).sum::<usize>());
+    let mut out = Vec::with_capacity(tokens.len() + parts.iter().map(|p| p.prompt_tokens(row_breaks)).sum::<usize>());
     let mut starts = Vec::with_capacity(parts.len());
     for t in tokens {
         if t == pad {
+            let p = &parts[starts.len()];
             starts.push(out.len());
-            out.extend(std::iter::repeat_n(pad, parts[starts.len() - 1].tokens()));
+            if row_breaks {
+                let (gh, gw) = p.grid;
+                for r in 0..gh {
+                    out.extend(std::iter::repeat_n(pad, gw));
+                    out.push(if r + 1 < gh { brk } else { end });
+                }
+            } else {
+                out.extend(std::iter::repeat_n(pad, p.tokens()));
+            }
         } else {
             out.push(t);
         }
@@ -634,7 +653,7 @@ pub(super) async fn encode(st: &Arc<AppState>, parts: Vec<Part>, starts: Vec<usi
         }
         images.push(ImageEmbeds { start, grid_h: grid.0, grid_w: grid.1, hash: key, emb });
     }
-    Ok(Arc::new(MmInput::new(images, vision.cfg.out_hidden)))
+    Ok(Arc::new(MmInput::with_layout(images, vision.cfg.out_hidden, vision.cfg.has_row_breaks(), vision.cfg.uses_mrope())))
 }
 
 #[cfg(test)]

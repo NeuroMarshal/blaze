@@ -1,5 +1,6 @@
 //! Tokenizer (Hugging Face tokenizer.json) and the stop tokens of a model.
 
+mod tekken;
 use anyhow::{Result, anyhow};
 use serde_json::Value;
 use std::path::Path;
@@ -57,11 +58,21 @@ impl Text {
         if compat.is_file() {
             return compat;
         }
+        let tekken = dir.join("tekken.json");
+        if tekken.is_file() { return tekken; }
         root
     }
 
+    pub(crate) fn load_codec(path: &Path) -> Result<tokenizers::Tokenizer> {
+        if path.file_name().is_some_and(|s| s == "tekken.json") {
+            return tekken::load(path);
+        }
+        tokenizers::Tokenizer::from_file(path).map_err(|e| anyhow!("{}: {e}",path.display()))
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
-        let mut tok = tokenizers::Tokenizer::from_file(Self::tokenizer_json_path(dir)).map_err(|e| anyhow!("tokenizer.json: {e}"))?;
+        let path = Self::tokenizer_json_path(dir);
+        let mut tok = Self::load_codec(&path)?;
         // some checkpoints ship a training-time truncation (e.g. max_length 2048) that would cut long prompts
         tok.with_truncation(None).map_err(|e| anyhow!("tokenizer.json: {e}"))?;
         tok.with_padding(None);
@@ -76,6 +87,10 @@ impl Text {
             }
         }
         let mut image_placeholder = None;
+        if path.file_name().is_some_and(|s| s == "tekken.json") {
+            image_placeholder = tok.token_to_id("[IMG]");
+            if eos.is_empty() { eos.extend(tok.token_to_id("</s>")); }
+        }
         let image_token = |v: &Value| {
             v.get("image_token_id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok())
                 .or_else(|| v.get("image_token").and_then(Value::as_str).and_then(|name| tok.token_to_id(name)))

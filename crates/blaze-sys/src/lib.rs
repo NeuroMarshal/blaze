@@ -147,6 +147,10 @@ unsafe extern "C" {
                                           beta_ptrs: *const *const f32, state_ptrs: *const *mut f32, layers: c_int,
                                           meta: *const i32, k_heads: c_int, v_heads: c_int, dk: c_int, dv: c_int,
                                           s: cudaStream_t) -> cudaError_t;
+    pub fn blz_gdn_recurrent_commit_batch_ex(qkv_ptrs: *const *const bf16, g_ptrs: *const *const f32,
+                                             beta_ptrs: *const *const f32, state_ptrs: *const *mut f32, layers: c_int,
+                                             meta: *const i32, k_heads: c_int, v_heads: c_int, dk: c_int, dv: c_int,
+                                             updates: c_int, s: cudaStream_t) -> cudaError_t;
     pub fn blz_argmax_bf16(logits: *const bf16, rows: c_int, vocab: c_int, ld: i64, out: *mut i32,
                            s: cudaStream_t) -> cudaError_t;
     pub fn blz_argmax_part(logits: *const bf16, rows: c_int, vocab: c_int, ld: i64, col0: c_int, pairs: *mut f32,
@@ -177,6 +181,10 @@ unsafe extern "C" {
                             head_dim: c_int, theta: f32, q: *mut bf16, k: *mut bf16, v: *mut bf16, s: cudaStream_t) -> cudaError_t;
     pub fn blz_vis_attention(q: *const bf16, k: *const bf16, v: *const bf16, n: c_int, heads: c_int, head_dim: c_int,
                              o: *mut bf16, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_vis_pixtral_qkv_rope(qkv: *const bf16, grid_h: c_int, grid_w: c_int, heads: c_int, head_dim: c_int,
+                                    theta: f32, q: *mut bf16, k: *mut bf16, v: *mut bf16, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_vis_pixtral_merge(x: *const bf16, grid_h: c_int, grid_w: c_int, merge: c_int, dim: c_int,
+                                 out: *mut bf16, s: cudaStream_t) -> cudaError_t;
     pub fn blz_vis_bias_residual(g: *const bf16, bias: *const bf16, res: *const bf16, rows: c_int, dim: c_int, out: *mut bf16,
                                  s: cudaStream_t) -> cudaError_t;
     pub fn blz_vis_bias_act(x: *mut bf16, bias: *const bf16, rows: c_int, dim: c_int, act: c_int, s: cudaStream_t) -> cudaError_t;
@@ -234,11 +242,59 @@ pub struct blz_vis_weights {
     pub mrg_fc2_b: *const bf16,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct blz_vis_pixtral_cfg {
+    pub depth: c_int,
+    pub hidden: c_int,
+    pub heads: c_int,
+    pub intermediate: c_int,
+    pub patch: c_int,
+    pub merge: c_int,
+    pub channels: c_int,
+    pub out_hidden: c_int,
+    pub eps: f32,
+    pub theta: f32,
+    pub act_tanh: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct blz_vis_pixtral_layer {
+    pub n1_w: *const bf16,
+    pub wq_w: *const bf16,
+    pub wk_w: *const bf16,
+    pub wv_w: *const bf16,
+    pub wo_w: *const bf16,
+    pub n2_w: *const bf16,
+    pub w1_w: *const bf16,
+    pub w3_w: *const bf16,
+    pub w2_w: *const bf16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct blz_vis_pixtral_weights {
+    pub cfg: blz_vis_pixtral_cfg,
+    pub patch_w: *const bf16,
+    pub ln_pre_w: *const bf16,
+    pub layers: *const blz_vis_pixtral_layer,
+    pub pre_proj_norm_w: *const bf16,
+    pub merging_w: *const bf16,
+    pub w_in_w: *const bf16,
+    pub w_in_b: *const bf16,
+    pub w_out_w: *const bf16,
+    pub w_out_b: *const bf16,
+}
+
 unsafe extern "C" {
     pub fn blz_vis_cpu_encode(w: *const blz_vis_weights, pixels: *const bf16, grid_h: c_int, grid_w: c_int, threads: c_int,
                               out: *mut bf16, stages: *mut f32) -> c_int;
     pub fn blz_vis_cpu_encode_cancel(w: *const blz_vis_weights, pixels: *const bf16, grid_h: c_int, grid_w: c_int,
                                      threads: c_int, out: *mut bf16, stages: *mut f32, cancel: *const c_int) -> c_int;
+    pub fn blz_vis_pixtral_cpu_encode_cancel(w: *const blz_vis_pixtral_weights, pixels: *const bf16, grid_h: c_int,
+                                             grid_w: c_int, threads: c_int, out: *mut bf16, stages: *mut f32,
+                                             cancel: *const c_int) -> c_int;
 }
 
 // KV cache, attention
@@ -777,4 +833,31 @@ unsafe extern "C" {
                                   w: c_int, merge: c_int, heads: c_int, rows: c_int, dim: c_int, stream: cudaStream_t) -> cudaError_t;
     pub fn blz_inkling_vision_residual(state: *mut u16, x: *const u16, bias: *const u16, scale: *const u16,
                                        rows: c_int, hidden: c_int, stream: cudaStream_t) -> cudaError_t;
+}
+
+unsafe extern "C" {
+    pub fn blz_dsa_store(x:*mut bf16, keys:*mut u8, scales:*mut f32, slots:*const i64,rows:i32,s:cudaStream_t)->cudaError_t;
+    pub fn blz_dsa_select(q:*mut bf16, weights:*const bf16, heads:i32,keys:*const u8,scales:*const f32,
+        table:*const i32,stride:i32,owners:*const i32,pos:*const i64,budget:i32,scratch:*mut u32,
+        out:*mut i32,ld:i32,counts:*mut i32,rows:i32,s:cudaStream_t)->cudaError_t;
+    pub fn blz_dsa_select_window(q:*mut bf16, weights:*const bf16, heads:i32,keys:*const u8,scales:*const f32,
+        table:*const i32,stride:i32,owners:*const i32,pos:*const i64,budget:i32,window:i32,scratch_stride:i32,
+        scratch:*mut u32,out:*mut i32,ld:i32,counts:*mut i32,rows:i32,s:cudaStream_t)->cudaError_t;
+    pub fn blz_stream_read(x:*const bf16, coeff:*const f32, t:i32,c:i32,h:i32,out:*mut bf16,s:cudaStream_t)->cudaError_t;
+    pub fn blz_stream_write(x:*mut bf16, update:*const bf16, coeff:*const f32,t:i32,c:i32,h:i32,s:cudaStream_t)->cudaError_t;
+    pub fn blz_stream_read_rmsnorm(streams:*const bf16, r_coeff:*const f32, norm_w:*const bf16, eps:f32,
+        t:i32, c:i32, h:i32, round_mx:i32, out:*mut bf16, s:cudaStream_t)->cudaError_t;
+    pub fn blz_stream_write_read_rmsnorm(streams:*mut bf16, update:*const bf16, w_coeff:*const f32,
+        r_coeff:*const f32, norm_w:*const bf16, eps:f32, t:i32, c:i32, h:i32, round_mx:i32, out:*mut bf16,
+        s:cudaStream_t)->cudaError_t;
+    pub fn blz_delta_gates(x:*const bf16, ld:i32,a:*const bf16,bias:*const bf16,t:i32,h:i32,u:i32,g:*mut f32,beta:*mut f32,s:cudaStream_t)->cudaError_t;
+    pub fn blz_gdn_multi_update(qkv:*const bf16,g:*const f32,beta:*const f32,starts:*const i32,slots:*const i32,
+        seqs:i32,kh:i32,vh:i32,dk:i32,dv:i32,updates:i32,state:*mut f32,out:*mut bf16,commit:i32,s:cudaStream_t)->cudaError_t;
+    pub fn blz_gdn_multi_update_ws(qkv:*const bf16,g:*const f32,beta:*const f32,starts:*const i32,slots:*const i32,
+        seqs:i32,tokens:i32,kh:i32,vh:i32,dk:i32,dv:i32,updates:i32,state:*mut f32,out:*mut bf16,commit:i32,
+        workspace:*mut c_void,workspace_bytes:usize,s:cudaStream_t)->cudaError_t;
+    pub fn blz_clamped_relu2(x:*mut bf16,t:i32,h:i32,cap:f32,s:cudaStream_t)->cudaError_t;
+    pub fn blz_clamped_relu2_mx(x:*mut bf16,t:i32,h:i32,cap:f32,s:cudaStream_t)->cudaError_t;
+    pub fn blz_gate_silu(x:*mut bf16,gate:*const bf16,ld:i32,t:i32,h:i32,s:cudaStream_t)->cudaError_t;
+    pub fn blz_round_mxfp8(x:*mut bf16,n:i32,s:cudaStream_t)->cudaError_t;
 }

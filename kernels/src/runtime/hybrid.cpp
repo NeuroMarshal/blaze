@@ -251,7 +251,7 @@ HybridMoe::HybridMoe(const HybridConfig& cfg) : cfg_(cfg) {
                          nullptr};
     helper.gate_cap = cfg_.gate_cap;
     helper.up_cap = cfg_.up_cap;
-    gpu1_ = std::make_unique<Gpu1Service>(cfg_.gpu1, helper, mail_);
+    gpu1_ = std::make_unique<Gpu1Service>(cfg_.gpu1, helper, mail_, geo.relu2_cap);
   }
   check(cudaSetDevice(cfg_.gpu0), "set gpu0");
   init_wide();
@@ -483,7 +483,7 @@ cudaError_t HybridMoe::forward_begin(int layer, const uint16_t* x, int tokens, c
   }
   cudaError_t err = deferral ? blz_moe_defer_collect(l.hidden, tokens, &ws_use, stream) : cudaSuccess;
   if (err != cudaSuccess) return err;
-  return blz_moe_gpu_route_layer(&l, layer, x, tokens, ids, &ws_use, stream);
+  return blz_moe_gpu_route_layer_v2(store_->geometry().relu2_cap, &l, layer, x, tokens, ids, &ws_use, stream);
 }
 
 cudaError_t HybridMoe::forward_end(int layer, int tokens, const float* w, uint16_t* out, cudaStream_t stream,

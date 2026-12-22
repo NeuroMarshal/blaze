@@ -15,6 +15,8 @@
 namespace blaze::wide {
 namespace {
 
+struct WideBatch : blz_wide_batch { float relu2_cap; };
+
 constexpr int kWarps = 4;   // row groups per block
 constexpr int kNTiles = BLZ_WIDE_TILE_COLS / 8;
 constexpr int kUnroll = 4;  // units in flight per lane
@@ -183,12 +185,12 @@ __device__ __forceinline__ uint32_t scale_word(const uint8_t* p, int stride) {
 #endif
 
 template <bool Down, bool Capped>
-__global__ void __launch_bounds__(32 * kWarps) native_fp4_project(blz_wide_batch bt) {
+__global__ void __launch_bounds__(32 * kWarps) native_fp4_project(WideBatch bt) {
 #ifdef BLZ_FP4_MMA
   const int2 tile = bt.tiles[blockIdx.y];
   if (tile.x < 0) return;
   const blz_wide_item it = bt.items[tile.x];
-  const expert::Geometry geo{bt.hidden, bt.inter};
+  const auto geo = expert::Geometry::from_cap(bt.hidden, bt.inter, bt.relu2_cap);
   const int group = blockIdx.x * kWarps + threadIdx.x / 32;
   if (group >= (Down ? geo.d_groups() : geo.gu_groups())) return;
   const int lane = threadIdx.x & 31, row = lane / 4, lane_k = lane & 3;
@@ -234,8 +236,8 @@ __global__ void __launch_bounds__(32 * kWarps) native_fp4_project(blz_wide_batch
     for (int j = 0; j < 4; ++j) {
       float up = 0.0f;
       if constexpr (!Down) {
-        up = __shfl_xor_sync(0xffffffffu, acc[nt][j], 4);
-        if (row & 1) continue;
+        up = geo.ungated() ? 0.f : __shfl_xor_sync(0xffffffffu, acc[nt][j], 4);
+        if (!geo.ungated() && (row & 1)) continue;
       }
       const int c = nt * 8 + lane_k * 2 + (j & 1);
       if (c >= columns) continue;
@@ -247,6 +249,10 @@ __global__ void __launch_bounds__(32 * kWarps) native_fp4_project(blz_wide_batch
       } else {
         const float scale = x_outer[bt.route_token[route]];
         const uint16_t g = canon::bf16_rn((acc[nt][j] * scale) * mult[0]);
+        if (geo.ungated()) {
+          bt.h[size_t(local) * bt.inter + output_row] = canon::clamped_relu2_bf16(g, bt.relu2_cap);
+          continue;
+        }
         const uint16_t u = canon::bf16_rn((up * scale) * mult[1]);
         bt.h[size_t(local) * bt.inter + output_row / 2] = Capped
             ? canon::capped_swiglu_bf16(g, u, bt.gate_cap, bt.up_cap)
@@ -259,11 +265,11 @@ __global__ void __launch_bounds__(32 * kWarps) native_fp4_project(blz_wide_batch
 
 // grid (gu_groups / kWarps, n_tiles); warp = one 16-row group of the gate/up matrix (rows 2p gate, 2p + 1 up).
 template <bool Capped, int A8>
-__global__ void __launch_bounds__(32 * kWarps) gate_up_kernel(blz_wide_batch bt) {
+__global__ void __launch_bounds__(32 * kWarps) gate_up_kernel(WideBatch bt) {
   const int2 tile = bt.tiles[blockIdx.y];
   if (tile.x < 0) return;
   const blz_wide_item it = bt.items[tile.x];
-  const expert::Geometry geo{bt.hidden, bt.inter};
+  const auto geo = expert::Geometry::from_cap(bt.hidden, bt.inter, bt.relu2_cap);
   const int g = blockIdx.x * kWarps + threadIdx.x / 32;
   if (g >= geo.gu_groups()) return;
   const int lane = threadIdx.x & 31;
@@ -286,8 +292,8 @@ __global__ void __launch_bounds__(32 * kWarps) gate_up_kernel(blz_wide_batch bt)
     if (nt >= ntiles) break;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const int64_t partner = shfl_xor_i64(acc[nt][j], 4);  // row r ^ 1: gate <-> up
-      if (r & 1) continue;
+      const int64_t partner = geo.ungated() ? 0 : shfl_xor_i64(acc[nt][j], 4);  // row r ^ 1: gate <-> up
+      if (!geo.ungated() && (r & 1)) continue;
       const int c = nt * 8 + 2 * (lane & 3) + (j & 1);
       if (c >= cols) continue;
       const int route = it.route_begin + tile.y + c;
@@ -297,10 +303,11 @@ __global__ void __launch_bounds__(32 * kWarps) gate_up_kernel(blz_wide_batch bt)
       if (x_e >= 0) {
         const uint16_t gv = canon::a16_row_output(acc[nt][j], x_e, mg);
         const uint16_t uv = canon::a16_row_output(partner, x_e, mu);
-        if constexpr (Capped) v = canon::capped_swiglu_bf16(gv, uv, bt.gate_cap, bt.up_cap);
+        if (geo.ungated()) v = canon::clamped_relu2_bf16(gv, bt.relu2_cap);
+        else if constexpr (Capped) v = canon::capped_swiglu_bf16(gv, uv, bt.gate_cap, bt.up_cap);
         else v = canon::swiglu_bf16(gv, uv);
       }
-      bt.h[size_t(route - bt.route0) * I + row / 2] = v;
+      bt.h[size_t(route - bt.route0) * I + (geo.ungated() ? row : row / 2)] = v;
     }
   }
 }
@@ -337,11 +344,11 @@ __global__ void h_encode_kernel(blz_wide_batch bt) {
 
 // grid (d_groups / kWarps, n_tiles); warp = one 16-row group of the down matrix.
 template <int A8>
-__global__ void __launch_bounds__(32 * kWarps) down_kernel(blz_wide_batch bt) {
+__global__ void __launch_bounds__(32 * kWarps) down_kernel(WideBatch bt) {
   const int2 tile = bt.tiles[blockIdx.y];
   if (tile.x < 0) return;
   const blz_wide_item it = bt.items[tile.x];
-  const expert::Geometry geo{bt.hidden, bt.inter};
+  const auto geo = expert::Geometry::from_cap(bt.hidden, bt.inter, bt.relu2_cap);
   const int g = blockIdx.x * kWarps + threadIdx.x / 32;
   if (g >= geo.d_groups()) return;
   const int lane = threadIdx.x & 31;
@@ -655,8 +662,15 @@ extern "C" cudaError_t blz_wide_to_a8(uint8_t* planes, int rows, int k_dim, cuda
 }
 
 extern "C" cudaError_t blz_wide_gate_up(const blz_wide_batch* bt, cudaStream_t stream) {
+  return blz_wide_gate_up_v2(0, bt, stream);
+}
+
+extern "C" cudaError_t blz_wide_gate_up_v2(float cap, const blz_wide_batch* base, cudaStream_t stream) {
+  const WideBatch desc{*base, cap};
+  const auto* bt = &desc;
   if (bt->n_tiles <= 0) return cudaSuccess;
-  const blaze::expert::Geometry geo{bt->hidden, bt->inter};
+  const auto geo = blaze::expert::Geometry::from_cap(bt->hidden, bt->inter, cap);
+  if (!geo.valid()) return cudaErrorInvalidValue;
   const dim3 grid((geo.gu_groups() + kWarps - 1) / kWarps, bt->n_tiles);
   if (bt->native_fp4) {
     if (!blz_nvfp4_gemm_w4a4_supported()) return cudaErrorNotSupported;
@@ -680,8 +694,15 @@ extern "C" cudaError_t blz_wide_h_encode(const blz_wide_batch* bt, cudaStream_t 
 }
 
 extern "C" cudaError_t blz_wide_down(const blz_wide_batch* bt, cudaStream_t stream) {
+  return blz_wide_down_v2(0, bt, stream);
+}
+
+extern "C" cudaError_t blz_wide_down_v2(float cap, const blz_wide_batch* base, cudaStream_t stream) {
+  const WideBatch desc{*base, cap};
+  const auto* bt = &desc;
   if (bt->n_tiles <= 0) return cudaSuccess;
-  const blaze::expert::Geometry geo{bt->hidden, bt->inter};
+  const auto geo = blaze::expert::Geometry::from_cap(bt->hidden, bt->inter, cap);
+  if (!geo.valid()) return cudaErrorInvalidValue;
   const dim3 grid((geo.d_groups() + kWarps - 1) / kWarps, bt->n_tiles);
   if (bt->native_fp4) {
     if (!blz_nvfp4_gemm_w4a4_supported()) return cudaErrorNotSupported;

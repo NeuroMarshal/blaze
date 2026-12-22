@@ -1,3 +1,4 @@
+pub(crate) mod mxfp4;
 use crate::weights::{Checkpoint, Dtype};
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -9,7 +10,7 @@ use std::sync::OnceLock;
 const UNIT: usize = 144;
 const HEADER_BYTES: usize = 4096;
 pub(crate) const STACKED_EXPERTS: &[u8] = b"blaze-rg16-v1:mx-fp4-rne-v1";
-const PER_EXPERT_NVFP4: &[u8] = b"blaze-rg16-v1:per-expert-nvfp4-interleaved";
+const PER_EXPERT_NVFP4: &[u8] = b"blaze-rg16-v1:per-expert-fp4-interleaved-v2";
 
 pub(crate) fn matrix_bytes(rows: usize, columns: usize) -> usize {
     (rows / 16) * (columns / 16) * UNIT
@@ -52,6 +53,14 @@ pub(crate) fn per_expert_store(
     let threads = std::thread::available_parallelism().map_or(1, usize::from).min(12);
     cached_store(checkpoint, PER_EXPERT_NVFP4, layers, experts, hidden, intermediate, threads, |layer, id, record| {
         let stem = format!("{prefix}layers.{layer}.mlp.experts.{id}");
+        if checkpoint.get(&format!("{stem}.gate_proj.weight_scale")).is_some_and(|s| s.dtype == Dtype::U8) {
+            let (gu, out) = record.split_at_mut(matrix_bytes(2 * intermediate, hidden));
+            let gate = mxfp4::Matrix::read(checkpoint, &format!("{stem}.gate_proj"), intermediate, hidden)?;
+            let up = mxfp4::Matrix::read(checkpoint, &format!("{stem}.up_proj"), intermediate, hidden)?;
+            let down = mxfp4::Matrix::read(checkpoint, &format!("{stem}.down_proj"), hidden, intermediate)?;
+            return Ok([gate.pack_rows(gu, 2, 0)?, up.pack_rows(gu, 2, 1)?,
+                down.pack(&mut out[..matrix_bytes(hidden, intermediate)])?]);
+        }
         let gate = Nvfp4::read(checkpoint, &format!("{stem}.gate_proj"), intermediate, hidden)?;
         let up = Nvfp4::read(checkpoint, &format!("{stem}.up_proj"), intermediate, hidden)?;
         let down = Nvfp4::read(checkpoint, &format!("{stem}.down_proj"), hidden, intermediate)?;
@@ -218,39 +227,85 @@ pub(crate) fn cached_store(
     ckpt: &Checkpoint, format: &[u8], layers: &[usize], experts: usize, hidden: usize, intermediate: usize, threads: usize,
     convert: impl Fn(usize, usize, &mut [u8]) -> Result<[f32; 3]> + Sync,
 ) -> Result<PathBuf> {
-    let dir = directory(ckpt, format, layers)?;
+    write_records(ckpt, format, layers, experts, hidden, intermediate, threads, None,
+        |slot,id,out| convert(layers[slot],id,out))
+}
+
+pub(crate) struct UpDown {
+    pub main_layers: usize,
+    pub relu2_cap: f32,
+}
+
+pub(crate) fn write_records(
+    ckpt: &Checkpoint, format: &[u8], layers: &[usize], experts: usize, hidden: usize, intermediate: usize, threads: usize,
+    op: Option<UpDown>, convert: impl Fn(usize, usize, &mut [u8]) -> Result<[f32; 3]> + Sync,
+) -> Result<PathBuf> {
+    ensure!(hidden > 0 && intermediate > 0 && hidden % 16 == 0 && intermediate % 16 == 0
+        && !layers.is_empty() && experts > 0 && hidden <= i32::MAX as usize && intermediate <= (i32::MAX as usize)/2,
+        "invalid expert store dimensions");
+    let mut key = format.to_vec();
+    let mut dims = [hidden as i32, intermediate as i32].map(i32::to_le_bytes).concat();
+    let (version,stride) = if let Some(op) = op {
+        ensure!(op.main_layers > 0 && op.main_layers <= layers.len() && op.relu2_cap.is_finite() && op.relu2_cap > 0.,
+            "invalid UpDown descriptor");
+        // [hidden, intermediate, layout=UpDown, activation=ClampedRelu2, cap bits, main count, source IDs...]
+        for field in [1,1,op.relu2_cap.to_bits() as i32,i32::try_from(op.main_layers)?] {
+            dims.extend_from_slice(&field.to_le_bytes());
+        }
+        for &source in layers { dims.extend_from_slice(&i32::try_from(source)?.to_le_bytes()); }
+        key.extend_from_slice(&dims);
+        key.extend_from_slice(&experts.to_le_bytes());
+
+        ("blaze.rg16_v2", (matrix_bytes(intermediate,hidden) + matrix_bytes(hidden,intermediate)).next_multiple_of(256))
+    } else {
+        ("blaze.rg16_v1",record_bytes(hidden,intermediate))
+    };
+    let dir = directory(ckpt, &key, layers)?;
     fs::create_dir_all(&dir)?;
     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("convert.lock"))?;
     lock.lock()?;
-    let stride = record_bytes(hidden, intermediate);
     let n = layers.len().checked_mul(experts).context("rg16 record count overflows")?;
     let records = n.checked_mul(stride).context("rg16 record bytes overflow")?;
-    let geometry = records + 8;
-    let end = geometry + n * 12;
+    let geometry = records.checked_add(dims.len()).context("geometry overflow")?;
+    let end = geometry.checked_add(n*12).context("multipliers overflow")?;
+    let length = end.checked_add(HEADER_BYTES).context("file size overflow")?;
     let header = serde_json::to_vec(&serde_json::json!({
-        "blaze.rg16_v1.records": {"dtype":"U8", "shape":[layers.len(),experts,stride], "data_offsets":[0,records]},
-        "blaze.rg16_v1.geometry": {"dtype":"I32", "shape":[2], "data_offsets":[records,geometry]},
-        "blaze.rg16_v1.multipliers": {"dtype":"F32", "shape":[layers.len(),experts,3], "data_offsets":[geometry,end]}
+        (format!("{version}.records")): {"dtype":"U8", "shape":[layers.len(),experts,stride], "data_offsets":[0,records]},
+        (format!("{version}.geometry")): {"dtype":"I32", "shape":[dims.len()/4], "data_offsets":[records,geometry]},
+        (format!("{version}.multipliers")): {"dtype":"F32", "shape":[layers.len(),experts,3], "data_offsets":[geometry,end]}
     }))?;
     ensure!(header.len() < HEADER_BYTES - 8, "rg16 header exceeds its reserved space");
     let name = dir.join("experts.safetensors");
-    if name.metadata().is_ok_and(|meta| meta.len() == (HEADER_BYTES + end) as u64) {
-        return Ok(dir);
+    let valid = |m:f32| m.is_finite() && (m > 0. || (version == "blaze.rg16_v1" && m == 0.));
+    if name.metadata().is_ok_and(|meta| meta.len() == length as u64) {
+        let file = File::open(&name)?;
+        let mut prefix = vec![0; HEADER_BYTES];
+        let mut tail = vec![0; end-records];
+        file.read_exact_at(&mut prefix,0)?;
+        file.read_exact_at(&mut tail,(HEADER_BYTES+records) as u64)?;
+        if prefix == padded_header(&header) && tail.starts_with(&dims)
+            && tail[dims.len()..].chunks_exact(4).all(|b| valid(f32::from_le_bytes(b.try_into().unwrap()))) {
+            return Ok(dir);
+        }
     }
     let temporary = dir.join("experts.partial");
-    let result = write_store(&temporary, &header, &name, HEADER_BYTES + end, |file| {
+    let result = write_store(&temporary, &header, &name, length, |file| {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
-        pool.install(|| -> Result<()> {
-            (0..n).into_par_iter().try_for_each_init(|| vec![0; stride], |record, index| -> Result<()> {
-                let values = convert(layers[index / experts], index % experts, record)
-                    .with_context(|| format!("packing rg16 expert {index}"))?;
-                let bytes = values.map(f32::to_le_bytes).concat();
-                file.write_all_at(record, (HEADER_BYTES + index * stride) as u64)?;
-                file.write_all_at(&bytes, (HEADER_BYTES + geometry + index * 12) as u64)?;
-                Ok(())
-            })
-        })?;
-        let dims = [hidden as i32, intermediate as i32].map(i32::to_le_bytes).concat();
+        let batch = ((512usize << 20) / stride).max(1);
+        for start in (0..n).step_by(batch) {
+            pool.install(|| -> Result<()> {
+                (start..n.min(start+batch)).into_par_iter().try_for_each_init(|| vec![0; stride], |record, index| -> Result<()> {
+                    let values = convert(index / experts, index % experts, record)
+                        .with_context(|| format!("packing rg16 expert {index}"))?;
+                    ensure!(values.into_iter().all(valid), "invalid multiplier in expert {index}");
+                    let bytes = values.map(f32::to_le_bytes).concat();
+                    file.write_all_at(record, (HEADER_BYTES + index * stride) as u64)?;
+                    file.write_all_at(&bytes, (HEADER_BYTES + geometry + index * 12) as u64)?;
+                    Ok(())
+                })
+            })?;
+            if version == "blaze.rg16_v2" { file.sync_data()?; }
+        }
         file.write_all_at(&dims, (HEADER_BYTES + records) as u64)?;
         Ok(())
     });
@@ -261,14 +316,19 @@ pub(crate) fn cached_store(
     Ok(dir)
 }
 
+fn padded_header(header: &[u8]) -> Vec<u8> {
+    let mut padded = vec![b' '; HEADER_BYTES];
+    padded[..8].copy_from_slice(&((HEADER_BYTES - 8) as u64).to_le_bytes());
+    padded[8..8 + header.len()].copy_from_slice(header);
+    padded
+}
+
 fn write_store(
     tmp: &Path, header: &[u8], name: &Path, bytes: usize, write: impl FnOnce(&File) -> Result<()>,
 ) -> Result<()> {
     let file = File::create(tmp)?;
     file.set_len(bytes as u64)?;
-    let mut padded = vec![b' '; HEADER_BYTES];
-    padded[..8].copy_from_slice(&((HEADER_BYTES - 8) as u64).to_le_bytes());
-    padded[8..8 + header.len()].copy_from_slice(header);
+    let padded = padded_header(header);
     file.write_all_at(&padded, 0)?;
     write(&file)?;
     file.sync_all()?;

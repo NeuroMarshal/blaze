@@ -1894,7 +1894,7 @@ impl Loop {
                 let e = accepted[o];
                 if !finished.iter().any(|f| f.0 == i) {
                     let tokens: Vec<i64> = a.generated[a.generated.len() - e..].iter().map(|&t| t as i64).collect();
-                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row, tokens, pos0: a.seq.len() - e }));
+                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row, tokens, pos0: a.seq.len() - e, mm: None }));
                 }
                 aux_row += rows[o].len();
             }
@@ -2046,7 +2046,7 @@ impl Loop {
             let e = paths[o].len();
             if !finished.iter().any(|f| f.0 == i) {
                 let tokens: Vec<i64> = a.generated[a.generated.len() - e..].iter().map(|&t| t as i64).collect();
-                items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row, tokens, pos0: a.seq.len() - e }));
+                items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row, tokens, pos0: a.seq.len() - e, mm: None }));
             }
             aux_row += rows[i].len();
         }
@@ -2569,13 +2569,13 @@ impl Loop {
             }
             if eagle && f.is_none() {
                 if decoding {
-                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row: ri, tokens: vec![tok as i64], pos0: a.seq.len() - 1 }));
+                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row: ri, tokens: vec![tok as i64], pos0: a.seq.len() - 1, mm: None }));
                 } else {
                     // the prompt's last chunk: its rows within the drafter's window
                     let n = a.req.tokens.len();
                     let lo = fed0.max(n.saturating_sub(window));
                     let tokens: Vec<i64> = (lo..n).map(|p| if p + 1 < n { a.req.tokens[p + 1] } else { tok as i64 }).collect();
-                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row: ri + lo - fed0, tokens, pos0: lo }));
+                    items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row: ri + lo - fed0, tokens, pos0: lo, mm: a.req.mm.clone() }));
                 }
             }
             if let Some(reason) = f {
@@ -2592,7 +2592,7 @@ impl Loop {
                     if lo < a.fed {
                         let tokens: Vec<i64> = (lo..a.fed).map(|p| a.req.tokens[p + 1]).collect();
                         let ri = order.iter().position(|&j| j == i).unwrap();
-                        items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row: ri + lo - fed0, tokens, pos0: lo }));
+                        items.push((i, crate::eagle::DraftItem { row: a.seq.row, history_start: a.draft_history_start, aux_row: ri + lo - fed0, tokens, pos0: lo, mm: a.req.mm.clone() }));
                     }
                 }
             }

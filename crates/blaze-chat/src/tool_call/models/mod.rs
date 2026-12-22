@@ -5,6 +5,7 @@
 mod deepseek_v4;
 mod kimi_k3;
 mod qwen3_coder;
+mod tekken;
 
 use serde_json::Value;
 
@@ -30,6 +31,7 @@ pub(crate) fn tool_detector(tool_parser: &str, tools: &[Value]) -> Option<Box<dy
         // `KimiK3Detector` keeps calls to tools the request does not list.
         "kimi_k3" => Box::new(kimi_k3::KimiK3Detector::default()),
         // Typed argument values follow the tool schemas.
+        "tekken" => Box::new(tekken::Tekken::default()),
         "qwen3_coder" => Box::new(qwen3_coder::Qwen3CoderDetector::new(tools.to_vec())),
         _ => return None,
     })

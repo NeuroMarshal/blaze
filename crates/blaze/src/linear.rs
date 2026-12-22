@@ -297,7 +297,7 @@ impl Module {
             Format::Nvfp4 { .. } => Kind::Nvfp4,
             Format::Fp8Channel { .. } => Kind::Fp8Channel,
             Format::Fp8Block { block_n, block_k: 128, inverse: false, .. } => Kind::Fp8Block(*block_n),
-            Format::Mxfp8 | Format::Mxfp6(_) => Kind::Mxfp8,
+            Format::Mxfp4 | Format::ScaledBf16 | Format::Mxfp8 | Format::Mxfp6(_) => Kind::Mxfp8,
             _ => Kind::Bf16,
         }
     }
@@ -483,6 +483,7 @@ impl Linear {
                     }
                     info.shape[1] * 2
                 }
+                Format::Mxfp4 => info.shape[1] * 2,
                 Format::Mxfp6(_) => info.shape[1] / 3 * 4,
                 _ => info.shape[1..].iter().product(),
             };
@@ -509,7 +510,7 @@ impl Linear {
             let store = match mods[i].kind() {
                 Kind::Nvfp4 => Self::load_nvfp4(ckpt, group, n, k)?,
                 Kind::Fp8Channel | Kind::Fp8Block(_) if k % 128 == 0 => Self::load_fp8(ckpt, group, n, k, mods[i].kind())?,
-                Kind::Mxfp8 if k % 128 == 0 || group.iter().any(|m| matches!(m.format, Format::Mxfp6(_))) =>
+                Kind::Mxfp8 =>
                     Self::load_mxfp8(ckpt, group, n, k)?,
                 _ => Self::load_16bit(ckpt, group, n, k, s)?,
             };
@@ -604,7 +605,21 @@ impl Linear {
             }
             let stored_k = ckpt.info(&m.names.weight)?.shape[1];
             let source = ckpt.bytes(&m.names.weight)?;
-            let full_k = if let Format::Mxfp6(encoding) = m.format {
+            if m.format == Format::ScaledBf16 {
+                let w = cut_rows(source, stored_k * 2, &m.rows, m.cols.start * 2..m.cols.end * 2);
+                let sc = cut_rows(ckpt.bytes(m.names.scale.as_ref().unwrap())?, stored_k / 8,
+                    &m.rows, m.cols.start / 8..m.cols.end / 8);
+                let (q, e) = crate::quant::scaled_bf16_to_mxfp8(&w, &sc)?;
+                codes.upload_at(row * k, &q)?;
+                scales.upload_at(row * k / 32, &e)?;
+                row += m.n;
+                continue;
+            }
+            let full_k = if m.format == Format::Mxfp4 {
+                let packed = cut_rows(source, stored_k, &m.rows, m.cols.start / 2..m.cols.end / 2);
+                codes.upload_at(row * k, &crate::quant::widen_mxfp4(&packed))?;
+                stored_k * 2
+            } else if let Format::Mxfp6(encoding) = m.format {
                 let packed = cut_rows(source, stored_k, &m.rows, m.cols.start / 4 * 3..m.cols.end / 4 * 3);
                 codes.upload_at(row * k, &encoding.widen(&packed))?;
                 stored_k / 3 * 4
@@ -613,6 +628,7 @@ impl Linear {
                 stored_k
             };
             let sc = cut_rows(ckpt.bytes(m.names.scale.as_ref().unwrap())?, full_k / 32, &m.rows, m.cols.start / 32..m.cols.end / 32);
+            ensure!(!sc.contains(&255), "{}: invalid UE8M0 exponent", m.name);
             scales.upload_at(row * k / 32, &sc)?;
             row += m.n;
         }

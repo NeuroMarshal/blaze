@@ -44,6 +44,35 @@ int blz_vis_cpu_encode(const blz_vis_weights* w, const uint16_t* pixels, int gri
 int blz_vis_cpu_encode_cancel(const blz_vis_weights* w, const uint16_t* pixels, int grid_h, int grid_w, int threads,
                               uint16_t* out, float* stages, const int* cancel);
 
+typedef struct blz_vis_pixtral_cfg {
+  int depth, hidden, heads, intermediate;
+  int patch, merge, channels;
+  int out_hidden;
+  float eps;
+  float theta;
+  int act_tanh;  ///< projector activation: 1 GELU tanh approximation, 0 exact GELU
+} blz_vis_pixtral_cfg;
+
+typedef struct blz_vis_pixtral_layer {
+  const uint16_t *n1_w, *wq_w, *wk_w, *wv_w, *wo_w, *n2_w, *w1_w, *w3_w, *w2_w;
+} blz_vis_pixtral_layer;
+
+typedef struct blz_vis_pixtral_weights {
+  blz_vis_pixtral_cfg cfg;
+  const uint16_t *patch_w, *ln_pre_w;
+  const blz_vis_pixtral_layer* layers;  ///< cfg.depth entries
+  const uint16_t *pre_proj_norm_w;      ///< NULL if disabled
+  const uint16_t *merging_w;            ///< NULL if merge == 1
+  const uint16_t *w_in_w, *w_in_b;      ///< w_in_b may be NULL
+  const uint16_t *w_out_w, *w_out_b;    ///< w_out_b may be NULL
+} blz_vis_pixtral_weights;
+
+/// \brief Encode one image through a Pixtral vision tower on the CPU (AVX2 + FMA, fp32 activations, cancellable).
+/// `pixels` [grid_h * grid_w, channels * patch * patch] bf16 (row-major patches) -> `out` [(grid_h / merge) * (grid_w /
+/// merge), out_hidden] bf16. Returns 0 on success, 2 if cancelled, 1 for unsupported shapes.
+int blz_vis_pixtral_cpu_encode_cancel(const blz_vis_pixtral_weights* w, const uint16_t* pixels, int grid_h, int grid_w,
+                                      int threads, uint16_t* out, float* stages, const int* cancel);
+
 #ifdef __cplusplus
 }
 #endif

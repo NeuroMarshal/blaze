@@ -1,6 +1,8 @@
 //! Model graphs with Gated DeltaNet, softmax attention and dense or MoE MLPs.
 //! Projections with a shared input are stacked at load time.
 
+mod wide;
+mod dsa;
 use crate::attention::{AttentionOperation, PrefillKernel};
 use crate::attention::paged::{Pages, PagedAttention, PagedBatch, PagedStep, PREFILL_KERNEL_ROWS, QueryGroup};
 use crate::config::{QSA_TABLE_STRIDE, LayerKind, MlpConfig, ModelConfig, RopeScaling};
@@ -97,11 +99,12 @@ fn load_rows(ckpt: &Checkpoint, name: &str, rows: Option<&[Range<usize>]>) -> Re
     }
 }
 
+enum AttentionPrep { Plain(dsa::Index), Gated { q_norm:DevBuf, k_norm:DevBuf } }
+
 pub struct Attn {
     qkv: Linear,
     o: Linear,
-    q_norm: DevBuf,
-    k_norm: DevBuf,
+    prep: AttentionPrep,
     /// QSA indexer: its projection is the last module of `qkv`; Gemma norms of the index query and keys
     index: Option<(DevBuf, DevBuf)>,
 }
@@ -122,6 +125,7 @@ pub struct SharedExpert {
 }
 
 pub enum Mlp {
+    Absent,
     Moe { expert_slot: usize, gate: Linear, shared: Option<SharedExpert> },
     Dense { gu: Linear, down: Linear },
 }
@@ -137,6 +141,7 @@ pub struct HcBlock {
 
 /// How a layer reads and updates the residual stream.
 pub enum Mixing {
+    Wide(Box<wide::Wide>),
     /// Pre-norm residual: RMSNorm before each block, residual add after.
     Norm { input: DevBuf, post: DevBuf },
     /// Hyper-connection streams.
@@ -144,6 +149,7 @@ pub enum Mixing {
 }
 
 pub enum FinalMix {
+    Wide(wide::Reader),
     Norm(DevBuf),
     Hyper(HcBlock),
 }
@@ -197,6 +203,7 @@ impl Mixer {
 impl Layer {
     fn projections(&self) -> impl Iterator<Item = &Linear> {
         let mlp = match &self.mlp {
+            Mlp::Absent => [None;3],
             Mlp::Dense { gu, down } => [Some(gu), Some(down), None],
             Mlp::Moe { gate, shared, .. } => [Some(gate), shared.as_ref().map(|s| &s.gu), shared.as_ref().map(|s| &s.down)],
         };
@@ -728,6 +735,7 @@ struct Work {
     attn: DevBuf,
     ids: DevBuf,
     weights: DevBuf,
+    moe_latent: Option<DevBuf>,
     moe_out: DevBuf,
     shared: DevBuf,
     shared_act: DevBuf,
@@ -793,6 +801,7 @@ impl Work {
             ("attn", self.attn.owned_bytes()),
             ("ids", self.ids.owned_bytes()),
             ("weights", self.weights.owned_bytes()),
+            ("moe_latent", self.moe_latent.as_ref().map_or(0, |b| b.owned_bytes())),
             ("moe_out", self.moe_out.owned_bytes()),
             ("shared", self.shared.owned_bytes()),
             ("shared_act", self.shared_act.owned_bytes()),
@@ -873,6 +882,7 @@ pub struct Model {
     /// QSA: compressed index keys per softmax layer [pages, 128] and the raw keys of each sequence's incomplete block
     /// [max_seqs, ratio, 128]
     qsa_options: crate::attention::sparse::SparseOptions,
+    dsa: Option<dsa::Cache>,
     qsa_comp: Vec<DevBuf>,
     qsa_ring: Vec<DevBuf>,
     // verify records (rows of the step, every verifying sequence's at its offset): PLE conv inputs [verify_rows,
@@ -1022,6 +1032,7 @@ impl LayeredStep<'_> {
         // the model's first layer (a later pipeline stage's first one continues the residual stream)
         let first = visit.index == 0;
         match &layer.mix {
+            Mixing::Wide(_) => unreachable!(),
             Mixing::Norm { input, .. } => {
                 if first {
                     check(unsafe { sys::blz_rmsnorm(w.residual.ptr(), null_mut(), input.ptr(), eps, t as c_int, h as c_int, 1, w.normed.ptr(), s.0) }, "rmsnorm")?;
@@ -1078,6 +1089,7 @@ impl LayeredStep<'_> {
         let li = visit.weight;
         let layer = &model.layers[li];
         match &layer.mix {
+            Mixing::Wide(_) => unreachable!(),
             Mixing::Norm { post, .. } => model.reduce_norm(post, t)?,
             Mixing::Hyper { attn, mlp } => {
                 model.dump(format_args!("l{li}_attn_out"), w.x.ptr(), t, h)?;
@@ -1138,6 +1150,9 @@ impl ForwardOps for LayeredStep<'_> {
     fn run_stage(&mut self, visits: Range<usize>) -> Result<()> {
         let model = self.model;
         execution::run_visits(&model.visits, visits, |index, visit| {
+            if let Mixing::Wide(ref block) = model.layers[visit.weight].mix {
+                return block.run(self, visit);
+            }
             self.mix(visit)?;
             self.feed_forward(index, visit)
         })
@@ -1239,7 +1254,9 @@ impl ForwardOps for LayeredStep<'_> {
                 *model.prof_pending.borrow_mut() = Some((profile.phases, t));
             }
         }
-        model.all_reduce(w.x.ptr(), t * h)?;
+        if !matches!(model.final_mix, FinalMix::Wide(_)) {
+            model.all_reduce(w.x.ptr(), t * h)?;
+        }
         model.prefetch_join()?;
         // a pipeline stage before the last hands its rows on and is done (its first tensor-parallel rank: the rows
         // are the same on every one after the all-reduce)
@@ -1258,24 +1275,32 @@ impl ForwardOps for LayeredStep<'_> {
         }
         // the MTP drafter reads the final normed hidden state of every row (aux column 0); the head below takes its rows
         // from there (the sum x + residual is formed here once: the residual stream is updated in place)
-        let kept = model.opts.mtp_window > 0 && matches!(model.final_mix, FinalMix::Norm(_));
+        let kept = model.opts.mtp_window > 0 && matches!(model.final_mix, FinalMix::Norm(_) | FinalMix::Wide(_));
         // a hyper-connection model's MTP head reads the final streams
         if model.opts.mtp_window > 0 && let (FinalMix::Hyper(_), Some(streams), Some(hc)) = (&model.final_mix, &w.streams, &cfg.hc) {
             let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without the captured hidden-state buffer"))?;
             check(unsafe { sys::cudaMemcpyAsync(aux.ptr(), streams.ptr::<u16>().cast(), t * hc.count * h * 2, sys::MEMCPY_D2D, s.0) }, "final streams (MTP)")?;
         }
-        if kept && let FinalMix::Norm(norm) = &model.final_mix {
+        if kept {
             let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without the captured hidden-state buffer"))?;
-            check(unsafe { sys::blz_rmsnorm(w.x.ptr(), w.residual.ptr(), norm.ptr(), eps, t as c_int, h as c_int, 1, aux.ptr(), s.0) }, "final norm (MTP)")?;
+            match &model.final_mix {
+                FinalMix::Norm(norm) => check(unsafe { sys::blz_rmsnorm(w.x.ptr(), w.residual.ptr(), norm.ptr(), eps, t as c_int, h as c_int, 1, aux.ptr(), s.0) }, "final norm (MTP)")?,
+                FinalMix::Wide(reader) => reader.run_into(model, t, aux.ptr())?,
+                FinalMix::Hyper(_) => {}
+            }
         }
         if n_logits > 0 {
             // h = x + residual of the listed rows, normed, through the head, greedy pick.
             let n = n_logits;
             let rows: *const i32 = model.meta_ptr(m.logit_rows);
             match &model.final_mix {
-                FinalMix::Norm(_) if kept => {
+                FinalMix::Wide(_) | FinalMix::Norm(_) if kept => {
                     let aux = model.aux.as_ref().unwrap();
                     check(unsafe { sys::blz_gather_rows(aux.ptr(), h as i64, rows, n as c_int, h as c_int, w.gnormed.ptr(), s.0) }, "gather")?;
+                }
+                FinalMix::Wide(reader) => {
+                    reader.run(model,t)?;
+                    check(unsafe {sys::blz_gather_rows(w.normed.ptr(),h as i64,rows,n as i32,h as i32,w.gnormed.ptr(),s.0)},"gather wide readout")?;
                 }
                 FinalMix::Norm(norm) => {
                     check(unsafe { sys::blz_gather_rows(w.x.ptr(), h as i64, rows, n as c_int, h as c_int, w.gx.ptr(), s.0) }, "gather")?;
@@ -1310,7 +1335,9 @@ impl Model {
     /// they need over PCIe instead of keeping 1-2.5 GB in VRAM).
     pub(crate) fn load_embedding(dir: &Path, cfg: &ModelConfig) -> Result<HostMapped> {
         let ckpt = Checkpoint::open(dir)?;
-        let name = format!("{}embed_tokens.weight", ckpt.text_prefix());
+        let name = if cfg.mistral.is_some() {
+            "tok_embeddings.weight".to_owned()
+        } else { format!("{}embed_tokens.weight", ckpt.text_prefix()) };
         let et = ckpt.info(&name)?;
         anyhow::ensure!(et.dtype == Dtype::Bf16 && et.shape == [cfg.vocab, cfg.hidden],
             "{name}: expected BF16 [{}, {}], found {:?} {:?}", cfg.vocab, cfg.hidden, et.dtype, et.shape);
@@ -1328,15 +1355,27 @@ impl Model {
             opts.max_tokens = KV_PROBE_TOKENS.max(opts.max_chunk);
         }
         let cfg = metadata.model.clone();
+        if cfg.mistral.is_some() {
+            ensure!(opts.pp.is_none(), "wide residual currently requires a single pipeline stage");
+            ensure!(tp.world == 1 || opts.experts.gpu1_gib.unwrap_or(0.0) == 0.0,
+                "--expert-gpu1-gib cannot be combined with --tp > 1 (GPU1 is a tensor-parallel rank)");
+            ensure!(opts.capture_layers.is_empty(), "wide residual does not support intermediate activation taps");
+            ensure!(opts.kv_rotate.kind().is_none() && !opts.kv_host, "plain MQA requires device KV with --kv-rotate off");
+        }
         if opts.kv_host {
             ensure!(cfg.layers.iter().any(|kind| kind.uses_kv()), "--kv-host: the stage plan has no Attention KV rows to place");
             ensure!(cfg.qsa.is_none() || matches!(opts.kv_dtype, KvDtype::Nvfp4FourOverSix | KvDtype::Nvfp4),
                 "--kv-host: the sparse Attention gather and row cache require NVFP4 KV storage");
         }
         let ckpt = Checkpoint::open(dir)?;
+        if let Some(plan)=&cfg.mistral { plan.validate(&ckpt,&cfg,false)?; }
         let routed = cfg.routed_layers(&ckpt)?;
+        let mx_experts = routed.iter().any(|layer| {
+            ckpt.get(&format!("{}layers.{layer}.mlp.experts.0.gate_proj.weight_scale", ckpt.text_prefix()))
+                .is_some_and(|s| s.dtype == crate::weights::Dtype::U8)
+        });
         let mixed = !routed.is_empty() && routed.len() != cfg.layers.len();
-        ensure!(!mixed || opts.mtp_window == 0, "MTP cannot append its routed weights to a mixed expert store");
+        ensure!(!(mixed || mx_experts) || cfg.mistral.is_some() || opts.mtp_window == 0, "MTP cannot append its routed weights to a mixed expert store");
         let hf_quant = std::fs::read_to_string(dir.join("hf_quant_config.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
         let quant = QuantConfig::from_model_config(&metadata.root, hf_quant.as_ref())?;
         let stream = Stream::new()?;
@@ -1385,6 +1424,11 @@ impl Model {
             Stage::none()
         };
         for i in held.clone() {
+            if let Some(plan)=&cfg.mistral {
+                layers.push(wide::load(&ckpt,&quant,&cfg,plan,&plan.blocks[i],&tp,&shards,s)?);
+                backbone.progress((i+1-layer0) as f64);
+                continue;
+            }
             let l = format!("{p}layers.{i}.");
             let mixer = match cfg.layers[i] {
                 LayerKind::Full => {
@@ -1411,8 +1455,10 @@ impl Model {
                     let attn = Attn {
                         qkv,
                         o: Linear::load(&ckpt, &quant, &[cols(format!("{a}o_proj"), tensor_channels(&shards.query, hd))], s)?,
-                        q_norm: load_vec(&ckpt, &format!("{a}q_norm.weight"))?,
-                        k_norm: load_vec(&ckpt, &format!("{a}k_norm.weight"))?,
+                        prep: AttentionPrep::Gated {
+                            q_norm: load_vec(&ckpt, &format!("{a}q_norm.weight"))?,
+                            k_norm: load_vec(&ckpt, &format!("{a}k_norm.weight"))?,
+                        },
                         index,
                     };
                     Mixer::Attention(attn)
@@ -1563,12 +1609,14 @@ impl Model {
         let visits: Vec<_> = walk.on_stage(stage).copied().collect();
         ensure!(!visits.is_empty(), "pipeline stage {stage} has no bound visits");
         let crate::layer_walk::StateSlots { kv: n_full, recurrent: n_gdn } = walk.state[stage];
-        let final_mix = if cfg.hc.is_some() {
+        let final_mix = if cfg.mistral.is_some() {
+            FinalMix::Wide(wide::Reader::final_read(&ckpt)?)
+        } else if cfg.hc.is_some() {
             FinalMix::Hyper(load_hc(&ckpt, &format!("{p}hyper_connection_mixer."))?)
         } else {
             FinalMix::Norm(load_vec(&ckpt, &format!("{p}norm.weight"))?)
         };
-        let lm_name = if cfg.tie_embeddings { format!("{p}embed_tokens") } else { "lm_head".into() };
+        let lm_name = if cfg.mistral.is_some() { "output".to_owned() } else if cfg.tie_embeddings { format!("{p}embed_tokens") } else { "lm_head".into() };
         // the head on the last stage only
         let lm_head = if opts.pp.as_ref().is_some_and(|p| p.stage + 1 < p.stages) {
             Linear::empty(cfg.vocab, cfg.hidden)
@@ -1617,7 +1665,7 @@ impl Model {
         let req_to_token = DevBuf::zeroed(opts.max_seqs * cfg.max_positions.min(opts.max_tokens) * 4, s)?;
         let (mut conv_state, mut rec_state) = (Vec::new(), Vec::new());
         if let Some(g) = &cfg.gdn {
-            let channels = 2 * dims.k_heads * g.k_dim + dims.v_heads * g.v_dim;
+            let channels = cfg.conv_channels(dims.k_heads,dims.v_heads);
             for _ in 0..n_gdn {
                 conv_state.push(DevBuf::zeroed(state_rows * channels * (g.conv_kernel - 1) * 2, s)?);
                 rec_state.push(DevBuf::zeroed(state_rows * dims.v_heads * g.k_dim * g.v_dim * 4, s)?);
@@ -1625,13 +1673,14 @@ impl Model {
         }
 
         let mut records = Vec::new();
-        if let (Some(g), true) = (&cfg.gdn, opts.max_verify > 0) {
-            let channels = 2 * dims.k_heads * g.k_dim + dims.v_heads * g.v_dim;
+        if cfg.gdn.is_some() && opts.max_verify > 0 {
+            let channels = cfg.conv_channels(dims.k_heads,dims.v_heads);
+            let updates = cfg.delta_updates();
             for _ in 0..n_gdn {
                 records.push([
                     DevBuf::zeroed(opts.verify_rows() * channels * 2, s)?,
                     DevBuf::zeroed(opts.verify_rows() * dims.v_heads * 4, s)?,
-                    DevBuf::zeroed(opts.verify_rows() * dims.v_heads * 4, s)?,
+                    DevBuf::zeroed(opts.verify_rows() * dims.v_heads * updates * 4, s)?,
                 ]);
             }
         }
@@ -1709,6 +1758,7 @@ impl Model {
             cfg.vocab,
         );
         mark("PLE", s)?;
+        let dsa=dsa::Cache::alloc(&cfg,meta.max_tokens,opts.max_tokens,n_full,s)?;
         // the MTP head of a hyper-connection model reads the final streams (every one), else hidden-wide slots
         let aux_columns = if opts.mtp_window > 0 { cfg.hc.as_ref().map_or(1, |hc| hc.count) } else { opts.capture_layers.len() };
         let aux_width = aux_columns * cfg.hidden;
@@ -1728,12 +1778,13 @@ impl Model {
             if let Some(a) = &aux {
                 rows.push(sys::blz_row_buf { ptr: a.ptr(), row_bytes: (aux_width * 2) as i64 });
             }
-            if let Some(g) = &cfg.gdn {
-                let channels = 2 * dims.k_heads * g.k_dim + dims.v_heads * g.v_dim;
+            if cfg.gdn.is_some() {
+                let channels = cfg.conv_channels(dims.k_heads,dims.v_heads);
+                let updates = cfg.delta_updates();
                 for [qkv, gg, beta] in &records {
                     rows.push(sys::blz_row_buf { ptr: qkv.ptr(), row_bytes: (channels * 2) as i64 });
                     rows.push(sys::blz_row_buf { ptr: gg.ptr(), row_bytes: (dims.v_heads * 4) as i64 });
-                    rows.push(sys::blz_row_buf { ptr: beta.ptr(), row_bytes: (dims.v_heads * 4) as i64 });
+                    rows.push(sys::blz_row_buf { ptr: beta.ptr(), row_bytes: (dims.v_heads * updates * 4) as i64 });
                 }
             }
             let kvb = kv_row_bufs(&kv, kv_row);
@@ -1749,7 +1800,7 @@ impl Model {
         let mut valid_ids = vec![u32::MAX; cfg.vocab.div_ceil(32)];
         if tokenizer.is_file() {
             valid_ids.fill(0);
-            let tokenizer = tokenizers::Tokenizer::from_file(tokenizer).map_err(|e| anyhow!("sampling vocabulary: {e}"))?;
+            let tokenizer = crate::text::Text::load_codec(&tokenizer)?;
             for &id in tokenizer.get_vocab(true).values() {
                 if (id as usize) < cfg.vocab { valid_ids[id as usize / 32] |= 1 << (id % 32); }
             }
@@ -1851,6 +1902,7 @@ impl Model {
             kv,
             kv_global,
             qsa_options,
+            dsa,
             qsa_comp,
             qsa_ring,
             ple_record,
@@ -1956,10 +2008,14 @@ impl Model {
             st.done("");
         }
         let routed_range = routed.partition_point(|&layer| layer < held.start)..routed.partition_point(|&layer| layer < held.end);
+        let owns_moe = model.cfg.mistral.is_none() || model.tp.rank == 0;
         if let MlpConfig::Moe { top_k, experts, intermediate, .. } = model.cfg.mlp
+            && owns_moe
             && (!routed_range.is_empty() || model.opts.mtp_window > 0)
         {
-            let store = if mixed && ckpt.get("blaze.rg16_v1.records").is_none() {
+            let store = if let Some(plan)=&model.cfg.mistral {
+                plan.prepare(&ckpt,&model.cfg,model.cfg.mtp_layers>0)?
+            } else if (mixed || mx_experts) && ckpt.get("blaze.rg16_v1.records").is_none() {
                 crate::expert_rg16::per_expert_store(&ckpt, &routed, experts, model.cfg.hidden, intermediate)?
             } else {
                 dir.to_path_buf()
@@ -2037,6 +2093,7 @@ impl Model {
         let n_full = self.kv.len();
         let pools = if self.opts.kv_host { 0.0 } else { 1.0 };
         let mut b = pools * pool_bytes as f64;
+        if self.dsa.is_some() { b += (n_full*dsa::ROW_BYTES) as f64; }
         if let Some(q) = &self.cfg.qsa {
             b += (n_full * q.head_dim * 2) as f64 / q.compress_ratio as f64 + (QSA_SCORE_ROWS * 4) as f64 / q.compress_ratio as f64;
         }
@@ -2061,7 +2118,9 @@ impl Model {
         let later = self.later_vram(moe);
         let reserve = (self.opts.reserve_gib * gib) as usize;
         // the probe pools are given back: they count as free
-        let probe: usize = self.kv.iter().flatten().map(DevBuf::owned_bytes).sum::<usize>() + self.qsa_comp.iter().map(DevBuf::bytes).sum::<usize>();
+        let probe: usize = self.kv.iter().flatten().map(DevBuf::owned_bytes).sum::<usize>()
+            + self.qsa_comp.iter().map(DevBuf::bytes).sum::<usize>()
+            + self.dsa.as_ref().map_or(0, dsa::Cache::bytes);
         let budget = (free + probe).saturating_sub(later + reserve);
         let kv_row = KvRow::new(self.opts.kv_dtype, self.dims.kv_heads, self.cfg.attn.head_dim)?;
         let pool_bytes = kv_row.pools(self.kv.len())?.paired_bytes()?;
@@ -2113,9 +2172,11 @@ impl Model {
         let n_full = self.kv.len();
         self.kv.clear();
         self.qsa_comp.clear();
+        self.dsa = None;
         let (kv, qsa_comp) = alloc_kv(&self.opts, &self.cfg, kv_row, n_full, s)?;
         self.kv = kv;
         self.qsa_comp = qsa_comp;
+        self.dsa = dsa::Cache::alloc(&self.cfg, self.meta.max_tokens, tokens, n_full, s)?;
         let ctx = self.ctx_stride();
         self.req_to_token = DevBuf::zeroed(self.opts.max_seqs * ctx * 4, s)?;
         if let (Some(q), Some(cur)) = (&self.cfg.qsa, &self.work.qsa_scores) {
@@ -2150,8 +2211,9 @@ impl Model {
         let later = self.later_vram(true);
         let gib = ((free.saturating_sub(later)) as f64 / (1u64 << 30) as f64 - self.opts.reserve_gib).max(0.0);
         // an MTP head's routed layer: its experts from its checkpoint, after the decoder layers
+        // (Mistral RG16 v2 stores already embed the MTP layer as slot 28 and reject extra_dir).
         let mut bindings = Vec::new();
-        if self.opts.mtp_window > 0 {
+        if self.opts.mtp_window > 0 && self.cfg.mistral.is_none() {
             let mtp = self.opts.mtp_model.clone().unwrap_or_else(|| dir.to_path_buf());
             if mtp.to_string_lossy().contains(',') {
                 bail!("--mtp-model {}: a path with a comma", mtp.display());
@@ -2181,13 +2243,16 @@ impl Model {
         let stage = logging::stage(format!("routed experts → GPU{gpu0}{} slots, pinned RAM{} ({threads} CPU expert workers)",
                                            if gpu1 >= 0 { format!(" + GPU{gpu1}") } else { String::new() },
                                            if self.opts.experts.ram_gib >= 0.0 { ", SSD" } else { "" }));
+        if self.cfg.mistral.is_some() && self.opts.mtp_window==0 {
+            bindings.push(format!("layers={}-{}",routed.start,routed.end));
+        }
         let allow_quant_wide = self.opts.gemm != crate::linear::GemmRoute::Bf16;
         let cc = crate::gpu::compute_capability();
         let wide_fp4 = i32::from(allow_quant_wide && cc >= (12, 0));
         let wide_a8 = i32::from(allow_quant_wide && cc == (8, 9));
         let defaults = format!("host_reserve_gib=2,wide_fp4={wide_fp4},wide_a8={wide_a8}");
         let engine = MoeEngine::bind(store, top_k, (0.0, 0.0), settings, placement, &defaults, &bindings,
-            || crate::expert_runtime::default_heat(dir))?;
+            || crate::expert_runtime::default_heat(if self.cfg.mistral.is_some(){store}else{dir}))?;
         let free_after = crate::gpu::mem_info()?.0;
         let gib_of = |b: usize| b as f64 / (1u64 << 30) as f64;
         stage.done(format!(
@@ -2211,23 +2276,24 @@ impl Model {
         for l in layers {
             proj_cols = proj_cols.max(l.mixer.projections()[0].n);
             match &l.mlp {
+                Mlp::Absent=>{},
                 Mlp::Moe { gate, shared, .. } => {
                     routed = true;
-                    proj_cols = proj_cols.max(gate.n);
+                    proj_cols = proj_cols.max(gate.n * if cfg.mistral.is_some(){2}else{1});
                     if let Some(shared) = shared {
                         shared_width = shared_width.max(shared.down.k);
                         inter = inter.max(shared.down.k);
                     }
                 }
-                Mlp::Dense { gu, .. } => {
+                Mlp::Dense { gu, down } => {
                     proj_cols = proj_cols.max(gu.n);
-                    inter = inter.max(gu.n / 2);
+                    inter = inter.max(down.k);
                 }
             }
         }
         let (heads, hd) = (d.heads, cfg.attn.head_dim);
         let (conv_ch, vh, vd) = match &cfg.gdn {
-            Some(g) => (2 * d.k_heads * g.k_dim + d.v_heads * g.v_dim, d.v_heads, g.v_dim),
+            Some(g) => (cfg.conv_channels(d.k_heads,d.v_heads), d.v_heads, g.v_dim),
             None => (0, 0, 0),
         };
         let topk = match cfg.mlp {
@@ -2237,7 +2303,8 @@ impl Model {
         let parts_prefill = unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, d.kv_heads as c_int, t as c_int, 1) } as usize;
         let parts_decode = unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, d.kv_heads as c_int, 1, 64) } as usize;
         let mut partial_rows = (t * parts_prefill).max(opts.max_seqs * parts_decode);
-        if cfg.qsa.is_some() {
+        let token_selection = cfg.qsa.is_some() || cfg.mistral.is_some();
+        if token_selection {
             // sparse attention: every row a one-token sequence, rows x splits <= max(rows, 4 x SMs / kv heads)
             let per_split = unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, d.kv_heads as c_int, 1, 1) } as usize;
             partial_rows = partial_rows.max(t.min(SPARSE_ROWS).max(opts.max_seqs).max(opts.verify_rows()) * per_split);
@@ -2273,11 +2340,11 @@ impl Model {
         let mut off_gdn = 0usize;
         let r_conv = alloc(&mut off_gdn, t * conv_ch * 2);
         let r_g = alloc(&mut off_gdn, t * vh * 4);
-        let r_beta = alloc(&mut off_gdn, t * vh * 4);
+        let r_beta = alloc(&mut off_gdn, t * vh * cfg.delta_updates() * 4);
         let r_core = alloc(&mut off_gdn, t * vh * vd * 2);
         let r_core_normed = alloc(&mut off_gdn, t * vh * vd * 2);
         let gdn_ws_bytes = cfg.gdn.as_ref().map_or(0, |g| unsafe {
-            sys::blz_gdn_prefill_workspace_bytes(t as c_int, d.v_heads as c_int, g.v_dim as c_int)
+            sys::blz_gdn_prefill_workspace_bytes((t * cfg.delta_updates()) as c_int, d.v_heads as c_int, g.v_dim as c_int)
         });
         let r_gdn_prefill_ws = alloc(&mut off_gdn, gdn_ws_bytes);
 
@@ -2289,12 +2356,13 @@ impl Model {
         let r_partial_ml = alloc(&mut off_attn, partial_rows * heads * 2 * 4);
         let r_qsa_q = cfg.qsa.as_ref().map(|q| alloc(&mut off_attn, t.max(head_rows) * q.heads * q.head_dim * 2));
         let r_qsa_scores = cfg.qsa.as_ref().map(|q| alloc(&mut off_attn, QSA_SCORE_ROWS * (ctx / q.compress_ratio + 1) * 4));
-        let r_qsa_table = cfg.qsa.as_ref().map(|_| alloc(&mut off_attn, t.max(head_rows) * QSA_TABLE_STRIDE * 4));
+        let r_qsa_table = token_selection.then(|| alloc(&mut off_attn, t.max(head_rows) * QSA_TABLE_STRIDE * 4));
 
+        let shortcut_overlap = cfg.mistral.is_some() && routed;
         let mut off_mlp = 0usize;
-        let r_ids = alloc(&mut off_mlp, t * topk * 4);
-        let r_weights = alloc(&mut off_mlp, t * topk * 4);
-        let r_moe_out = alloc(&mut off_mlp, shared_output);
+        let r_ids = (!shortcut_overlap).then(|| alloc(&mut off_mlp, t * topk * 4));
+        let r_weights = (!shortcut_overlap).then(|| alloc(&mut off_mlp, t * topk * 4));
+        let r_moe_out = (!shortcut_overlap).then(|| alloc(&mut off_mlp, shared_output));
         let r_shared = alloc(&mut off_mlp, shared_output);
         let r_shared_act = alloc(&mut off_mlp, t * inter * 2);
         let r_gu = alloc(&mut off_mlp, t * 2 * shared_width * 2);
@@ -2308,6 +2376,22 @@ impl Model {
         let arena = b(arena_bytes)?;
         let take = |(start, bytes): (usize, usize)| -> Result<DevBuf> {
             arena.slice(start, bytes).context("scratch arena slice out of bounds")
+        };
+        let (ids, weights, moe_latent, moe_out) = if let Some(plan) = cfg.mistral.as_ref().filter(|_| shortcut_overlap) {
+            // Dedicated buffers outside the mixer/attention arena so shortcut-routed MoE can safely overlap GDP/DSA.
+            (
+                b(t * topk * 4)?,
+                b(t * topk * 4)?,
+                Some(b(t * plan.latent * 2)?),
+                b(t * plan.latent * 2)?,
+            )
+        } else {
+            (
+                take(r_ids.unwrap())?,
+                take(r_weights.unwrap())?,
+                None,
+                take(r_moe_out.unwrap())?,
+            )
         };
 
         Ok(Work {
@@ -2324,9 +2408,10 @@ impl Model {
             q: take(r_q)?,
             gate: take(r_gate)?,
             attn: take(r_attn)?,
-            ids: take(r_ids)?,
-            weights: take(r_weights)?,
-            moe_out: take(r_moe_out)?,
+            ids,
+            weights,
+            moe_latent,
+            moe_out,
             shared: take(r_shared)?,
             shared_act: take(r_shared_act)?,
             gu: take(r_gu)?,
@@ -2335,7 +2420,7 @@ impl Model {
             gx: b(head_rows * h * 2)?,
             gres: b(head_rows * h * 2)?,
             gnormed: b(head_rows * h * 2)?,
-            streams: hcw.map(|c| b(t * c * 2)).transpose()?,
+            streams: hcw.or_else(|| cfg.mistral.as_ref().map(|p|p.streams*h)).map(|c| b(t * c * 2)).transpose()?,
             hnorm: hcw.map(|c| b(t * c * 2)).transpose()?,
             hc_t: cfg.hc.as_ref().map(|hc| b(t.max(head_rows) * hc.lowrank * 2)).transpose()?,
             hc_ws: cfg
@@ -2366,11 +2451,8 @@ impl Model {
             qsa_q: r_qsa_q.map(&take).transpose()?,
             qsa_scores: r_qsa_scores.map(&take).transpose()?,
             qsa_table: r_qsa_table.map(&take).transpose()?,
-            qsa_counts: cfg.qsa.as_ref().map(|_| b(t.max(head_rows) * 4)).transpose()?,
-            qsa_rows: cfg
-                .qsa
-                .as_ref()
-                .map(|_| DevBuf::from_slice(&(0..t.max(head_rows) as i32).collect::<Vec<i32>>()))
+            qsa_counts: token_selection.then(|| b(t.max(head_rows) * 4)).transpose()?,
+            qsa_rows: token_selection.then(|| DevBuf::from_slice(&(0..t.max(head_rows) as i32).collect::<Vec<i32>>()))
                 .transpose()?,
             logits: b(head_rows * logits_width(cfg.vocab, d.vocab, world, opts.full_logits) * 2)?,
             next: b(head_rows * 4)?,
@@ -2393,7 +2475,7 @@ impl Model {
 
     /// Context above which QSA selects (below it, the selection is every visible token: dense attention).
     pub fn qsa_budget(&self) -> usize {
-        self.cfg.qsa.as_ref().map_or(usize::MAX, |q| q.budget)
+        self.cfg.qsa.as_ref().map(|q|q.budget).or_else(||self.cfg.mistral.as_ref().map(|p|p.topk)).unwrap_or(usize::MAX)
     }
 
     /// Positions per request row of the KV table.
@@ -2462,7 +2544,7 @@ impl Model {
     fn state_buffers(&self, mut visit: impl FnMut(&DevBuf, usize) -> Result<()>) -> Result<()> {
         if let Some(g) = &self.cfg.gdn {
             let d = &self.dims;
-            let channels = 2 * d.k_heads * g.k_dim + d.v_heads * g.v_dim;
+            let channels = self.cfg.conv_channels(d.k_heads,d.v_heads);
             for (conv, rec) in self.conv_state.iter().zip(&self.rec_state) {
                 visit(conv, channels * (g.conv_kernel - 1) * 2)?;
                 visit(rec, d.v_heads * g.k_dim * g.v_dim * 4)?;
@@ -3078,6 +3160,7 @@ impl Model {
         let (w, s) = (&self.work, &self.stream);
         let out = self.score_logits.as_ref().unwrap();
         match &self.final_mix {
+            FinalMix::Wide(reader) => reader.run(self,t)?,
             FinalMix::Norm(norm) => check(
                 unsafe { sys::blz_rmsnorm(w.x.ptr(), w.residual.ptr(), norm.ptr(), self.cfg.rms_eps, t as c_int, self.cfg.hidden as c_int, 1, w.normed.ptr(), s.0) },
                 "final norm",
@@ -3224,16 +3307,21 @@ impl Model {
     fn attention(&self, a: &Attn, slot: usize, t: usize, spans: &[Span], sparse: bool, verify: bool, tree: bool) -> Result<()> {
         let (cfg, w, s, m) = (&self.cfg, &self.work, &self.stream, &self.meta);
         let (heads, kvh, hd) = (self.dims.heads, self.dims.kv_heads, cfg.attn.head_dim);
+        let plain=matches!(a.prep,AttentionPrep::Plain(_));
+        if let AttentionPrep::Plain(index)=&a.prep {index.run(self,slot,t,sparse)?;}
+        if plain { wide::round_mx(w.normed.ptr(),t*cfg.hidden,s)?; }
         let ld = a.qkv.n;
         a.qkv.run(&self.lin, w.normed.ptr(), cfg.hidden, t, w.proj.ptr(), ld, s)?;
         self.prefetch(&a.o, t)?;
-        let k: *mut u16 = w.proj.at(heads * 2 * hd);
-        let v: *const u16 = w.proj.at(heads * 2 * hd + kvh * hd);
+        let offset = heads * hd * if plain {1}else{2};
+        let k: *mut u16 = w.proj.at(offset);
+        let v: *const u16 = w.proj.at(offset + kvh * hd);
+        if let AttentionPrep::Gated{q_norm,k_norm}=&a.prep {
         if self.mrope_step.get() {
             check(
                 unsafe {
                     sys::blz_attn_prep_mrope(w.proj.ptr(), ld as i64, k, ld as i64, self.meta_ptr(m.positions), self.meta_ptr(m.pos_h),
-                                             self.meta_ptr(m.pos_w), self.mrope_comp.ptr(), a.q_norm.ptr(), a.k_norm.ptr(), cfg.rms_eps,
+                                             self.meta_ptr(m.pos_w), self.mrope_comp.ptr(), q_norm.ptr(), k_norm.ptr(), cfg.rms_eps,
                                              1, t as c_int, heads as c_int, kvh as c_int, hd as c_int, cfg.rope.rotary_dim as c_int,
                                              self.inv_freq.ptr(), self.rope_scale, w.q.ptr(), w.gate.ptr(), s.0)
                 },
@@ -3242,7 +3330,7 @@ impl Model {
         } else {
             check(
                 unsafe {
-                    sys::blz_attn_prep(w.proj.ptr(), ld as i64, k, ld as i64, self.meta_ptr(m.positions), a.q_norm.ptr(), a.k_norm.ptr(),
+                    sys::blz_attn_prep(w.proj.ptr(), ld as i64, k, ld as i64, self.meta_ptr(m.positions), q_norm.ptr(), k_norm.ptr(),
                                        cfg.rms_eps, 1, t as c_int, heads as c_int, kvh as c_int, hd as c_int,
                                        cfg.rope.rotary_dim as c_int, self.inv_freq.ptr(), self.rope_scale, w.q.ptr(),
                                        w.gate.ptr(), s.0)
@@ -3250,13 +3338,17 @@ impl Model {
                 "attn_prep",
             )?;
         }
+        } else {
+            let width=heads*hd*2;
+            check(unsafe{sys::cudaMemcpy2DAsync(w.q.ptr(),width,w.proj.ptr(),ld*2,width,t,sys::MEMCPY_D2D,s.0)},"extract plain queries")?;
+        }
         // BLAZE_DUMP: Q after norm and RoPE, the projection row with K (normed, RoPE) and V as they reach the cache
         // (scripts/kv_quant_study.py)
         self.dump(format_args!("q_{}", slot), w.q.ptr(), t, heads * hd)?;
         self.dump(format_args!("proj_{}", slot), w.proj.ptr(), t, ld)?;
         if let Some(dir) = &self.dump_dir {
             let meta = format!("{{\"heads\": {heads}, \"kv_heads\": {kvh}, \"head_dim\": {hd}, \"ld\": {ld}, \"k_offset\": {}, \
-                                \"v_offset\": {}, \"layers\": {}}}\n", heads * 2 * hd, heads * 2 * hd + kvh * hd, self.kv.len());
+                                \"v_offset\": {}, \"layers\": {}}}\n", offset, offset + kvh * hd, self.kv.len());
             let _ = std::fs::write(dir.join("attn_meta.json"), meta);
         }
         if let Some(kind) = self.kv_rotate {
@@ -3301,7 +3393,7 @@ impl Model {
             self.qsa_index(a, slot, t, spans, select, sparse, verify)?;
             select
         } else {
-            false
+            plain && sparse
         };
         if sparse {
             // every row attends to its selected slots: the selection table is a KV table of one-row "sequences"
@@ -3500,7 +3592,7 @@ impl Model {
                     }
                 }
             }
-            self.attn_gate(t)?;
+            if plain { wide::round_mx(w.attn.ptr(),t*heads*hd,s)?; } else {self.attn_gate(t)?;}
             a.o.run(&self.lin, w.attn.ptr(), heads * hd, t, w.x.ptr(), cfg.hidden, s)?;
             return Ok(());
         }
@@ -3519,7 +3611,7 @@ impl Model {
         unsafe { attention.enqueue(batch) }?;
         // (in the cache's rotated basis under --kv-rotate)
         self.dump(format_args!("attn_core_{}", slot), w.attn.ptr(), t, heads * hd)?;
-        self.attn_gate(t)?;
+        if plain { wide::round_mx(w.attn.ptr(),t*heads*hd,s)?; } else {self.attn_gate(t)?;}
         a.o.run(&self.lin, w.attn.ptr(), heads * hd, t, w.x.ptr(), cfg.hidden, s)?;
         Ok(())
     }
@@ -3668,6 +3760,7 @@ impl Model {
 
     fn prefetch_mlp(&self, layer: &Layer, t: usize) -> Result<()> {
         match &layer.mlp {
+            Mlp::Absent => Ok(()),
             Mlp::Dense { gu, .. } => self.prefetch(gu, t),
             Mlp::Moe { gate, .. } => self.prefetch(gate, t),
         }
@@ -3770,7 +3863,7 @@ impl Model {
         {
             let gc = self.cfg.gdn.as_ref().unwrap();
             let (kh, vh) = (self.dims.k_heads, self.dims.v_heads);
-            let channels = 2 * kh * gc.k_dim + vh * gc.v_dim;
+            let channels = self.cfg.conv_channels(kh,vh);
             let meta: *const i32 = self.commit_meta.at(k * 8 + 4);
             let n = *n_layers;
             check(
@@ -3782,9 +3875,10 @@ impl Model {
             )?;
             return check(
                 unsafe {
-                    sys::blz_gdn_recurrent_commit_batch(ptrs.at(0), ptrs.at(3 * n), ptrs.at(4 * n), ptrs.at(5 * n),
-                                                        n as c_int, meta, kh as c_int, vh as c_int,
-                                                        gc.k_dim as c_int, gc.v_dim as c_int, s.0)
+                    sys::blz_gdn_recurrent_commit_batch_ex(ptrs.at(0), ptrs.at(3 * n), ptrs.at(4 * n), ptrs.at(5 * n),
+                                                           n as c_int, meta, kh as c_int, vh as c_int,
+                                                           gc.k_dim as c_int, gc.v_dim as c_int,
+                                                           self.cfg.delta_updates() as c_int, s.0)
                 },
                 "commit recurrent batch",
             );
@@ -3797,9 +3891,10 @@ impl Model {
         let gc = self.cfg.gdn.as_ref().unwrap();
         let (w, s) = (&self.work, &self.stream);
         let (kh, vh) = (self.dims.k_heads, self.dims.v_heads);
-        let channels = 2 * kh * gc.k_dim + vh * gc.v_dim;
+        let channels = self.cfg.conv_channels(kh,vh);
         let seq_start: *const i32 = self.commit_meta.at(k * 8 + 4);
         let slots: *const i32 = self.commit_meta.at(k * 8 + 6);
+        let updates = self.cfg.delta_updates();
         for visit in &self.visits {
             let Mixer::Gdn(g) = &self.layers[visit.weight].mixer else { continue };
             let slot = visit.slot;
@@ -3811,14 +3906,25 @@ impl Model {
                 },
                 "commit conv",
             )?;
-            check(
-                unsafe {
-                    sys::blz_gdn_recurrent_ex(w.conv.ptr(), gg.ptr(), beta.ptr(), seq_start, slots, 1, 0, kh as c_int, vh as c_int,
-                                              gc.k_dim as c_int, gc.v_dim as c_int, self.rec_state[slot].ptr(), w.core.ptr(), 1,
-                                              s.0)
-                },
-                "commit recurrent",
-            )?;
+            if updates > 1 {
+                check(
+                    unsafe {
+                        sys::blz_gdn_multi_update(w.conv.ptr(), gg.ptr(), beta.ptr(), seq_start, slots, 1,
+                                                  kh as i32, vh as i32, gc.k_dim as i32, gc.v_dim as i32,
+                                                  updates as i32, self.rec_state[slot].ptr(), w.core.ptr(), 1, s.0)
+                    },
+                    "commit GDP recurrent",
+                )?;
+            } else {
+                check(
+                    unsafe {
+                        sys::blz_gdn_recurrent_ex(w.conv.ptr(), gg.ptr(), beta.ptr(), seq_start, slots, 1, 0, kh as c_int, vh as c_int,
+                                                  gc.k_dim as c_int, gc.v_dim as c_int, self.rec_state[slot].ptr(), w.core.ptr(), 1,
+                                                  s.0)
+                    },
+                    "commit recurrent",
+                )?;
+            }
         }
         Ok(())
     }
@@ -3830,8 +3936,7 @@ impl Model {
         g.in_proj.run(&self.lin, w.normed.ptr(), cfg.hidden, t, w.proj.ptr(), ld, s)?;
         self.prefetch(&g.out, t)?;
         let (kh, vh) = (self.dims.k_heads, self.dims.v_heads);
-        let key_dim = kh * gc.k_dim;
-        let channels = 2 * key_dim + vh * gc.v_dim;
+        let channels = cfg.conv_channels(kh,vh);
         let z: *const u16 = w.proj.at(channels);
         let b: *const u16 = w.proj.at(channels + vh * gc.v_dim);
         let a: *const u16 = w.proj.at(channels + vh * gc.v_dim + vh);
@@ -3869,6 +3974,21 @@ impl Model {
                 },
                 "gdn_conv",
             )?;
+        }
+        if let Some(p) = &cfg.mistral {
+            let u = p.updates as i32;
+            let (ws_ptr, ws_bytes) = if w.gdn_prefill_ws.bytes() > 0 {
+                (w.gdn_prefill_ws.ptr(), w.gdn_prefill_ws.bytes())
+            } else {
+                (null_mut(), 0)
+            };
+            check(unsafe{sys::blz_delta_gates(b,ld as i32,g.a_log.ptr(),g.dt_bias.ptr(),t as i32,vh as i32,u,g_out,beta_out,s.0)},"GDP gates")?;
+            check(unsafe{sys::blz_gdn_multi_update_ws(w.conv.ptr(),g_out,beta_out,self.meta_ptr(m.seq_start),self.meta_ptr(m.seq_slots),
+                seqs as i32,t as i32,kh as i32,vh as i32,gc.k_dim as i32,gc.v_dim as i32,u,self.rec_state[slot].ptr(),w.core.ptr(),
+                write,ws_ptr,ws_bytes,s.0)},"GDP recurrence")?;
+            check(unsafe{sys::blz_gated_rmsnorm(w.core.ptr(),(vh*gc.v_dim) as i64,z,ld as i64,g.norm.ptr(),cfg.rms_eps,
+                t as i32,vh as i32,gc.v_dim as i32,2,w.core_normed.ptr(),s.0)},"GDP gate before norm")?;
+            return g.out.run(&self.lin,w.core_normed.ptr(),vh*gc.v_dim,t,w.x.ptr(),cfg.hidden,s);
         }
         check(
             unsafe {
@@ -3918,6 +4038,7 @@ impl Model {
         let (cfg, w, s) = (&self.cfg, &self.work, &self.stream);
         let h = cfg.hidden;
         match &layer.mlp {
+            Mlp::Absent => Ok(()),
             Mlp::Moe { expert_slot, gate, shared } => {
                 let MlpConfig::Moe { experts, top_k, norm_topk, .. } = cfg.mlp else { unreachable!() };
                 gate.run(&self.lin, w.normed.ptr(), h, t, w.proj.ptr(), gate.n, s)?;

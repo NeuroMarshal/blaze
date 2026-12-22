@@ -109,6 +109,7 @@ pub(crate) fn compose(
         norm_topk: true,
     };
     Ok(crate::architecture::Composition {
+        mistral: None,
         layers,
         walk,
         mlp,

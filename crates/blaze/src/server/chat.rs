@@ -359,10 +359,10 @@ async fn run(st: Arc<AppState>, body: &mut Value) -> Checked<Response> {
     if body.get("skip_special_tokens").is_none() {
         let needs_think_markers = separate
             && st.cfg.reasoning_parser.is_some()
-            && (st.text.is_special_token("</think>") || st.text.is_special_token("<think>"));
+            && (st.text.is_special_token("</think>") || st.text.is_special_token("<think>") || st.text.is_special_token("[THINK]"));
         let needs_tool_markers = p.tools_enabled
             && st.cfg.tool_parser.is_some()
-            && (st.text.is_special_token("<tool_call>") || st.text.is_special_token("</tool_call>"));
+            && (st.text.is_special_token("<tool_call>") || st.text.is_special_token("</tool_call>") || st.text.is_special_token("[TOOL_CALLS]"));
         if needs_think_markers || needs_tool_markers {
             spec.skip_special = false;
         }

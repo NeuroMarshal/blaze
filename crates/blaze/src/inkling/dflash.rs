@@ -189,6 +189,7 @@ impl Draft {
             aux_row: 0,
             tokens: vec![i64::from(anchor)],
             pos0: position - 1,
+            mm: None,
         };
         let drafts = engine.run_target(
             &target,

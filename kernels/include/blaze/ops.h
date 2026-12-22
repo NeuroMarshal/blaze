@@ -136,6 +136,17 @@ cudaError_t blz_gdn_recurrent_commit_batch(const uint16_t* const* qkv_ptrs, cons
                                            const float* const* beta_ptrs, float* const* state_ptrs, int layers,
                                            const int32_t* meta, int k_heads, int v_heads, int dk, int dv,
                                            cudaStream_t stream);
+cudaError_t blz_gdn_recurrent_commit_batch_ex(const uint16_t* const* qkv_ptrs, const float* const* g_ptrs,
+                                              const float* const* beta_ptrs, float* const* state_ptrs, int layers,
+                                              const int32_t* meta, int k_heads, int v_heads, int dk, int dv,
+                                              int updates, cudaStream_t stream);
+cudaError_t blz_gdn_multi_update(const uint16_t* qkv, const float* g, const float* beta, const int32_t* starts,
+                                 const int32_t* slots, int seqs, int kh, int vh, int dk, int dv, int updates,
+                                 float* state, uint16_t* out, int commit, cudaStream_t stream);
+cudaError_t blz_gdn_multi_update_ws(const uint16_t* qkv, const float* g, const float* beta, const int32_t* starts,
+                                    const int32_t* slots, int seqs, int tokens, int kh, int vh, int dk, int dv,
+                                    int updates, float* state, uint16_t* out, int commit, void* workspace,
+                                    size_t workspace_bytes, cudaStream_t stream);
 
 // misc
 
@@ -178,6 +189,18 @@ cudaError_t blz_gemm_bf16(blz_gemm* g, const uint16_t* x, int64_t ldx, const uin
                           int m, int n, int k, cudaStream_t stream);
 cudaError_t blz_gemm_bf16_f32(blz_gemm* g, const uint16_t* x, int64_t ldx, const uint16_t* w, float* out, int64_t ldo,
                              int m, int n, int k, cudaStream_t stream);
+
+// Wide residual & clamped-ReLU2 fused ops (residual_ops.cu)
+cudaError_t blz_stream_read(const uint16_t* in, const float* coeff, int t, int c, int h, uint16_t* out, cudaStream_t s);
+cudaError_t blz_stream_write(uint16_t* in, const uint16_t* update, const float* coeff, int t, int c, int h, cudaStream_t s);
+cudaError_t blz_stream_read_rmsnorm(const uint16_t* streams, const float* r_coeff, const uint16_t* norm_w, float eps,
+                                    int t, int c, int h, int round_mx, uint16_t* out, cudaStream_t s);
+cudaError_t blz_stream_write_read_rmsnorm(uint16_t* streams, const uint16_t* update, const float* w_coeff,
+                                          const float* r_coeff, const uint16_t* norm_w, float eps, int t, int c, int h,
+                                          int round_mx, uint16_t* out, cudaStream_t s);
+cudaError_t blz_clamped_relu2(uint16_t* x, int t, int h, float cap, cudaStream_t s);
+cudaError_t blz_clamped_relu2_mx(uint16_t* x, int t, int h, float cap, cudaStream_t s);
+cudaError_t blz_round_mxfp8(uint16_t* x, int n, cudaStream_t s);
 
 #ifdef __cplusplus
 }

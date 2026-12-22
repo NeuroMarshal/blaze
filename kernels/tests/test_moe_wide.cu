@@ -204,10 +204,10 @@ std::vector<uint16_t> run_wide(const Bank& bank, const Layer& l, const Plan& p, 
       bt.a8 = a8;
       bt.native_fp4 = fp4;
       bt.tokens = l.T;
-      CHECK_CUDA(blz_wide_gate_up(&bt, nullptr));
+      CHECK_CUDA(blz_wide_gate_up_v2(bank.geo.relu2_cap, &bt, nullptr));
       CHECK_CUDA(blz_wide_h_encode(&bt, nullptr));
       if (a8) CHECK_CUDA(blz_wide_to_a8(bt.h_planes, bt.n_routes, I, nullptr));
-      CHECK_CUDA(blz_wide_down(&bt, nullptr));
+      CHECK_CUDA(blz_wide_down_v2(bank.geo.relu2_cap, &bt, nullptr));
     }
     CHECK_CUDA(blz_wide_combine(droute_of, dw, y, l.T, l.K, H, dout, nullptr));
   }
@@ -230,6 +230,18 @@ std::vector<uint16_t> run_wide(const Bank& bank, const Layer& l, const Plan& p, 
 int main() {
   std::mt19937 rng(11);
   int fail = 0;
+  {
+    Bank bank = make_bank({768, 4096, expert::Layout::UpDown, 16}, 12, rng);
+    for (int t : {1, 3, 4, 16, 17, 63, 64, 65}) {
+      Layer l = make_layer(t, 2, bank.n, bank.geo.hidden, 0.8, rng);
+      const auto ref = reference(bank, t, 2, l.x, l.ids, l.w);
+      double ms;
+      auto out = run_wide(bank, l, plan_layer(bank, l, 1), 0, &ms);
+      std::printf("UpDown T=%d exact=%d\n", t, int(out == ref));
+      fail += out != ref;
+    }
+    cudaFree(bank.dev), cudaFree(bank.dmult);
+  }
   const bool native = blz_nvfp4_gemm_w4a4_supported();
   {
     Bank bank = make_bank(expert::kFlashNext, 24, rng);

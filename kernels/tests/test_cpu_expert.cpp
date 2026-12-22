@@ -172,6 +172,7 @@ static void test_q8(int ncols) {
 
 int main(int argc, char** argv) {
   test_exact({256, 64});
+  test_exact({768, 4096, expert::Layout::UpDown, 16});
   test_exact(expert::kFlashNext);
   for (int c : {1, 4, 8}) test_q8(c);
   if (argc > 1) {  // test_cpu_expert CPU_LIST: pinned workers, 1..8 columns

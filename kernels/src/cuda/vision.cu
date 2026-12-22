@@ -135,10 +135,60 @@ __global__ void qkv_rope_kernel(const uint16_t* __restrict__ qkv, const uint16_t
   }
 }
 
+// Pixtral qkv split + 2D complex rotary (row-major patches, adjacent complex pairs (2p, 2p+1), no bias)
+__global__ void pixtral_qkv_rope_kernel(const uint16_t* __restrict__ qkv, int grid_w, int heads, int head_dim, float theta,
+                                        uint16_t* __restrict__ q, uint16_t* __restrict__ k, uint16_t* __restrict__ v,
+                                        int64_t items) {
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int64_t item = int64_t(blockIdx.x) * (blockDim.x / 32) + warp;
+  if (item >= items) return;
+  const int64_t i = item / heads;
+  const int h = int(item % heads);
+  const int row = int(i / grid_w), col = int(i % grid_w);
+  const int half = head_dim / 2;
+  const int quarter = head_dim / 4;
+  const int64_t width = int64_t(heads) * head_dim;
+  const uint16_t* base = qkv + i * 3 * width + int64_t(h) * head_dim;
+  for (int p = lane; p < half; p += 32) {
+    const bool is_row = p < quarter;
+    const float pos = float(is_row ? row : col);
+    const int freq_idx = is_row ? (4 * p) : (4 * (p - quarter) + 2);
+    const float inv_freq = 1.0f / powf(theta, float(freq_idx) / float(head_dim));
+    float s, c;
+    sincosf(pos * inv_freq, &s, &c);
+    for (int t = 0; t < 2; ++t) {
+      const uint16_t* src = base + int64_t(t) * width;
+      uint16_t* dst = (t == 0 ? q : k) + i * width + int64_t(h) * head_dim;
+      const float re = bf(src[2 * p]), im = bf(src[2 * p + 1]);
+      dst[2 * p] = to_bf(re * c - im * s);
+      dst[2 * p + 1] = to_bf(re * s + im * c);
+    }
+  }
+  for (int d = lane; d < head_dim; d += 32) {
+    v[i * width + int64_t(h) * head_dim + d] = base[2 * width + d];
+  }
+}
+
+__global__ void pixtral_merge_kernel(const uint16_t* __restrict__ x, int grid_w, int merge, int dim, int64_t total,
+                                     uint16_t* __restrict__ out) {
+  const int mw = grid_w / merge;
+  const int mm = merge * merge;
+  const int64_t row_elems = int64_t(dim) * mm;
+  for (int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += int64_t(gridDim.x) * blockDim.x) {
+    const int64_t m = idx / row_elems;
+    const int rem = int(idx % row_elems);
+    const int d = rem / mm;
+    const int sub = rem % mm;
+    const int br = int(m / mw), bc = int(m % mw);
+    const int r = br * merge + sub / merge;
+    const int c = bc * merge + sub % merge;
+    out[idx] = x[(int64_t(r) * grid_w + c) * dim + d];
+  }
+}
+
 // attention
 
 constexpr int kBQ = 64;   // queries per block (4 warps x 16 rows)
-constexpr int kBK = 64;   // keys per tile
 
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, int bytes) {
   const uint32_t s = uint32_t(__cvta_generic_to_shared(smem));
@@ -168,7 +218,7 @@ __device__ __forceinline__ uint32_t pack_bf(float lo, float hi) { return uint32_
 
 // Flash-style softmax attention, grid (query tiles, heads), 4 warps of 16 query rows. K and V tiles double-buffered
 // through cp.async; the score tile lives in registers and is reused as the A operand of P V.
-template <int kD>
+template <int kD, int kBK = 64>
 __global__ void __launch_bounds__(128) attention_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                                                         const uint16_t* __restrict__ v, uint16_t* __restrict__ o, int n,
                                                         int heads, float scale_log2) {
@@ -330,7 +380,7 @@ __device__ __forceinline__ float gelu_erf(float x) { return 0.5f * x * (1.0f + e
 
 __global__ void bias_act_kernel(uint16_t* __restrict__ x, const uint16_t* __restrict__ bias, int64_t total, int dim, int act) {
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += int64_t(gridDim.x) * blockDim.x) {
-    float v = rbf(bf(x[i]) + bf(bias[i % dim]));
+    float v = bias ? rbf(bf(x[i]) + bf(bias[i % dim])) : bf(x[i]);
     if (act == 1) v = gelu_tanh(v);
     else if (act == 2) v = gelu_erf(v);
     x[i] = to_bf(v);
@@ -372,10 +422,29 @@ extern "C" cudaError_t blz_vis_attention(const uint16_t* q, const uint16_t* k, c
   const dim3 grid(unsigned((n + kBQ - 1) / kBQ), unsigned(heads));
   const float scale_log2 = 1.4426950408889634f / sqrtf(float(head_dim));
   switch (head_dim) {
-    case 64: attention_kernel<64><<<grid, 128, 0, stream>>>(q, k, v, o, n, heads, scale_log2); break;
-    case 72: attention_kernel<72><<<grid, 128, 0, stream>>>(q, k, v, o, n, heads, scale_log2); break;
+    case 64: attention_kernel<64, 64><<<grid, 128, 0, stream>>>(q, k, v, o, n, heads, scale_log2); break;
+    case 72: attention_kernel<72, 64><<<grid, 128, 0, stream>>>(q, k, v, o, n, heads, scale_log2); break;
+    case 128: attention_kernel<128, 32><<<grid, 128, 0, stream>>>(q, k, v, o, n, heads, scale_log2); break;
     default: return cudaErrorInvalidValue;
   }
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_vis_pixtral_qkv_rope(const uint16_t* qkv, int grid_h, int grid_w, int heads, int head_dim,
+                                                float theta, uint16_t* q, uint16_t* k, uint16_t* v, cudaStream_t stream) {
+  if (grid_h <= 0 || grid_w <= 0 || heads <= 0 || head_dim <= 0 || head_dim % 4 != 0) return cudaErrorInvalidValue;
+  const int64_t items = int64_t(grid_h) * grid_w * heads;
+  pixtral_qkv_rope_kernel<<<unsigned((items + 3) / 4), 128, 0, stream>>>(qkv, grid_w, heads, head_dim, theta, q, k, v, items);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_vis_pixtral_merge(const uint16_t* x, int grid_h, int grid_w, int merge, int dim, uint16_t* out,
+                                             cudaStream_t stream) {
+  if (grid_h <= 0 || grid_w <= 0 || merge <= 0 || dim <= 0 || grid_h % merge != 0 || grid_w % merge != 0) {
+    return cudaErrorInvalidValue;
+  }
+  const int64_t total = int64_t(grid_h) * grid_w * dim;
+  pixtral_merge_kernel<<<grid_for(total, 256), 256, 0, stream>>>(x, grid_w, merge, dim, total, out);
   return cudaGetLastError();
 }
 

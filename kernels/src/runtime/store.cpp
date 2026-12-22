@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -35,22 +36,37 @@ constexpr Format kFormats[] = {{"weight_packed", "weight_scale", "weight_global_
 ExpertStore::ExpertStore(const std::string& model_dir, const std::string& prefix_hint, size_t chunk_bytes,
                          const std::string& extra_dir)
     : st_(std::make_unique<SafetensorsDir>(model_dir)) {
-  if ((packed_ = st_->find("blaze.rg16_v1.records"))) {
+  const bool v2 = st_->find("blaze.rg16_v2.records") != nullptr;
+  const std::string version = v2 ? "blaze.rg16_v2." : "blaze.rg16_v1.";
+  if ((packed_ = st_->find(version + "records"))) {
     const auto& dims = packed_->shape;
-    const auto& scales = st_->at("blaze.rg16_v1.multipliers");
-    const auto& geometry = st_->at("blaze.rg16_v1.geometry");
+    const auto& scales = st_->at(version + "multipliers");
+    const auto& geometry = st_->at(version + "geometry");
     if (!extra_dir.empty() || packed_->dtype != "U8" || dims.size() != 3 ||
         dims[0] <= 0 || dims[0] > std::numeric_limits<int>::max() ||
         dims[1] <= 0 || dims[1] > std::numeric_limits<int>::max() ||
         scales.dtype != "F32" || scales.shape != std::vector<int64_t>{dims[0], dims[1], 3} ||
-        geometry.dtype != "I32" || geometry.shape != std::vector<int64_t>{2})
+        geometry.dtype != "I32" || geometry.shape != std::vector<int64_t>{v2 ? 6 + dims[0] : 2})
       throw std::runtime_error("blaze: invalid rg16 expert store");
-    int32_t dimensions[2];
-    st_->read(geometry, dimensions, sizeof(dimensions));
+    std::vector<int32_t> dimensions(geometry.shape[0]);
+    if (geometry.bytes() != dimensions.size() * sizeof(int32_t))
+      throw std::runtime_error("blaze: invalid rg16 geometry bytes");
+    st_->read(geometry, dimensions.data(), geometry.bytes());
+    layers_ = main_layers_ = int(dims[0]);
     geo_ = {dimensions[0], dimensions[1]};
+    if (v2) {
+      main_layers_ = dimensions[5];
+      if (dimensions[2] != 1 || dimensions[3] != 1 || main_layers_ <= 0 || main_layers_ > layers_)
+        throw std::runtime_error("blaze: unsupported rg16 layout or activation");
+      geo_.layout = expert::Layout::UpDown;
+      std::memcpy(&geo_.relu2_cap, &dimensions[4], sizeof(float));
+      for (int l = 0; l < layers_; ++l) {
+        if (dimensions[6+l] < 0 || (l && l != main_layers_ && dimensions[6+l] <= dimensions[5+l]))
+          throw std::runtime_error("blaze: invalid rg16 source order");
+      }
+    }
     if (!geo_.valid() || geo_.inter > std::numeric_limits<int>::max() / 2)
       throw std::runtime_error("blaze: invalid rg16 expert geometry");
-    layers_ = main_layers_ = int(dims[0]);
     experts_ = int(dims[1]);
     prefix_ = "rg16";
     init_geometry(chunk_bytes);
@@ -60,6 +76,11 @@ ExpertStore::ExpertStore(const std::string& model_dir, const std::string& prefix
       throw std::runtime_error("blaze: invalid rg16 expert record length");
     mult_.resize(n * 3);
     st_->read(scales, mult_.data(), scales.bytes());
+    for (size_t j = 0; j < mult_.size(); ++j) {
+      const float m = mult_[j];
+      if (!std::isfinite(m) || m < 0 || (v2 && (m == 0 || (j % 3 == 1 && m != 1))))
+        throw std::runtime_error("blaze: invalid rg16 multiplier");
+    }
     return;
   }
   // Find "<prefix>0.mlp.experts.0.gate_proj.<codes>" with U8 codes: the prefix of the decoder layers (the MTP block's

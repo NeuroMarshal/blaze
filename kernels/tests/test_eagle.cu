@@ -352,12 +352,12 @@ int main() {
     std::printf("candidate merge invalid: %s\n", ok ? "ok" : "FAIL");
     fails += !ok;
   }
-  // 1-bit binary LM-head pack + 2-stage full-vocab argmax (exact top-1 match & latency benchmark at Qwen4 248320x2048).
-  {
-    const int vocab = 248320, dim = 2048, rows = 2;
+  // 1-bit binary LM-head pack + 2-stage full-vocab argmax (Qwen4 248320x2048 + Mistral5 262144x3072).
+  for (auto [vocab, dim] : std::vector<std::pair<int, int>>{{248320, 2048}, {262144, 3072}}) {
+    const int rows = 2;
     std::vector<uint16_t> tbl(size_t(vocab) * dim);
     for (size_t i = 0; i < tbl.size(); ++i) tbl[i] = bf(n01(rng) * 0.02f);
-    // Construct queries pointing near two arbitrary vocab rows (one low ASCII, one high Cyrillic 220K+)
+    // Construct queries pointing near two arbitrary vocab rows (one low ASCII, one high 220K+)
     const int targets[2] = {17, 223456};
     std::vector<uint16_t> h(size_t(rows) * dim);
     for (int r = 0; r < rows; ++r) {
@@ -418,7 +418,7 @@ int main() {
     check(cudaEventSynchronize(e1), "sync1");
     float ms = 0.0f;
     check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
-    std::printf("binary_lm_head (248320x2048, cands=%d): %d mismatches, %.1f us/row %s\n", c_stride, bad, ms * 10.0f,
+    std::printf("binary_lm_head (%dx%d, cands=%d): %d mismatches, %.1f us/row %s\n", vocab, dim, c_stride, bad, ms * 10.0f,
                 bad ? "FAIL" : "ok");
     fails += bad;
     cudaEventDestroy(e0), cudaEventDestroy(e1);

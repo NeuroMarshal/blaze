@@ -127,6 +127,8 @@ pub struct DraftItem {
     pub pos0: usize,
     /// Absolute position of the first target activation written to this sequence's draft KV.
     pub history_start: usize,
+    /// Optional multimodal embeddings for prompt rows that overlap an image.
+    pub mm: Option<std::sync::Arc<crate::mm::MmInput>>,
 }
 
 impl DraftItem {

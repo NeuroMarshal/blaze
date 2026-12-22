@@ -98,6 +98,7 @@ pub(super) fn decoder(_: &Value, t: &Value, n: usize, attention: LayerKind, attn
         Ok(QsaConfig { heads, head_dim: need(t, "indexer_head_dim")?, budget, compress_ratio: ratio })
     }).transpose()?;
     Ok(Composition {
+        mistral: None,
         layers,
         walk,
         mlp,

@@ -105,6 +105,21 @@ __attribute__((target("avx2,fma"))) void group_sums(const uint8_t* unit0, int bl
 
   const uint8_t* unit = unit0;
   for (int b = 0; b < blocks; ++b, unit += expert::kUnitBytes) {
+    const int k0 = 16 * b;
+    // Skip empty 16-element activation blocks (common with clamped ReLU^2 down_proj) without reading weight bytes.
+    bool any_nz = false;
+    for (int c = 0; c < ncols; ++c) {
+      const Column& col = cols[c];
+      const __m128i m = _mm_or_si128(
+          _mm_or_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(col.lo + k0)),
+                       _mm_loadu_si128(reinterpret_cast<const __m128i*>(col.mid + k0))),
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(col.hi + k0)));
+      if (!_mm_testz_si128(m, m)) {
+        any_nz = true;
+        break;
+      }
+    }
+    if (!any_nz) continue;
     _mm_prefetch(reinterpret_cast<const char*>(unit + 8 * expert::kUnitBytes), _MM_HINT_T0);
     _mm_prefetch(reinterpret_cast<const char*>(unit + 8 * expert::kUnitBytes + 64), _MM_HINT_T0);
     _mm_prefetch(reinterpret_cast<const char*>(unit + 8 * expert::kUnitBytes + 128), _MM_HINT_T0);
@@ -118,7 +133,6 @@ __attribute__((target("avx2,fma"))) void group_sums(const uint8_t* unit0, int bl
     }
     const __m128i sb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(unit + expert::kUnitCodeBytes));
     const __m256i s_lo = s_hat8(sb), s_hi = s_hat8(_mm_srli_si128(sb, 8));
-    const int k0 = 16 * b;
     for (int c = 0; c < ncols; ++c) {
       const Column& col = cols[c];
       __m256i l0 = _mm256_setzero_si256(), m0 = l0, h0 = l0, l1 = l0, m1 = l0, h1 = l0;
@@ -194,6 +208,16 @@ __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int
     for (auto& a : acc[c]) a = _mm256_setzero_si256();
   const uint8_t* unit = unit0;
   for (int b = 0; b < blocks; ++b, unit += expert::kUnitBytes) {
+    const int k0 = 16 * b;
+    bool any_nz = false;
+    for (int c = 0; c < ncols; ++c) {
+      const __m128i qv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cols[c].q + k0));
+      if (!_mm_testz_si128(qv, qv)) {
+        any_nz = true;
+        break;
+      }
+    }
+    if (!any_nz) continue;
     _mm_prefetch(reinterpret_cast<const char*>(unit + 8 * expert::kUnitBytes), _MM_HINT_T0);
     _mm_prefetch(reinterpret_cast<const char*>(unit + 8 * expert::kUnitBytes + 64), _MM_HINT_T0);
     _mm_prefetch(reinterpret_cast<const char*>(unit + 8 * expert::kUnitBytes + 128), _MM_HINT_T0);
@@ -207,7 +231,6 @@ __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int
     }
     const __m128i sb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(unit + expert::kUnitCodeBytes));
     const __m256i s_lo = s_hat8(sb), s_hi = s_hat8(_mm_srli_si128(sb, 8));
-    const int k0 = 16 * b;
     for (int c = 0; c < ncols; ++c) {
       const QColumn& col = cols[c];
       __m256i p0 = _mm256_setzero_si256(), p1 = p0;
@@ -279,6 +302,11 @@ void expert_forward(const uint8_t* record, const expert::Multipliers& m, const u
     for (int i = 0; i < I; ++i) {
       if (cols[c].emax < 0) {
         h[i] = canon::kCanonicalNaN;
+        continue;
+      }
+      if (geo.ungated()) {
+        const auto x1 = canon::a16_row_output(s.sums[size_t(i) * ncols + c], cols[c].emax, m.gate);
+        h[i] = canon::clamped_relu2_bf16(x1, geo.relu2_cap);
         continue;
       }
       const uint16_t gv = canon::a16_row_output(s.sums[size_t(2 * i) * ncols + c], cols[c].emax, m.gate);

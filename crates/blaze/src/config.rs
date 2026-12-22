@@ -101,6 +101,7 @@ use crate::architecture::Architecture;
 
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
+    pub(crate) mistral: Option<crate::architecture::mistral::Plan>,
     pub architecture: String,
     checkpoint_layout: &'static Architecture,
     pub hidden: usize,
@@ -158,6 +159,14 @@ pub(crate) fn need(v: &Value, key: &str) -> Result<usize> {
 }
 
 impl ModelConfig {
+    pub(crate) fn delta_updates(&self) -> usize { self.mistral.as_ref().map_or(1, |p| p.updates) }
+
+    pub(crate) fn conv_channels(&self, kh:usize, vh:usize) -> usize {
+        let Some(g)=&self.gdn else { return 0 };
+        let u=self.delta_updates();
+        (1+u)*kh*g.k_dim + u*vh*g.v_dim
+    }
+
     pub(crate) fn chat_adapters(&self, path: &Path, text: &crate::text::Text, vision: bool) -> crate::server::ChatAdapters {
         (self.checkpoint_layout.chat)(path, text, vision)
     }
@@ -193,7 +202,7 @@ impl ModelConfig {
     pub(crate) fn tensor_shards(&self, rank: usize, ranks: usize) -> Result<TensorShards> {
         let partition = self.checkpoint_layout.partition;
         if ranks > 1 && partition == TensorPartition::Decoder {
-            anyhow::ensure!(!matches!(self.mlp, MlpConfig::Moe { .. }), "--tp {ranks}: HybridMoE has no tensor-sharded expert binding");
+            anyhow::ensure!(!matches!(self.mlp, MlpConfig::Moe { .. }) || self.mistral.is_some(), "--tp {ranks}: HybridMoE has no tensor-sharded expert binding");
             anyhow::ensure!(self.qsa.is_none(), "--tp {ranks}: QSA indexer has no tensor-sharded binding");
             anyhow::ensure!(self.hc.is_none(), "--tp {ranks}: hyper-connection mixing requires complete residual streams");
         }
@@ -234,12 +243,18 @@ impl ModelConfig {
     }
 
     pub(crate) fn read_json(dir: &Path) -> Result<Value> {
-        let path = dir.join("config.json");
+        let mut path = dir.join("config.json");
+        if !path.try_exists()? && dir.join("params.json").try_exists()? { path = dir.join("params.json"); }
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
     pub fn from_json(root: &Value) -> Result<Self> {
+        let normalized;
+        let root = if root.get("layer_naming_convention").is_some() && root.get("hybrid_layer_pattern").is_some() {
+            normalized = crate::architecture::mistral::normalize(root.clone())?;
+            &normalized
+        } else { root };
         let (layout, architecture) = Architecture::resolve(root)?;
         let t = root.get("text_config").unwrap_or(root).clone();
         let hidden = need(&t, "hidden_size")?;
@@ -252,7 +267,7 @@ impl ModelConfig {
             head_dim: usize_of(&t, "head_dim").unwrap_or(hidden / heads),
         };
         let crate::architecture::Composition {
-            layers, walk, inkling_loop, mlp, gdn, rope, hc, ple, qsa, max_positions, mtp_layers,
+            mistral, layers, walk, inkling_loop, mlp, gdn, rope, hc, ple, qsa, max_positions, mtp_layers,
         } = (layout.compose)(root, &t, n, layout.attention, &attn)?;
         let has_relative = layers.contains(&LayerKind::Relative);
         anyhow::ensure!(
@@ -265,6 +280,7 @@ impl ModelConfig {
         Ok(Self {
             architecture: architecture.to_owned(),
             checkpoint_layout: layout,
+            mistral,
             hidden,
             layers,
             walk,
@@ -297,6 +313,10 @@ impl ModelConfig {
     pub(crate) fn routed_layers(&self, weights: &crate::weights::Checkpoint) -> Result<Vec<usize>> {
         if !matches!(self.mlp, MlpConfig::Moe { .. }) {
             return Ok(Vec::new());
+        }
+        if let Some(plan) = &self.mistral {
+            return Ok(plan.blocks.iter().enumerate().filter_map(|(i,b)|
+                matches!(b.ffn, Some(crate::architecture::mistral::Ffn::Routed(_))).then_some(i)).collect());
         }
         (self.checkpoint_layout.routed_layers)(weights, self.layers.len())
     }

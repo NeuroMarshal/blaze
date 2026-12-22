@@ -44,6 +44,7 @@ pub enum OneOrMany<T> {
 /// legacy SGLang conversation template.
 #[derive(Clone)]
 pub enum ChatFormatter {
+    Tekken,
     HuggingFace {
         formatter: PromptFormatter,
         thinking: ThinkingTemplates,
@@ -110,7 +111,7 @@ impl ChatFormatter {
                         message: error.to_string(),
                     })
             }
-            ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41 => {
+            ChatFormatter::Tekken | ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41 => {
                 // Typed messages serialize straight to JSON, skipping minijinja.
                 let messages = match request.typed_messages() {
                     Some(messages) => serde_json::to_value(messages),
@@ -155,6 +156,7 @@ impl ChatFormatter {
     ) -> Result<(RenderedPrompt, String), TemplateError> {
         let text = |(prompt, prefix)| (RenderedPrompt::text(prompt), prefix);
         match self {
+            ChatFormatter::Tekken => models::mistral::render(request, default_kwargs).map(text),
             ChatFormatter::DeepSeekV4(profile) => {
                 render_deepseek_v4(*profile, request, default_kwargs).map(text)
             }
@@ -181,6 +183,7 @@ impl ChatFormatter {
         match self {
             ChatFormatter::HuggingFace { .. }
             | ChatFormatter::KimiK25 { .. }
+            | ChatFormatter::Tekken
             | ChatFormatter::DeepSeekV4(_)
             | ChatFormatter::DeepSeekV41
             | ChatFormatter::Glm53(_)
@@ -230,7 +233,7 @@ impl ChatFormatter {
             }
             // `template_detection`'s `glm53_always_think`.
             ChatFormatter::Glm53(_) => Some(true),
-            ChatFormatter::Legacy(_) => None,
+            ChatFormatter::Tekken | ChatFormatter::Legacy(_) => None,
         }
     }
 }
