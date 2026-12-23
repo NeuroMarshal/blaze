@@ -22,6 +22,7 @@ pub(super) struct Cache {
     query: DevBuf,
     weights: DevBuf,
     scores: DevBuf,
+    scores_u32s: usize,
 }
 
 impl Cache {
@@ -49,13 +50,16 @@ impl Cache {
         for _ in 0..count {
             layers.push([alloc(capacity * DIM)?, alloc(capacity * 4)?]);
         }
+        // Keep >= 64 MiB score scratch (same footprint as TILE=16 at 1M) so shorter contexts batch hundreds of prefill rows at once.
+        let scores_u32s = (TILE * capacity.min(cfg.max_positions)).max(16 * 1024 * 1024);
         Ok(Some(Self {
             layers,
             normed: alloc(rows * cfg.hidden * 2)?,
             key: alloc(rows * DIM * 2)?,
             query: alloc(rows * p.index_heads * DIM * 2)?,
             weights: alloc(rows * p.index_heads * 2)?,
-            scores: alloc(TILE * capacity.min(cfg.max_positions) * 4)?,
+            scores: alloc(scores_u32s * 4)?,
+            scores_u32s,
         }))
     }
 }
@@ -86,7 +90,7 @@ impl Index {
         })
     }
 
-    pub(super) fn run(&self, m: &Model, slot: usize, t: usize, sparse: bool) -> Result<()> {
+    pub(super) fn run(&self, m: &Model, slot: usize, t: usize, spans: &[Span], sparse: bool) -> Result<()> {
         let (w, s, h) = (&m.work, &m.stream, m.cfg.hidden);
         let cache = m.dsa.as_ref().context("missing DSA state")?;
         let [keys, scales] = &cache.layers[slot];
@@ -141,25 +145,37 @@ impl Index {
         self.weights
             .run(&m.lin, w.normed.ptr(), h, t, cache.weights.ptr(), heads, s)?;
         let budget = m.qsa_budget();
-        for r in (0..t).step_by(TILE) {
+        let ctx_stride = m.ctx_stride();
+        // Decode/verify (t <= TILE) stays CUDA-graph safe with fixed stride; eager prefill (t > TILE) packs the
+        // score scratch tightly to the step's max kv_len so select_tokens saturates all SMs in a handful of waves.
+        let (scratch_stride, tile) = if t > TILE {
+            let max_len = spans.iter().map(|sp| sp.kv_len).max().unwrap_or(ctx_stride).clamp(1, ctx_stride);
+            let rows_fit = ((cache.scores_u32s / max_len) & !15usize).clamp(TILE, t);
+            (max_len, rows_fit)
+        } else {
+            (ctx_stride, TILE)
+        };
+        for r in (0..t).step_by(tile) {
             check(
                 unsafe {
-                    sys::blz_dsa_select(
+                    sys::blz_dsa_select_window(
                         cache.query.at(r * heads * DIM),
                         cache.weights.at(r * heads),
                         heads as i32,
                         keys.ptr(),
                         scales.ptr(),
                         m.req_to_token.ptr(),
-                        m.ctx_stride() as i32,
+                        ctx_stride as i32,
                         m.meta_ptr::<i32>(m.meta.tok_row).add(r),
                         m.meta_ptr::<i64>(m.meta.positions).add(r),
                         budget as i32,
+                        0,
+                        scratch_stride as i32,
                         cache.scores.ptr(),
                         w.qsa_table.as_ref().unwrap().at(r * QSA_TABLE_STRIDE),
                         QSA_TABLE_STRIDE as i32,
                         w.qsa_counts.as_ref().unwrap().at(r),
-                        (t - r).min(TILE) as i32,
+                        (t - r).min(tile) as i32,
                         s.0,
                     )
                 },

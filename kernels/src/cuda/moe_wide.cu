@@ -182,56 +182,126 @@ __device__ __forceinline__ uint32_t scale_word(const uint8_t* p, int stride) {
   return uint32_t(p[0]) | (uint32_t(p[stride]) << 8) | (uint32_t(p[2 * stride]) << 16) |
          (uint32_t(p[3 * stride]) << 24);
 }
+
+__device__ __forceinline__ void wide_cp_async16(void* dst, const void* src, bool valid) {
+  const uint32_t d = uint32_t(__cvta_generic_to_shared(dst));
+  const int n = valid ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src), "r"(n));
+}
+
+__device__ __forceinline__ void wide_cp_async4(void* dst, const void* src, bool valid) {
+  const uint32_t d = uint32_t(__cvta_generic_to_shared(dst));
+  const int n = valid ? 4 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(d), "l"(src), "r"(n));
+}
 #endif
 
+// 8-warp (4 M-warps x 2 N-warps) SM120a native FP4 wide projection: 64 weight rows x up to 128 route columns per CTA.
+// Cooperative 3-stage cp.async streams gathered activation blocks into bank-free shared memory once for all 4 M-warps,
+// cutting HBM weight reads by up to 4x and eliminating redundant activation gathers across warps.
 template <bool Down, bool Capped>
-__global__ void __launch_bounds__(32 * kWarps) native_fp4_project(WideBatch bt) {
+__global__ void __launch_bounds__(256) native_fp4_project(WideBatch bt) {
 #ifdef BLZ_FP4_MMA
   const int2 tile = bt.tiles[blockIdx.y];
   if (tile.x < 0) return;
   const blz_wide_item it = bt.items[tile.x];
   const auto geo = expert::Geometry::from_cap(bt.hidden, bt.inter, bt.relu2_cap);
-  const int group = blockIdx.x * kWarps + threadIdx.x / 32;
-  if (group >= (Down ? geo.d_groups() : geo.gu_groups())) return;
-  const int lane = threadIdx.x & 31, row = lane / 4, lane_k = lane & 3;
+  const int max_groups = Down ? geo.d_groups() : geo.gu_groups();
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int wm = warp >> 1, wn = warp & 1;
+  const int group = blockIdx.x * kWarps + wm;
+  const int row = lane >> 2, lane_k = lane & 3;
   const int inner = Down ? bt.inter : bt.hidden;
-  const int blocks = inner / 16;
-  const int columns = min(BLZ_WIDE_TILE_COLS, it.ncols - tile.y);
-  const int ntiles = (columns + 7) / 8;
-  const uint8_t* x_codes = Down ? bt.h_planes : bt.x_planes;
-  const uint8_t* x_scales = x_codes + size_t(Down ? bt.n_routes : bt.tokens) * (inner / 2);
-  const float* x_outer = reinterpret_cast<const float*>(Down ? bt.h_emax : bt.x_emax);
-  const uint8_t* weights = it.record + (Down ? geo.gu_bytes() : 0) + expert::unit_offset(group, 0, blocks);
-  int input_rows[kNTiles];
-#pragma unroll
-  for (int nt = 0; nt < kNTiles; ++nt) {
-    const int route = it.route_begin + tile.y + min(nt * 8 + row, columns - 1);
-    input_rows[nt] = Down ? route - bt.route0 : bt.route_token[route];
+  const int blocks = inner >> 4;
+  const int steps = blocks >> 2;
+  const int tile_cols = bt.native_fp4 > 1 ? min(bt.native_fp4, BLZ_WIDE_FP4_TILE_COLS) : BLZ_WIDE_TILE_COLS;
+  const int columns = min(tile_cols, it.ncols - tile.y);
+  if (columns <= 0) return;
+  const int col_base = wn * 64;
+  const int w_cols = max(0, min(64, columns - col_base));
+  const int w_ntiles = (w_cols + 7) >> 3;
+  const bool active = group < max_groups && w_ntiles > 0;
+
+  constexpr int kStages = 3;
+  constexpr int kCols = BLZ_WIDE_FP4_TILE_COLS;  // 128
+  constexpr int kBRow = 48;                      // 32B codes + 16B bank-conflict-free pad
+  __shared__ __align__(16) uint8_t s_bc[kStages][kCols][kBRow];
+  __shared__ __align__(16) uint32_t s_bs[kStages][kCols];
+  __shared__ int s_input[kCols];
+
+  if (tid < kCols) {
+    const int c = min(tid, columns - 1);
+    const int route = it.route_begin + tile.y + c;
+    s_input[tid] = Down ? route - bt.route0 : bt.route_token[route];
   }
-  float acc[kNTiles][4] = {};
-  for (int block = 0; block < blocks; block += 4) {
-    const uint8_t* weight = weights + size_t(block) * expert::kUnitBytes;
-    const uint8_t* word = weight + (lane_k / 2) * expert::kUnitBytes + (lane_k % 2) * 64 + row * 4;
-    const uint32_t lo0 = ld_u32(word), lo1 = ld_u32(word + 32);
-    const uint32_t hi0 = ld_u32(word + 2 * expert::kUnitBytes), hi1 = ld_u32(word + 2 * expert::kUnitBytes + 32);
-    const uint32_t a0 = compact_nibbles(lo0) | (compact_nibbles(lo1) << 16);
-    const uint32_t a1 = compact_nibbles(lo0 >> 4) | (compact_nibbles(lo1 >> 4) << 16);
-    const uint32_t a2 = compact_nibbles(hi0) | (compact_nibbles(hi1) << 16);
-    const uint32_t a3 = compact_nibbles(hi0 >> 4) | (compact_nibbles(hi1 >> 4) << 16);
-    const uint32_t sfa = scale_word(weight + expert::kUnitCodeBytes + row + (lane & 1) * 8, expert::kUnitBytes);
+  __syncthreads();
+
+  const uint8_t* x_codes = Down ? bt.h_planes : bt.x_planes;
+  const uint8_t* x_scales = x_codes + size_t(Down ? bt.n_routes : bt.tokens) * (inner >> 1);
+  const float* x_outer = reinterpret_cast<const float*>(Down ? bt.h_emax : bt.x_emax);
+  const uint8_t* weights =
+      active ? it.record + (Down ? geo.gu_bytes() : 0) + expert::unit_offset(group, 0, blocks) : nullptr;
+
+  const int load_col = tid >> 1;
+  const int load_half = tid & 1;
+  const bool load_valid = load_col < columns;
+  const int load_input = s_input[load_col];
+  const uint8_t* load_c_base = x_codes + size_t(load_input) * (inner >> 1) + load_half * 16;
+  const uint8_t* load_s_base = x_scales + size_t(load_input) * blocks;
+
+  auto load_b = [&](int step, int stage) {
+    const int block = step * 4;
+    wide_cp_async16(&s_bc[stage][load_col][load_half * 16], load_c_base + block * 8, load_valid);
+    if (load_half == 0) wide_cp_async4(&s_bs[stage][load_col], load_s_base + block, load_valid);
+  };
+
+  float acc[8][4] = {};
+  load_b(0, 0);
+  asm volatile("cp.async.commit_group;\n");
+  if (steps > 1) {
+    load_b(1, 1);
+    asm volatile("cp.async.commit_group;\n");
+  }
+
+  for (int s = 0; s < steps; ++s) {
+    if (s + 1 < steps) {
+      asm volatile("cp.async.wait_group 1;\n");
+    } else {
+      asm volatile("cp.async.wait_group 0;\n");
+    }
+    __syncthreads();
+    if (active) {
+      const int cur = s % kStages;
+      const uint8_t* weight = weights + size_t(s * 4) * expert::kUnitBytes;
+      const uint8_t* word = weight + (lane_k >> 1) * expert::kUnitBytes + (lane_k & 1) * 64 + row * 4;
+      const uint32_t lo0 = ld_u32(word), lo1 = ld_u32(word + 32);
+      const uint32_t hi0 = ld_u32(word + 2 * expert::kUnitBytes), hi1 = ld_u32(word + 2 * expert::kUnitBytes + 32);
+      const uint32_t a0 = compact_nibbles(lo0) | (compact_nibbles(lo1) << 16);
+      const uint32_t a1 = compact_nibbles(lo0 >> 4) | (compact_nibbles(lo1 >> 4) << 16);
+      const uint32_t a2 = compact_nibbles(hi0) | (compact_nibbles(hi1) << 16);
+      const uint32_t a3 = compact_nibbles(hi0 >> 4) | (compact_nibbles(hi1 >> 4) << 16);
+      const uint32_t sfa = scale_word(weight + expert::kUnitCodeBytes + row + (lane & 1) * 8, expert::kUnitBytes);
 #pragma unroll
-    for (int nt = 0; nt < kNTiles; ++nt) {
-      if (nt >= ntiles) break;
-      const int input = input_rows[nt];
-      const uint8_t* codes = x_codes + size_t(input) * (inner / 2) + block * 8 + lane_k * 4;
-      const uint32_t sfb = ld_u32(x_scales + size_t(input) * blocks + block);
-      blaze::nvfp4_mma(acc[nt], a0, a1, a2, a3, ld_u32(codes), ld_u32(codes + 16), sfa, sfb);
+      for (int nt = 0; nt < 8; ++nt) {
+        if (nt >= w_ntiles) break;
+        const int sc = col_base + min(nt * 8 + row, w_cols - 1);
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_bc[cur][sc][lane_k * 4]);
+        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_bc[cur][sc][16 + lane_k * 4]);
+        const uint32_t sfb = s_bs[cur][sc];
+        blaze::nvfp4_mma(acc[nt], a0, a1, a2, a3, b0, b1, sfa, sfb);
+      }
+    }
+    if (s + 2 < steps) {
+      load_b(s + 2, (s + 2) % kStages);
+      asm volatile("cp.async.commit_group;\n");
     }
   }
+  if (!active) return;
+
   const float* mult = bt.mult + size_t(it.expert) * 3;
 #pragma unroll
-  for (int nt = 0; nt < kNTiles; ++nt) {
-    if (nt >= ntiles) break;
+  for (int nt = 0; nt < 8; ++nt) {
+    if (nt >= w_ntiles) break;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       float up = 0.0f;
@@ -239,7 +309,7 @@ __global__ void __launch_bounds__(32 * kWarps) native_fp4_project(WideBatch bt) 
         up = geo.ungated() ? 0.f : __shfl_xor_sync(0xffffffffu, acc[nt][j], 4);
         if (!geo.ungated() && (row & 1)) continue;
       }
-      const int c = nt * 8 + lane_k * 2 + (j & 1);
+      const int c = col_base + nt * 8 + lane_k * 2 + (j & 1);
       if (c >= columns) continue;
       const int route = it.route_begin + tile.y + c;
       const int local = route - bt.route0;
@@ -247,7 +317,7 @@ __global__ void __launch_bounds__(32 * kWarps) native_fp4_project(WideBatch bt) 
       if constexpr (Down) {
         bt.y[size_t(local) * bt.hidden + output_row] = canon::bf16_rn((acc[nt][j] * x_outer[local]) * mult[2]);
       } else {
-        const float scale = x_outer[bt.route_token[route]];
+        const float scale = x_outer[s_input[c]];
         const uint16_t g = canon::bf16_rn((acc[nt][j] * scale) * mult[0]);
         if (geo.ungated()) {
           bt.h[size_t(local) * bt.inter + output_row] = canon::clamped_relu2_bf16(g, bt.relu2_cap);
@@ -675,8 +745,8 @@ extern "C" cudaError_t blz_wide_gate_up_v2(float cap, const blz_wide_batch* base
   if (bt->native_fp4) {
     if (!blz_nvfp4_gemm_w4a4_supported()) return cudaErrorNotSupported;
     if (bt->hidden % 64 != 0) return cudaErrorInvalidValue;
-    if (bt->gate_cap > 0) native_fp4_project<false, true><<<grid, 32 * kWarps, 0, stream>>>(*bt);
-    else native_fp4_project<false, false><<<grid, 32 * kWarps, 0, stream>>>(*bt);
+    if (bt->gate_cap > 0) native_fp4_project<false, true><<<grid, 256, 0, stream>>>(*bt);
+    else native_fp4_project<false, false><<<grid, 256, 0, stream>>>(*bt);
   } else if (bt->gate_cap <= 0) gate_up_kernel<false, -1><<<grid, 32 * kWarps, 0, stream>>>(*bt);
   else if (bt->a8) gate_up_kernel<true, 1><<<grid, 32 * kWarps, 0, stream>>>(*bt);
   else gate_up_kernel<true, 0><<<grid, 32 * kWarps, 0, stream>>>(*bt);
@@ -707,7 +777,7 @@ extern "C" cudaError_t blz_wide_down_v2(float cap, const blz_wide_batch* base, c
   if (bt->native_fp4) {
     if (!blz_nvfp4_gemm_w4a4_supported()) return cudaErrorNotSupported;
     if (bt->inter % 64 != 0) return cudaErrorInvalidValue;
-    native_fp4_project<true, false><<<grid, 32 * kWarps, 0, stream>>>(*bt);
+    native_fp4_project<true, false><<<grid, 256, 0, stream>>>(*bt);
   } else if (bt->gate_cap <= 0) down_kernel<-1><<<grid, 32 * kWarps, 0, stream>>>(*bt);
   else if (bt->a8) down_kernel<1><<<grid, 32 * kWarps, 0, stream>>>(*bt);
   else down_kernel<0><<<grid, 32 * kWarps, 0, stream>>>(*bt);

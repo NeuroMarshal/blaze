@@ -1017,6 +1017,7 @@ struct LayeredStep<'a> {
     need_lse: bool,
     execution: u32,
     hnorm_ready: bool,
+    pending_wide_write: Option<(*const f32, usize)>,
     profile: Option<ForwardProfile>,
 }
 
@@ -1261,6 +1262,9 @@ impl ForwardOps for LayeredStep<'_> {
         // a pipeline stage before the last hands its rows on and is done (its first tensor-parallel rank: the rows
         // are the same on every one after the all-reduce)
         if let Some((p, counters)) = model.pp.as_ref().filter(|(p, _)| p.stage + 1 < p.stages) {
+            if let Some((w_coeff, count)) = self.pending_wide_write.take() {
+                check(unsafe { sys::blz_stream_write(w.streams.as_ref().unwrap().ptr(), w.x.ptr(), w_coeff, t as i32, count as i32, h as i32, s.0) }, "wide residual flush")?;
+            }
             if p.tp_rank > 0 {
                 return Ok(());
             }
@@ -1281,11 +1285,18 @@ impl ForwardOps for LayeredStep<'_> {
             let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without the captured hidden-state buffer"))?;
             check(unsafe { sys::cudaMemcpyAsync(aux.ptr(), streams.ptr::<u16>().cast(), t * hc.count * h * 2, sys::MEMCPY_D2D, s.0) }, "final streams (MTP)")?;
         }
+        let pending_wide = self.pending_wide_write.take();
         if kept {
             let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without the captured hidden-state buffer"))?;
             match &model.final_mix {
                 FinalMix::Norm(norm) => check(unsafe { sys::blz_rmsnorm(w.x.ptr(), w.residual.ptr(), norm.ptr(), eps, t as c_int, h as c_int, 1, aux.ptr(), s.0) }, "final norm (MTP)")?,
-                FinalMix::Wide(reader) => reader.run_into(model, t, aux.ptr())?,
+                FinalMix::Wide(reader) => {
+                    if let Some((w_coeff, _)) = pending_wide {
+                        reader.write_and_run_into(model, t, w_coeff, aux.ptr())?;
+                    } else {
+                        reader.run_into(model, t, aux.ptr())?;
+                    }
+                }
                 FinalMix::Hyper(_) => {}
             }
         }
@@ -1299,7 +1310,11 @@ impl ForwardOps for LayeredStep<'_> {
                     check(unsafe { sys::blz_gather_rows(aux.ptr(), h as i64, rows, n as c_int, h as c_int, w.gnormed.ptr(), s.0) }, "gather")?;
                 }
                 FinalMix::Wide(reader) => {
-                    reader.run(model,t)?;
+                    if let Some((w_coeff, _)) = pending_wide {
+                        reader.write_and_run_into(model, t, w_coeff, w.normed.ptr())?;
+                    } else {
+                        reader.run(model, t)?;
+                    }
                     check(unsafe {sys::blz_gather_rows(w.normed.ptr(),h as i64,rows,n as i32,h as i32,w.gnormed.ptr(),s.0)},"gather wide readout")?;
                 }
                 FinalMix::Norm(norm) => {
@@ -2250,7 +2265,8 @@ impl Model {
         let cc = crate::gpu::compute_capability();
         let wide_fp4 = i32::from(allow_quant_wide && cc >= (12, 0));
         let wide_a8 = i32::from(allow_quant_wide && cc == (8, 9));
-        let defaults = format!("host_reserve_gib=2,wide_fp4={wide_fp4},wide_a8={wide_a8}");
+        let wide_tokens = self.opts.max_chunk.max(4096);
+        let defaults = format!("host_reserve_gib=2,wide_tokens={wide_tokens},wide_fp4={wide_fp4},wide_a8={wide_a8}");
         let engine = MoeEngine::bind(store, top_k, (0.0, 0.0), settings, placement, &defaults, &bindings,
             || crate::expert_runtime::default_heat(if self.cfg.mistral.is_some(){store}else{dir}))?;
         let free_after = crate::gpu::mem_info()?.0;
@@ -2344,7 +2360,7 @@ impl Model {
         let r_core = alloc(&mut off_gdn, t * vh * vd * 2);
         let r_core_normed = alloc(&mut off_gdn, t * vh * vd * 2);
         let gdn_ws_bytes = cfg.gdn.as_ref().map_or(0, |g| unsafe {
-            sys::blz_gdn_prefill_workspace_bytes((t * cfg.delta_updates()) as c_int, d.v_heads as c_int, g.v_dim as c_int)
+            sys::blz_gdn_prefill_workspace_bytes_ex(t as c_int, d.v_heads as c_int, g.v_dim as c_int, cfg.delta_updates() as c_int)
         });
         let r_gdn_prefill_ws = alloc(&mut off_gdn, gdn_ws_bytes);
 
@@ -2859,7 +2875,7 @@ impl Model {
     pub fn forward(&self, spans: &[Span], n_logits: usize, verify: bool, sample: bool, sparse: bool, tree: bool, need_lse: bool, execution: u32) -> Result<()> {
         execution::forward(&mut LayeredStep {
             model: self, spans, rows: spans.iter().map(|span| span.len).sum(),
-            n_logits, verify, sample, sparse, tree, need_lse, execution, hnorm_ready: false, profile: None,
+            n_logits, verify, sample, sparse, tree, need_lse, execution, hnorm_ready: false, pending_wide_write: None, profile: None,
         })
     }
 
@@ -3308,7 +3324,7 @@ impl Model {
         let (cfg, w, s, m) = (&self.cfg, &self.work, &self.stream, &self.meta);
         let (heads, kvh, hd) = (self.dims.heads, self.dims.kv_heads, cfg.attn.head_dim);
         let plain=matches!(a.prep,AttentionPrep::Plain(_));
-        if let AttentionPrep::Plain(index)=&a.prep {index.run(self,slot,t,sparse)?;}
+        if let AttentionPrep::Plain(index)=&a.prep {index.run(self,slot,t,spans,sparse)?;}
         if plain { wide::round_mx(w.normed.ptr(),t*cfg.hidden,s)?; }
         let ld = a.qkv.n;
         a.qkv.run(&self.lin, w.normed.ptr(), cfg.hidden, t, w.proj.ptr(), ld, s)?;

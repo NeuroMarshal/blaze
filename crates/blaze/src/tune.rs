@@ -25,6 +25,8 @@ pub enum Kernel {
     /// NVFP4 inputs of many rows (GEMM16_ROWS): (1, 0) the W4A16 GEMM on FP16 cores beats widening + cuBLAS
     Nvfp4Gemm16,
     Mxfp8,
+    /// MXFP8 inputs of many rows (GEMM16_ROWS): (1, 0) native block-scaled MXFP8 GEMM beats widening + cuBLAS
+    Mxfp8Gemm,
     Bf16,
 }
 
@@ -36,6 +38,7 @@ impl Kernel {
             Kernel::Nvfp4Pass => "nvfp4pass",
             Kernel::Nvfp4Gemm16 => "nvfp4gemm16",
             Kernel::Mxfp8 => "mxfp8",
+            Kernel::Mxfp8Gemm => "mxfp8gemm",
             Kernel::Bf16 => "bf16",
         }
     }
@@ -107,7 +110,7 @@ fn launch(w: &Weight, gemm: *mut sys::blz_gemm, x: *const u16, x16: (*mut u16, *
             }
             Kernel::Nvfp4 | Kernel::Nvfp4Pass | Kernel::Nvfp4Gemm16 => sys::blz_nvfp4_gemv_mma_cfg(x, w.k as i64, w.codes, w.scales, w.alpha, y,
                                                                                            w.n as i64, rows as c_int, n, k, a, b, s.0),
-            Kernel::Mxfp8 => sys::blz_mxfp8_gemv_mma_cfg(x, w.k as i64, w.codes, w.scales, y, w.n as i64, rows as c_int, n, k, a, b, s.0),
+            Kernel::Mxfp8 | Kernel::Mxfp8Gemm => sys::blz_mxfp8_gemv_mma_cfg(x, w.k as i64, w.codes, w.scales, y, w.n as i64, rows as c_int, n, k, a, b, s.0),
             Kernel::Bf16 => match a {
                 BF16_SKINNY => sys::blz_skinny_gemm_cfg(x.cast(), w.k as i64, w.codes.cast(), y.cast(), w.n as i64, rows as c_int, n, k,
                                                         sys::BLZ_BF16, b, s.0),
@@ -128,8 +131,8 @@ pub fn f16_enabled() -> bool {
 /// The configurations to measure for `rows` rows of a weight of `kernel` with `k` columns.
 fn candidates(kernel: Kernel, rows: usize, k: usize) -> Vec<(c_int, c_int)> {
     match kernel {
-        // decided by tune_gemm16, not by launch configurations
-        Kernel::Nvfp4Gemm16 => Vec::new(),
+        // decided by tune_gemm16 / tune_mxfp8_gemm, not by launch configurations
+        Kernel::Nvfp4Gemm16 | Kernel::Mxfp8Gemm => Vec::new(),
         Kernel::Nvfp4 | Kernel::Nvfp4F16 | Kernel::Nvfp4Pass | Kernel::Mxfp8 => {
             let mut v = Vec::new();
             for split in [2, 4, 8] {
@@ -209,6 +212,7 @@ impl Tuning {
                     Some(&"nvfp4pass") => Kernel::Nvfp4Pass,
                     Some(&"nvfp4gemm16") => Kernel::Nvfp4Gemm16,
                     Some(&"mxfp8") => Kernel::Mxfp8,
+                    Some(&"mxfp8gemm") => Kernel::Mxfp8Gemm,
                     Some(&"bf16") => Kernel::Bf16,
                     _ => continue,
                 };
@@ -231,10 +235,23 @@ impl Tuning {
         }
         let b = match kernel {
             Kernel::Nvfp4Pass => pass_bucket(m),
-            Kernel::Nvfp4Gemm16 => 0,
+            Kernel::Nvfp4Gemm16 | Kernel::Mxfp8Gemm => 0,
             _ => bucket(m),
         };
         self.table.read().unwrap().get(&(kernel, n, k, b)).copied().unwrap_or((0, 0))
+    }
+
+    /// Whether the cache has a measured entry for this (kernel, n, k, m) bucket.
+    pub fn has(&self, kernel: Kernel, n: usize, k: usize, m: usize) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let b = match kernel {
+            Kernel::Nvfp4Pass => pass_bucket(m),
+            Kernel::Nvfp4Gemm16 | Kernel::Mxfp8Gemm => 0,
+            _ => bucket(m),
+        };
+        self.table.read().unwrap().contains_key(&(kernel, n, k, b))
     }
 
     /// Measure the shapes of `weights` not in the table (every bucket, every valid configuration; each timed over all
@@ -245,9 +262,13 @@ impl Tuning {
             return Ok(0);
         }
         let mut shapes: HashMap<(Kernel, usize, usize), Vec<Weight>> = HashMap::new();
+        let mut mxfp8_gemm_map: HashMap<(usize, usize), Vec<Weight>> = HashMap::new();
         for w in weights {
+            if w.kernel == Kernel::Mxfp8 && w.k % 64 == 0 {
+                mxfp8_gemm_map.entry((w.n, w.k)).or_default().push(*w);
+            }
             let fits = match w.kernel {
-                Kernel::Nvfp4 | Kernel::Nvfp4F16 | Kernel::Nvfp4Pass | Kernel::Nvfp4Gemm16 | Kernel::Mxfp8 => w.k % 128 == 0,
+                Kernel::Nvfp4 | Kernel::Nvfp4F16 | Kernel::Nvfp4Pass | Kernel::Nvfp4Gemm16 | Kernel::Mxfp8 | Kernel::Mxfp8Gemm => w.k % 128 == 0,
                 Kernel::Bf16 => w.k % 8 == 0 && w.codes as usize % 16 == 0,
             };
             if fits {
@@ -260,12 +281,13 @@ impl Tuning {
         }
         let nvfp4: Vec<((usize, usize), Vec<Weight>)> =
             shapes.iter().filter(|(key, _)| key.0 == Kernel::Nvfp4).map(|(key, v)| ((key.1, key.2), v.clone())).collect();
+        let mxfp8_gemm: Vec<((usize, usize), Vec<Weight>)> = mxfp8_gemm_map.into_iter().collect();
         let missing: Vec<_> = {
             let t = self.table.read().unwrap();
             shapes.into_iter().filter(|(key, _)| (0..BUCKETS.len()).any(|b| !t.contains_key(&(key.0, key.1, key.2, b)))).collect()
         };
         if missing.is_empty() {
-            return Ok(self.tune_passes(&nvfp4, gemm, s)? + self.tune_gemm16(&nvfp4, gemm, s)?);
+            return Ok(self.tune_passes(&nvfp4, gemm, s)? + self.tune_gemm16(&nvfp4, gemm, s)? + self.tune_mxfp8_gemm(&mxfp8_gemm, gemm, s)?);
         }
         let max_k = missing.iter().map(|(k, _)| k.2).max().unwrap();
         let max_n = missing.iter().map(|(k, _)| k.1).max().unwrap();
@@ -350,7 +372,7 @@ impl Tuning {
             t.extend(found);
         }
         self.save();
-        Ok(shapes_tuned + self.tune_passes(&nvfp4, gemm, s)? + self.tune_gemm16(&nvfp4, gemm, s)?)
+        Ok(shapes_tuned + self.tune_passes(&nvfp4, gemm, s)? + self.tune_gemm16(&nvfp4, gemm, s)? + self.tune_mxfp8_gemm(&mxfp8_gemm, gemm, s)?)
     }
 
     /// One NVFP4 call of `rows` <= 64 rows as Linear::run makes it with this table (FP16 or FP32 accumulation).
@@ -478,6 +500,65 @@ impl Tuning {
             };
             let (tf, tw) = (time(&f16)?, time(&widen)?);
             found.push(((Kernel::Nvfp4Gemm16, *n, *k, 0), if tf < tw { (1, 0) } else { (0, 0) }));
+        }
+        let tuned = missing.len();
+        self.table.write().unwrap().extend(found);
+        self.save();
+        Ok(tuned)
+    }
+
+    /// Kernel::Mxfp8Gemm of MXFP8 shapes not measured yet: native block-scaled MXFP8 GEMM (activation quant + GEMM)
+    /// against widening weights + cuBLAS BF16, at GEMM16_ROWS rows. Cached per GPU so every device picks its fastest path.
+    fn tune_mxfp8_gemm(&self, mxfp8: &[((usize, usize), Vec<Weight>)], gemm: *mut sys::blz_gemm, s: &Stream) -> Result<usize> {
+        if unsafe { sys::blz_mxfp8_gemm_supported() } == 0 {
+            return Ok(0);
+        }
+        let missing: Vec<_> = {
+            let t = self.table.read().unwrap();
+            mxfp8.iter().filter(|((n, k), _)| !t.contains_key(&(Kernel::Mxfp8Gemm, *n, *k, 0))).collect()
+        };
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let rows = GEMM16_ROWS;
+        let max_k = missing.iter().map(|((_, k), _)| *k).max().unwrap();
+        let max_n = missing.iter().map(|((n, _), _)| *n).max().unwrap();
+        let max_nk = missing.iter().map(|((n, k), _)| n * k).max().unwrap();
+        let x = DevBuf::zeroed(rows * max_k * 2, s)?;
+        let y = DevBuf::zeroed(rows * max_n * 2, s)?;
+        let wide = DevBuf::zeroed(max_nk * 2, s)?;
+        let xc = DevBuf::zeroed(rows * max_k, s)?;
+        let xs = DevBuf::zeroed(rows * (max_k / 32), s)?;
+        let timer = Timer::new()?;
+        let mut found = Vec::new();
+        for ((n, k), ws) in &missing {
+            let ws = &ws[..ws.len().min(4)];
+            let native = |w: &Weight| unsafe {
+                sys::blz_mxfp8_quant_rows(x.ptr(), *k as i64, rows as c_int, *k as c_int, xc.ptr(), xs.ptr(), s.0)
+                    | sys::blz_mxfp8_gemm(xc.ptr(), xs.ptr(), w.codes, w.scales, y.ptr(), *n as i64, rows as c_int, *n as c_int, *k as c_int, s.0)
+            };
+            let widen = |w: &Weight| unsafe {
+                sys::blz_mxfp8_weight_dequant(w.codes, w.scales, *n as c_int, *k as c_int, wide.ptr(), s.0)
+                    | sys::blz_gemm_bf16(gemm, x.ptr(), *k as i64, wide.ptr(), y.ptr(), *n as i64, rows as c_int, *n as c_int, *k as c_int, s.0)
+            };
+            let time = |f: &dyn Fn(&Weight) -> c_int| -> Result<f32> {
+                let mut err = 0;
+                for w in ws {
+                    err |= f(w);
+                }
+                if err != 0 {
+                    return Ok(f32::INFINITY);
+                }
+                timer.start(s)?;
+                for _ in 0..2 {
+                    for w in ws {
+                        f(w);
+                    }
+                }
+                timer.stop(s)
+            };
+            let (tm, tw) = (time(&native)?, time(&widen)?);
+            found.push(((Kernel::Mxfp8Gemm, *n, *k, 0), if tm < tw { (1, 0) } else { (0, 0) }));
         }
         let tuned = missing.len();
         self.table.write().unwrap().extend(found);

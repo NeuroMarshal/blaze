@@ -11,6 +11,7 @@
 // order the batches consume them (a 4096-token chunk touches nearly every expert of a layer).
 // The arithmetic is the narrow route's, so a token's output does not depend on the route or the placement.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <future>
@@ -119,7 +120,23 @@ void HybridMoe::init_wide() {
   w->route_offsets.resize(E + 1);
   w->route_cursors.resize(E);
   w->grouped_routes.resize(w->routes_cap);
-  const int slots = std::max(1, cfg_.wide_slots);
+  // Adaptive staging slots when wide_slots == 0: target up to ~96 MiB (capped at 1/64 of GPU total VRAM) per GPU,
+  // clamped to [8, 16] so both 8 GiB laptops and 16+ GiB workstations balance batch size against VRAM footprint.
+  int slots = cfg_.wide_slots;
+  if (slots <= 0) {
+    size_t min_total = size_t(16) << 30;
+    for (int g = 0; g < 2; ++g) {
+      const int dev = g == 0 ? cfg_.gpu0 : cfg_.gpu1;
+      if (dev < 0) continue;
+      size_t free_b = 0, total_b = 0;
+      if (cudaSetDevice(dev) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0)
+        min_total = std::min(min_total, total_b);
+    }
+    const size_t budget = std::min(size_t(96) << 20, min_total / 64);
+    slots = int(budget / std::max<size_t>(1, 2 * stride_));
+    slots = std::max(8, std::min(16, slots));
+    cfg_.wide_slots = slots;
+  }
   for (int g = 0; g < 2; ++g) {
     Wide::Gpu& d = w->gpu[g];
     d.device = g == 0 ? cfg_.gpu0 : cfg_.gpu1;
@@ -149,7 +166,9 @@ void HybridMoe::init_wide() {
     dev_alloc(&d.h, size_t(kBatchRoutes) * I, "h");
     dev_alloc(&d.h_planes, size_t(kBatchRoutes) * 3 * I, "h planes");
     dev_alloc(&d.h_emax, size_t(kBatchRoutes), "h emax");
-    dev_alloc(&d.y, g == 0 ? size_t(w->routes_cap) * H : 2 * size_t(kBatchRoutes) * H, "y");
+    const size_t gpu1_y_elems =
+        std::max<size_t>(2 * size_t(kBatchRoutes), size_t(kBatchRoutes) + 2 * size_t(w->tokens_cap)) * H;
+    dev_alloc(&d.y, g == 0 ? size_t(w->routes_cap) * H : gpu1_y_elems, "y");
     for (int b = 0; b < 2; ++b) {
       host_alloc(&w->items_host[b][g], size_t(w->items_cap), "items");
       host_alloc(&w->tiles_host[b][g], size_t(w->tiles_cap), "tiles");
@@ -169,7 +188,9 @@ void HybridMoe::init_wide() {
   }
   if (cfg_.gpu1 >= 0) {
     host_alloc(&w->x_host, size_t(w->tokens_cap) * H, "x");
-    host_alloc(&w->y_host, 2 * size_t(kBatchRoutes) * H, "y");
+    const size_t y_host_elems =
+        std::max<size_t>(2 * size_t(kBatchRoutes), size_t(kBatchRoutes) + size_t(w->tokens_cap)) * H;
+    host_alloc(&w->y_host, y_host_elems, "y");
   }
   w->ahead.resize(size_t(std::max(2, cfg_.ssd_io_threads)));
   for (uint8_t*& b : w->ahead) host_alloc(&b, stride_, "ssd read-ahead");
@@ -244,6 +265,19 @@ cudaError_t HybridMoe::forward_wide(int layer, const uint16_t* x, int tokens, co
 
 cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int32_t* ids, const float* wts,
                                  uint16_t* out, cudaStream_t stream) {
+  struct WideGuard {
+    HybridMoe* m;
+    explicit WideGuard(HybridMoe* self) : m(self) {
+      m->wide_inflight_.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~WideGuard() {
+      const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+      m->last_wide_ns_.store(ns, std::memory_order_relaxed);
+      m->wide_inflight_.fetch_sub(1, std::memory_order_relaxed);
+    }
+  } wide_guard(this);
   Wide& W = *wide_;
   const expert::Geometry geo = store_->geometry();
   const int H = geo.hidden, I = geo.inter, K = cfg_.topk, E = num_experts();
@@ -343,13 +377,15 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
     }
     // Split the RAM experts. Each GPU's time ~ max(its link's host -> device bytes, its compute); GPU1's partial y
     // comes back over GPU0's host -> device direction as one [T][H] FP32 sum once T >= 256 (else BF16 per route).
+    const double shape_scale = (double(H) * double(I)) / (768.0 * 4096.0);
+    const double us_per_route = (native(0) ? 0.10 : kUsPerRoute) * std::max(0.25, shape_scale);
     const double rec_us = double(stride_) / kLinkBytesPerUs, y_us = double(H) * 2 / kLinkBytesPerUs;
-    const bool partial_model = has_gpu1 && T >= 256 && 2 * T <= kBatchRoutes;
+    const bool partial_model = has_gpu1 && T >= 256 && T <= W.tokens_cap;
     const double gpu1_return_us = double(T) * H * 4 / kLinkBytesPerUs;
     bool gpu1_return_charged = false;
     double link[2] = {0, 0}, comp[2] = {0, 0};
     for (int g = 0; g < 2; ++g)
-      for (const Item& it : res[g]) comp[g] += kUsPerRoute * count(it.e);
+      for (const Item& it : res[g]) comp[g] += us_per_route * count(it.e);
     if (has_gpu1) {
       link[1] += double(T) * H * 2 / kLinkBytesPerUs;
       if (partial_model) {
@@ -364,7 +400,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
     std::sort(ram.begin(), ram.end(), [&](const Item& a, const Item& b) { return count(a.e) > count(b.e); });
     std::vector<Item> streamed[2];
     for (const Item& it : ram) {
-      const double c = kUsPerRoute * count(it.e);
+      const double c = us_per_route * count(it.e);
       int best = 0;
       if (has_gpu1) {
         const double ret0 = partial_model ? (gpu1_return_charged ? 0.0 : gpu1_return_us) : y_us * count(it.e);
@@ -393,6 +429,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
     int next_route = 0;
     int gpu_routes[2] = {0, 0};
     for (int g = 0; g < 2; ++g) {
+      const int tile_cols = native(g) ? BLZ_WIDE_FP4_TILE_COLS : BLZ_WIDE_TILE_COLS;
       int n_items = 0, n_tiles = 0, half = 0;
       for (int pass = 0; pass < 2; ++pass) {
         const std::vector<Item>& list = pass == 0 ? res[g] : streamed[g];
@@ -409,7 +446,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
                                    ? W.gpu[g].staging + (size_t(b->half) * slots + size_t(b->items)) * stride_
                                    : it.src;
           W.items_host[buf][g][n_items] = {rec, it.e, next_route, c, 0};
-          for (int col = 0; col < c; col += BLZ_WIDE_TILE_COLS) {
+          for (int col = 0; col < c; col += tile_cols) {
             W.tiles_host[buf][g][n_tiles++] = make_int2(b->items, col);
             ++b->tiles;
           }
@@ -428,7 +465,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
     const int gpu0_routes = gpu_routes[0], gpu1_routes = gpu_routes[1];
     // Partial reduction on GPU1 exports compact BF16 [T][H] (half the PCIe bytes of FP32 and beats raw routes
     // whenever GPU1 handles >1 route/token on average).
-    const bool use_gpu1_partial = has_gpu1 && !batches[1].empty() && gpu1_routes > T && T <= kBatchRoutes &&
+    const bool use_gpu1_partial = has_gpu1 && !batches[1].empty() && gpu1_routes > T && T <= W.tokens_cap &&
                                   size_t(T) <= size_t(W.routes_cap - gpu0_routes);
 
     // Tables.
@@ -551,7 +588,7 @@ cudaError_t HybridMoe::wide_pass(int layer, const uint16_t* x, int T, const int3
         bt.x_planes = d.x_planes, bt.x_emax = d.x_emax, bt.mult = mult[g];
         bt.hidden = H, bt.inter = I;
         bt.h = d.h, bt.h_planes = d.h_planes, bt.h_emax = d.h_emax;
-        bt.native_fp4 = native(g);
+        bt.native_fp4 = native(g) ? BLZ_WIDE_FP4_TILE_COLS : 0;
         bt.tokens = T;
         bt.a8 = cfg_.wide_a8 && !bt.native_fp4;
         bt.gate_cap = cfg_.gate_cap;

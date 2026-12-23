@@ -453,9 +453,10 @@ enum Command {
         #[arg(long = "draft-tokens", default_value_t = 7)]
         draft: usize,
     },
-    /// EAGLE-4 test (needs --draft-model): greedy reference decode, then the same prompt through draft + verify
-    /// rounds; prints the accepted tokens per round, the speed of both and where the outputs part (bf16 ties).
-    EagleTest {
+    /// Speculative drafter benchmark (MTP via --mtp-window, or external --draft-model): greedy reference decode,
+    /// then the same prompt through draft + verify rounds; prints accepted tokens/round, speed, and parity.
+    #[command(name = "draft-test")]
+    DraftTest {
         #[command(flatten)]
         engine: EngineArgs,
         #[arg(long, default_value = "")]
@@ -720,7 +721,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::EagleTest { engine, prompt, prompt_file, chat, max_tokens, draft } => {
+        Command::DraftTest { engine, prompt, prompt_file, chat, max_tokens, draft } => {
             let mut prompt = match prompt_file {
                 Some(f) => prompt + &std::fs::read_to_string(f)?,
                 None => prompt,
@@ -732,7 +733,7 @@ fn main() -> Result<()> {
             let mut e = engine.load(None, false)?;
             let window = e.info.draft_window;
             if window == 0 {
-                anyhow::bail!("eagle-test needs --draft-model or --mtp-window");
+                anyhow::bail!("draft-test needs --mtp-window or --draft-model");
             }
             let ids: Vec<i64> = text.encode(&prompt)?.into_iter().map(i64::from).collect();
             let n = ids.len();
@@ -854,7 +855,7 @@ fn main() -> Result<()> {
             if same < max_tokens {
                 let r: Vec<u32> = reference.iter().map(|&t| t as u32).collect();
                 let o: Vec<u32> = out.iter().map(|&t| t as u32).collect();
-                println!("reference: {:?}\neagle:     {:?}", text.decode(&r)?, text.decode(&o)?);
+                println!("reference: {:?}\ndraft:     {:?}", text.decode(&r)?, text.decode(&o)?);
             }
             e.close(seq);
             Ok(())

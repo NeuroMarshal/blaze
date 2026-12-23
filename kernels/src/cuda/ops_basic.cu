@@ -311,6 +311,87 @@ __global__ void router_sigmoid_topk(const float* logits, const float* bias, int 
   }
 }
 
+// Low-latency 4-warp-per-token sigmoid top-k for decode/verify batches (tokens <= 32, experts <= 512):
+// spreads tokens across separate SMs and cuts per-thread work by 4x while keeping exact tie-breaking and sum order.
+__global__ void __launch_bounds__(128) router_sigmoid_topk_fast(const float* __restrict__ logits,
+                                                                const float* __restrict__ bias, int experts, int k,
+                                                                float scale, int32_t* __restrict__ ids,
+                                                                float* __restrict__ weights) {
+  const int token = blockIdx.x;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  logits += size_t(token) * experts;
+  ids += size_t(token) * k;
+  weights += size_t(token) * k;
+
+  float scores[4];
+  unsigned available = 0u;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int e = tid + j * 128;
+    if (e < experts) {
+      scores[j] = __frcp_rn(1.0f + expf(-logits[e])) + bias[e];
+      available |= (1u << j);
+    } else {
+      scores[j] = -CUDART_INF_F;
+    }
+  }
+
+  __shared__ float sb[4];
+  __shared__ int se[4];
+  __shared__ int picked_sh[32];
+
+  for (int rank = 0; rank < k; ++rank) {
+    float best = -CUDART_INF_F;
+    int expert = 0x7fffffff;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int id = tid + j * 128;
+      const float sc = fmaxf(scores[j], -CUDART_INF_F);
+      if ((available & (1u << j)) && (sc > best || (sc == best && id < expert))) {
+        best = sc;
+        expert = id;
+      }
+    }
+    reduce_best_route(best, expert);
+    if (lane == 0) {
+      sb[warp] = best;
+      se[warp] = expert;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float wb = sb[0];
+      int we = se[0];
+#pragma unroll
+      for (int w = 1; w < 4; ++w) {
+        if (sb[w] > wb || (sb[w] == wb && se[w] < we)) {
+          wb = sb[w];
+          we = se[w];
+        }
+      }
+      picked_sh[rank] = we;
+    }
+    __syncthreads();
+    const int win = picked_sh[rank];
+    if ((win & 127) == tid) available &= ~(1u << (win >> 7));
+  }
+
+  if (warp == 0) {
+    const int picked = lane < k ? picked_sh[lane] : 0;
+    int index = 0;
+    for (int i = 0; i < k; ++i) index += __shfl_sync(0xffffffffu, picked, i) < picked;
+    const float weight = lane < k ? __frcp_rn(1.0f + expf(-logits[picked])) : 0.0f;
+    float sum = 0.0f;
+    for (int i = 0; i < k; ++i) {
+      const unsigned int lanes = __ballot_sync(0xffffffffu, lane < k && index == i);
+      sum += __shfl_sync(0xffffffffu, weight, __ffs(lanes) - 1);
+    }
+    if (lane < k) {
+      ids[index] = picked;
+      weights[index] = weight * __fdiv_rn(scale, sum + 1e-20f);
+    }
+  }
+}
+
 constexpr int kArgmaxThreads = 512;
 
 __global__ void __launch_bounds__(kArgmaxThreads) argmax_kernel(const uint16_t* __restrict__ logits, int vocab,
@@ -403,7 +484,7 @@ __global__ void gdn_gate_kernel(const uint16_t* __restrict__ a, int64_t ld_a, co
 // One thread per (sequence, channel): walks the sequence with the last kernel - 1 inputs in registers.
 constexpr int kMaxKernel = 8;
 
-constexpr int kConvTile = 32;
+constexpr int kConvTile = 64;
 
 template <bool Tiled>
 __global__ void gdn_conv_kernel(const uint16_t* __restrict__ x, int64_t ldx, const int32_t* __restrict__ seq_start,
@@ -636,7 +717,11 @@ extern "C" cudaError_t blz_router_sigmoid_topk(const float* logits, const float*
                                                int k, float scale, int32_t* ids, float* weights, cudaStream_t stream) {
   if (tokens < 1 || experts < 1 || experts > 32 * kMaxPerLane || k < 1 || k > 32 || k > experts)
     return cudaErrorInvalidValue;
-  router_sigmoid_topk<<<(tokens + 3) / 4, 128, 0, stream>>>(logits, bias, tokens, experts, k, scale, ids, weights);
+  if (tokens <= 32 && experts <= 512) {
+    router_sigmoid_topk_fast<<<tokens, 128, 0, stream>>>(logits, bias, experts, k, scale, ids, weights);
+  } else {
+    router_sigmoid_topk<<<(tokens + 3) / 4, 128, 0, stream>>>(logits, bias, tokens, experts, k, scale, ids, weights);
+  }
   return cudaGetLastError();
 }
 

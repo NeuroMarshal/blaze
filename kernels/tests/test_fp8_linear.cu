@@ -251,6 +251,98 @@ int main(int argc, char** argv) {
     ok &= e < 6e-3;
     std::printf("mxfp8 rows 80 (dequant+gemm): max rel err %.2e %s\n", e, e < 6e-3 ? "ok" : "FAIL");
   }
+  if (blz_mxfp8_gemm_supported()) {
+    // Verify native SM120a block-scaled MXFP8 GEMM (quant + mxf8f6f4 MMA) against FP64 reference over non-tile sizes.
+    for (int rows : {65, 128, 257, 1024}) {
+      const int n = 384, k = 1152;
+      std::uniform_int_distribution<int> byte(0, 255), ex(120, 130);
+      std::vector<uint8_t> codes(size_t(n) * k), scales(size_t(n) * (k / 32));
+      for (auto& c : codes) {
+        do c = uint8_t(byte(rng));
+        while ((c & 0x7f) == 0x7f);
+      }
+      for (auto& e : scales) e = uint8_t(ex(rng));
+      std::normal_distribution<float> dist(0.0f, 1.0f);
+      std::vector<uint16_t> x(size_t(rows) * k);
+      for (auto& v : x) v = bf(dist(rng));
+      uint8_t *dc, *ds, *dxc, *dxs;
+      uint16_t *dx, *dy;
+      check(cudaMalloc(&dc, codes.size()), "malloc");
+      check(cudaMalloc(&ds, scales.size()), "malloc");
+      check(cudaMalloc(&dxc, size_t(rows) * k), "malloc");
+      check(cudaMalloc(&dxs, size_t(rows) * (k / 32)), "malloc");
+      check(cudaMalloc(&dx, x.size() * 2), "malloc");
+      check(cudaMalloc(&dy, size_t(rows) * n * 2), "malloc");
+      check(cudaMemcpy(dc, codes.data(), codes.size(), cudaMemcpyHostToDevice), "copy");
+      check(cudaMemcpy(ds, scales.data(), scales.size(), cudaMemcpyHostToDevice), "copy");
+      check(cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "copy");
+      check(blz_mxfp8_quant_rows(dx, k, rows, k, dxc, dxs, 0), "mxfp8 quant");
+      check(blz_mxfp8_gemm(dxc, dxs, dc, ds, dy, n, rows, n, k, 0), "mxfp8 gemm");
+      std::vector<uint16_t> y(size_t(rows) * n);
+      std::vector<uint8_t> hxc(size_t(rows) * k), hxs(size_t(rows) * (k / 32));
+      check(cudaMemcpy(y.data(), dy, y.size() * 2, cudaMemcpyDeviceToHost), "copy y");
+      check(cudaMemcpy(hxc.data(), dxc, hxc.size(), cudaMemcpyDeviceToHost), "copy xc");
+      check(cudaMemcpy(hxs.data(), dxs, hxs.size(), cudaMemcpyDeviceToHost), "copy xs");
+      double worst_exact = 0.0, worst_bf = 0.0, top = 0.0;
+      for (int m = 0; m < rows; ++m)
+        for (int j = 0; j < n; ++j) {
+          double ref_q = 0.0, ref_bf = 0.0;
+          for (int i = 0; i < k; ++i) {
+            const double wv = e4m3f(codes[size_t(j) * k + i]) * std::ldexp(1.0, scales[size_t(j) * (k / 32) + i / 32] - 127);
+            const double xv_q = e4m3f(hxc[size_t(m) * k + i]) * std::ldexp(1.0, hxs[size_t(m) * (k / 32) + i / 32] - 127);
+            ref_q += xv_q * wv;
+            ref_bf += double(fb(x[size_t(m) * k + i])) * wv;
+          }
+          top = std::fmax(top, std::fabs(ref_bf));
+          worst_exact = std::fmax(worst_exact, std::fabs(double(fb(y[size_t(m) * n + j])) - ref_q));
+          worst_bf = std::fmax(worst_bf, std::fabs(double(fb(y[size_t(m) * n + j])) - ref_bf));
+        }
+      const double er_q = worst_exact / top, er_bf = worst_bf / top;
+      const bool pass = er_q < 6e-3 && er_bf < 5e-2;
+      ok &= pass;
+      std::printf("mxfp8 native gemm rows %4d: exact_q err %.2e, vs_bf16 %.2e %s\n", rows, er_q, er_bf, pass ? "ok" : "FAIL");
+      cudaFree(dc), cudaFree(ds), cudaFree(dxc), cudaFree(dxs), cudaFree(dx), cudaFree(dy);
+    }
+    // Speed comparison on realistic prefill shape: 8192 x 4096 x 3072
+    {
+      const int m = 8192, n = 4096, k = 3072;
+      uint8_t *dc, *ds, *dxc, *dxs;
+      uint16_t *dx, *dy, *dw;
+      check(cudaMalloc(&dc, size_t(n) * k), "m"); check(cudaMalloc(&ds, size_t(n) * k / 32), "m");
+      check(cudaMalloc(&dxc, size_t(m) * k), "m"); check(cudaMalloc(&dxs, size_t(m) * k / 32), "m");
+      check(cudaMalloc(&dx, size_t(m) * k * 2), "m"); check(cudaMalloc(&dy, size_t(m) * n * 2), "m");
+      check(cudaMalloc(&dw, size_t(n) * k * 2), "m");
+      check(cudaMemset(dc, 0x38, size_t(n) * k), "s"); check(cudaMemset(ds, 127, size_t(n) * k / 32), "s");
+      check(cudaMemset(dx, 0x3f, size_t(m) * k * 2), "s");
+      cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);
+      for (int i = 0; i < 3; ++i) {
+        blz_mxfp8_quant_rows(dx, k, m, k, dxc, dxs, 0);
+        blz_mxfp8_gemm(dxc, dxs, dc, ds, dy, n, m, n, k, 0);
+        blz_mxfp8_weight_dequant(dc, ds, n, k, dw, 0);
+        blz_gemm_bf16(gemm, dx, k, dw, dy, n, m, n, k, 0);
+      }
+      cudaEventRecord(a);
+      for (int i = 0; i < 10; ++i) {
+        blz_mxfp8_quant_rows(dx, k, m, k, dxc, dxs, 0);
+        blz_mxfp8_gemm(dxc, dxs, dc, ds, dy, n, m, n, k, 0);
+      }
+      cudaEventRecord(b); cudaEventSynchronize(b);
+      float ms_mx = 0; cudaEventElapsedTime(&ms_mx, a, b);
+      cudaEventRecord(a);
+      for (int i = 0; i < 10; ++i) {
+        blz_mxfp8_weight_dequant(dc, ds, n, k, dw, 0);
+        blz_gemm_bf16(gemm, dx, k, dw, dy, n, m, n, k, 0);
+      }
+      cudaEventRecord(b); cudaEventSynchronize(b);
+      float ms_bf = 0; cudaEventElapsedTime(&ms_bf, a, b);
+      const double flops = 2.0 * m * n * k;
+      std::printf("  mxfp8 native %dx%dx%d: %.2f ms (%.1f TFLOPS) vs dequant+bf16 %.2f ms (%.1f TFLOPS) [%.2fx]\n",
+                  m, n, k, ms_mx / 10.0, flops / (ms_mx / 10.0 * 1e9), ms_bf / 10.0, flops / (ms_bf / 10.0 * 1e9),
+                  ms_bf / ms_mx);
+      cudaEventDestroy(a); cudaEventDestroy(b);
+      cudaFree(dc), cudaFree(ds), cudaFree(dxc), cudaFree(dxs), cudaFree(dx), cudaFree(dy), cudaFree(dw);
+    }
+  }
   if (argc > 1 && std::string(argv[1]) == "check") {  // correctness only
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

@@ -96,6 +96,77 @@ __global__ void __launch_bounds__(256) stream_seam_rmsnorm_kernel(
   }
 }
 
+// Fused cross-layer wide-residual seam: optional stream_write + dual stream_read + dual RMSNorm in one HBM pass.
+template <bool DoWrite, bool UseReg>
+__global__ void __launch_bounds__(256) stream_seam_rmsnorm2_kernel(
+    B* __restrict__ streams, const B* __restrict__ update, const float* __restrict__ w_coeff,
+    const float* __restrict__ r1_coeff, const B* __restrict__ norm1_w, const float* __restrict__ r2_coeff,
+    const B* __restrict__ norm2_w, float eps, int count, int width, B* __restrict__ out1, B* __restrict__ out2) {
+  __shared__ float red[2][8];
+  extern __shared__ float sm[];
+  const int64_t row = blockIdx.x;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int nblk = width >> 5;
+  float reg1[UseReg ? 16 : 1];
+  float reg2[UseReg ? 16 : 1];
+  float ss1 = 0.0f, ss2 = 0.0f;
+  int it = 0;
+  for (int blk = warp; blk < nblk; blk += 8, ++it) {
+    const int j = (blk << 5) + lane;
+    const float u = DoWrite ? float(update[row * width + j]) : 0.0f;
+    float acc1 = 0.0f, acc2 = 0.0f;
+    for (int s = 0; s < count; ++s) {
+      B* sp = streams + (row * count + s) * width + j;
+      B sv = *sp;
+      if constexpr (DoWrite) {
+        sv = B(fmaf(u, w_coeff[s], float(sv) * w_coeff[count + s]));
+        *sp = sv;
+      }
+      const float sf = float(sv);
+      acc1 = fmaf(sf, r1_coeff[s], acc1);
+      acc2 = fmaf(sf, r2_coeff[s], acc2);
+    }
+    const float v1 = float(B(acc1));
+    const float v2 = float(B(acc2));
+    if constexpr (UseReg) {
+      reg1[it] = v1;
+      reg2[it] = v2;
+    } else {
+      sm[j] = v1;
+      sm[width + j] = v2;
+    }
+    ss1 += v1 * v1;
+    ss2 += v2 * v2;
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    ss1 += __shfl_xor_sync(0xffffffffu, ss1, o);
+    ss2 += __shfl_xor_sync(0xffffffffu, ss2, o);
+  }
+  if (lane == 0) {
+    red[0][warp] = ss1;
+    red[1][warp] = ss2;
+  }
+  __syncthreads();
+  float t1 = lane < 8 ? red[0][lane] : 0.0f;
+  float t2 = lane < 8 ? red[1][lane] : 0.0f;
+#pragma unroll
+  for (int o = 4; o > 0; o >>= 1) {
+    t1 += __shfl_xor_sync(0xffffffffu, t1, o);
+    t2 += __shfl_xor_sync(0xffffffffu, t2, o);
+  }
+  const float inv1 = rsqrtf(__shfl_sync(0xffffffffu, t1, 0) / float(width) + eps);
+  const float inv2 = rsqrtf(__shfl_sync(0xffffffffu, t2, 0) / float(width) + eps);
+  it = 0;
+  for (int blk = warp; blk < nblk; blk += 8, ++it) {
+    const int j = (blk << 5) + lane;
+    const float v1 = UseReg ? reg1[it] : sm[j];
+    const float v2 = UseReg ? reg2[it] : sm[width + j];
+    out1[row * width + j] = __float2bfloat16_rn(v1 * inv1 * float(norm1_w[j]));
+    out2[row * width + j] = __float2bfloat16_rn(v2 * inv2 * float(norm2_w[j]));
+  }
+}
+
 __global__ void project_gates(const B* in, int stride, const B* a, const B* bias, int heads, int steps,
                               float* decay, float* beta) {
   int64_t row = blockIdx.x;
@@ -172,6 +243,35 @@ extern "C" cudaError_t blz_stream_write_read_rmsnorm(B* streams, const B* update
   } else {
     stream_seam_rmsnorm_kernel<true, false><<<unsigned(t), 256, size_t(h) * sizeof(float), s>>>(
         streams, update, w_coeff, r_coeff, norm_w, eps, c, h, round_mx, out);
+  }
+  return cudaGetLastError();
+}
+extern "C" cudaError_t blz_stream_read2_rmsnorm(const B* streams, const float* r1_coeff, const B* norm1_w,
+                                                const float* r2_coeff, const B* norm2_w, float eps, int t, int c, int h,
+                                                B* out1, B* out2, cudaStream_t s) {
+  if (t <= 0) return cudaSuccess;
+  if (h <= 0 || h % 32 != 0 || c <= 0) return cudaErrorInvalidValue;
+  if (h <= 4096) {
+    stream_seam_rmsnorm2_kernel<false, true><<<unsigned(t), 256, 0, s>>>(
+        const_cast<B*>(streams), nullptr, nullptr, r1_coeff, norm1_w, r2_coeff, norm2_w, eps, c, h, out1, out2);
+  } else {
+    stream_seam_rmsnorm2_kernel<false, false><<<unsigned(t), 256, size_t(2) * h * sizeof(float), s>>>(
+        const_cast<B*>(streams), nullptr, nullptr, r1_coeff, norm1_w, r2_coeff, norm2_w, eps, c, h, out1, out2);
+  }
+  return cudaGetLastError();
+}
+extern "C" cudaError_t blz_stream_write_read2_rmsnorm(B* streams, const B* update, const float* w_coeff,
+                                                      const float* r1_coeff, const B* norm1_w, const float* r2_coeff,
+                                                      const B* norm2_w, float eps, int t, int c, int h, B* out1,
+                                                      B* out2, cudaStream_t s) {
+  if (t <= 0) return cudaSuccess;
+  if (h <= 0 || h % 32 != 0 || c <= 0) return cudaErrorInvalidValue;
+  if (h <= 4096) {
+    stream_seam_rmsnorm2_kernel<true, true><<<unsigned(t), 256, 0, s>>>(
+        streams, update, w_coeff, r1_coeff, norm1_w, r2_coeff, norm2_w, eps, c, h, out1, out2);
+  } else {
+    stream_seam_rmsnorm2_kernel<true, false><<<unsigned(t), 256, size_t(2) * h * sizeof(float), s>>>(
+        streams, update, w_coeff, r1_coeff, norm1_w, r2_coeff, norm2_w, eps, c, h, out1, out2);
   }
   return cudaGetLastError();
 }

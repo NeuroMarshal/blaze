@@ -723,6 +723,19 @@ static void test_wide_seam() {
   const double err_rm = max_rel(rb, af);
   EXPECT(err_rm < 1e-2, "wide fused read_rmsnorm: rel=%.2e", err_rm);
 
+  // Fused write_read2_rmsnorm & read2_rmsnorm vs sequential write + read_rmsnorm + read_rmsnorm
+  std::vector<float> rc2 = {0.2f, 0.55f, 0.3f};
+  auto nw2 = rand_bf(H, 1.0f);
+  Dev<float> drc2(rc2);
+  Dev<uint16_t> dnw2(nw2), ds_r2(streams), ds_f2(streams), do1_r(T * H), do2_r(T * H), do1_f(T * H), do2_f(T * H);
+  CHECK_CUDA(blz_stream_write_read_rmsnorm(ds_r2.p, du.p, dwc.p, drc.p, dnw.p, eps, T, C, H, 0, do1_r.p, 0));
+  CHECK_CUDA(blz_stream_read_rmsnorm(ds_r2.p, drc2.p, dnw2.p, eps, T, C, H, 0, do2_r.p, 0));
+  CHECK_CUDA(blz_stream_write_read2_rmsnorm(ds_f2.p, du.p, dwc.p, drc.p, dnw.p, drc2.p, dnw2.p, eps, T, C, H, do1_f.p, do2_f.p, 0));
+  EXPECT(ds_r2.down() == ds_f2.down(), "write_read2_rmsnorm: streams mismatched");
+  EXPECT(do1_r.down() == do1_f.down() && do2_r.down() == do2_f.down(), "write_read2_rmsnorm: outputs mismatched");
+  CHECK_CUDA(blz_stream_read2_rmsnorm(ds_f2.p, drc.p, dnw.p, drc2.p, dnw2.p, eps, T, C, H, do1_f.p, do2_f.p, 0));
+  EXPECT(do1_r.down() == do1_f.down() && do2_r.down() == do2_f.down(), "read2_rmsnorm: outputs mismatched");
+
   // Fused clamped_relu2 + mx_round
   auto act_in = rand_bf(T * 4096, 2.0f);
   Dev<uint16_t> da_ref(act_in), da_fus(act_in);
@@ -731,7 +744,7 @@ static void test_wide_seam() {
   CHECK_CUDA(blz_clamped_relu2_mx(da_fus.p, T, 4096, 16.0f, 0));
   const int bad_act = da_ref.down() != da_fus.down();
   EXPECT(bad_act == 0, "clamped_relu2_mx: mismatched");
-  std::printf("wide fused seams: streams bit-exact, write_read_rmsnorm rel=%.2e, read_rmsnorm rel=%.2e, relu2_mx bit-exact\n", err_wrm, err_rm);
+  std::printf("wide fused seams: streams bit-exact, write_read_rmsnorm rel=%.2e, read_rmsnorm rel=%.2e, read2 bit-exact, relu2_mx bit-exact\n", err_wrm, err_rm);
 }
 
 int main() {

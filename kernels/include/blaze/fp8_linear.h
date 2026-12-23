@@ -53,6 +53,17 @@ cudaError_t blz_bf16_gemv_mma_cfg(const uint16_t* x, int64_t ldx, const uint16_t
 cudaError_t blz_mxfp8_weight_dequant(const uint8_t* w, const uint8_t* scale, int n, int k, uint16_t* out,
                                      cudaStream_t stream);
 
+/// \brief Nonzero if the current device and build support native block-scaled MXFP8 tensor-core GEMM (SM120a).
+int blz_mxfp8_gemm_supported(void);
+
+/// \brief Quantize BF16 rows x[m, k] (stride ldx, k % 32 == 0) to OCP MXFP8: E4M3 codes [m, k] and UE8M0 scales [m, k / 32].
+cudaError_t blz_mxfp8_quant_rows(const uint16_t* x, int64_t ldx, int m, int k, uint8_t* codes, uint8_t* scales,
+                                 cudaStream_t stream);
+
+/// \brief Native SM120a MXFP8 GEMM: y[m, n] (BF16, stride ldy) = (xc, xs) . (wc, ws)^T, k % 64 == 0.
+cudaError_t blz_mxfp8_gemm(const uint8_t* xc, const uint8_t* xs, const uint8_t* wc, const uint8_t* ws, uint16_t* y,
+                           int64_t ldy, int m, int n, int k, cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

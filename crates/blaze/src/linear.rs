@@ -195,6 +195,8 @@ pub struct LinCtx {
     /// have the FP4 tensor cores (W4A4)
     pub route: GemmRoute,
     pub w4a4: bool,
+    /// whether this GPU and build have native block-scaled MXFP8 tensor cores (SM120a)
+    pub mxfp8_gemm: bool,
 }
 
 /// The compute of NVFP4 linear layers on many rows (`--gemm`), chosen from the GPU's tensor cores and the checkpoint.
@@ -228,7 +230,16 @@ impl std::str::FromStr for GemmRoute {
 impl LinCtx {
     pub(crate) fn bind(gemm: *mut sys::blz_gemm, scratch: *mut u16, scratch_elems: usize, rank: usize, route: GemmRoute) -> Self {
         Self { gemm, scratch, scratch_elems, route, tune: std::sync::Arc::new(crate::tune::Tuning::open(rank)),
-            w4a4: crate::matmul::Nvfp4Rows::supported() }
+            w4a4: crate::matmul::Nvfp4Rows::supported(),
+            mxfp8_gemm: unsafe { sys::blz_mxfp8_gemm_supported() != 0 } }
+    }
+
+    /// Native SM120a block-scaled MXFP8 GEMM for shape [n, k]: enabled when the GPU supports it and either the
+    /// per-GPU tuner measured it faster than dequant+cuBLAS BF16 or tuning has no cached entry yet (--gemm bf16 disables).
+    fn use_mxfp8_gemm(&self, n: usize, k: usize) -> bool {
+        self.mxfp8_gemm && k % 64 == 0 && self.route != GemmRoute::Bf16
+            && (!self.tune.has(crate::tune::Kernel::Mxfp8Gemm, n, k, 0)
+                || self.tune.get(crate::tune::Kernel::Mxfp8Gemm, n, k, 0).0 == 1)
     }
 
 
@@ -796,6 +807,8 @@ impl Linear {
         let mut xq = None;
         // the FP16 rows of all of x for the W4A16 GEMM (key, rows, values, shifts)
         let mut x16g: Option<(*const u16, usize, *mut u16, *mut i32)> = None;
+        // the MXFP8 rows of x for the native MXFP8 GEMM, quantized once for every part (in the scratch)
+        let mut xmx: Option<(*mut u8, *mut u8)> = None;
         for p in &self.parts {
             let o = unsafe { out.add(p.col) };
             match &p.store {
@@ -874,6 +887,7 @@ impl Linear {
                         x16 = None;
                         xq = None;
                         x16g = None;
+                        xmx = None;
                         check(
                             unsafe {
                                 sys::blz_nvfp4_weight_dequant(codes.ptr(), scales.ptr(), alpha.ptr(), p.n as c_int, k as c_int,
@@ -908,6 +922,7 @@ impl Linear {
                         x16 = None;
                         xq = None;
                         x16g = None;
+                        xmx = None;
                         check(
                             unsafe {
                                 sys::blz_fp8_weight_dequant(codes.ptr(), bs, *block_n as c_int, alpha.ptr(), p.n as c_int, k as c_int,
@@ -932,6 +947,58 @@ impl Linear {
                             input_stride: ldx, output_stride: ldo,
                         };
                         unsafe { product.mxfp8(codes.ptr(), scales.ptr(), split, tiles, s) }?;
+                    } else if ctx.use_mxfp8_gemm(p.n, k) {
+                        let scratch_bytes = ctx.scratch_elems * 2;
+                        let row_bytes = k + k / 32;
+                        let max_rows = scratch_bytes.saturating_sub(256) / row_bytes;
+                        if max_rows >= m {
+                            let (xc, xs) = match xmx {
+                                Some(pair) => pair,
+                                None => {
+                                    x16 = None;
+                                    xq = None;
+                                    x16g = None;
+                                    let xc = ctx.scratch.cast::<u8>();
+                                    let xs = unsafe { xc.add((m * k).next_multiple_of(256)) };
+                                    check(unsafe { sys::blz_mxfp8_quant_rows(x, ldx as i64, m as c_int, k as c_int, xc, xs, s.0) },
+                                          "blz_mxfp8_quant_rows")?;
+                                    xmx = Some((xc, xs));
+                                    (xc, xs)
+                                }
+                            };
+                            check(unsafe { sys::blz_mxfp8_gemm(xc, xs, codes.ptr(), scales.ptr(), o, ldo as i64,
+                                                               m as c_int, p.n as c_int, k as c_int, s.0) },
+                                  "blz_mxfp8_gemm")?;
+                        } else if max_rows >= 128 {
+                            x16 = None;
+                            xq = None;
+                            x16g = None;
+                            xmx = None;
+                            let step = (max_rows / 128) * 128;
+                            let xc = ctx.scratch.cast::<u8>();
+                            for r0 in (0..m).step_by(step) {
+                                let rows = step.min(m - r0);
+                                let xs = unsafe { xc.add((rows * k).next_multiple_of(256)) };
+                                check(unsafe { sys::blz_mxfp8_quant_rows(x.add(r0 * ldx), ldx as i64, rows as c_int, k as c_int, xc, xs, s.0) },
+                                      "blz_mxfp8_quant_rows")?;
+                                check(unsafe { sys::blz_mxfp8_gemm(xc, xs, codes.ptr(), scales.ptr(), o.add(r0 * ldo), ldo as i64,
+                                                                   rows as c_int, p.n as c_int, k as c_int, s.0) },
+                                      "blz_mxfp8_gemm")?;
+                            }
+                        } else {
+                            if p.n * k > ctx.scratch_elems {
+                                bail!("MXFP8 scratch of {} elements for a {}x{} part", ctx.scratch_elems, p.n, k);
+                            }
+                            x16 = None;
+                            xq = None;
+                            x16g = None;
+                            xmx = None;
+                            check(unsafe { sys::blz_mxfp8_weight_dequant(codes.ptr(), scales.ptr(), p.n as c_int, k as c_int, ctx.scratch, s.0) },
+                                  "blz_mxfp8_weight_dequant")?;
+                            check(unsafe { sys::blz_gemm_bf16(ctx.gemm, x, ldx as i64, ctx.scratch, o, ldo as i64, m as c_int, p.n as c_int,
+                                                              k as c_int, s.0) },
+                                  "blz_gemm_bf16")?;
+                        }
                     } else {
                         if p.n * k > ctx.scratch_elems {
                             bail!("MXFP8 scratch of {} elements for a {}x{} part", ctx.scratch_elems, p.n, k);
@@ -940,6 +1007,7 @@ impl Linear {
                         x16 = None;
                         xq = None;
                         x16g = None;
+                        xmx = None;
                         check(unsafe { sys::blz_mxfp8_weight_dequant(codes.ptr(), scales.ptr(), p.n as c_int, k as c_int, ctx.scratch, s.0) },
                               "blz_mxfp8_weight_dequant")?;
                         check(

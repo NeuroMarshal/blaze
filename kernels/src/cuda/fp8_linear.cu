@@ -8,9 +8,15 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+#include <atomic>
 #include <cstdlib>
 
 #include "blaze/fp8_linear.h"
+#include "blaze/smem_attr.cuh"
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#define BLZ_MXFP8_MMA 1
+#endif
 
 namespace {
 
@@ -540,5 +546,275 @@ extern "C" cudaError_t blz_fp8_weight_dequant(const uint8_t* w, const float* blo
   const int64_t vecs = int64_t(n) * (k >> 4);
   const int blocks = int((vecs + 255) / 256 < 65535 * 8 ? (vecs + 255) / 256 : 65535 * 8);
   fp8_dequant_kernel<<<blocks, 256, 0, stream>>>(w, block_scale, block_n, alpha, n, k, out);
+  return cudaGetLastError();
+}
+
+namespace {
+
+__global__ void mxfp8_probe_kernel(int* out) {
+#ifdef BLZ_MXFP8_MMA
+  *out = 1;
+#else
+  *out = 0;
+#endif
+}
+
+// Vectorized 4-threads-per-32-element-block OCP MXFP8 quantizer (uint4 16B BF16 load + uint2 8B E4M3 store).
+__global__ void __launch_bounds__(256) mxfp8_quant_rows_vec8_kernel(const uint16_t* __restrict__ x, int64_t ldx, int m,
+                                                                    int k, uint8_t* __restrict__ codes,
+                                                                    uint8_t* __restrict__ scales) {
+  const int ks = k >> 5;
+  const int64_t total_blks = int64_t(m) * ks;
+  const int sub = threadIdx.x & 3;         // 0..3 -> 8 elements each inside the 32-element block
+  const int blk_in_cta = threadIdx.x >> 2; // 0..63 blocks per CTA
+  const int64_t stride = int64_t(gridDim.x) * 64;
+  for (int64_t b = int64_t(blockIdx.x) * 64 + blk_in_cta; b < total_blks; b += stride) {
+    const int64_t r = b / ks;
+    const int blk = int(b % ks);
+    const int col = (blk << 5) + (sub << 3);
+    const uint4 u = *reinterpret_cast<const uint4*>(x + r * ldx + col);
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+    float v[8];
+    float peak = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v[2 * i] = __uint_as_float(w[i] << 16);
+      v[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
+      peak = fmaxf(peak, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+    }
+    peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
+    peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
+    const unsigned bits = __float_as_uint(peak * (1.0f / 448.0f));
+    unsigned e = bits >> 23;
+    const unsigned mant = bits & 0x7fffffu;
+    e = min(254u, e + unsigned(mant && (e || mant > 0x400000u)));
+    const float inv = peak == 0.0f ? 0.0f : (e == 254u ? exp2f(-127.0f) : __uint_as_float((254u - e) << 23));
+    uint32_t lo = 0, hi = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      lo |= uint32_t(__nv_fp8_e4m3(v[i] * inv).__x) << (8 * i);
+      hi |= uint32_t(__nv_fp8_e4m3(v[i + 4] * inv).__x) << (8 * i);
+    }
+    *reinterpret_cast<uint2*>(codes + r * k + col) = make_uint2(lo, hi);
+    if (sub == 0) scales[b] = uint8_t(e);
+  }
+}
+
+__global__ void __launch_bounds__(256) mxfp8_quant_rows_kernel(const uint16_t* __restrict__ x, int64_t ldx, int m,
+                                                               int k, uint8_t* __restrict__ codes,
+                                                               uint8_t* __restrict__ scales) {
+  const int ks = k >> 5;
+  const int64_t total_blks = int64_t(m) * ks;
+  const int lane = threadIdx.x & 31;
+  const int warp_in_cta = threadIdx.x >> 5;
+  const int64_t stride = int64_t(gridDim.x) * 8;
+  for (int64_t b = int64_t(blockIdx.x) * 8 + warp_in_cta; b < total_blks; b += stride) {
+    const int64_t r = b / ks;
+    const int blk = int(b % ks);
+    const int col = (blk << 5) + lane;
+    const float v = __bfloat162float(__ushort_as_bfloat16(x[r * ldx + col]));
+    float peak = fabsf(v);
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+    const unsigned bits = __float_as_uint(peak * (1.0f / 448.0f));
+    unsigned e = bits >> 23;
+    const unsigned mant = bits & 0x7fffffu;
+    e = min(254u, e + unsigned(mant && (e || mant > 0x400000u)));
+    const float inv = peak == 0.0f ? 0.0f : (e == 254u ? exp2f(-127.0f) : __uint_as_float((254u - e) << 23));
+    codes[r * k + col] = __nv_fp8_e4m3(v * inv).__x;
+    if (lane == 0) scales[b] = uint8_t(e);
+  }
+}
+
+#ifdef BLZ_MXFP8_MMA
+__device__ __forceinline__ void mxfp8_mma(float* d, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                          uint32_t b1, uint32_t sfa, uint32_t sfb) {
+  asm volatile(
+      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, {%10}, {%11, %12}, {%13}, {%14, %15};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "h"(uint16_t(0)), "h"(uint16_t(0)),
+        "r"(sfb), "h"(uint16_t(0)), "h"(uint16_t(0)));
+}
+
+__device__ __forceinline__ void mx_cp_async16(void* dst, const void* src, bool valid) {
+  const uint32_t d = uint32_t(__cvta_generic_to_shared(dst));
+  const int n = valid ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src), "r"(n));
+}
+#endif
+
+constexpr int kMxBM = 128, kMxBN = 128, kMxBK = 64, kMxStages = 3, kMxRow = 80, kMxThreads = 256;
+constexpr int kMxTileBytes = (kMxBM + kMxBN) * kMxRow + (kMxBM + kMxBN) * 4;
+constexpr int kMxSmem = kMxStages * kMxTileBytes;
+
+__global__ void __launch_bounds__(kMxThreads) mxfp8_gemm_kernel(const uint8_t* __restrict__ xc,
+                                                                const uint8_t* __restrict__ xs,
+                                                                const uint8_t* __restrict__ wc,
+                                                                const uint8_t* __restrict__ ws,
+                                                                uint16_t* __restrict__ y, int64_t ldy, int m, int n,
+                                                                int k) {
+#ifdef BLZ_MXFP8_MMA
+  extern __shared__ __align__(16) uint8_t smem[];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int wm = warp >> 2, wn = warp & 3, g = lane >> 2, t = lane & 3;
+  // 2D L2-friendly tile swizzling in 8-row M-groups to reuse both A and B tiles across neighboring CTAs.
+  const int grid_n = gridDim.x, grid_m = gridDim.y;
+  const int linear = blockIdx.y * grid_n + blockIdx.x;
+  constexpr int kGroupM = 8;
+  const int group_tiles = kGroupM * grid_n;
+  const int grp = linear / group_tiles;
+  const int first_m = grp * kGroupM;
+  const int gm = min(grid_m - first_m, kGroupM);
+  const int in_grp = linear % group_tiles;
+  const int bm = first_m + (in_grp % gm);
+  const int bn = in_grp / gm;
+  const int m0 = bm * kMxBM, n0 = bn * kMxBN;
+  const int ks = k >> 5, tiles = k / kMxBK;
+  auto stage = [&](int s) { return smem + s * kMxTileBytes; };
+  auto load = [&](int kt, int s) {
+    uint8_t* A = stage(s);
+    uint8_t* B = A + kMxBM * kMxRow;
+    uint8_t* SA = B + kMxBN * kMxRow;
+    uint8_t* SB = SA + kMxBM * 4;
+#pragma unroll
+    for (int c = tid; c < kMxBM * 4; c += kMxThreads) {
+      const int r = c >> 2, ch = c & 3;
+      const bool va = m0 + r < m, vb = n0 + r < n;
+      mx_cp_async16(A + r * kMxRow + ch * 16, xc + int64_t(va ? m0 + r : 0) * k + kt * 64 + ch * 16, va);
+      mx_cp_async16(B + r * kMxRow + ch * 16, wc + int64_t(vb ? n0 + r : 0) * k + kt * 64 + ch * 16, vb);
+    }
+    if (tid < kMxBM) {
+      const bool v = m0 + tid < m;
+      const uint8_t* sp = xs + int64_t(v ? m0 + tid : 0) * ks + kt * 2;
+      SA[tid * 4] = v ? sp[0] : 0;
+      SA[tid * 4 + 1] = v ? sp[1] : 0;
+    } else {
+      const int r = tid - kMxBM;
+      const bool v = n0 + r < n;
+      const uint8_t* sp = ws + int64_t(v ? n0 + r : 0) * ks + kt * 2;
+      SB[r * 4] = v ? sp[0] : 0;
+      SB[r * 4 + 1] = v ? sp[1] : 0;
+    }
+  };
+  float acc[4][4][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+#pragma unroll
+  for (int s = 0; s < kMxStages - 1; ++s) {
+    if (s < tiles) load(s, s);
+    asm volatile("cp.async.commit_group;\n");
+  }
+  for (int kt = 0; kt < tiles; ++kt) {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(kMxStages - 2));
+    __syncthreads();
+    const uint8_t* A = stage(kt % kMxStages);
+    const uint8_t* B = A + kMxBM * kMxRow;
+    const uint8_t* SA = B + kMxBN * kMxRow;
+    const uint8_t* SB = SA + kMxBM * 4;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      uint32_t b[4][2], sfb[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int c = wn * 32 + j * 8 + g;
+        b[j][0] = *reinterpret_cast<const uint32_t*>(B + c * kMxRow + h * 32 + t * 4);
+        b[j][1] = *reinterpret_cast<const uint32_t*>(B + c * kMxRow + h * 32 + 16 + t * 4);
+        sfb[j] = uint32_t(SB[c * 4 + h]);
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int r = wm * 64 + i * 16 + g;
+        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(A + r * kMxRow + h * 32 + t * 4);
+        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(A + (r + 8) * kMxRow + h * 32 + t * 4);
+        const uint32_t a2 = *reinterpret_cast<const uint32_t*>(A + r * kMxRow + h * 32 + 16 + t * 4);
+        const uint32_t a3 = *reinterpret_cast<const uint32_t*>(A + (r + 8) * kMxRow + h * 32 + 16 + t * 4);
+        const uint32_t sfa = uint32_t(SA[(r + (lane & 1) * 8) * 4 + h]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) mxfp8_mma(acc[i][j], a0, a1, a2, a3, b[j][0], b[j][1], sfa, sfb[j]);
+      }
+    }
+    const int next = kt + kMxStages - 1;
+    if (next < tiles) load(next, next % kMxStages);
+    asm volatile("cp.async.commit_group;\n");
+  }
+  asm volatile("cp.async.wait_group 0;\n");
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r0 = m0 + wm * 64 + i * 16 + g;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int c = n0 + wn * 32 + j * 8 + 2 * t;
+      if (c >= n) continue;
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int r = r0 + half * 8;
+        if (r >= m) continue;
+        const float v0 = acc[i][j][2 * half], v1 = acc[i][j][2 * half + 1];
+        uint16_t* out = y + int64_t(r) * ldy + c;
+        if (c + 1 < n && (ldy & 1) == 0) {
+          *reinterpret_cast<__nv_bfloat162*>(out) = __floats2bfloat162_rn(v0, v1);
+        } else {
+          out[0] = __bfloat16_as_ushort(__float2bfloat16(v0));
+          if (c + 1 < n) out[1] = __bfloat16_as_ushort(__float2bfloat16(v1));
+        }
+      }
+    }
+  }
+#endif
+}
+
+}  // namespace
+
+extern "C" int blz_mxfp8_gemm_supported(void) {
+  constexpr int kMaxDevs = 64;
+  static std::atomic<int> known[kMaxDevs] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+  if (dev >= 0 && dev < kMaxDevs) {
+    const int cached = known[dev].load(std::memory_order_acquire);
+    if (cached != 0) return cached == 2;
+  }
+  int* d = nullptr;
+  int v = 0;
+  if (cudaMalloc(&d, 4) == cudaSuccess) {
+    mxfp8_probe_kernel<<<1, 1>>>(d);
+    if (cudaMemcpy(&v, d, 4, cudaMemcpyDeviceToHost) != cudaSuccess) v = 0;
+    cudaFree(d);
+  }
+  cudaGetLastError();
+  if (dev >= 0 && dev < kMaxDevs) known[dev].store(v ? 2 : 1, std::memory_order_release);
+  return v;
+}
+
+extern "C" cudaError_t blz_mxfp8_quant_rows(const uint16_t* x, int64_t ldx, int m, int k, uint8_t* codes,
+                                            uint8_t* scales, cudaStream_t stream) {
+  if (m <= 0) return cudaSuccess;
+  if (k <= 0 || (k & 31) != 0) return cudaErrorInvalidValue;
+  const int64_t blks = int64_t(m) * (k >> 5);
+  if ((ldx & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(codes) & 7) == 0) {
+    const int64_t ctas = (blks + 63) / 64;
+    const int grid = int(ctas < 65535 * 8 ? ctas : 65535 * 8);
+    mxfp8_quant_rows_vec8_kernel<<<grid, 256, 0, stream>>>(x, ldx, m, k, codes, scales);
+    return cudaGetLastError();
+  }
+  const int64_t ctas = (blks + 7) / 8;
+  const int grid = int(ctas < 65535 * 8 ? ctas : 65535 * 8);
+  mxfp8_quant_rows_kernel<<<grid, 256, 0, stream>>>(x, ldx, m, k, codes, scales);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_mxfp8_gemm(const uint8_t* xc, const uint8_t* xs, const uint8_t* wc, const uint8_t* ws,
+                                      uint16_t* y, int64_t ldy, int m, int n, int k, cudaStream_t stream) {
+  if (m <= 0 || n <= 0) return cudaSuccess;
+  if (k % kMxBK != 0 || !blz_mxfp8_gemm_supported()) return cudaErrorNotSupported;
+  const cudaError_t attr_err = BLZ_ENSURE_MAX_DYNAMIC_SMEM(mxfp8_gemm_kernel, kMxSmem);
+  if (attr_err != cudaSuccess) return attr_err;
+  const dim3 grid((n + kMxBN - 1) / kMxBN, (m + kMxBM - 1) / kMxBM);
+  mxfp8_gemm_kernel<<<grid, kMxThreads, kMxSmem, stream>>>(xc, xs, wc, ws, y, ldy, m, n, k);
   return cudaGetLastError();
 }

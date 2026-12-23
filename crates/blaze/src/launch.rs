@@ -426,14 +426,15 @@ impl LaunchPlan {
         ensure!(max_tokens > 0, "--max-tokens must be positive");
         let decode_log = std::env::var("BLAZE_DECODE_LOG").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let profile = std::env::var_os("BLAZE_PROFILE_DECODE").is_some();
-        let diagnostics = logits || profile || decode_log > 0;
+        let profile_prefill = std::env::var_os("BLAZE_PROFILE_PREFILL").is_some();
+        let diagnostics = logits || profile || profile_prefill || decode_log > 0;
         let readouts = self.checkpoint.metadata.model.readouts();
         ensure!(!logits || readouts.logits, "--logits requires a readout with vocabulary scores");
         if diagnostics && readouts.logits {
             ensure!(self.speculation == Method::None,
                 "per-step decode diagnostics require single-token execution, incompatible with the requested drafter");
             let e = load_layered(self.checkpoint, self.runtime)?;
-            return generate_diagnostics(e, &text, prompt, max_tokens, logits, profile, decode_log);
+            return generate_diagnostics(e, &text, prompt, max_tokens, logits, profile, profile_prefill, decode_log);
         }
         if let ExecutionBackend::Relative(ref mut options) = self.backend {
             options.cache_rows = 0;
@@ -492,12 +493,18 @@ fn run_prompt(scheduler: Scheduler, text: &Text, prompt: &str, max_tokens: usize
 }
 
 fn generate_diagnostics(mut e: Engine, text: &Text, prompt: &str, max_tokens: usize,
-                        logits: bool, profile: bool, every: usize) -> Result<()> {
+                        logits: bool, profile: bool, profile_prefill: bool, every: usize) -> Result<()> {
     let ids: Vec<i64> = text.encode(prompt)?.into_iter().map(i64::from).collect();
     let mut seq = e.open()?;
+    if profile_prefill {
+        crate::gpu::profiler(true)?;
+    }
     let t1 = Instant::now();
     let next = e.prefill(&mut seq, &ids)?;
     let prefill = t1.elapsed().as_secs_f64();
+    if profile_prefill {
+        crate::gpu::profiler(false)?;
+    }
     let mut out = vec![next as u32];
     let stdout = std::io::stdout();
     if ids.len() > 200 {

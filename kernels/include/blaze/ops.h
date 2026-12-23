@@ -120,6 +120,7 @@ cudaError_t blz_gdn_recurrent_ex(const uint16_t* qkv, const float* g, const floa
 
 /// \brief Caller-owned scratch bytes required for chunked WY GDN prefill (0 when scalar fallback applies).
 size_t blz_gdn_prefill_workspace_bytes(int max_tokens, int v_heads, int dv);
+size_t blz_gdn_prefill_workspace_bytes_ex(int max_tokens, int v_heads, int dv, int updates);
 
 /// \brief Like blz_gdn_recurrent_ex, dispatching chunked WY prefill into caller-owned `workspace` when non-null.
 cudaError_t blz_gdn_recurrent_ws(const uint16_t* qkv, const float* g, const float* beta, const int32_t* seq_start,
@@ -198,6 +199,13 @@ cudaError_t blz_stream_read_rmsnorm(const uint16_t* streams, const float* r_coef
 cudaError_t blz_stream_write_read_rmsnorm(uint16_t* streams, const uint16_t* update, const float* w_coeff,
                                           const float* r_coeff, const uint16_t* norm_w, float eps, int t, int c, int h,
                                           int round_mx, uint16_t* out, cudaStream_t s);
+cudaError_t blz_stream_read2_rmsnorm(const uint16_t* streams, const float* r1_coeff, const uint16_t* norm1_w,
+                                     const float* r2_coeff, const uint16_t* norm2_w, float eps, int t, int c, int h,
+                                     uint16_t* out1, uint16_t* out2, cudaStream_t s);
+cudaError_t blz_stream_write_read2_rmsnorm(uint16_t* streams, const uint16_t* update, const float* w_coeff,
+                                           const float* r1_coeff, const uint16_t* norm1_w, const float* r2_coeff,
+                                           const uint16_t* norm2_w, float eps, int t, int c, int h, uint16_t* out1,
+                                           uint16_t* out2, cudaStream_t s);
 cudaError_t blz_clamped_relu2(uint16_t* x, int t, int h, float cap, cudaStream_t s);
 cudaError_t blz_clamped_relu2_mx(uint16_t* x, int t, int h, float cap, cudaStream_t s);
 cudaError_t blz_round_mxfp8(uint16_t* x, int n, cudaStream_t s);

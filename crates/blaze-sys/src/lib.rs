@@ -136,6 +136,7 @@ unsafe extern "C" {
                                 dv: c_int, state: *mut f32, out: *mut bf16, write_state: c_int, s: cudaStream_t)
                                 -> cudaError_t;
     pub fn blz_gdn_prefill_workspace_bytes(max_tokens: c_int, v_heads: c_int, dv: c_int) -> usize;
+    pub fn blz_gdn_prefill_workspace_bytes_ex(max_tokens: c_int, v_heads: c_int, dv: c_int, updates: c_int) -> usize;
     pub fn blz_gdn_recurrent_ws(qkv: *const bf16, g: *const f32, beta: *const f32, seq_start: *const i32,
                                 slots: *const i32, seqs: c_int, tokens: c_int, k_heads: c_int, v_heads: c_int, dk: c_int,
                                 dv: c_int, state: *mut f32, out: *mut bf16, write_state: c_int, workspace: *mut c_void,
@@ -551,6 +552,11 @@ unsafe extern "C" {
     pub fn blz_mxfp8_gemv_mma(x: *const bf16, ldx: i64, w: *const u8, scale: *const u8, y: *mut bf16, ldy: i64, rows: c_int,
                               n: c_int, k: c_int, s: cudaStream_t) -> cudaError_t;
     pub fn blz_mxfp8_weight_dequant(w: *const u8, scale: *const u8, n: c_int, k: c_int, out: *mut bf16, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_mxfp8_gemm_supported() -> c_int;
+    pub fn blz_mxfp8_quant_rows(x: *const bf16, ldx: i64, m: c_int, k: c_int, codes: *mut u8, scales: *mut u8,
+                                s: cudaStream_t) -> cudaError_t;
+    pub fn blz_mxfp8_gemm(xc: *const u8, xs: *const u8, wc: *const u8, ws: *const u8, y: *mut bf16, ldy: i64,
+                          m: c_int, n: c_int, k: c_int, s: cudaStream_t) -> cudaError_t;
     pub fn blz_fp8_weight_dequant(w: *const u8, block_scale: *const f32, block_n: c_int, alpha: *const f32, n: c_int,
                                   k: c_int, out: *mut bf16, s: cudaStream_t) -> cudaError_t;
     pub fn blz_nvfp4_weight_dequant(w: *const u8, scale: *const u8, alpha: *const f32, n: c_int, k: c_int,
@@ -850,6 +856,12 @@ unsafe extern "C" {
     pub fn blz_stream_write_read_rmsnorm(streams:*mut bf16, update:*const bf16, w_coeff:*const f32,
         r_coeff:*const f32, norm_w:*const bf16, eps:f32, t:i32, c:i32, h:i32, round_mx:i32, out:*mut bf16,
         s:cudaStream_t)->cudaError_t;
+    pub fn blz_stream_read2_rmsnorm(streams:*const bf16, r1_coeff:*const f32, norm1_w:*const bf16,
+        r2_coeff:*const f32, norm2_w:*const bf16, eps:f32, t:i32, c:i32, h:i32, out1:*mut bf16, out2:*mut bf16,
+        s:cudaStream_t)->cudaError_t;
+    pub fn blz_stream_write_read2_rmsnorm(streams:*mut bf16, update:*const bf16, w_coeff:*const f32,
+        r1_coeff:*const f32, norm1_w:*const bf16, r2_coeff:*const f32, norm2_w:*const bf16, eps:f32,
+        t:i32, c:i32, h:i32, out1:*mut bf16, out2:*mut bf16, s:cudaStream_t)->cudaError_t;
     pub fn blz_delta_gates(x:*const bf16, ld:i32,a:*const bf16,bias:*const bf16,t:i32,h:i32,u:i32,g:*mut f32,beta:*mut f32,s:cudaStream_t)->cudaError_t;
     pub fn blz_gdn_multi_update(qkv:*const bf16,g:*const f32,beta:*const f32,starts:*const i32,slots:*const i32,
         seqs:i32,kh:i32,vh:i32,dk:i32,dv:i32,updates:i32,state:*mut f32,out:*mut bf16,commit:i32,s:cudaStream_t)->cudaError_t;

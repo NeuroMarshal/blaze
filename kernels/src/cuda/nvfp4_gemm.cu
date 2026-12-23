@@ -78,23 +78,22 @@ __device__ __forceinline__ void quant_store_block16(const float (&v)[16], float 
   scales[int64_t(r) * blocks + b] = sc.__x;
 }
 
-// Single-pass vectorized row quantizer when k = kThreadsPerRow * 16 (512 -> 1 warp/row, 2048 -> 4 warps/row):
-// keeps every thread's 16 BF16 values in registers across the row-amax reduction with zero idle lanes.
+// Single-pass vectorized row quantizer for any k % 16 == 0 with k <= kThreadsPerRow * 16:
+// keeps every active thread's 16 BF16 values in registers across the row-amax reduction.
 template <int kBlockThreads, int kThreadsPerRow>
 __global__ void __launch_bounds__(kBlockThreads) quant_rows_1pass_kernel(const uint16_t* __restrict__ x, int64_t ldx,
-                                                                         int m, uint8_t* __restrict__ codes,
+                                                                         int m, int k, uint8_t* __restrict__ codes,
                                                                          uint8_t* __restrict__ scales,
                                                                          float* __restrict__ row_scale) {
   constexpr int kRowsPerBlock = kBlockThreads / kThreadsPerRow;
   constexpr int kWarpsPerRow = kThreadsPerRow / 32;
-  constexpr int kBlocks = kThreadsPerRow;
-  constexpr int k = kBlocks * 16;
+  const int blocks = k >> 4;
   const int local_row = threadIdx.x / kThreadsPerRow;
   const int b = threadIdx.x % kThreadsPerRow;
   const int r = blockIdx.x * kRowsPerBlock + local_row;
   float v[16];
   float bmax = 0.0f;
-  if (r < m) {
+  if (r < m && b < blocks) {
     bmax = load_block16_vec(x + int64_t(r) * ldx + b * 16, v);
   }
   float amax = bmax;
@@ -109,10 +108,10 @@ __global__ void __launch_bounds__(kBlockThreads) quant_rows_1pass_kernel(const u
 #pragma unroll
     for (int w = 0; w < kWarpsPerRow; ++w) amax = fmaxf(amax, red[local_row][w]);
   }
-  if (r >= m) return;
+  if (r >= m || b >= blocks) return;
   const float s = amax > 0.0f ? amax / (6.0f * 448.0f) : 1.0f;
   if (b == 0) row_scale[r] = s;
-  quant_store_block16(v, bmax, s, codes, scales, r, k, kBlocks, b);
+  quant_store_block16(v, bmax, s, codes, scales, r, k, blocks, b);
 }
 
 __global__ void __launch_bounds__(kQuantThreads) quant_rows_kernel(const uint16_t* __restrict__ x, int64_t ldx, int k,
@@ -474,14 +473,14 @@ extern "C" cudaError_t blz_nvfp4_quant_rows(const uint16_t* x, int64_t ldx, int 
   if (m <= 0) return cudaSuccess;
   if (k % 16 != 0) return cudaErrorInvalidValue;
   const bool vec = (ldx & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0;
-  if (vec && k == 512) {
-    quant_rows_1pass_kernel<128, 32><<<(m + 3) / 4, 128, 0, stream>>>(x, ldx, m, codes, scales, row_scale);
-  } else if (vec && k == 1024) {
-    quant_rows_1pass_kernel<128, 64><<<(m + 1) / 2, 128, 0, stream>>>(x, ldx, m, codes, scales, row_scale);
-  } else if (vec && k == 2048) {
-    quant_rows_1pass_kernel<128, 128><<<m, 128, 0, stream>>>(x, ldx, m, codes, scales, row_scale);
-  } else if (vec && k == 4096) {
-    quant_rows_1pass_kernel<256, 256><<<m, 256, 0, stream>>>(x, ldx, m, codes, scales, row_scale);
+  if (vec && k <= 512) {
+    quant_rows_1pass_kernel<128, 32><<<(m + 3) / 4, 128, 0, stream>>>(x, ldx, m, k, codes, scales, row_scale);
+  } else if (vec && k <= 1024) {
+    quant_rows_1pass_kernel<128, 64><<<(m + 1) / 2, 128, 0, stream>>>(x, ldx, m, k, codes, scales, row_scale);
+  } else if (vec && k <= 2048) {
+    quant_rows_1pass_kernel<128, 128><<<m, 128, 0, stream>>>(x, ldx, m, k, codes, scales, row_scale);
+  } else if (vec && k <= 4096) {
+    quant_rows_1pass_kernel<256, 256><<<m, 256, 0, stream>>>(x, ldx, m, k, codes, scales, row_scale);
   } else {
     quant_rows_kernel<<<m, kQuantThreads, 0, stream>>>(x, ldx, k, codes, scales, row_scale);
   }

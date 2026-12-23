@@ -80,6 +80,28 @@ impl Reader {
     pub(super) fn run(&self, m: &Model, rows: usize) -> Result<()> {
         self.run_into(m, rows, m.work.normed.ptr())
     }
+    pub(super) fn write_and_run_into(&self, m: &Model, rows: usize, w_coeff: *const f32, out: *mut u16) -> Result<()> {
+        let w = &m.work;
+        check(
+            unsafe {
+                sys::blz_stream_write_read_rmsnorm(
+                    w.streams.as_ref().unwrap().ptr(),
+                    w.x.ptr(),
+                    w_coeff,
+                    self.factors.ptr(),
+                    self.norm.ptr(),
+                    m.cfg.rms_eps,
+                    rows as i32,
+                    self.count as i32,
+                    m.cfg.hidden as i32,
+                    0,
+                    out,
+                    m.stream.0,
+                )
+            },
+            "wide residual write + read + RMSNorm",
+        )
+    }
 }
 impl Connection {
     fn load(c: &Checkpoint, p: &str, forget: f32) -> Result<Self> {
@@ -339,12 +361,56 @@ impl Wide {
                 "widen",
             )?;
         }
-        // Launch shortcut-routed MoE BEFORE the mixer (the shortcut reads pre-mixer `w.streams`),
-        // overlapping CPU/GPU1 expert execution across the entire GDP/DSA mixer and shared FFN.
+        // Fused cross-layer entry seam: flush previous layer's stream write (if deferred) + read shortcut & mixer
+        // norms in a single HBM pass over `w.streams`. `w.residual` is free after visit 0 widens it into `w.streams`,
+        // so the routed shortcut uses `w.residual` while the mixer reads `w.normed` directly.
+        let pending = step.pending_wide_write.take();
         let mut moe_split: Option<usize> = None;
         let mut moe_deferred: Option<usize> = None;
         if let (Some(r), Mlp::Moe { gate, expert_slot, .. }) = (&self.routed, &layer.mlp) {
-            r.shortcut.run(m, t)?;
+            if let Some((w_coeff, _)) = pending {
+                check(
+                    unsafe {
+                        sys::blz_stream_write_read2_rmsnorm(
+                            w.streams.as_ref().unwrap().ptr(),
+                            w.x.ptr(),
+                            w_coeff,
+                            r.shortcut.factors.ptr(),
+                            r.shortcut.norm.ptr(),
+                            self.mixer.read.factors.ptr(),
+                            self.mixer.read.norm.ptr(),
+                            m.cfg.rms_eps,
+                            t as i32,
+                            self.mixer.read.count as i32,
+                            h as i32,
+                            w.residual.ptr(),
+                            w.normed.ptr(),
+                            s.0,
+                        )
+                    },
+                    "wide residual write + dual read + RMSNorm",
+                )?;
+            } else {
+                check(
+                    unsafe {
+                        sys::blz_stream_read2_rmsnorm(
+                            w.streams.as_ref().unwrap().ptr(),
+                            r.shortcut.factors.ptr(),
+                            r.shortcut.norm.ptr(),
+                            self.mixer.read.factors.ptr(),
+                            self.mixer.read.norm.ptr(),
+                            m.cfg.rms_eps,
+                            t as i32,
+                            self.mixer.read.count as i32,
+                            h as i32,
+                            w.residual.ptr(),
+                            w.normed.ptr(),
+                            s.0,
+                        )
+                    },
+                    "wide residual dual read + RMSNorm",
+                )?;
+            }
             let MlpConfig::Moe { experts, top_k, .. } = m.cfg.mlp else {
                 unreachable!()
             };
@@ -353,7 +419,7 @@ impl Wide {
                 unsafe {
                     sys::blz_gemm_bf16_f32(
                         m.lin.gemm,
-                        w.normed.ptr(),
+                        w.residual.ptr(),
                         h as i64,
                         gate.bf16_rows().context("expected BF16 router")?,
                         logits,
@@ -384,7 +450,7 @@ impl Wide {
             )?;
             let latent = w.moe_latent.as_ref().context("missing MoE latent buffer")?;
             r.down
-                .run(&m.lin, w.normed.ptr(), h, t, latent.ptr(), r.down.n, s)?;
+                .run(&m.lin, w.residual.ptr(), h, t, latent.ptr(), r.down.n, s)?;
             round_mx(latent.ptr(), t * r.down.n, s)?;
             if m.moe_can_split_narrow(t) {
                 m.moe_forward_begin(*expert_slot, latent.ptr(), t, w.ids.ptr(), w.weights.ptr())?;
@@ -392,8 +458,11 @@ impl Wide {
             } else {
                 moe_deferred = Some(*expert_slot);
             }
+        } else if let Some((w_coeff, _)) = pending {
+            self.mixer.read.write_and_run_into(m, t, w_coeff, w.normed.ptr())?;
+        } else {
+            self.mixer.read.run(m, t)?;
         }
-        self.mixer.read.run(m, t)?;
         match &layer.mixer {
             Mixer::Gdn(g) => m.gdn(g, visit.slot, t, step.spans.len(), step.verify, step.tree)?,
             Mixer::Attention(a) => m.attention(
@@ -413,7 +482,11 @@ impl Wide {
             1
         })?;
         let Some(ffn) = &self.ffn else {
-            self.mixer.update(m, t)?;
+            if m.dump_dir.is_some() {
+                self.mixer.update(m, t)?;
+            } else {
+                step.pending_wide_write = Some((self.mixer.write.ptr(), self.mixer.read.count));
+            }
             return Ok(());
         };
         let (up, down) = match &layer.mlp {
@@ -461,13 +534,17 @@ impl Wide {
             )?;
         }
         m.all_reduce(w.x.ptr(), t * h)?;
-        ffn.update(m, t)?;
-        m.dump(
-            format_args!("l{}_streams", visit.weight),
-            w.streams.as_ref().unwrap().ptr(),
-            t,
-            h * self.mixer.read.count,
-        )?;
+        if m.dump_dir.is_some() {
+            ffn.update(m, t)?;
+            m.dump(
+                format_args!("l{}_streams", visit.weight),
+                w.streams.as_ref().unwrap().ptr(),
+                t,
+                h * self.mixer.read.count,
+            )?;
+        } else {
+            step.pending_wide_write = Some((ffn.write.ptr(), ffn.read.count));
+        }
         step.lap(3)
     }
 }

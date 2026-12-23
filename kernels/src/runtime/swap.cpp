@@ -82,7 +82,7 @@ void validate_hybrid_config(const HybridConfig& cfg) {
   if (cfg.cpu_fast_cols < 0) throw std::invalid_argument("cpu_fast_cols must be nonnegative");
   if (cfg.wide_tokens < 0) throw std::invalid_argument("wide_tokens must be nonnegative");
   if (cfg.wide_min_tokens < 0) throw std::invalid_argument("wide_min_tokens must be nonnegative");
-  if (cfg.wide_slots < 1) throw std::invalid_argument("wide_slots must be positive");
+  if (cfg.wide_slots < 0) throw std::invalid_argument("wide_slots must be nonnegative");
   if (cfg.imm_heat < 0) throw std::invalid_argument("imm_heat must be nonnegative");
   if (cfg.defer_ssd_rank < -1) throw std::invalid_argument("defer_ssd must be -1 or nonnegative");
   if (cfg.cpu_gu_chunk < 1) throw std::invalid_argument("cpu_gu_chunk must be positive");
@@ -430,6 +430,69 @@ void HybridMoe::swap_gpu_ram(int max_moves) {
   stat_moves_gpu_.fetch_add(uint64_t(moves.size()), std::memory_order_relaxed);
 }
 
+// Promote the hottest GPU1 experts onto local GPU0 (0-latency VRAM, no PCIe mailbox hop) while moving GPU0's coldest
+// non-pinned experts to GPU1. Two-phase table updates guarantee both experts remain in VRAM throughout the switch.
+void HybridMoe::swap_gpu0_gpu1(int max_moves) {
+  if (cfg_.gpu1 < 0 || capacity_[0] == 0 || capacity_[1] == 0 || max_moves <= 0) return;
+  const int E = num_experts();
+  std::vector<size_t> hot1, cold0;
+  for (size_t i = 0; i < score_.size(); ++i) {
+    if (loading_[i]) continue;
+    const Tier t = placement_.tier[i];
+    if (t == Tier::kGpu1) hot1.push_back(i);
+    else if (t == Tier::kGpu0 && !layer_resident_[i / E] && placement_.slot[i] < capacity_[0]) cold0.push_back(i);
+  }
+  select(hot1, score_, size_t(max_moves), true, cfg_.rank_experts);
+  select(cold0, score_, size_t(max_moves), false, cfg_.rank_experts);
+  struct Move {
+    size_t a, b;
+    int g0_new, g1_new, g1_old, g0_old;
+  };
+  std::vector<Move> moves;
+  const double margin = 1.0 + 2.0 * cfg_.swap.hysteresis;
+  for (size_t k = 0; k < std::min(hot1.size(), cold0.size()); ++k) {
+    const size_t a = hot1[k], b = cold0[k];
+    if (!(score_[a] > score_[b] * margin + kMinGain)) break;
+    if (free_[0].empty() || free_[1].empty()) break;
+    moves.push_back({a, b, free_[0].back(), free_[1].back(), placement_.slot[a], placement_.slot[b]});
+    free_[0].pop_back(), free_[1].pop_back();
+  }
+  if (moves.empty()) return;
+  for (const Move& m : moves) {
+    check(cudaMemcpyPeerAsync(gpu_slot(Tier::kGpu0, m.g0_new), cfg_.gpu0, gpu_slot(Tier::kGpu1, m.g1_old), cfg_.gpu1,
+                              stride_, swap_stream_[0]),
+          "gpu1->gpu0 promote");
+    check(cudaMemcpyPeerAsync(gpu_slot(Tier::kGpu1, m.g1_new), cfg_.gpu1, gpu_slot(Tier::kGpu0, m.g0_old), cfg_.gpu0,
+                              stride_, swap_stream_[1]),
+          "gpu0->gpu1 demote");
+  }
+  for (int d = 0; d < 2; ++d) {
+    check(cudaSetDevice(d == 0 ? cfg_.gpu0 : cfg_.gpu1), "set device");
+    check(cudaStreamSynchronize(swap_stream_[d]), "gpu0<->gpu1 sync");
+  }
+  check(cudaSetDevice(cfg_.gpu0), "set gpu0");
+  // Phase 1: publish new slots while old slots are still active (neither expert ever drops to CPU).
+  std::vector<std::pair<int32_t*, int32_t>> phase1, phase2;
+  phase1.reserve(moves.size() * 2);
+  phase2.reserve(moves.size() * 2);
+  for (const Move& m : moves) {
+    phase1.push_back({slot0_dev_ + m.a, m.g0_new});
+    phase1.push_back({slot1_dev_ + m.b, m.g1_new});
+    phase2.push_back({slot1_dev_ + m.a, -1});
+    phase2.push_back({slot0_dev_ + m.b, -1});
+  }
+  write_gpu_tables(phase1);
+  write_gpu_tables(phase2);
+  const uint32_t ready = layer_calls() + kEpochCalls;
+  for (const Move& m : moves) {
+    placement_.tier[m.a] = Tier::kGpu0, placement_.slot[m.a] = m.g0_new;
+    placement_.tier[m.b] = Tier::kGpu1, placement_.slot[m.b] = m.g1_new;
+    pending_.push_back({Tier::kGpu1, m.g1_old, ready, -1});
+    pending_.push_back({Tier::kGpu0, m.g0_old, ready, -1});
+  }
+  stat_moves_gpu_.fetch_add(uint64_t(moves.size()), std::memory_order_relaxed);
+}
+
 // Hot SSD experts are read into RAM by the SSD pool, asynchronously to the rounds; the coldest RAM experts fall back
 // to SSD at once (the checkpoint always has them), their slots reused after the epoch.
 void HybridMoe::swap_ram_ssd(int max_moves) {
@@ -549,6 +612,14 @@ void HybridMoe::ssd_worker() {
 
 // One round: snapshot the route counters, decay and add to the scores, then move. False when nothing was routed.
 bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
+  // Never drain or contend with active wide prefill passes; wait until the prefill burst settles.
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+  const int64_t last_w = last_wide_ns_.load(std::memory_order_relaxed);
+  if (wide_inflight_.load(std::memory_order_relaxed) > 0 || (last_w > 0 && now_ns - last_w < 250'000'000LL)) {
+    return false;
+  }
   const size_t n = score_.size();
   check(cudaMemcpyAsync(heat_host_, heat_dev_, n * 4, cudaMemcpyDeviceToHost, swap_stream_[0]), "heat snapshot");
   check(cudaStreamSynchronize(swap_stream_[0]), "heat snapshot");
@@ -582,6 +653,7 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
   for (int t = 0; t < 4; ++t) stat_routes_[t].fetch_add(per_tier[t], std::memory_order_relaxed);
   // GPU promotions first: they remove CPU work, and SSD reads would otherwise take every spare RAM slot.
   swap_gpu_ram(cfg_.swap.max_moves);
+  swap_gpu0_gpu1(std::max(1, cfg_.swap.max_moves / 4));
   swap_ram_ssd(cfg_.swap.max_moves);
   return true;
 }

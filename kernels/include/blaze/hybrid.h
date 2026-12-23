@@ -81,7 +81,7 @@ struct HybridConfig {
   // streamed to both GPUs; buffers sized for wide_tokens tokens per pass (0: no wide route).
   int wide_tokens = 4096;
   int wide_min_tokens = 64;
-  int wide_slots = 8;             // streamed records per batch (double-buffered per GPU)
+  int wide_slots = 0;             // streamed records per batch (double-buffered per GPU; 0: adaptive from VRAM)
   blz_group_expert_routes group_routes = nullptr;
   blz_rank_experts rank_experts = nullptr;
   bool wide_a8 = false;           // wide (prefill) route on 8-bit block-floating inputs: 1 MMA per unit instead of 3
@@ -183,6 +183,7 @@ class HybridMoe {
   void swap_loop();
   bool swap_round(std::vector<uint32_t>& delta);
   void swap_gpu_ram(int max_moves);
+  void swap_gpu0_gpu1(int max_moves);
   void swap_ram_ssd(int max_moves);
   void finish_ssd_loads();
   void ssd_worker();
@@ -261,6 +262,8 @@ class HybridMoe {
   cudaStream_t swap_stream_[2] = {nullptr, nullptr};  // per GPU: table writes (GPU0) and host -> device copies
   cudaStream_t d2h_stream_[2] = {nullptr, nullptr};   // per GPU: device -> host copies (the other copy engine)
   std::atomic<bool> swap_stop_{false};
+  std::atomic<int> wide_inflight_{0};
+  std::atomic<int64_t> last_wide_ns_{0};
   std::thread swap_thread_;
   std::atomic<uint64_t> stat_routes_[4] = {};
   std::atomic<uint64_t> stat_moves_gpu_{0}, stat_moves_ram_{0};

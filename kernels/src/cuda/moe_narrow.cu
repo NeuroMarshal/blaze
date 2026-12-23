@@ -7,6 +7,8 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
+
 #include "blaze/canon.h"
 #include "blaze/expert.h"
 #include "blaze/mailbox.h"
@@ -787,11 +789,28 @@ __global__ void __launch_bounds__(32 * kSplit) rows_mma_kernel(NarrowLayer layer
   }
 }
 
-// Columns per item never exceed the token count: use kSplit=2 for multi-token verify (higher block occupancy,
-// less shared memory & sync overhead) and kSplit=4 for single-token decode (more warps per block).
+int gpu_sm_count() {
+  constexpr int kMaxDevs = 64;
+  static std::atomic<int> cached[kMaxDevs] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) return 64;
+  const int v = cached[dev].load(std::memory_order_acquire);
+  if (v > 0) return v;
+  int sms = 64;
+  if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 64;
+  cached[dev].store(sms, std::memory_order_release);
+  return sms;
+}
+
+// Adaptive K-split by hardware SM count and matrix geometry: when groups * items is small compared to SMs and K is
+// deep (e.g. down projections with narrow hidden, wide inter), split K across 4 or 8 warps to saturate all SMs.
+// Exact int64 accumulation makes all K-splits bit-for-bit identical.
 template <bool kDown, bool kExport = false>
 void launch_rows(int groups, int max_items, int tokens, const NarrowLayer& layer, const blz_moe_workspace& ws,
                  cudaStream_t stream, uint16_t* y1_mail = nullptr, uint8_t* mail_hdr = nullptr) {
+  const auto geo = expert::Geometry::from_cap(layer.hidden, layer.inter, layer.relu2_cap);
+  const int blocks = kDown ? geo.d_blocks() : geo.gu_blocks();
+  const int sms = gpu_sm_count();
   if (tokens > 8) {
     if (layer.extra_pool)
       rows_mma_kernel<kDown, true, 2, true, kExport><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(
@@ -800,19 +819,37 @@ void launch_rows(int groups, int max_items, int tokens, const NarrowLayer& layer
       rows_mma_kernel<kDown, false, 2, true, kExport><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(
           layer, ws, y1_mail, mail_hdr);
   } else if (tokens > 1) {
-    if (layer.extra_pool)
-      rows_mma_kernel<kDown, true, 2, false, kExport><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(
-          layer, ws, y1_mail, mail_hdr);
-    else
-      rows_mma_kernel<kDown, false, 2, false, kExport><<<dim3(groups, max_items), 32 * 2, 0, stream>>>(
-          layer, ws, y1_mail, mail_hdr);
+    int split = 2;
+    if (blocks >= 128 && groups * max_items <= sms * 32) split = 8;
+    else if (blocks >= 64 && groups * max_items <= sms * 64) split = 4;
+#define BLZ_NARROW_LAUNCH(S)                                                                                     \
+  if (layer.extra_pool)                                                                                          \
+    rows_mma_kernel<kDown, true, S, false, kExport><<<dim3(groups, max_items), 32 * S, 0, stream>>>(             \
+        layer, ws, y1_mail, mail_hdr);                                                                           \
+  else                                                                                                           \
+    rows_mma_kernel<kDown, false, S, false, kExport><<<dim3(groups, max_items), 32 * S, 0, stream>>>(            \
+        layer, ws, y1_mail, mail_hdr)
+    if (split == 8) { BLZ_NARROW_LAUNCH(8); }
+    else if (split == 4) { BLZ_NARROW_LAUNCH(4); }
+    else { BLZ_NARROW_LAUNCH(2); }
+#undef BLZ_NARROW_LAUNCH
   } else {
-    if (layer.extra_pool)
+    int split = kKSplit;
+    if (blocks >= 128 && groups * max_items <= sms * 16) split = 8;
+    if (split == 8) {
+      if (layer.extra_pool)
+        rows_mma_kernel<kDown, true, 8, false, kExport><<<dim3(groups, max_items), 32 * 8, 0, stream>>>(
+            layer, ws, y1_mail, mail_hdr);
+      else
+        rows_mma_kernel<kDown, false, 8, false, kExport><<<dim3(groups, max_items), 32 * 8, 0, stream>>>(
+            layer, ws, y1_mail, mail_hdr);
+    } else if (layer.extra_pool) {
       rows_mma_kernel<kDown, true, kKSplit, false, kExport><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(
           layer, ws, y1_mail, mail_hdr);
-    else
+    } else {
       rows_mma_kernel<kDown, false, kKSplit, false, kExport><<<dim3(groups, max_items), 32 * kKSplit, 0, stream>>>(
           layer, ws, y1_mail, mail_hdr);
+    }
   }
 }
 

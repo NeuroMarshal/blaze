@@ -22,6 +22,7 @@ extern "C" {
 #endif
 
 #define BLZ_WIDE_TILE_COLS 32
+#define BLZ_WIDE_FP4_TILE_COLS 128
 
 /// \brief One expert of a batch: its record and its routes (route_begin .. route_begin + ncols - 1, global indices).
 typedef struct {

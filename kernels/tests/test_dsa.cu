@@ -60,5 +60,88 @@ int main() {
       }
     }
   }
+  // Test tiled FP8 Tensor-Core prefill indexer (R=48 >= 16, H=16, N=8193, full + sliding window + mixed owners)
+  {
+    constexpr int RP = 48, HP = 16, NP = 8193, KP = 2048;
+    auto xp = alloc<B>(2 * NP * D), qp = alloc<B>(RP * HP * D), wp = alloc<B>(RP * HP);
+    auto sp = alloc<int64_t>(2 * NP), pp = alloc<int64_t>(RP);
+    auto mp = alloc<int>(2 * NP), op = alloc<int>(RP), cp = alloc<int>(RP), outp = alloc<int>(RP * KP);
+    auto keyp = alloc<unsigned char>(2 * NP * D);
+    auto scalep = alloc<float>(2 * NP);
+    auto scrp = alloc<unsigned>(RP * NP);
+    std::iota(mp, mp + 2 * NP, 0);
+    std::shuffle(mp, mp + 2 * NP, std::mt19937(123));
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+    for (int i = 0; i < 2 * NP; ++i) {
+      sp[i] = mp[i];
+      for (int d = 0; d < D; ++d) xp[i * D + d] = B(dist(rng));
+    }
+    for (int r = 0; r < RP; ++r) {
+      // First 32 rows same owner (TC path), last 16 rows mixed owners (fallback path)
+      op[r] = (r < 32) ? 0 : (r & 1);
+      pp[r] = (r < 8) ? (1000 + r) : (NP - 1 - (r % 13));
+      for (int h = 0; h < HP; ++h) {
+        wp[r * HP + h] = B(dist(rng) * 0.5f);
+        for (int d = 0; d < D; ++d) qp[(r * HP + h) * D + d] = B(dist(rng));
+      }
+    }
+    check(blz_dsa_store(xp, keyp, scalep, sp, 2 * NP, nullptr));
+    // Verify against exact single-row path (rows=1 per row) on both window=0 and window=4096
+    for (int win : {0, 4096}) {
+      const int sstride = win > 0 ? win : NP;
+      check(blz_dsa_select_window(qp, wp, HP, keyp, scalep, mp, NP, op, pp, KP, win, sstride, scrp, outp, KP, cp, RP, nullptr));
+      check(cudaDeviceSynchronize());
+      auto qref = alloc<B>(HP * D);
+      auto scr_ref = alloc<unsigned>(sstride);
+      auto out_ref = alloc<int>(KP);
+      auto cnt_ref = alloc<int>(1);
+      int mismatches = 0;
+      for (int r = 0; r < RP; ++r) {
+        std::copy_n(qp + r * HP * D, HP * D, qref);
+        check(blz_dsa_select_window(qref, wp + r * HP, HP, keyp, scalep, mp, NP, op + r, pp + r, KP, win, sstride, scr_ref, out_ref, KP, cnt_ref, 1, nullptr));
+        check(cudaDeviceSynchronize());
+        if (cp[r] != cnt_ref[0]) {
+          std::fprintf(stderr, "TC win=%d row %d count got %d want %d\n", win, r, cp[r], cnt_ref[0]);
+          return 1;
+        }
+        for (int j = 0; j < cp[r]; ++j) {
+          if (outp[r * KP + j] != out_ref[j]) ++mismatches;
+        }
+      }
+      // Allow tiny FP8 MMA summation-order tie swaps (<0.2% of top-2048); must be nearly identical
+      if (mismatches > 10) {
+        std::fprintf(stderr, "TC win=%d too many mismatches: %d\n", win, mismatches);
+        return 1;
+      }
+      std::printf("dsa prefill TC (R=%d H=%d N=%d win=%d): %d/%d boundary diffs\n", RP, HP, NP, win, mismatches, RP * KP);
+    }
+    // Benchmark 4096 rows x 16384 context (H=16)
+    constexpr int BR = 4096, BN = 16384;
+    auto bq = alloc<B>(BR * HP * D), bw = alloc<B>(BR * HP);
+    auto bkeys = alloc<unsigned char>(BN * D);
+    auto bscales = alloc<float>(BN);
+    auto bmap = alloc<int>(BN), bown = alloc<int>(BR), bcnt = alloc<int>(BR), bout = alloc<int>(BR * KP);
+    auto bpos = alloc<int64_t>(BR);
+    auto bscr = alloc<unsigned>(size_t(BR) * BN);
+    std::iota(bmap, bmap + BN, 0);
+    std::fill_n(bown, BR, 0);
+    for (int r = 0; r < BR; ++r) bpos[r] = BN - BR + r;
+    for (int i = 0; i < BN; ++i) bscales[i] = 1.0f;
+    for (int i = 0; i < BR * HP; ++i) bw[i] = B(1.0f);
+    // Warmup + timed run
+    check(blz_dsa_select_window(bq, bw, HP, bkeys, bscales, bmap, BN, bown, bpos, KP, 0, BN, bscr, bout, KP, bcnt, BR, nullptr));
+    check(cudaDeviceSynchronize());
+    cudaEvent_t t0, t1;
+    check(cudaEventCreate(&t0));
+    check(cudaEventCreate(&t1));
+    check(cudaEventRecord(t0));
+    check(blz_dsa_select_window(bq, bw, HP, bkeys, bscales, bmap, BN, bown, bpos, KP, 0, BN, bscr, bout, KP, bcnt, BR, nullptr));
+    check(cudaEventRecord(t1));
+    check(cudaEventSynchronize(t1));
+    float ms = 0.f;
+    check(cudaEventElapsedTime(&ms, t0, t1));
+    std::printf("dsa prefill bench (4096x16384, H=16): %.2f ms/layer (8 layers = %.1f ms)\n", ms, ms * 8.0f);
+  }
   check(cudaDeviceReset());
 }
