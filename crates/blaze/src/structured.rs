@@ -37,7 +37,68 @@ impl llguidance::toktrie::TokenizerEnv for TokEnvText {
     }
 }
 
+/// Native Tekken v15 token environment for `llguidance` constrained sampling (no HF wrapper).
+struct TokEnvTekken {
+    trie: llguidance::toktrie::TokTrie,
+    codec: std::sync::Arc<crate::text::tekken::TekkenCodec>,
+}
+
+impl llguidance::toktrie::TokenizerEnv for TokEnvTekken {
+    fn tok_trie(&self) -> &llguidance::toktrie::TokTrie {
+        &self.trie
+    }
+
+    fn tokenize_bytes(&self, s: &[u8]) -> Vec<llguidance::toktrie::TokenId> {
+        self.trie.tokenize_with_greedy_fallback(s, |text| self.codec.encode(text))
+    }
+}
+
 impl Grammars {
+    pub(crate) fn load_tekken(
+        codec: std::sync::Arc<crate::text::tekken::TekkenCodec>,
+        eos: &[u32],
+        vocab: usize,
+    ) -> Result<Self> {
+        let codec_vocab = codec.vocab_size();
+        if vocab < codec_vocab {
+            bail!("vocabulary of {vocab} below the tokenizer's {codec_vocab}");
+        }
+        let marker = llguidance::toktrie::TokTrie::SPECIAL_TOKEN_MARKER;
+        let special_count = codec.special_count() as usize;
+        let mut bytes: Vec<Vec<u8>> = Vec::with_capacity(vocab);
+        for id in 0..codec_vocab {
+            let raw = codec.token_bytes(id as u32);
+            if id < special_count {
+                let mut tagged = Vec::with_capacity(raw.len() + 1);
+                tagged.push(marker);
+                tagged.extend_from_slice(raw);
+                bytes.push(tagged);
+            } else {
+                bytes.push(raw.to_vec());
+            }
+        }
+        while bytes.len() < vocab {
+            let mut name = format!(".<[{}]>", bytes.len()).into_bytes();
+            name[0] = marker;
+            bytes.push(name);
+        }
+        let mut info = llguidance::toktrie::TokRxInfo::new(
+            vocab as u32,
+            eos.first().copied().or_else(|| codec.token_id("</s>")).unwrap_or(2),
+        );
+        info.tok_bos = codec.token_id("<s>");
+        info.tok_pad = codec.token_id("<pad>");
+        info.tok_unk = codec.token_id("<unk>");
+        let mut trie = llguidance::toktrie::TokTrie::from(&info, &bytes);
+        if eos.len() > 1 {
+            trie = trie.with_eos_tokens(eos);
+        }
+        let env: llguidance::toktrie::TokEnv = std::sync::Arc::new(TokEnvTekken { trie, codec });
+        let mut factory = ParserFactory::new_simple(&env)?;
+        factory.quiet();
+        Ok(Self { factory, cache: Mutex::new(Vec::new()) })
+    }
+
     pub fn load(tokenizer_json: &Path, eos: &[u32], vocab: usize) -> Result<Self> {
         let mut tok = toktrie_hf_tokenizers::ByteTokenizer::from_file(tokenizer_json)?;
         tok.set_eos_tokens(eos);
@@ -254,5 +315,59 @@ mod tests {
         for t in hf.encode("<tool", false).unwrap().get_ids() {
             m.consume_token(*t).unwrap();
         }
+    }
+
+    #[test]
+    fn tekken_grammar_enforces_json_schema() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let specials = [
+            (0, "<unk>"),
+            (1, "<s>"),
+            (2, "</s>"),
+            (3, "[INST]"),
+            (4, "[/INST]"),
+        ];
+        let mut vocab_json = Vec::new();
+        for b in 0u8..=255 {
+            vocab_json.push(json!({"rank": b as usize, "token_bytes": STANDARD.encode([b])}));
+        }
+        let specials_json: Vec<_> = specials.iter().map(|(r, s)| json!({"rank": r, "token_str": s})).collect();
+        let raw = json!({
+            "config": {
+                "pattern": concat!(
+                    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
+                    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
+                    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))",
+                    r"|\p{N}{1,2}",
+                    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*",
+                    r"|\s*[\r\n]+",
+                    r"|\s+(?!\S)",
+                    r"|\s+",
+                ),
+                "default_vocab_size": specials.len() + vocab_json.len(),
+                "default_num_special_tokens": specials.len(),
+                "version": "v15",
+            },
+            "vocab": vocab_json,
+            "special_tokens": specials_json,
+        });
+        let codec = crate::text::tekken::TekkenCodec::from_json_bytes(raw.to_string().as_bytes()).unwrap();
+        let g = Grammars::load_tekken(codec.clone(), &[2], 320).unwrap();
+        let schema = TopLevelGrammar::from_json_schema(json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        }));
+        let mut m = g.matcher(schema).unwrap();
+        let mask = m.compute_mask_or_eos().unwrap();
+        let open_brace = codec.token_id("{").unwrap();
+        let letter_a = codec.token_id("a").unwrap();
+        assert!(mask.is_allowed(open_brace));
+        assert!(!mask.is_allowed(letter_a));
+        for t in codec.encode(r#"{"ok":true}"#) {
+            m.consume_token(t).unwrap();
+        }
+        assert!(m.is_accepting().unwrap_or(false));
     }
 }

@@ -286,6 +286,14 @@ fn decoded_events(mut g: Gen, choice: usize, totals: Arc<Totals>, text: Arc<Text
 }
 
 pub(super) async fn chat(State(st): State<Arc<AppState>>, bytes: Bytes) -> Response {
+    let upload_ms = crate::logging::request_trace(0).received.elapsed().as_secs_f64() * 1e3;
+    if upload_ms >= 1000.0 {
+        crate::logging::event(
+            crate::logging::Level::Warn,
+            "http.slow_upload",
+            json!({"request_id": crate::logging::request_trace(0).id, "bytes": bytes.len(), "upload_ms": upload_ms}),
+        );
+    }
     let mut body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(r) => return r,

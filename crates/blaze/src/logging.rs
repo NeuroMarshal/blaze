@@ -428,6 +428,14 @@ fn render(name: &str, m: &mut Map<String, Value>) -> (Target, String) {
                 let _ = write!(s, " · {ua}");
             }
         }
+        "http.slow_upload" => {
+            let b = take_f(m, "bytes").unwrap_or(0.0);
+            let sec = take_f(m, "upload_ms").unwrap_or(0.0) / 1e3;
+            let _ = write!(s, "slow client upload · {} in {}", bytes(b), hi(dur(sec)));
+            if sec > 0.0 {
+                let _ = write!(s, " ({}/s)", bytes(b / sec));
+            }
+        }
         "http.finished" => {
             let status = take_f(m, "status").unwrap_or(0.0);
             let path = take_s(m, "path").unwrap_or_default();

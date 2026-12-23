@@ -1812,14 +1812,11 @@ impl Model {
         let tree_pairs = DevBuf::zeroed(opts.max_seqs.max(1) * 4 * opts.max_verify.max(1) * 4, s)?;
         mark("draft-tree scratch", s)?;
         let tokenizer = crate::text::Text::tokenizer_json_path(dir);
-        let mut valid_ids = vec![u32::MAX; cfg.vocab.div_ceil(32)];
-        if tokenizer.is_file() {
-            valid_ids.fill(0);
-            let tokenizer = crate::text::Text::load_codec(&tokenizer)?;
-            for &id in tokenizer.get_vocab(true).values() {
-                if (id as usize) < cfg.vocab { valid_ids[id as usize / 32] |= 1 << (id % 32); }
-            }
-        }
+        let valid_ids = if tokenizer.is_file() {
+            crate::text::Text::valid_token_ids(&tokenizer, cfg.vocab)?
+        } else {
+            vec![u32::MAX; cfg.vocab.div_ceil(32)]
+        };
         let work = Self::alloc_work(&cfg, &dims, w, &layers, &opts, &meta, &valid_ids, s)?;
         mark("activations (chunk + head rows)", s)?;
         if tp.rank == 0 {

@@ -511,8 +511,8 @@ impl SpecCost {
         if *c == 3 || *x == 0.0 {
             *x = t;
         } else {
-            // Clamp transient spikes (e.g. cold page fault) so a single outlier never locks out deeper drafts.
-            let clamped = t.min(*x * 2.5);
+            // Clamp transient spikes (e.g. cold page fault or swap jitter) so a single outlier never locks out deeper drafts.
+            let clamped = t.min(*x * 1.5);
             *x = 0.8 * *x + 0.2 * clamped;
         }
     }
@@ -582,7 +582,7 @@ impl SpecCost {
                 probe_idx = Some(i);
             }
         }
-        if self.rounds > 0 && self.rounds.is_multiple_of(64) && let Some(i) = probe_idx {
+        if self.rounds > 0 && self.rounds.is_multiple_of(32) && let Some(i) = probe_idx {
             best[i] += 1;
         }
         best
@@ -756,5 +756,28 @@ mod tests {
         assert!(verification.resolve(CommitRows::Path(&[0, 1, 3]), Some(&parents)).is_err());
         assert!(verification.resolve(CommitRows::Prefix(6), None).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn spec_cost_clamps_swap_spikes_and_probes_at_32_rounds() {
+        let mut cost = SpecCost::default();
+        // Anchor decode(1) = 18 ms and verify(4) = 19 ms (3 calls to pass warmup + graph capture).
+        for _ in 0..3 {
+            cost.note_decode(1, 0.018);
+            cost.note_verify(4, 0.019);
+        }
+        // Single 45 ms swap spike must be clamped at 1.5x (28.5 ms), keeping EMA <= 20.9 ms.
+        cost.note_verify(4, 0.045);
+        assert!(cost.verify[4] < 0.0215, "verify EMA poisoned by spike: {}", cost.verify[4]);
+        // Probe triggers at rounds % 32 == 0 when a deeper draft was trimmed.
+        let mut acc = Acceptance::default();
+        for _ in 0..4 {
+            acc.note(0, 1);
+        }
+        cost.verify[2] = 0.040; // artificially slow verify(2) so normal choose picks 0
+        cost.rounds = 32;
+        assert_eq!(cost.choose(&[3], &[&acc]), vec![1]);
+        cost.rounds = 31;
+        assert_eq!(cost.choose(&[3], &[&acc]), vec![0]);
     }
 }

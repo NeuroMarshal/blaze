@@ -182,8 +182,8 @@ class HybridMoe {
   // swap.cpp
   void swap_loop();
   bool swap_round(std::vector<uint32_t>& delta);
-  void swap_gpu_ram(int max_moves);
-  void swap_gpu0_gpu1(int max_moves);
+  void swap_gpu_ram(int max_moves, double hysteresis, double min_gain);
+  void swap_gpu0_gpu1(int max_moves, double hysteresis, double min_gain);
   void swap_ram_ssd(int max_moves);
   void finish_ssd_loads();
   void ssd_worker();
@@ -265,6 +265,7 @@ class HybridMoe {
   std::atomic<int> wide_inflight_{0};
   std::atomic<int64_t> last_wide_ns_{0};
   std::thread swap_thread_;
+  uint64_t swap_rounds_ = 0;
   std::atomic<uint64_t> stat_routes_[4] = {};
   std::atomic<uint64_t> stat_moves_gpu_{0}, stat_moves_ram_{0};
   std::atomic<int> stat_resident_[4] = {};

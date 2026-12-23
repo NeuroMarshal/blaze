@@ -387,9 +387,16 @@ impl LaunchPlan {
             }
         };
         let grammar_job = if readouts.constrained_sampling {
-            let (path, eos) = (path.join("tokenizer.json"), text.eos.clone());
+            let (tok_path, eos, tekken) = (
+                crate::text::Text::tokenizer_json_path(path),
+                text.eos.clone(),
+                text.tekken(),
+            );
             Some(std::thread::Builder::new().name("grammars".into()).spawn(move || {
-                crate::structured::Grammars::load(&path, &eos, vocab)
+                match tekken {
+                    Some(codec) => crate::structured::Grammars::load_tekken(codec, &eos, vocab),
+                    None => crate::structured::Grammars::load(&tok_path, &eos, vocab),
+                }
             })?)
         } else { None };
         let mut tower = None;

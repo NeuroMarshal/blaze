@@ -333,9 +333,10 @@ void HybridMoe::recycle(bool force) {
 // once: per GPU, promotions on one stream (host -> device copy engine); the evicted experts get their RAM copies
 // either on another stream (device -> host, demote=pcie) or from the SSD pool (demote=ssd, completed in later rounds;
 // until then they keep serving from VRAM).
-void HybridMoe::swap_gpu_ram(int max_moves) {
+void HybridMoe::swap_gpu_ram(int max_moves, double hysteresis, double min_gain) {
   if (capacity_[0] + capacity_[1] == 0 || capacity_[2] == 0) return;
   const int E = num_experts();
+  const bool has_gpu1 = capacity_[1] > 0;
   const bool via_ssd = cfg_.swap.demote == "ssd";
   if (via_ssd) {
     const size_t max_inflight = size_t(std::max(1, 2 * cfg_.swap.max_moves));
@@ -347,7 +348,10 @@ void HybridMoe::swap_gpu_ram(int max_moves) {
     if (loading_[i]) continue;
     const Tier t = placement_.tier[i];
     if (t == Tier::kRam) hot.push_back(i);
-    else if (!layer_resident_[i / E] && ((t == Tier::kGpu0 && placement_.slot[i] < capacity_[0]) || t == Tier::kGpu1))
+    // Strict 3-tier hierarchy when GPU1 is active: RAM swaps only with GPU1; GPU0 receives only the
+    // hottest GPU1 experts via swap_gpu0_gpu1 (eliminates RAM -> GPU0 -> GPU1 ping-pong churn).
+    else if (!layer_resident_[i / E] &&
+             (has_gpu1 ? (t == Tier::kGpu1) : (t == Tier::kGpu0 && placement_.slot[i] < capacity_[0])))
       cold.push_back(i);
   }
   select(hot, score_, size_t(max_moves), true, cfg_.rank_experts);
@@ -360,7 +364,7 @@ void HybridMoe::swap_gpu_ram(int max_moves) {
   std::vector<Move> moves;
   for (size_t k = 0; k < std::min(hot.size(), cold.size()); ++k) {
     const size_t a = hot[k], b = cold[k];
-    if (!(score_[a] > score_[b] * (1.0 + cfg_.swap.hysteresis) + kMinGain)) break;
+    if (!(score_[a] > score_[b] * (1.0 + hysteresis) + min_gain)) break;
     const Tier gt = placement_.tier[b];
     std::vector<int>& gfree = free_[int(gt)];
     if (gfree.empty() || free_[2].empty()) break;
@@ -432,7 +436,7 @@ void HybridMoe::swap_gpu_ram(int max_moves) {
 
 // Promote the hottest GPU1 experts onto local GPU0 (0-latency VRAM, no PCIe mailbox hop) while moving GPU0's coldest
 // non-pinned experts to GPU1. Two-phase table updates guarantee both experts remain in VRAM throughout the switch.
-void HybridMoe::swap_gpu0_gpu1(int max_moves) {
+void HybridMoe::swap_gpu0_gpu1(int max_moves, double hysteresis, double min_gain) {
   if (cfg_.gpu1 < 0 || capacity_[0] == 0 || capacity_[1] == 0 || max_moves <= 0) return;
   const int E = num_experts();
   std::vector<size_t> hot1, cold0;
@@ -449,10 +453,10 @@ void HybridMoe::swap_gpu0_gpu1(int max_moves) {
     int g0_new, g1_new, g1_old, g0_old;
   };
   std::vector<Move> moves;
-  const double margin = 1.0 + 2.0 * cfg_.swap.hysteresis;
+  const double margin = 1.0 + 2.0 * hysteresis;
   for (size_t k = 0; k < std::min(hot1.size(), cold0.size()); ++k) {
     const size_t a = hot1[k], b = cold0[k];
-    if (!(score_[a] > score_[b] * margin + kMinGain)) break;
+    if (!(score_[a] > score_[b] * margin + min_gain)) break;
     if (free_[0].empty() || free_[1].empty()) break;
     moves.push_back({a, b, free_[0].back(), free_[1].back(), placement_.slot[a], placement_.slot[b]});
     free_[0].pop_back(), free_[1].pop_back();
@@ -639,8 +643,17 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
   recycle(false);
   finish_ssd_loads();
   if (routes == 0) return false;
+  const double vram_frac = n > 0 ? double(capacity_[0] + capacity_[1]) / double(n) : 1.0;
+  const double miss_frac = std::clamp(1.0 - vram_frac, 0.0, 1.0);
+  // Coverage-adaptive stability: when VRAM holds only part of the expert table, smooth the score window,
+  // require stronger heat advantage before paying PCIe transfer cost, and bound per-round burst size.
+  const double eff_halflife = cfg_.swap.halflife_tokens * (1.0 + 4.5 * miss_frac);
+  const double eff_hyst = cfg_.swap.hysteresis + 0.5 * miss_frac;
+  const double eff_min_gain = kMinGain + 5.0 * miss_frac;
+  const int ram_moves = miss_frac > 0.35 ? std::max(2, cfg_.swap.max_moves / 2) : cfg_.swap.max_moves;
+
   const double tokens = double(routes) / (double(num_layers()) * cfg_.topk);
-  const double decay = std::exp2(-tokens / std::max(1.0, cfg_.swap.halflife_tokens));
+  const double decay = std::exp2(-tokens / std::max(1.0, eff_halflife));
   const double decay_long = std::exp2(-tokens / std::max(1.0, cfg_.swap.halflife_ssd_tokens));
   uint64_t per_tier[4] = {0, 0, 0, 0};
   const size_t main_experts = size_t(store_->main_layers()) * num_experts();
@@ -652,8 +665,10 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
   }
   for (int t = 0; t < 4; ++t) stat_routes_[t].fetch_add(per_tier[t], std::memory_order_relaxed);
   // GPU promotions first: they remove CPU work, and SSD reads would otherwise take every spare RAM slot.
-  swap_gpu_ram(cfg_.swap.max_moves);
-  swap_gpu0_gpu1(std::max(1, cfg_.swap.max_moves / 4));
+  swap_gpu_ram(ram_moves, eff_hyst, eff_min_gain);
+  if ((++swap_rounds_ & 3) == 0) {
+    swap_gpu0_gpu1(std::max(1, cfg_.swap.max_moves / 8), eff_hyst, eff_min_gain);
+  }
   swap_ram_ssd(cfg_.swap.max_moves);
   return true;
 }
@@ -666,13 +681,18 @@ void HybridMoe::swap_loop() {
   HybridStats logged = stats();
   uint64_t logged_cpu[3] = {cpu_->served(), cpu_->items(), cpu_->busy_ns()};
   bool unsaved = false;
+  const double vram_frac = !score_.empty() ? double(capacity_[0] + capacity_[1]) / double(score_.size()) : 1.0;
+  const double miss_frac = std::clamp(1.0 - vram_frac, 0.0, 1.0);
+  const int period_ms = (cfg_.swap.period_ms >= 50 && miss_frac > 0.35)
+                            ? int(std::lround(cfg_.swap.period_ms * (1.0 + 3.0 * miss_frac)))
+                            : cfg_.swap.period_ms;
   try {
     // The host's model captures CUDA graphs in global mode; this thread's copies must not invalidate them.
     cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
     check(cudaThreadExchangeStreamCaptureMode(&mode), "capture mode");
     check(cudaSetDevice(cfg_.gpu0), "set gpu0");
     while (!swap_stop_.load(std::memory_order_acquire)) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.swap.period_ms));
+      std::this_thread::sleep_for(std::chrono::milliseconds(period_ms));
       unsaved |= swap_round(delta);
       const auto now = clock::now();
       if (unsaved && now >= next_save) {
