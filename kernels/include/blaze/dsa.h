@@ -3,6 +3,8 @@
 #include <cuda_runtime_api.h>
 #include <stdint.h>
 
+// Pre-allocate the small per-device multi-block top-k workspace before CUDA graph capture.
+extern "C" cudaError_t blz_dsa_prepare(void);
 // Keys and queries are normalized BF16 vectors of dimension 128. Store writes a
 // 128-byte E4M3 row and one FP32 scale per physical slot. Negative slots skip.
 extern "C" cudaError_t blz_dsa_store(__nv_bfloat16* x, void* keys, float* scales, const int64_t* slots, int rows, cudaStream_t s);

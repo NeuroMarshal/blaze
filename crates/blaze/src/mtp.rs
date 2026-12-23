@@ -519,7 +519,10 @@ impl Mtp {
                 idx_topk,
                 idx_eps,
                 idx_score_stride,
-                idx_keys: b(ring * DSA_DIM)?,
+                idx_keys: {
+                    check(unsafe { sys::blz_dsa_prepare() }, "prepare MTP DSA workspace")?;
+                    b(ring * DSA_DIM)?
+                },
                 idx_scales: b(ring * 4)?,
                 emb: b(ROWS * h * 2)?,
                 cat: b(ROWS * 2 * h * 2)?,

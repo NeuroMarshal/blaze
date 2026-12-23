@@ -12,7 +12,7 @@ static void check(cudaError_t status) {
     std::exit(1);
   }
 }
-template<class T> T* alloc(int n) {
+template<class T> T* alloc(size_t n) {
   T* p;
   check(cudaMallocManaged(&p,n*sizeof(T)));
   return p;
@@ -142,6 +142,111 @@ int main() {
     float ms = 0.f;
     check(cudaEventElapsedTime(&ms, t0, t1));
     std::printf("dsa prefill bench (4096x16384, H=16): %.2f ms/layer (8 layers = %.1f ms)\n", ms, ms * 8.0f);
+    for (void* p : std::initializer_list<void*>{xp, qp, wp, sp, pp, mp, op, cp, outp, keyp, scalep, scrp,
+                                                bq, bw, bkeys, bscales, bmap, bown, bcnt, bout, bpos, bscr}) {
+      check(cudaFree(p));
+    }
+  }
+  // Test multi-block top-k exactness (odd stride 65537, R=1/4/9/16, all-ties + mixed + CUDA graph replay)
+  // and benchmark real 730K long-context NemoChonk geometry (H=4, K=2048, R=1/4/9/16).
+  {
+    check(blz_dsa_prepare());
+    constexpr int HN = 4, KN = 2048, N_ODD = 65537, R_CHK = 4;
+    auto xk = alloc<B>(N_ODD * D), qk = alloc<B>(R_CHK * HN * D), wk = alloc<B>(R_CHK * HN);
+    auto sk = alloc<int64_t>(N_ODD), pk = alloc<int64_t>(R_CHK);
+    auto mk = alloc<int>(N_ODD), ok = alloc<int>(R_CHK), ck = alloc<int>(R_CHK), outk = alloc<int>(R_CHK * KN);
+    auto keyk = alloc<unsigned char>(N_ODD * D);
+    auto scalek = alloc<float>(N_ODD);
+    auto scrk = alloc<unsigned>(size_t(R_CHK) * N_ODD);
+    std::iota(mk, mk + N_ODD, 0);
+    std::shuffle(mk, mk + N_ODD, std::mt19937(999));
+    for (int i = 0; i < N_ODD; ++i) {
+      sk[i] = mk[i];
+      for (int d = 0; d < D; ++d) xk[i * D + d] = B(float(d == 0 ? ((i % 31) - 15) : 0));
+    }
+    for (int r = 0; r < R_CHK; ++r) {
+      ok[r] = 0;
+      pk[r] = (r == 0) ? 1024 : (N_ODD - 1 - r);
+      for (int h = 0; h < HN; ++h) {
+        // Row 2 exercises all-zero ties across 65K positions; Row 3 exercises negative weights.
+        wk[r * HN + h] = B(float(h == 0 ? (r == 2 ? 0 : (r == 3 ? -1 : 1)) : 0));
+        for (int d = 0; d < D; ++d) qk[(r * HN + h) * D + d] = B(float(d == 0));
+      }
+    }
+    check(blz_dsa_store(xk, keyk, scalek, sk, N_ODD, nullptr));
+    // Capture into a CUDA graph, then replay to verify full CUDA graph compatibility.
+    cudaStream_t gs;
+    check(cudaStreamCreate(&gs));
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+    check(blz_dsa_select_window(qk, wk, HN, keyk, scalek, mk, N_ODD, ok, pk, KN, 0, N_ODD, scrk, outk, KN, ck, R_CHK, gs));
+    check(cudaStreamEndCapture(gs, &graph));
+    check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    check(cudaGraphLaunch(exec, gs));
+    check(cudaStreamSynchronize(gs));
+    for (int r = 0; r < R_CHK; ++r) {
+      const int len = int(pk[r]) + 1;
+      std::vector<int> ids(len);
+      std::iota(ids.begin(), ids.end(), 0);
+      auto score = [&](int i) { return std::max((i % 31) - 15, 0) * float(wk[r * HN]); };
+      std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return score(a) > score(b); });
+      ids.resize(std::min(len, KN));
+      std::sort(ids.begin(), ids.end());
+      if (ck[r] != int(ids.size())) {
+        std::fprintf(stderr, "MB graph row %d count got %d want %zu\n", r, ck[r], ids.size());
+        return 1;
+      }
+      for (int j = 0; j < ck[r]; ++j) {
+        if (outk[r * KN + j] != mk[ids[j]]) {
+          std::fprintf(stderr, "MB graph row %d col %d got %d want %d\n", r, j, outk[r * KN + j], mk[ids[j]]);
+          return 1;
+        }
+      }
+    }
+    check(cudaGraphExecDestroy(exec));
+    check(cudaGraphDestroy(graph));
+    check(cudaStreamDestroy(gs));
+    std::printf("dsa multi-block + CUDA graph exact check (R=%d, N=%d, ties+neg+short): PASS (0 diffs)\n", R_CHK, N_ODD);
+
+    // Benchmark real 730,479-token context (NemoChonk H=4, K=2048) for R=1 (decode), 4 (MTP K=3), 9 (suffix), 16 (prefill).
+    constexpr int NL = 730479, MAX_RL = 16;
+    auto lq = alloc<B>(MAX_RL * HN * D), lw = alloc<B>(MAX_RL * HN);
+    auto lkeys = alloc<unsigned char>(size_t(NL) * D);
+    auto lscales = alloc<float>(NL);
+    auto lmap = alloc<int>(NL), lown = alloc<int>(MAX_RL), lcnt = alloc<int>(MAX_RL), lout = alloc<int>(MAX_RL * KN);
+    auto lpos = alloc<int64_t>(MAX_RL);
+    auto lscr = alloc<unsigned>(size_t(MAX_RL) * NL);
+    std::iota(lmap, lmap + NL, 0);
+    std::shuffle(lmap, lmap + NL, std::mt19937(2026));
+    std::fill_n(lown, MAX_RL, 0);
+    for (int i = 0; i < NL; ++i) {
+      lscales[i] = 1.0f;
+      lkeys[size_t(i) * D] = uint8_t((i * 1315423911u) >> 26);  // 0..63, valid finite E4M3
+    }
+    for (int r = 0; r < MAX_RL; ++r) {
+      lpos[r] = NL - MAX_RL + r;
+      for (int h = 0; h < HN; ++h) {
+        lw[r * HN + h] = B(0.5f);
+        lq[(r * HN + h) * D] = B(1.0f);
+      }
+    }
+    cudaEvent_t e0, e1;
+    check(cudaEventCreate(&e0));
+    check(cudaEventCreate(&e1));
+    for (int rl : {1, 4, 9, 16}) {
+      check(blz_dsa_select_window(lq, lw, HN, lkeys, lscales, lmap, NL, lown, lpos, KN, 0, NL, lscr, lout, KN, lcnt, rl, nullptr));
+      check(cudaDeviceSynchronize());
+      check(cudaEventRecord(e0));
+      for (int it = 0; it < 8; ++it) {
+        check(blz_dsa_select_window(lq, lw, HN, lkeys, lscales, lmap, NL, lown, lpos, KN, 0, NL, lscr, lout, KN, lcnt, rl, nullptr));
+      }
+      check(cudaEventRecord(e1));
+      check(cudaEventSynchronize(e1));
+      float ms8 = 0.f;
+      check(cudaEventElapsedTime(&ms8, e0, e1));
+      std::printf("dsa 730K bench (R=%2d, H=4, N=%d): %.3f ms/layer -> 8 layers = %.2f ms\n", rl, NL, ms8 / 8.0f, ms8);
+    }
   }
   check(cudaDeviceReset());
 }

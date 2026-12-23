@@ -842,6 +842,7 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
+    pub fn blz_dsa_prepare() -> cudaError_t;
     pub fn blz_dsa_store(x:*mut bf16, keys:*mut u8, scales:*mut f32, slots:*const i64,rows:i32,s:cudaStream_t)->cudaError_t;
     pub fn blz_dsa_select(q:*mut bf16, weights:*const bf16, heads:i32,keys:*const u8,scales:*const f32,
         table:*const i32,stride:i32,owners:*const i32,pos:*const i64,budget:i32,scratch:*mut u32,

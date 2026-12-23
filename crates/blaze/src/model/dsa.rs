@@ -45,6 +45,7 @@ impl Cache {
         let Some(p) = &cfg.mistral else {
             return Ok(None);
         };
+        check(unsafe { sys::blz_dsa_prepare() }, "prepare DSA workspace")?;
         let alloc = |n| DevBuf::zeroed(n, s);
         let mut layers = Vec::with_capacity(count);
         for _ in 0..count {
