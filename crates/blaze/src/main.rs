@@ -39,9 +39,9 @@ struct EngineArgs {
     /// VRAM left free after the KV cache (auto) or the expert slots, GiB
     #[arg(long)]
     vram_reserve: Option<f64>,
-    /// CPU threads serving experts kept in RAM
-    #[arg(long, default_value_t = 12)]
-    expert_threads: usize,
+    /// CPU threads serving experts kept in RAM ("auto" or 0: fast hardware-adaptive probe at startup)
+    #[arg(long, default_value = "auto")]
+    expert_threads: String,
     /// CPU cores of the expert threads ("3-4,9-17"; default: any)
     #[arg(long, default_value = "")]
     expert_cores: String,
@@ -203,7 +203,7 @@ impl EngineArgs {
         anyhow::ensure!(self.yarn_factor.is_none_or(|x| x.is_finite() && (1.0..=64.0).contains(&x)), "--yarn-factor must be finite and in [1,64]");
         anyhow::ensure!(self.expert_gpu1_gib.is_none_or(|v| v.is_finite() && v >= 0.), "--expert-gpu1-gib must be finite and nonnegative");
         anyhow::ensure!(self.expert_ram_gib.is_finite() && self.expert_ram_gib>=-1., "--expert-ram-gib must be finite and at least -1");
-        anyhow::ensure!(self.expert_threads > 0, "--expert-threads must be positive");
+        anyhow::ensure!(self.expert_threads == "auto" || self.expert_threads.parse::<usize>().is_ok(), "--expert-threads must be auto or a nonnegative integer");
         anyhow::ensure!(self.kv_tokens=="auto" || self.kv_tokens.parse::<usize>().is_ok_and(|n|n>0), "--kv-tokens must be auto or a positive integer");
         Ok(())
     }
@@ -255,8 +255,13 @@ impl EngineArgs {
     }
 
     fn experts(&self) -> blaze::expert_runtime::ExpertOptions {
+        let threads = if self.expert_threads == "auto" {
+            0
+        } else {
+            self.expert_threads.parse::<usize>().unwrap_or(0)
+        };
         blaze::expert_runtime::ExpertOptions {
-            threads: self.expert_threads,
+            threads,
             cores: self.expert_cores.clone(),
             ram_gib: self.expert_ram_gib,
             gpu1_gib: self.expert_gpu1_gib,
@@ -668,8 +673,13 @@ fn startup_summary(engine: &EngineArgs, runtime: blaze::launch::RuntimeDefaults,
         ("speculation".to_string(), spec_method.to_string()),
     ];
     if engine.expert_gpu1_gib.unwrap_or_default() > 0.0 || engine.expert_defer >= 0 || !engine.expert_cores.is_empty() {
+        let workers = if engine.expert_threads == "auto" || engine.expert_threads == "0" {
+            "auto".to_string()
+        } else {
+            engine.expert_threads.clone()
+        };
         rows.push(("routed experts".to_string(), format!("GPU1 {} GiB · {} CPU workers{}{}", blaze::logging::num(engine.expert_gpu1_gib.unwrap_or_default()),
-            engine.expert_threads, if engine.expert_cores.is_empty() { String::new() } else { format!(" on cores {}", engine.expert_cores) },
+            workers, if engine.expert_cores.is_empty() { String::new() } else { format!(" on cores {}", engine.expert_cores) },
             if engine.expert_defer >= 0 { format!(" · defer rank >= {}", engine.expert_defer) } else { String::new() })));
     }
     rows.push(("vision".to_string(), format!("{vision:?}").to_lowercase()));

@@ -144,12 +144,24 @@ static void test_q8(int ncols) {
   std::vector<cpu::QColumn> qcols(ncols);
   for (int c = 0; c < ncols; ++c) {
     xs.push_back(random_column(geo.hidden, rng));
+    // Force an all-zero block (with signed -0.0) to exercise the fast zero-block skip path.
+    if (geo.hidden >= 32) {
+      for (int j = 0; j < 16; ++j) xs[c][16 + j] = (j & 1) ? 0x8000 : 0x0000;
+    }
     uint8_t* p = mem[c].data();
     bufs[c].lo = p, bufs[c].mid = p + geo.hidden, bufs[c].hi = reinterpret_cast<int8_t*>(p + 2 * geo.hidden);
     bufs[c].hi_sum = reinterpret_cast<int32_t*>(p + 3 * geo.hidden);
     cpu::encode_column(xs[c].data(), geo.hidden, bufs[c]);
     cols[c] = bufs[c].view();
     cpu::quantize_column_q8(cols[c], geo.hidden, q[c].data(), sh[c].data());
+    // Direct BF16 -> Q8 must be bit-identical to encode_column + quantize_column_q8.
+    std::vector<int8_t> q_direct(geo.hidden);
+    std::vector<uint8_t> sh_direct(geo.hidden / 16);
+    const int emax_direct = cpu::quantize_bf16_q8(xs[c].data(), geo.hidden, q_direct.data(), sh_direct.data());
+    if (emax_direct != bufs[c].emax || q_direct != q[c] || sh_direct != sh[c]) {
+      std::printf("FAIL quantize_bf16_q8 mismatch on col %d (emax %d vs %d)\n", c, emax_direct, bufs[c].emax);
+      ++g_fail;
+    }
     qcols[c] = {q[c].data(), sh[c].data()};
   }
   const int G = geo.gu_groups();

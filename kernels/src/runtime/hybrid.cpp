@@ -234,6 +234,19 @@ HybridMoe::HybridMoe(const HybridConfig& cfg) : cfg_(cfg) {
 
   load_tiers();
 
+  if (cfg_.cpu_threads <= 0) {
+    if (placement_.used[2] == 0 && placement_.used[3] == 0) {
+      cfg_.cpu_threads = 1;
+    } else {
+      const cpu::AutoThreads tuned = cpu::select_worker_threads(geo, cfg_.cpu_fast_cols > 0, cfg_.cpu_cores);
+      cfg_.cpu_threads = tuned.threads;
+      cfg_.cpu_cores = tuned.cores;
+      log("blaze: CPU experts auto: %d of %d physical cores (%d NUMA node%s, %.1f GB/s in %.0f ms)",
+          tuned.threads, tuned.physical_cores, tuned.numa_nodes, tuned.numa_nodes == 1 ? "" : "s", tuned.gbs,
+          tuned.probe_ms);
+    }
+  }
+
   cpu::EngineConfig ec;
   ec.geo = geo, ec.num_layers = L, ec.num_experts = E, ec.threads = cfg_.cpu_threads, ec.cores = cfg_.cpu_cores;
   ec.store = store_.get();

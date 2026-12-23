@@ -2252,7 +2252,8 @@ impl Model {
             threads, cores: &core_list, all_resident: false,
         };
         let free_before = free;
-        let stage = logging::stage(format!("routed experts → GPU{gpu0}{} slots, pinned RAM{} ({threads} CPU expert workers)",
+        let workers_label = if threads == 0 { "auto".to_string() } else { threads.to_string() };
+        let stage = logging::stage(format!("routed experts → GPU{gpu0}{} slots, pinned RAM{} ({workers_label} CPU expert workers)",
                                            if gpu1 >= 0 { format!(" + GPU{gpu1}") } else { String::new() },
                                            if self.opts.experts.ram_gib >= 0.0 { ", SSD" } else { "" }));
         if self.cfg.mistral.is_some() && self.opts.mtp_window==0 {

@@ -47,6 +47,20 @@ struct EngineConfig {
 /// \brief Parse a CPU list such as "0-23,48-55" (ranges and single CPUs, comma separated).
 std::vector<int> parse_cpu_list(const std::string& spec);
 
+struct AutoThreads {
+  int threads = 1;
+  std::vector<int> cores;
+  int physical_cores = 1;
+  int numa_nodes = 1;
+  double gbs = 0.0;
+  double probe_ms = 0.0;
+};
+
+/// \brief Dynamically discover physical cores (avoiding SMT siblings, preferring P-cores on hybrid CPUs,
+/// interleaved across NUMA nodes and L3 domains) and run a fast (~25 ms) in-memory micro-probe for `geo`
+/// to pick the fastest worker count on this host. Writes nothing to disk.
+AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, const std::vector<int>& allowed_cores);
+
 class Engine {
  public:
   /// \param mail     host address of the mapped mailbox (blz_mail_layout_for(geo.hidden).total bytes)
@@ -83,8 +97,9 @@ class Engine {
   void io_worker();
   bool poll_request(Job& job, uint64_t next_gen);
   void run_tasks(Job& job, int index);
+  void activate_gu_chunk(Job& job, int item, int g0, int g1);
+  template <bool Capped> void activate_gu_chunk_impl(Job& job, int item, int g0, int g1);
   void finalize_item(Job& job, int item);
-  template <bool Capped> void finalize_item_impl(Job& job, int item);
   void tune_note(double ns, int tasks);
 
   // The worker count tuner (tune_threads): candidate counts, the decayed ns per task measured at each (0: not yet),

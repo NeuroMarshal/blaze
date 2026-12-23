@@ -645,11 +645,12 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
   if (routes == 0) return false;
   const double vram_frac = n > 0 ? double(capacity_[0] + capacity_[1]) / double(n) : 1.0;
   const double miss_frac = std::clamp(1.0 - vram_frac, 0.0, 1.0);
-  // Coverage-adaptive stability: when VRAM holds only part of the expert table, smooth the score window,
-  // require stronger heat advantage before paying PCIe transfer cost, and bound per-round burst size.
-  const double eff_halflife = cfg_.swap.halflife_tokens * (1.0 + 4.5 * miss_frac);
-  const double eff_hyst = cfg_.swap.hysteresis + 0.5 * miss_frac;
-  const double eff_min_gain = kMinGain + 5.0 * miss_frac;
+  // Coverage-adaptive stability: smooth the score window and cap per-round RAM<->GPU1 PCIe bursts so
+  // tail noise cannot churn VRAM, while keeping GPU1->GPU0 P2P promotions responsive (no host traffic).
+  const double eff_halflife = cfg_.swap.halflife_tokens * (1.0 + 2.0 * miss_frac);
+  const double eff_hyst = cfg_.swap.hysteresis + 0.25 * miss_frac;
+  const double eff_min_gain = kMinGain + 2.2 * miss_frac;
+  const double gpu01_min_gain = kMinGain + 1.0 * miss_frac;
   const int ram_moves = miss_frac > 0.35 ? std::max(2, cfg_.swap.max_moves / 2) : cfg_.swap.max_moves;
 
   const double tokens = double(routes) / (double(num_layers()) * cfg_.topk);
@@ -666,8 +667,8 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
   for (int t = 0; t < 4; ++t) stat_routes_[t].fetch_add(per_tier[t], std::memory_order_relaxed);
   // GPU promotions first: they remove CPU work, and SSD reads would otherwise take every spare RAM slot.
   swap_gpu_ram(ram_moves, eff_hyst, eff_min_gain);
-  if ((++swap_rounds_ & 3) == 0) {
-    swap_gpu0_gpu1(std::max(1, cfg_.swap.max_moves / 8), eff_hyst, eff_min_gain);
+  if ((++swap_rounds_ & 1) == 0) {
+    swap_gpu0_gpu1(std::max(2, cfg_.swap.max_moves / 4), eff_hyst, gpu01_min_gain);
   }
   swap_ram_ssd(cfg_.swap.max_moves);
   return true;
@@ -684,7 +685,7 @@ void HybridMoe::swap_loop() {
   const double vram_frac = !score_.empty() ? double(capacity_[0] + capacity_[1]) / double(score_.size()) : 1.0;
   const double miss_frac = std::clamp(1.0 - vram_frac, 0.0, 1.0);
   const int period_ms = (cfg_.swap.period_ms >= 50 && miss_frac > 0.35)
-                            ? int(std::lround(cfg_.swap.period_ms * (1.0 + 3.0 * miss_frac)))
+                            ? int(std::lround(cfg_.swap.period_ms * (1.0 + 2.0 * miss_frac)))
                             : cfg_.swap.period_ms;
   try {
     // The host's model captures CUDA graphs in global mode; this thread's copies must not invalidate them.

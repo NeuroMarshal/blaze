@@ -184,8 +184,7 @@ void quantize_column_q8(const Column& col, int n, int8_t* q, uint8_t* shift) {
       x[j] = int32_t(col.lo[k]) | (int32_t(col.mid[k]) << 8) | (int32_t(col.hi[k]) * 65536);
       amax = std::max(amax, x[j] < 0 ? -x[j] : x[j]);
     }
-    int sh = 0;
-    while ((amax >> sh) > 127) ++sh;
+    const int sh = amax > 127 ? (25 - __builtin_clz(uint32_t(amax))) : 0;
     shift[b] = uint8_t(sh);
     const int32_t half = sh ? 1 << (sh - 1) : 0;
     for (int j = 0; j < 16; ++j) {
@@ -195,15 +194,88 @@ void quantize_column_q8(const Column& col, int n, int8_t* q, uint8_t* shift) {
   }
 }
 
+__attribute__((target("avx2,fma"))) int quantize_bf16_q8(const uint16_t* v, int n, int8_t* q, uint8_t* shift) {
+  const int emax = expert::a16_emax(v, n);
+  const int blocks = n / 16;
+  if (emax < 0) {
+    std::memset(q, 0, size_t(n));
+    std::memset(shift, 0, size_t(blocks));
+    return emax;
+  }
+  const __m256i mag_mask = _mm256_set1_epi16(0x7FFF);
+  const __m128i z128 = _mm_setzero_si128();
+  for (int b = 0; b < blocks; ++b) {
+    const uint16_t* vb = v + 16 * b;
+    const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vb));
+    // Fast skip for all-zero 16-wide blocks (common in clamped ReLU^2 intermediate activations).
+    if (_mm256_testz_si256(raw, mag_mask)) {
+      shift[b] = 0;
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(q + 16 * b), z128);
+      continue;
+    }
+    int32_t x[16], amax = 0;
+    for (int j = 0; j < 16; ++j) {
+      x[j] = canon::a16_encode(vb[j], emax);
+      amax = std::max(amax, x[j] < 0 ? -x[j] : x[j]);
+    }
+    const int sh = amax > 127 ? (25 - __builtin_clz(uint32_t(amax))) : 0;
+    shift[b] = uint8_t(sh);
+    const int32_t half = sh ? 1 << (sh - 1) : 0;
+    for (int j = 0; j < 16; ++j) {
+      const int32_t qv = (x[j] + half) >> sh;
+      q[16 * b + j] = int8_t(std::min(127, std::max(-127, qv)));
+    }
+  }
+  return emax;
+}
+
 namespace {
 
+template <int FixedCols>
 __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int blocks, const QColumn* cols,
-                                                       int ncols, int64_t* out, int row0) {
+                                                       int count, int64_t* out, int row0) {
+  const int ncols = FixedCols ? FixedCols : count;
   const __m256i lut = _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,  //
                                        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
   const __m256i nib = _mm256_set1_epi8(0x0F);
   const __m256i ones16 = _mm256_set1_epi16(1);
-  alignas(32) __m256i acc[BLZ_MOE_MAX_TOKENS][4];
+
+  if constexpr (FixedCols == 1) {
+    // Register-resident 1-column fast path (the common case on decode / cold RAM experts): zero stack
+    // accumulator spills, single-quad decoding, and abs(xq) once instead of abs(c2) per half.
+    __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0;
+    const QColumn& col = cols[0];
+    const uint8_t* unit = unit0;
+    for (int b = 0; b < blocks; ++b, unit += expert::kUnitBytes) {
+      const int k0 = 16 * b;
+      const __m128i qv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(col.q + k0));
+      if (_mm_testz_si128(qv, qv)) continue;
+      _mm_prefetch(reinterpret_cast<const char*>(unit + 8 * expert::kUnitBytes), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(unit + 8 * expert::kUnitBytes + 64), _MM_HINT_T0);
+      _mm_prefetch(reinterpret_cast<const char*>(unit + 8 * expert::kUnitBytes + 128), _MM_HINT_T0);
+      __m256i p0 = _mm256_setzero_si256(), p1 = p0;
+      for (int q = 0; q < 4; ++q) {
+        const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(unit + 32 * q));
+        const __m256i clo = _mm256_shuffle_epi8(lut, _mm256_and_si256(w, nib));
+        const __m256i chi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(w, 4), nib));
+        int32_t qw;
+        std::memcpy(&qw, col.q + k0 + 4 * q, 4);
+        const __m256i xq = _mm256_set1_epi32(qw);
+        const __m256i axq = _mm256_abs_epi8(xq);  // |q| in [0, 127], exact since q in [-127, 127]
+        p0 = _mm256_add_epi16(p0, _mm256_maddubs_epi16(axq, _mm256_sign_epi8(clo, xq)));
+        p1 = _mm256_add_epi16(p1, _mm256_maddubs_epi16(axq, _mm256_sign_epi8(chi, xq)));
+      }
+      const __m128i sb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(unit + expert::kUnitCodeBytes));
+      const __m128i sh = _mm_cvtsi32_si128(col.shift[b]);
+      mac64(_mm256_sll_epi32(_mm256_madd_epi16(p0, ones16), sh), s_hat8(sb), a0, a1);
+      mac64(_mm256_sll_epi32(_mm256_madd_epi16(p1, ones16), sh), s_hat8(_mm_srli_si128(sb, 8)), a2, a3);
+    }
+    store_rows(a0, a1, out, 1, 0, row0);
+    store_rows(a2, a3, out, 1, 0, row0 + 8);
+    return;
+  }
+
+  alignas(32) __m256i acc[FixedCols ? FixedCols : BLZ_MOE_MAX_TOKENS][4];
   for (int c = 0; c < ncols; ++c)
     for (auto& a : acc[c]) a = _mm256_setzero_si256();
   const uint8_t* unit = unit0;
@@ -256,7 +328,10 @@ __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int
 }  // namespace
 
 void row_sums_q8_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const QColumn* cols, int ncols, int64_t* out) {
-  for (int g = g0; g < g1; ++g) group_sums_q8(matrix + expert::unit_offset(g, 0, blocks), blocks, cols, ncols, out, 16 * g);
+  const auto group = ncols == 1 ? group_sums_q8<1> : ncols == 2 ? group_sums_q8<2> :
+                     ncols == 3 ? group_sums_q8<3> : ncols == 4 ? group_sums_q8<4> : group_sums_q8<0>;
+  for (int g = g0; g < g1; ++g)
+    group(matrix + expert::unit_offset(g, 0, blocks), blocks, cols, ncols, out, 16 * g);
 }
 
 // expert forward

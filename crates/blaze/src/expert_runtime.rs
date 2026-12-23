@@ -53,7 +53,7 @@ pub struct ExpertOptions {
 
 impl Default for ExpertOptions {
     fn default() -> Self {
-        Self { threads: 12, cores: String::new(), ram_gib: -1.0, gpu1_gib: None, heat: None,
+        Self { threads: 0, cores: String::new(), ram_gib: -1.0, gpu1_gib: None, heat: None,
             defer: -1, options: None }
     }
 }
@@ -67,7 +67,11 @@ pub(crate) fn default_heat(model: &Path) -> Option<std::path::PathBuf> {
 
 impl ExpertOptions {
     pub(crate) fn stage_workers(&self, stage: usize, stages: usize) -> Result<(usize, String)> {
-        ensure!(stage < stages && self.threads >= stages,
+        ensure!(stage < stages, "invalid HybridMoE CPU stage {stage}/{stages}");
+        if self.threads == 0 {
+            return Ok((0, stage_cores(&self.cores, stage, stages)?));
+        }
+        ensure!(self.threads >= stages,
             "--expert-threads {}: HybridMoE requires at least one CPU worker for each of {stages} pipeline stages", self.threads);
         let threads = self.threads / stages + usize::from(stage < self.threads % stages);
         Ok((threads, stage_cores(&self.cores, stage, stages)?))

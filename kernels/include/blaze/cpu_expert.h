@@ -46,6 +46,10 @@ struct QColumn {
 /// \brief Fill q / shift (arrays of >= n and n / 16) from an encoded column.
 void quantize_column_q8(const Column& col, int n, int8_t* q, uint8_t* shift);
 
+/// \brief Directly encode and quantize a BF16 column (bits) to Q8 block-floating-point, returning its A16 emax.
+/// Bit-identical to `encode_column` followed by `quantize_column_q8`, skipping the intermediate 3-plane buffers.
+int quantize_bf16_q8(const uint16_t* v, int n, int8_t* q, uint8_t* shift);
+
 /// \brief Approximate row sums from block-floating-point columns: half the AVX2 work of row_sums_avx2 (one byte
 /// product per weight instead of three). Same output layout. ncols <= BLZ_MOE_MAX_TOKENS.
 void row_sums_q8_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const QColumn* cols, int ncols, int64_t* out);

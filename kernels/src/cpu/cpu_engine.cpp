@@ -5,11 +5,18 @@
 #include <immintrin.h>
 #include <pthread.h>
 #include <sched.h>
+#ifdef __linux__
+#include <dirent.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -77,6 +84,7 @@ struct Engine::Job {
   expert::Geometry geo;
   uint32_t seq = 0;
   int layer = 0, tokens = 0, n_items = 0;
+  int gu_chunk = 0, down_chunk = 0;
   int gu_per_item = 0, down_per_item = 0, total = 0;
   int gu_imm_total = 0, gu_def_total = 0;
   blz_moe_item items[BLZ_MAIL_ITEMS];
@@ -86,18 +94,23 @@ struct Engine::Job {
   int n_chunks = 0;                 // store chunks per record (0: no SSD tier)
   std::unique_ptr<std::atomic<int>[]> chunk_ready;  // [item][chunk]
   Column x_cols[kMaxCols];
-  std::atomic<int> next_gu_imm{1 << 30}, next_gu_def{1 << 30};
+  // Separate 64-byte cache lines eliminate cross-CCX false sharing across 48+ EPYC cores.
+  alignas(64) std::atomic<int> next_gu_imm{1 << 30};
+  alignas(64) std::atomic<int> next_gu_def{1 << 30};
   std::vector<DownTask> down_imm, down_def;
-  std::atomic<int> down_head_imm{0}, down_tail_imm{0};
-  std::atomic<int> down_head_def{0}, down_tail_def{0};
-  std::atomic<uint32_t> down_lock_imm{0}, down_lock_def{0};
-  std::atomic<int> tasks_done{0};
-  std::atomic<uint64_t> open_gen{0};
-  std::atomic<int> active_workers{0};
-  std::atomic<bool> done{false};
+  alignas(64) std::atomic<int> down_head_imm{0};
+  alignas(64) std::atomic<int> down_tail_imm{0};
+  alignas(64) std::atomic<uint32_t> down_lock_imm{0};
+  alignas(64) std::atomic<int> down_head_def{0};
+  alignas(64) std::atomic<int> down_tail_def{0};
+  alignas(64) std::atomic<uint32_t> down_lock_def{0};
+  alignas(64) std::atomic<int> tasks_done{0};
+  alignas(64) std::atomic<uint64_t> open_gen{0};
+  alignas(64) std::atomic<int> active_workers{0};
+  alignas(64) std::atomic<bool> done{false};
   int n_imm = 0;                    // items order[0 .. n_imm - 1] are immediate: done_imm once their down tasks finish
-  std::atomic<int> imm_down_left{0};
-  std::atomic<int> pending_gu[BLZ_MAIL_ITEMS];
+  alignas(64) std::atomic<int> imm_down_left{0};
+  alignas(64) std::atomic<int> pending_gu[BLZ_MAIL_ITEMS];
   int64_t* gu_sums;  // [routes][2I]
   uint16_t* h_bits;  // [item][col][I]
   uint8_t* h_mem;
@@ -206,6 +219,363 @@ std::vector<int> parse_cpu_list(const std::string& spec) {
   return cpus;
 }
 
+namespace {
+
+int read_sysfs_first_int(const std::string& path, int fallback) {
+  std::ifstream f(path);
+  if (!f) return fallback;
+  std::string line;
+  if (!std::getline(f, line) || line.empty()) return fallback;
+  try {
+    size_t pos = 0;
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+    return std::stoi(line.substr(pos));
+  } catch (...) {
+    return fallback;
+  }
+}
+
+int read_cpu_numa_node(int cpu) {
+#ifdef __linux__
+  const std::string dir_path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+  DIR* d = opendir(dir_path.c_str());
+  if (!d) return 0;
+  int node = 0;
+  while (dirent* ent = readdir(d)) {
+    if (std::strncmp(ent->d_name, "node", 4) == 0 && ent->d_name[4] >= '0' && ent->d_name[4] <= '9') {
+      try {
+        node = std::stoi(ent->d_name + 4);
+        break;
+      } catch (...) {
+      }
+    }
+  }
+  closedir(d);
+  return node;
+#else
+  (void)cpu;
+  return 0;
+#endif
+}
+
+struct CoreTopology {
+  std::vector<int> ordered_cores;
+  int numa_nodes = 1;
+  size_t total_l3_bytes = 0;
+};
+
+size_t read_sysfs_size_bytes(const std::string& path) {
+  std::ifstream f(path);
+  if (!f) return 0;
+  std::string line;
+  if (!std::getline(f, line) || line.empty()) return 0;
+  try {
+    size_t used = 0;
+    size_t val = std::stoull(line, &used);
+    if (used < line.size()) {
+      const char suf = line[used];
+      if (suf == 'K' || suf == 'k') val <<= 10;
+      else if (suf == 'M' || suf == 'm') val <<= 20;
+      else if (suf == 'G' || suf == 'g') val <<= 30;
+    }
+    return val;
+  } catch (...) {
+    return 0;
+  }
+}
+
+// Discover unique physical cores within `allowed_cores` (or the process affinity mask if empty):
+// deduplicates SMT/HT siblings, puts faster P-cores ahead of E-cores on hybrid CPUs via cpufreq,
+// and interleaves round-robin across NUMA nodes and L3 cache domains so any prefix `0..N` spans
+// all memory controllers and L3 slices evenly.
+CoreTopology discover_ordered_physical_cores(const std::vector<int>& allowed_cores) {
+  std::vector<int> logical;
+  if (!allowed_cores.empty()) {
+    logical = allowed_cores;
+    std::sort(logical.begin(), logical.end());
+    logical.erase(std::unique(logical.begin(), logical.end()), logical.end());
+  } else {
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+      for (int c = 0; c < CPU_SETSIZE; ++c)
+        if (CPU_ISSET(c, &set)) logical.push_back(c);
+    }
+#endif
+    if (logical.empty()) {
+      const int hw = std::max(1, int(std::thread::hardware_concurrency()));
+      for (int c = 0; c < hw; ++c) logical.push_back(c);
+    }
+  }
+
+  struct PhysCore {
+    int cpu = 0;
+    int numa = 0;
+    int l3 = 0;
+    int max_khz = 0;
+  };
+
+  std::set<int> seen_sibling_root;
+  std::map<std::pair<int, int>, size_t> l3_domain_bytes;
+  std::vector<PhysCore> phys;
+  for (int cpu : logical) {
+    const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+    const int sib_root = read_sysfs_first_int(base + "/topology/thread_siblings_list", cpu);
+    if (!seen_sibling_root.insert(sib_root).second) continue;  // skip SMT hyperthread sibling
+    PhysCore pc;
+    pc.cpu = cpu;
+    pc.numa = read_cpu_numa_node(cpu);
+    pc.l3 = read_sysfs_first_int(base + "/cache/index3/shared_cpu_list", 0);
+    pc.max_khz = read_sysfs_first_int(base + "/cpufreq/cpuinfo_max_freq",
+                                      read_sysfs_first_int(base + "/cpufreq/scaling_max_freq", 0));
+    const size_t l3_sz = read_sysfs_size_bytes(base + "/cache/index3/size");
+    if (l3_sz > 0) l3_domain_bytes[{pc.numa, pc.l3}] = l3_sz;
+    phys.push_back(pc);
+  }
+  if (phys.empty()) {
+    for (int cpu : logical) phys.push_back({cpu, 0, 0, 0});
+  }
+
+  // Group: numa -> l3_domain -> cores sorted by max_khz descending (P-cores first), then cpu ascending.
+  std::map<int, std::map<int, std::vector<PhysCore>>> by_numa_l3;
+  for (const PhysCore& pc : phys) by_numa_l3[pc.numa][pc.l3].push_back(pc);
+  for (auto& [_, l3_map] : by_numa_l3) {
+    for (auto& [__, vec] : l3_map) {
+      std::sort(vec.begin(), vec.end(), [](const PhysCore& a, const PhysCore& b) {
+        if (a.max_khz != b.max_khz) return a.max_khz > b.max_khz;
+        return a.cpu < b.cpu;
+      });
+    }
+  }
+
+  // Build per-NUMA interleaved lists across L3 domains, then interleave across NUMA nodes.
+  std::vector<std::vector<int>> per_numa;
+  for (auto& [_, l3_map] : by_numa_l3) {
+    std::vector<std::vector<PhysCore>> domains;
+    for (auto& [__, vec] : l3_map) domains.push_back(std::move(vec));
+    // Sort domains so higher-frequency (P-core) domains come first on hybrid CPUs.
+    std::stable_sort(domains.begin(), domains.end(), [](const auto& a, const auto& b) {
+      return a.front().max_khz > b.front().max_khz;
+    });
+    std::vector<int> list;
+    size_t idx = 0;
+    bool progress = true;
+    while (progress) {
+      progress = false;
+      for (const auto& dom : domains) {
+        if (idx < dom.size()) {
+          list.push_back(dom[idx].cpu);
+          progress = true;
+        }
+      }
+      ++idx;
+    }
+    per_numa.push_back(std::move(list));
+  }
+
+  CoreTopology out;
+  out.numa_nodes = std::max(1, int(per_numa.size()));
+  for (const auto& [_, sz] : l3_domain_bytes) out.total_l3_bytes += sz;
+  size_t idx = 0;
+  bool progress = true;
+  while (progress) {
+    progress = false;
+    for (const auto& nl : per_numa) {
+      if (idx < nl.size()) {
+        out.ordered_cores.push_back(nl[idx]);
+        progress = true;
+      }
+    }
+    ++idx;
+  }
+  return out;
+}
+
+}  // namespace
+
+AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, const std::vector<int>& allowed_cores) {
+  const auto t_probe0 = Clock::now();
+  const CoreTopology topo = discover_ordered_physical_cores(allowed_cores);
+  const int P = int(topo.ordered_cores.size());
+  AutoThreads res;
+  res.physical_cores = P;
+  res.numa_nodes = topo.numa_nodes;
+  if (P <= 2) {
+    res.threads = std::max(1, P);
+    res.cores = topo.ordered_cores;
+    res.probe_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_probe0).count();
+    return res;
+  }
+
+  // Generate 4..6 hardware-agnostic candidate counts spanning physical cores (zero hardcoded CPU models).
+  std::vector<int> cands;
+  auto add_cand = [&](int n) {
+    n = std::clamp(n, 2, P);
+    if (std::find(cands.begin(), cands.end(), n) == cands.end()) cands.push_back(n);
+  };
+  if (P <= 6) {
+    add_cand(std::max(2, P / 2));
+    add_cand(P - 1);
+    add_cand(P);
+  } else {
+    add_cand((P + 3) / 4);
+    add_cand((P + 2) / 3);
+    add_cand((P + 1) / 2);
+    add_cand((2 * P + 1) / 3);
+    add_cand((3 * P + 2) / 4);
+    add_cand(P);
+  }
+  std::sort(cands.begin(), cands.end());
+
+  // Allocate a temporary cold-DRAM ring buffer strictly larger than total L3 cache so every timed pass
+  // measures real DRAM bandwidth rather than L3 cache hits. Freed immediately; writes nothing to disk.
+  const size_t rec_bytes = std::max<size_t>(64, geo.gu_bytes());
+  const int n_exp = std::clamp(int((16u << 20) / rec_bytes), 4, 8);
+  const size_t slice_bytes = size_t(n_exp) * rec_bytes;
+  const size_t target_ring = std::clamp<size_t>(std::max<size_t>(topo.total_l3_bytes * 2, size_t(64) << 20),
+                                                size_t(64) << 20, size_t(448) << 20);
+  const size_t n_slices = std::max<size_t>(2, (target_ring + slice_bytes - 1) / slice_bytes);
+  const size_t bank_bytes = n_slices * slice_bytes;
+  uint8_t* bank = aligned_array<uint8_t>(bank_bytes);
+  // First-touch across NUMA-interleaved cores to mirror realistic interleaved RAM placement.
+  {
+    const int init_t = std::min(P, 32);
+    std::vector<std::thread> init_pool;
+    for (int t = 0; t < init_t; ++t) {
+      init_pool.emplace_back([&, t] {
+        pin_to_core(topo.ordered_cores[size_t(t)]);
+        const size_t b0 = (bank_bytes * size_t(t)) / size_t(init_t);
+        const size_t b1 = (bank_bytes * size_t(t + 1)) / size_t(init_t);
+        for (size_t i = b0; i < b1; i += 4096) bank[i] = uint8_t((i * 131 + 17) & 0x77);
+      });
+    }
+    for (auto& th : init_pool) th.join();
+  }
+
+  // Non-zero synthetic input column(s) matching exact `geo.hidden`.
+  const int H = geo.hidden;
+  std::vector<uint16_t> x_bf16(size_t(H), 0x3C00);  // 0.5 in BF16 (non-zero, exercises all blocks)
+  std::vector<uint8_t> col_mem(4 * size_t(H) + 64);
+  ColumnBuffer col_buf;
+  col_buf.lo = col_mem.data();
+  col_buf.mid = col_buf.lo + H;
+  col_buf.hi = reinterpret_cast<int8_t*>(col_buf.mid + H);
+  col_buf.hi_sum = reinterpret_cast<int32_t*>(col_buf.hi + H);
+  encode_column(x_bf16.data(), H, col_buf);
+  const Column col_exact = col_buf.view();
+  std::vector<int8_t> xq(static_cast<size_t>(H));
+  std::vector<uint8_t> xsh(static_cast<size_t>(H / 16));
+  quantize_column_q8(col_exact, H, xq.data(), xsh.data());
+  const QColumn col_q8{xq.data(), xsh.data()};
+
+  const int G = geo.gu_groups();
+  const int blocks = geo.gu_blocks();
+  std::vector<int64_t> out(size_t(n_exp) * size_t(geo.gu_rows()));
+
+  // Spawn one reusable probe pool of P pinned physical-core threads (zero per-candidate thread spawn overhead).
+  alignas(64) std::atomic<int> phase{0};
+  alignas(64) std::atomic<int> cur_n{0};
+  alignas(64) std::atomic<int> cur_chunk{2};
+  alignas(64) std::atomic<const uint8_t*> cur_slice{bank};
+  alignas(64) std::atomic<int> next_task{0};
+  alignas(64) std::atomic<int> done_workers{0};
+  alignas(64) std::atomic<bool> stop_probe{false};
+  int total_tasks = 0;
+
+  std::vector<std::thread> pool;
+  pool.reserve(size_t(P));
+  for (int i = 0; i < P; ++i) {
+    pool.emplace_back([&, i] {
+      pin_to_core(topo.ordered_cores[size_t(i)]);
+      int seen = 0;
+      while (!stop_probe.load(std::memory_order_acquire)) {
+        const int ph = phase.load(std::memory_order_acquire);
+        if (ph == seen) {
+          _mm_pause();
+          continue;
+        }
+        seen = ph;
+        if (i < cur_n.load(std::memory_order_relaxed)) {
+          const int ch = cur_chunk.load(std::memory_order_relaxed);
+          const uint8_t* slice_base = cur_slice.load(std::memory_order_relaxed);
+          const int per_item = (G + ch - 1) / ch;
+          for (;;) {
+            const int t = next_task.fetch_add(1, std::memory_order_acq_rel);
+            if (t >= total_tasks) break;
+            const int e = t / per_item;
+            const int g0 = (t % per_item) * ch;
+            const int g1 = std::min(G, g0 + ch);
+            const uint8_t* rec = slice_base + size_t(e) * rec_bytes;
+            int64_t* dst = out.data() + size_t(e) * size_t(geo.gu_rows());
+            if (fast_q8) row_sums_q8_avx2(rec, blocks, g0, g1, &col_q8, 1, dst);
+            else row_sums_avx2(rec, blocks, g0, g1, &col_exact, 1, dst);
+          }
+          done_workers.fetch_add(1, std::memory_order_release);
+        }
+      }
+    });
+  }
+
+  size_t slice_idx = 0;
+  auto run_once = [&](int n) -> double {
+    const int ch = (G >= 128) ? std::clamp((n_exp * G) / std::max(n * 3, 64), 2, 16) : 2;
+    const int per_item = (G + ch - 1) / ch;
+    total_tasks = n_exp * per_item;
+    cur_n.store(n, std::memory_order_relaxed);
+    cur_chunk.store(ch, std::memory_order_relaxed);
+    cur_slice.store(bank + slice_idx * slice_bytes, std::memory_order_relaxed);
+    slice_idx = (slice_idx + 1) % n_slices;
+    next_task.store(0, std::memory_order_relaxed);
+    done_workers.store(0, std::memory_order_relaxed);
+    const auto t0 = Clock::now();
+    phase.fetch_add(1, std::memory_order_release);
+    while (done_workers.load(std::memory_order_acquire) < n) _mm_pause();
+    return std::chrono::duration<double>(Clock::now() - t0).count();
+  };
+
+  // One warmup pass across all P threads so pool threads are awake & pinned.
+  (void)run_once(P);
+
+  struct Score {
+    int n;
+    double sec;
+  };
+  std::vector<Score> scores;
+  scores.reserve(cands.size());
+  double best_sec = 1e9;
+  for (int n : cands) {
+    // Take median of 3 cold-DRAM passes (~1-2 ms total per candidate).
+    double samples[3] = {run_once(n), run_once(n), run_once(n)};
+    std::sort(samples, samples + 3);
+    const double med = samples[1];
+    scores.push_back({n, med});
+    if (med < best_sec) best_sec = med;
+  }
+
+  stop_probe.store(true, std::memory_order_release);
+  for (auto& th : pool) th.join();
+  std::free(bank);
+
+  // Choose the smallest core count within 3% of the peak speed: achieves the memory-bandwidth wall
+  // with minimum cross-CCX jitter and leaves headroom for async I/O, vision, and swap threads.
+  int best_n = P;
+  double chosen_sec = best_sec;
+  for (const Score& sc : scores) {
+    if (sc.sec <= best_sec * 1.03) {
+      best_n = sc.n;
+      chosen_sec = sc.sec;
+      break;
+    }
+  }
+
+  res.threads = best_n;
+  res.cores.assign(topo.ordered_cores.begin(), topo.ordered_cores.begin() + best_n);
+  res.gbs = chosen_sec > 0 ? double(slice_bytes) / chosen_sec / 1e9 : 0.0;
+  res.probe_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_probe0).count();
+  return res;
+}
+
 bool Engine::poll_request(Job& job, uint64_t next_gen) {
   auto* hdr = reinterpret_cast<blz_mail_header*>(mail_);
   const uint64_t req = __atomic_load_n(&hdr->req, __ATOMIC_ACQUIRE);
@@ -294,8 +664,19 @@ bool Engine::poll_request(Job& job, uint64_t next_gen) {
     for (int t = 0; t < job.tokens; ++t)
       quantize_column_q8(job.x_cols[t], H, job.xq + size_t(t) * H, job.xq_shift + size_t(t) * (H / 16));
   const expert::Geometry& geo = cfg_.geo;
-  job.gu_per_item = (geo.gu_groups() + cfg_.gu_chunk_groups - 1) / cfg_.gu_chunk_groups;
-  job.down_per_item = (geo.d_groups() + cfg_.down_chunk_groups - 1) / cfg_.down_chunk_groups;
+  const int active_w = std::max(1, active_.load(std::memory_order_relaxed));
+  // Adapt chunk granularity to this job's item count and worker count: target ~3 tasks per worker so
+  // all EPYC cores stay busy (even on 1 expert's down projection!) without atomic contention on large I.
+  job.gu_chunk = (cfg_.gu_chunk_groups <= 2 && geo.gu_groups() >= 128)
+                     ? std::clamp((job.n_items * geo.gu_groups()) / std::max(active_w * 3, 64),
+                                  cfg_.gu_chunk_groups, 16)
+                     : cfg_.gu_chunk_groups;
+  job.down_chunk = (cfg_.down_chunk_groups > 1 && geo.d_groups() <= 64)
+                       ? std::clamp((job.n_items * geo.d_groups()) / std::max(active_w * 3, 48),
+                                    1, cfg_.down_chunk_groups)
+                       : cfg_.down_chunk_groups;
+  job.gu_per_item = (geo.gu_groups() + job.gu_chunk - 1) / job.gu_chunk;
+  job.down_per_item = (geo.d_groups() + job.down_chunk - 1) / job.down_chunk;
   job.gu_imm_total = job.n_imm * job.gu_per_item;
   job.gu_def_total = (job.n_items - job.n_imm) * job.gu_per_item;
   job.total = job.n_items * (job.gu_per_item + job.down_per_item);
@@ -316,39 +697,59 @@ bool Engine::poll_request(Job& job, uint64_t next_gen) {
   return true;
 }
 
-void Engine::finalize_item(Job& job, int item) {
-  if (cfg_.gate_cap > 0) return finalize_item_impl<true>(job, item);
-  finalize_item_impl<false>(job, item);
+void Engine::activate_gu_chunk(Job& job, int item, int g0, int g1) {
+  if (cfg_.gate_cap > 0) return activate_gu_chunk_impl<true>(job, item, g0, g1);
+  activate_gu_chunk_impl<false>(job, item, g0, g1);
 }
 
+// Compute nonlinear activation (clamped ReLU^2 or SwiGLU) right inside each worker's gu chunk while
+// gu_sums is hot in L1 cache — parallelizes the entire 4096-wide activation across all CPU cores.
 template <bool Capped>
-void Engine::finalize_item_impl(Job& job, int item) {
+void Engine::activate_gu_chunk_impl(Job& job, int item, int g0, int g1) {
   const blz_moe_item& it = job.items[item];
   const int I = cfg_.geo.inter;
   const float* m = &mult_[(size_t(job.layer) * cfg_.num_experts + it.expert) * 3];
   const int64_t* sums = job.gu_sums + size_t(it.route0) * cfg_.geo.gu_rows();
+  const bool ungated = cfg_.geo.ungated();
+  const int i0 = ungated ? 16 * g0 : 8 * g0;
+  const int i1 = std::min(I, ungated ? 16 * g1 : 8 * g1);
   for (int c = 0; c < it.ncols; ++c) {
     const size_t rslot = size_t(it.route0) + c;
     const int emax = job.x_cols[it.cols[c]].emax;
     uint16_t* h = job.h_bits + rslot * I;
-    for (int i = 0; i < I; ++i) {
-      if (emax < 0) {
-        h[i] = canon::kCanonicalNaN;
-        continue;
-      }
-      if (cfg_.geo.ungated()) {
+    if (emax < 0) {
+      std::fill(h + i0, h + i1, canon::kCanonicalNaN);
+      continue;
+    }
+    if (ungated) {
+      for (int i = i0; i < i1; ++i) {
         const auto x1 = canon::a16_row_output(sums[size_t(i) * it.ncols + c], emax, m[0]);
         h[i] = canon::clamped_relu2_bf16(x1, cfg_.geo.relu2_cap);
-        continue;
       }
-      const uint16_t gv = canon::a16_row_output(sums[size_t(2 * i) * it.ncols + c], emax, m[0]);
-      const uint16_t uv = canon::a16_row_output(sums[size_t(2 * i + 1) * it.ncols + c], emax, m[1]);
-      if constexpr (Capped) h[i] = canon::capped_swiglu_bf16(gv, uv, cfg_.gate_cap, cfg_.up_cap);
-      else h[i] = canon::swiglu_bf16(gv, uv);
+    } else {
+      for (int i = i0; i < i1; ++i) {
+        const uint16_t gv = canon::a16_row_output(sums[size_t(2 * i) * it.ncols + c], emax, m[0]);
+        const uint16_t uv = canon::a16_row_output(sums[size_t(2 * i + 1) * it.ncols + c], emax, m[1]);
+        if constexpr (Capped) h[i] = canon::capped_swiglu_bf16(gv, uv, cfg_.gate_cap, cfg_.up_cap);
+        else h[i] = canon::swiglu_bf16(gv, uv);
+      }
     }
-    encode_column(h, I, job.h_bufs[rslot]);
-    if (cfg_.fast_min_cols > 0 && it.ncols >= cfg_.fast_min_cols) {
-      quantize_column_q8(job.h_bufs[rslot].view(), I, job.hq + rslot * I, job.hq_shift + rslot * (I / 16));
+  }
+}
+
+void Engine::finalize_item(Job& job, int item) {
+  const blz_moe_item& it = job.items[item];
+  const int I = cfg_.geo.inter;
+  const bool is_fast = cfg_.fast_min_cols > 0 && it.ncols >= cfg_.fast_min_cols;
+  for (int c = 0; c < it.ncols; ++c) {
+    const size_t rslot = size_t(it.route0) + c;
+    const uint16_t* h = job.h_bits + rslot * I;
+    if (is_fast) {
+      // Fast Q8 down path skips the unused 3-plane A16 limb buffers while preserving exact emax & q/shift.
+      job.h_bufs[rslot].emax =
+          quantize_bf16_q8(h, I, job.hq + rslot * I, job.hq_shift + rslot * (I / 16));
+    } else {
+      encode_column(h, I, job.h_bufs[rslot]);
     }
   }
 }
@@ -421,9 +822,9 @@ void Engine::run_tasks(Job& job, int index) {
       continue;
     }
     const blz_moe_item& it = job.items[item];
-    const int g0 = chunk * (down ? cfg_.down_chunk_groups : cfg_.gu_chunk_groups);
-    const int g1 = std::min(g0 + (down ? cfg_.down_chunk_groups : cfg_.gu_chunk_groups),
-                            down ? geo.d_groups() : geo.gu_groups());
+    const int step_g = down ? job.down_chunk : job.gu_chunk;
+    const int g0 = chunk * step_g;
+    const int g1 = std::min(g0 + step_g, down ? geo.d_groups() : geo.gu_groups());
     if (job.loaded[item].load(std::memory_order_relaxed) == 0) {
       // SSD tier: wait for the chunks holding row groups [g0, g1).
       const std::atomic<int>* ready = &job.chunk_ready[size_t(item) * job.n_chunks];
@@ -443,6 +844,7 @@ void Engine::run_tasks(Job& job, int index) {
         for (int c = 0; c < it.ncols; ++c) cols[c] = job.x_cols[it.cols[c]];
         row_sums_avx2(record, geo.gu_blocks(), g0, g1, cols, it.ncols, gu);
       }
+      activate_gu_chunk(job, item, g0, g1);
       if (job.pending_gu[item].fetch_sub(1, std::memory_order_acq_rel) == 1) {
         finalize_item(job, item);
         if (imm) push_down(job.down_lock_imm, job.down_tail_imm, job.down_imm, item, down_per_item);
