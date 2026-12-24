@@ -682,6 +682,7 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
                              .count();
   const int64_t last_w = last_wide_ns_.load(std::memory_order_relaxed);
   if (wide_inflight_.load(std::memory_order_relaxed) > 0 || (last_w > 0 && now_ns - last_w < 250'000'000LL)) {
+    stat_skipped_rounds_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
   const size_t n = score_.size();
@@ -747,11 +748,25 @@ void HybridMoe::swap_loop() {
   auto next_save = clock::now() + std::chrono::seconds(cfg_.swap.save_period_s);
   auto last_log = clock::now();
   HybridStats logged = stats();
-  uint64_t logged_cpu[3] = {cpu_->served(), cpu_->items(), cpu_->busy_ns()};
+  uint64_t logged_cpu[6] = {cpu_->served(), cpu_->items(), cpu_->busy_ns(),
+                            cpu_->routes(), cpu_->narrow_calls(), cpu_->ncols_hist(0)};
+  uint64_t logged_skipped = stat_skipped_rounds_.load(std::memory_order_relaxed);
+  blz_mail_wait_stats logged_wait{};
+  if (mail_) {
+    const auto* ws = &reinterpret_cast<const blz_mail_header*>(mail_)->wait_stats;
+    logged_wait.hidden = __atomic_load_n(&ws->hidden, __ATOMIC_RELAXED);
+    logged_wait.waits = __atomic_load_n(&ws->waits, __ATOMIC_RELAXED);
+    logged_wait.cpu_late = __atomic_load_n(&ws->cpu_late, __ATOMIC_RELAXED);
+    logged_wait.gpu1_late = __atomic_load_n(&ws->gpu1_late, __ATOMIC_RELAXED);
+    logged_wait.wait_total_ns = __atomic_load_n(&ws->wait_total_ns, __ATOMIC_RELAXED);
+    logged_wait.cpu_wait_ns = __atomic_load_n(&ws->cpu_wait_ns, __ATOMIC_RELAXED);
+    logged_wait.gpu1_wait_ns = __atomic_load_n(&ws->gpu1_wait_ns, __ATOMIC_RELAXED);
+  }
   bool unsaved = false;
   size_t e_begin = 0, e_end = 0;
   active_expert_range(e_begin, e_end);
   const size_t active_n = e_end - e_begin;
+  const int active_layers = std::max(1, int(active_n / size_t(std::max(1, num_experts()))));
   const double vram_frac = active_n > 0 ? double(capacity_[0] + capacity_[1]) / double(active_n) : 1.0;
   const double miss_frac = std::clamp(1.0 - vram_frac, 0.0, 1.0);
   const int period_ms = (cfg_.swap.period_ms >= 50 && miss_frac > 0.35)
@@ -775,22 +790,62 @@ void HybridMoe::swap_loop() {
         const HybridStats st = stats();
         uint64_t d[4], total = 0;
         for (int t = 0; t < 4; ++t) total += d[t] = st.routes[t] - logged.routes[t];
+        const uint64_t cur_cpu[6] = {cpu_->served(), cpu_->items(), cpu_->busy_ns(),
+                                     cpu_->routes(), cpu_->narrow_calls(), cpu_->ncols_hist(0)};
+        const uint64_t cur_skipped = stat_skipped_rounds_.load(std::memory_order_relaxed);
+        blz_mail_wait_stats cur_wait{};
+        if (mail_) {
+          const auto* ws = &reinterpret_cast<const blz_mail_header*>(mail_)->wait_stats;
+          cur_wait.hidden = __atomic_load_n(&ws->hidden, __ATOMIC_RELAXED);
+          cur_wait.waits = __atomic_load_n(&ws->waits, __ATOMIC_RELAXED);
+          cur_wait.cpu_late = __atomic_load_n(&ws->cpu_late, __ATOMIC_RELAXED);
+          cur_wait.gpu1_late = __atomic_load_n(&ws->gpu1_late, __ATOMIC_RELAXED);
+          cur_wait.wait_total_ns = __atomic_load_n(&ws->wait_total_ns, __ATOMIC_RELAXED);
+          cur_wait.cpu_wait_ns = __atomic_load_n(&ws->cpu_wait_ns, __ATOMIC_RELAXED);
+          cur_wait.gpu1_wait_ns = __atomic_load_n(&ws->gpu1_wait_ns, __ATOMIC_RELAXED);
+        }
         if (total > 0) {
           const double sec = std::chrono::duration<double>(now - last_log).count();
-          const uint64_t jobs = cpu_->served() - logged_cpu[0], items = cpu_->items() - logged_cpu[1];
-          const uint64_t busy = cpu_->busy_ns() - logged_cpu[2];
+          const uint64_t jobs = cur_cpu[0] - logged_cpu[0];
+          const uint64_t items = cur_cpu[1] - logged_cpu[1];
+          const uint64_t busy = cur_cpu[2] - logged_cpu[2];
+          const uint64_t cpu_routes = cur_cpu[3] - logged_cpu[3];
+          const uint64_t ncalls = cur_cpu[4] - logged_cpu[4];
+          const uint64_t ncol1 = cur_cpu[5] - logged_cpu[5];
+          const uint64_t d_skipped = cur_skipped - logged_skipped;
           const double vram = 100.0 * (d[0] + d[1]) / total;
+          const double reuse = items ? double(cpu_routes) / double(items) : 0.0;
+          const double ncol1_pct = items ? 100.0 * double(ncol1) / double(items) : 0.0;
+          const double ddr_gbs = busy > 0 ? (double(items) * double(stride_)) / double(busy) : 0.0;
           char ssd[48] = "";
           if (st.resident[3] > 0) std::snprintf(ssd, sizeof(ssd), ", SSD %.2f%%", 100.0 * d[3] / total);
+          char wait_buf[128] = "";
+          const uint64_t d_hid = cur_wait.hidden - logged_wait.hidden;
+          const uint64_t d_wt = cur_wait.waits - logged_wait.waits;
+          const uint64_t d_all = d_hid + d_wt;
+          if (d_all > 0) {
+            const uint64_t d_tot_ns = cur_wait.wait_total_ns - logged_wait.wait_total_ns;
+            const uint64_t d_cpu_ns = cur_wait.cpu_wait_ns - logged_wait.cpu_wait_ns;
+            const uint64_t d_g1_ns = cur_wait.gpu1_wait_ns - logged_wait.gpu1_wait_ns;
+            std::snprintf(wait_buf, sizeof(wait_buf),
+                          ", wait %.0f us (hidden %.0f%%, cpu %.0f us, gpu1 %.0f us)",
+                          d_tot_ns / 1e3 / double(d_all), 100.0 * double(d_hid) / double(d_all),
+                          d_cpu_ns / 1e3 / double(d_all), d_g1_ns / 1e3 / double(d_all));
+          }
+          char skip_buf[48] = "";
+          if (d_skipped > 0) std::snprintf(skip_buf, sizeof(skip_buf), ", skipped %llu", (unsigned long long)d_skipped);
           log("blaze experts: %.0f tok in %.0f s, VRAM hits %.1f%% (GPU0 %.1f%%, GPU1 %.1f%%), CPU %.1f%%%s "
-              "(%.1f experts/layer, %.0f us), swaps %llu",
-              double(total) / (double(num_layers()) * cfg_.topk), sec, vram, 100.0 * d[0] / total,
-              100.0 * d[1] / total, 100.0 * (d[2] + d[3]) / total, ssd, jobs ? double(items) / jobs : 0.0,
-              jobs ? busy / 1e3 / jobs : 0.0,
-              (unsigned long long)(st.moves_gpu - logged.moves_gpu + st.moves_ram - logged.moves_ram));
+              "(items/job %.2f, items/call %.2f, reuse %.2fx, ncol1 %.0f%%, %.0f us, %.1f GB/s)%s, swaps %llu%s",
+              double(total) / (double(active_layers) * cfg_.topk), sec, vram, 100.0 * d[0] / total,
+              100.0 * d[1] / total, 100.0 * (d[2] + d[3]) / total, ssd, jobs ? double(items) / double(jobs) : 0.0,
+              ncalls ? double(items) / double(ncalls) : 0.0, reuse, ncol1_pct, jobs ? busy / 1e3 / double(jobs) : 0.0,
+              ddr_gbs, wait_buf,
+              (unsigned long long)(st.moves_gpu - logged.moves_gpu + st.moves_ram - logged.moves_ram), skip_buf);
         }
         logged = st;
-        logged_cpu[0] = cpu_->served(), logged_cpu[1] = cpu_->items(), logged_cpu[2] = cpu_->busy_ns();
+        for (int k = 0; k < 6; ++k) logged_cpu[k] = cur_cpu[k];
+        logged_skipped = cur_skipped;
+        logged_wait = cur_wait;
         last_log = now;
       }
     }

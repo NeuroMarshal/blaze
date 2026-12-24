@@ -474,25 +474,60 @@ __device__ __forceinline__ uint4 ld_volatile_v4(const void* p) {
 }
 
 
+__device__ __forceinline__ uint64_t globaltimer_ns() {
+  uint64_t t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+
+__device__ __forceinline__ void wait_tiers(blz_mail_header* hdr, uint32_t target, const uint32_t* cpu_done_ptr,
+                                           bool need_cpu, bool need_gpu1) {
+  if (!need_cpu && !need_gpu1) return;
+  bool cpu_done = !need_cpu || (ld_acquire_sys_u32(cpu_done_ptr) == target);
+  bool gpu1_done = !need_gpu1 || (ld_acquire_sys_u32(&hdr->done1) == target);
+  if (cpu_done && gpu1_done) {
+    hdr->wait_stats.hidden += 1u;
+    return;
+  }
+  const uint64_t t0 = globaltimer_ns();
+  uint64_t cpu_ns = 0, gpu1_ns = 0;
+  const bool cpu_was_late = !cpu_done;
+  const bool gpu1_was_late = !gpu1_done;
+  while (!cpu_done || !gpu1_done) {
+    if (!cpu_done && ld_acquire_sys_u32(cpu_done_ptr) == target) {
+      cpu_done = true;
+      cpu_ns = globaltimer_ns() - t0;
+    }
+    if (!gpu1_done && ld_acquire_sys_u32(&hdr->done1) == target) {
+      gpu1_done = true;
+      gpu1_ns = globaltimer_ns() - t0;
+    }
+    if (!cpu_done || !gpu1_done) __nanosleep(32);
+  }
+  const uint64_t total_ns = cpu_ns > gpu1_ns ? cpu_ns : gpu1_ns;
+  hdr->wait_stats.waits += 1u;
+  hdr->wait_stats.wait_total_ns += total_ns;
+  if (cpu_was_late) {
+    hdr->wait_stats.cpu_late += 1u;
+    hdr->wait_stats.cpu_wait_ns += cpu_ns;
+  }
+  if (gpu1_was_late) {
+    hdr->wait_stats.gpu1_late += 1u;
+    hdr->wait_stats.gpu1_wait_ns += gpu1_ns;
+  }
+}
+
 __global__ void wait_kernel(blz_moe_workspace ws) {
   const blz_moe_plan* plan = ws.plan;
-  const uint32_t target = plan->seq;
-  const auto* hdr = reinterpret_cast<const blz_mail_header*>(ws.mail);
-  if (plan->n_cpu > 0)
-    while (ld_acquire_sys_u32(&hdr->done) != target) __nanosleep(32);
-  if (plan->n_gpu1 > 0)
-    while (ld_acquire_sys_u32(&hdr->done1) != target) __nanosleep(32);
+  auto* hdr = reinterpret_cast<blz_mail_header*>(ws.mail);
+  wait_tiers(hdr, plan->seq, &hdr->done, plan->n_cpu > 0, plan->n_gpu1 > 0);
 }
 
 __global__ void wait_defer_kernel(blz_moe_workspace ws) {
   const blz_moe_plan* plan = ws.plan;
-  const auto* hdr = reinterpret_cast<const blz_mail_header*>(ws.mail);
-  if (plan->n_gpu1 > 0)
-    while (ld_acquire_sys_u32(&hdr->done1) != plan->seq) __nanosleep(32);
-  if (plan->n_imm > 0) {
-    const uint32_t* done = plan->n_imm == plan->n_cpu ? &hdr->done : &hdr->done_imm;
-    while (ld_acquire_sys_u32(done) != plan->seq) __nanosleep(32);
-  }
+  auto* hdr = reinterpret_cast<blz_mail_header*>(ws.mail);
+  const uint32_t* cpu_done = plan->n_imm == plan->n_cpu ? &hdr->done : &hdr->done_imm;
+  wait_tiers(hdr, plan->seq, cpu_done, plan->n_imm > 0, plan->n_gpu1 > 0);
 }
 
 // grid (H / 8 / 64, T): one thread per (token, 8 outputs). Runs before the next plan, so ws.plan still describes the

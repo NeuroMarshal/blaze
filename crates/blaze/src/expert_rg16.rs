@@ -213,7 +213,9 @@ fn directory(ckpt: &Checkpoint, format: &[u8], layout: &[usize]) -> Result<PathB
         let path = file.canonicalize()?;
         let meta = path.metadata()?;
         hash.update(path.as_os_str().as_encoded_bytes());
-        for value in [meta.dev(), meta.ino(), meta.len(), meta.mtime() as u64, meta.mtime_nsec() as u64] {
+        // Omit meta.dev(): filesystems like Btrfs/ZFS/overlayfs assign ephemeral anonymous st_dev IDs across reboots,
+        // which would otherwise invalidate and duplicate multi-ten-GiB expert caches after every reboot.
+        for value in [meta.ino(), meta.len(), meta.mtime() as u64, meta.mtime_nsec() as u64] {
             hash.update(&value.to_le_bytes());
         }
     }

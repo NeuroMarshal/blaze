@@ -144,15 +144,20 @@ impl Client {
                 self.args.output_tokens
             );
             let first = first.unwrap();
-            let decode = (last.unwrap() - first).max(1e-9);
             let cached = usage.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0);
             row["ok"] = json!(true);
             row["usage"] = usage;
             row["cached_tokens"] = json!(cached);
             row["ttft_s"] = json!(first);
             row["e2e_s"] = json!(start.elapsed().as_secs_f64());
-            row["decode_tok_s"] = json!(count.saturating_sub(1) as f64 / decode);
-            row["tpot_ms"] = json!(decode * 1000. / count.saturating_sub(1).max(1) as f64);
+            let decode_span = last.unwrap() - first;
+            if arrivals.len() >= 2 && decode_span > 1e-6 && count > 1 {
+                row["decode_tok_s"] = json!((count - 1) as f64 / decode_span);
+                row["tpot_ms"] = json!(decode_span * 1000. / (count - 1) as f64);
+            } else {
+                row["decode_tok_s"] = Value::Null;
+                row["tpot_ms"] = Value::Null;
+            }
             row["uncached_prefill_tok_s"] = json!(tokens.len().saturating_sub(cached as usize) as f64 / first.max(1e-9));
             row["chunk_arrivals_s"] = json!(arrivals);
             row["output"] = json!(output);
@@ -280,8 +285,14 @@ fn main() -> Result<()> {
                 let elapsed = lap.elapsed().as_secs_f64();
                 for row in &results {
                     if row["ok"] == true {
+                        let dec = row["decode_tok_s"]
+                            .as_f64()
+                            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.1} tok/s"));
+                        let tpot = row["tpot_ms"]
+                            .as_f64()
+                            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.2}ms"));
                         println!(
-                            "{} prompt={} cache={} cached={} client={} TTFT={:.3}s prefill={:.1} tok/s decode={:.1} tok/s TPOT={:.2}ms E2E={:.3}s",
+                            "{} prompt={} cache={} cached={} client={} TTFT={:.3}s prefill={:.1} tok/s decode={} TPOT={} E2E={:.3}s",
                             client.args.label,
                             row["prompt_tokens"],
                             cache,
@@ -289,8 +300,8 @@ fn main() -> Result<()> {
                             row["client"],
                             row["ttft_s"].as_f64().unwrap(),
                             row["uncached_prefill_tok_s"].as_f64().unwrap(),
-                            row["decode_tok_s"].as_f64().unwrap(),
-                            row["tpot_ms"].as_f64().unwrap(),
+                            dec,
+                            tpot,
                             row["e2e_s"].as_f64().unwrap()
                         );
                     } else {

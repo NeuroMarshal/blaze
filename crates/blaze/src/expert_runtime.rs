@@ -148,6 +148,16 @@ impl MoeEngine {
         let cores = CString::new(placement.cores)?;
         let options = settings.engine_options(defaults, bindings)?;
         let (gpu1, gpu1_gib) = placement.secondary.unwrap_or((-1, 0.0));
+        let swap_env = if placement.all_resident {
+            None
+        } else {
+            std::env::var("BLAZE_SWAP_OPTIONS").ok().filter(|s| !s.is_empty()).map(CString::new).transpose()?
+        };
+        let swap_options = if placement.all_resident {
+            c"enabled=0".as_ptr()
+        } else {
+            swap_env.as_ref().map_or(std::ptr::null(), |s| s.as_ptr())
+        };
         let config = sys::blz_moe_engine_config {
             model_dir: model_dir.as_ptr(),
             topk: i32::try_from(top_k)?,
@@ -159,7 +169,7 @@ impl MoeEngine {
             cpu_threads: i32::try_from(placement.threads)?,
             cpu_cores: cores.as_ptr(),
             heat_path: heat.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
-            swap_options: if placement.all_resident { c"enabled=0".as_ptr() } else { std::ptr::null() },
+            swap_options,
             options: options.as_ptr(),
             group_routes: Some(crate::expert_routes::group_route_ids),
             rank_experts: Some(crate::expert_cache::rank_expert_ids),

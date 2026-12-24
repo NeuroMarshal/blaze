@@ -270,6 +270,7 @@ class HybridMoe {
   std::atomic<int64_t> last_wide_ns_{0};
   std::thread swap_thread_;
   uint64_t swap_rounds_ = 0;
+  std::atomic<uint64_t> stat_skipped_rounds_{0};
   std::atomic<uint64_t> stat_routes_[4] = {};
   std::atomic<uint64_t> stat_moves_gpu_{0}, stat_moves_ram_{0};
   std::atomic<int> stat_resident_[4] = {};

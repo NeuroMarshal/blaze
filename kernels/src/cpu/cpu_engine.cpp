@@ -592,7 +592,11 @@ bool Engine::poll_request(Job& job, uint64_t next_gen) {
   const uint32_t seq = blz_req_seq(req), n = uint32_t(blz_req_cpu(req));
   if (seq == last_seq_) return false;
   last_seq_ = seq;
-  if (n == 0) return false;  // the GPU does not wait for requests without CPU items
+  narrow_calls_.fetch_add(1, std::memory_order_relaxed);
+  if (n == 0) {
+    empty_jobs_.fetch_add(1, std::memory_order_relaxed);
+    return false;  // the GPU does not wait for requests without CPU items
+  }
   // Fence off stragglers from next_gen - 2 before mutating this slot's Job state.
   job.open_gen.store(0, std::memory_order_seq_cst);
   while (job.active_workers.load(std::memory_order_seq_cst) != 0) _mm_pause();
@@ -630,8 +634,16 @@ bool Engine::poll_request(Job& job, uint64_t next_gen) {
   }
   {
     uint64_t routes = 0;
-    for (int i = 0; i < int(n); ++i) routes += job.items[i].ncols;
+    uint64_t h[4] = {0, 0, 0, 0};
+    for (int i = 0; i < int(n); ++i) {
+      const int c = job.items[i].ncols;
+      routes += uint64_t(c);
+      const int b = (c <= 1) ? 0 : (c == 2) ? 1 : (c <= 4) ? 2 : 3;
+      ++h[b];
+    }
     routes_.fetch_add(routes, std::memory_order_relaxed);
+    for (int b = 0; b < 4; ++b)
+      if (h[b]) ncols_hist_[b].fetch_add(h[b], std::memory_order_relaxed);
   }
   // Processing order: immediate items (plan numbers them first) before deferred ones; RAM before SSD within each.
   job.n_imm = std::min(std::max(int(hdr->n_imm), 0), int(n));

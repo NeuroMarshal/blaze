@@ -20,6 +20,17 @@
 #define BLZ_MAIL_ITEMS (BLZ_MOE_MAX_TOKENS * BLZ_MOE_MAX_TOPK)
 
 typedef struct {
+  uint64_t hidden;          // remote-tier waits where both CPU and GPU1 were already finished on arrival
+  uint64_t waits;           // remote-tier waits that stalled GPU0 waiting on CPU and/or GPU1
+  uint64_t cpu_late;        // stalls where CPU was still running on arrival
+  uint64_t gpu1_late;       // stalls where GPU1 was still running on arrival
+  uint64_t wait_total_ns;   // summed exposed GPU0 stall time (max of CPU/GPU1 wait per layer)
+  uint64_t cpu_wait_ns;     // summed exposed wait until CPU finished
+  uint64_t gpu1_wait_ns;    // summed exposed wait until GPU1 finished
+  uint64_t pad;
+} blz_mail_wait_stats;
+
+typedef struct {
   uint64_t req;                       // (seq << 32) | (n_gpu1 << 16) | n_cpu, written last by GPU0
   uint8_t pad0[56];
   uint32_t done;                      // seq of the last request served by the CPU engine
@@ -37,6 +48,8 @@ typedef struct {
   int32_t x_emax[BLZ_MOE_MAX_TOKENS];
   blz_moe_item items[BLZ_MAIL_ITEMS];   // CPU items
   blz_moe_item items1[BLZ_MAIL_ITEMS];  // GPU1 items (slot = GPU1 slot)
+  uint64_t pad_stats[8];                // keep wait_stats on its own cache line away from items1
+  blz_mail_wait_stats wait_stats;       // written solely by GPU0's single-thread wait kernel
 } blz_mail_header;
 
 static inline uint32_t blz_req_seq(uint64_t req) { return (uint32_t)(req >> 32); }
