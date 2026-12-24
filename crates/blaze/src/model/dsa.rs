@@ -125,7 +125,16 @@ impl Index {
         })
     }
 
-    pub(super) fn run(&self, m: &Model, slot: usize, t: usize, spans: &[Span], sparse: bool, verify: bool) -> Result<()> {
+    pub(super) fn run(
+        &self,
+        m: &Model,
+        slot: usize,
+        t: usize,
+        spans: &[Span],
+        need_topk: bool,
+        need_table: bool,
+        verify: bool,
+    ) -> Result<()> {
         let (w, s, h) = (&m.work, &m.stream, m.cfg.hidden);
         let cache = m.dsa.as_ref().context("missing DSA state")?;
         let [keys, scales] = &cache.layers[slot];
@@ -162,8 +171,32 @@ impl Index {
             },
             "store FP8 index",
         )?;
-        if !sparse {
+        if !need_table {
             return Ok(());
+        }
+        let budget = m.qsa_budget();
+        let ctx_stride = m.ctx_stride();
+        if !need_topk {
+            // Short history (<= budget) with host KV: every visible token attends causally, so skip query
+            // projections, FP8 scoring, and top-k selection and write the exact physical page slots directly.
+            return check(
+                unsafe {
+                    sys::blz_dsa_fill_causal(
+                        m.req_to_token.ptr(),
+                        ctx_stride as i32,
+                        m.meta_ptr::<i32>(m.meta.tok_row),
+                        m.meta_ptr::<i64>(m.meta.positions),
+                        budget as i32,
+                        0,
+                        w.qsa_table.as_ref().unwrap().ptr(),
+                        QSA_TABLE_STRIDE as i32,
+                        w.qsa_counts.as_ref().unwrap().ptr(),
+                        t as i32,
+                        s.0,
+                    )
+                },
+                "causal physical slot fill",
+            );
         }
         norm(w.normed.ptr(), &self.q_norm, h, cache.normed.ptr())?;
         wide::round_mx(cache.normed.ptr(), t * h, s)?;
@@ -179,17 +212,21 @@ impl Index {
         )?;
         self.weights
             .run(&m.lin, w.normed.ptr(), h, t, cache.weights.ptr(), heads, s)?;
-        let budget = m.qsa_budget();
-        let ctx_stride = m.ctx_stride();
-        // Decode/verify (including multi-seq verify where t > TILE inside a CUDA graph) stay graph-safe with fixed
-        // ctx_stride and TILE; eager prefill packs the score scratch tightly to max kv_len to saturate all SMs.
+        // Eager prefill packs score scratch tightly to max kv_len; decode/verify (including CUDA graphs)
+        // bucket scratch_stride by qsa_kv_bucket(max_kv_len) (encoded in GraphKey) instead of scanning up to 1M.
         let eager_prefill = t > TILE && !verify && spans.iter().any(|sp| sp.len > 1);
+        let max_len = spans
+            .iter()
+            .map(|sp| sp.kv_len)
+            .max()
+            .unwrap_or(ctx_stride)
+            .clamp(1, ctx_stride);
         let (scratch_stride, tile) = if eager_prefill {
-            let max_len = spans.iter().map(|sp| sp.kv_len).max().unwrap_or(ctx_stride).clamp(1, ctx_stride);
             let rows_fit = ((cache.scores_u32s / max_len) & !15usize).clamp(TILE, t);
             (max_len, rows_fit)
         } else {
-            (ctx_stride, TILE)
+            let bucket = qsa_kv_bucket(max_len).min(ctx_stride);
+            (bucket, TILE)
         };
         for r in (0..t).step_by(tile) {
             check(

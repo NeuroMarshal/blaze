@@ -2638,8 +2638,15 @@ impl Model {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn has_qsa(&self) -> bool {
         self.cfg.qsa.is_some()
+    }
+
+    /// True when the model's sparse attention indexer sizes its score scratch / selection grid from
+    /// `qsa_kv_bucket(max_kv_len)` so CUDA graphs must key on that bucket.
+    pub(crate) fn uses_sparse_kv_bucket(&self) -> bool {
+        self.cfg.qsa.is_some() || self.cfg.mistral.is_some()
     }
 
     /// Low-rank hyper-connection mix from pre-normalized streams `hnorm`.
@@ -3333,8 +3340,9 @@ impl Model {
         let (cfg, w, s, m) = (&self.cfg, &self.work, &self.stream, &self.meta);
         let (heads, kvh, hd) = (self.dims.heads, self.dims.kv_heads, cfg.attn.head_dim);
         let plain = matches!(a.prep, AttentionPrep::Plain(_));
-        let dsa_select = plain && (sparse || self.host_kv.is_some());
-        if let AttentionPrep::Plain(index) = &a.prep { index.run(self, slot, t, spans, dsa_select, verify)?; }
+        let dsa_topk = plain && sparse;
+        let dsa_table = plain && (sparse || self.host_kv.is_some());
+        if let AttentionPrep::Plain(index) = &a.prep { index.run(self, slot, t, spans, dsa_topk, dsa_table, verify)?; }
         if plain { wide::round_mx(w.normed.ptr(),t*cfg.hidden,s)?; }
         let ld = a.qkv.n;
         a.qkv.run(&self.lin, w.normed.ptr(), cfg.hidden, t, w.proj.ptr(), ld, s)?;
@@ -3419,7 +3427,7 @@ impl Model {
             self.qsa_index(a, slot, t, spans, select, sparse, verify)?;
             select
         } else {
-            dsa_select
+            dsa_table
         };
         if sparse {
             // every row attends to its selected slots: the selection table is a KV table of one-row "sequences"
@@ -3550,10 +3558,58 @@ impl Model {
                             "qsa sparse prefill",
                         )
                     };
+                    // Coalesce adjacent decode, short prefill (< 8 rows), and verify spans into batched
+                    // gather + fill + MHA launches (up to GATHER_ROWS). When any span in the run has >= 2 rows
+                    // (e.g., speculative verify), deduplicate their heavily overlapping selected slots first so
+                    // shared KV rows cross PCIe once, avoid cache-fill collisions, and stay hot in L2 for MHA.
+                    let flush_host = |start: usize, end: usize, has_multi: bool| -> Result<()> {
+                        for r0 in (start..end).step_by(GATHER_ROWS) {
+                            let n = (end - r0).min(GATHER_ROWS);
+                            let cap = (n * QSA_TABLE_STRIDE) as c_int;
+                            if has_multi && n >= 2 {
+                                let win_ht_cap = (2 * n * QSA_TABLE_STRIDE).next_power_of_two().min(h.ht_cap) as c_int;
+                                check(
+                                    unsafe {
+                                        sys::blz_kv_host_dedup_gather(
+                                            view, cache, table.at::<i32>(r0 * QSA_TABLE_STRIDE), QSA_TABLE_STRIDE as i64,
+                                            counts.at::<i32>(r0), n as c_int, QSA_TABLE_STRIDE as c_int,
+                                            h.ht_key.ptr(), h.ht_val.ptr(), win_ht_cap,
+                                            h.unique_slots.ptr(), h.unique_n.ptr(), cap,
+                                            h.remapped.ptr(), QSA_TABLE_STRIDE as i64,
+                                            compact, h.fills.ptr(), h.fill_n.ptr(), cap, s.0,
+                                        )
+                                    },
+                                    "kv host dedup gather",
+                                )?;
+                                check(unsafe { sys::blz_kv_host_fill(cache, compact, h.fills.ptr(), h.fill_n.ptr(), cap, s.0) }, "kv host fill")?;
+                                mha(r0, n, compact, h.remapped.ptr())?;
+                            } else {
+                                check(unsafe { sys::cudaMemsetAsync(h.fill_n.ptr(), 0, 4, s.0) }, "fill count")?;
+                                check(
+                                    unsafe {
+                                        sys::blz_kv_host_gather(view, cache, table.at::<i32>(r0 * QSA_TABLE_STRIDE), QSA_TABLE_STRIDE as i64,
+                                                                counts.at::<i32>(r0), n as c_int, QSA_TABLE_STRIDE as c_int, compact,
+                                                                QSA_TABLE_STRIDE as i64, h.fills.ptr(), h.fill_n.ptr(), cap, s.0)
+                                    },
+                                    "kv host gather",
+                                )?;
+                                check(unsafe { sys::blz_kv_host_fill(cache, compact, h.fills.ptr(), h.fill_n.ptr(), cap, s.0) }, "kv host fill")?;
+                                mha(r0, n, compact, h.identity.ptr())?;
+                            }
+                        }
+                        Ok(())
+                    };
+                    let mut run_start: Option<usize> = None;
+                    let mut run_end = 0usize;
+                    let mut run_multi = false;
                     for (i, sp) in spans.iter().enumerate() {
                         // Plain DSA always writes physical slots into `table` (never identity logical indices),
                         // so route it through dedup_gather / gather + VRAM row cache rather than logical staging.
                         if !plain && h.should_stage(sp.len > 1, verify, sp.kv_len, budget) {
+                            if let Some(s0) = run_start.take() {
+                                flush_host(s0, run_end, run_multi)?;
+                                run_multi = false;
+                            }
                             // short prefill span (or STAGE_ALL): stage the prefix sequentially
                             check(
                                 unsafe {
@@ -3573,6 +3629,10 @@ impl Model {
                             continue;
                         }
                         if !verify && sp.len >= 8 {
+                            if let Some(s0) = run_start.take() {
+                                flush_host(s0, run_end, run_multi)?;
+                                run_multi = false;
+                            }
                             // long prefill span: deduplicate selected KV slots across each window before gathering
                             // through the row cache so shared rows cross PCIe once.
                             for r0 in (sp.offset..sp.offset + sp.len).step_by(GATHER_ROWS) {
@@ -3601,22 +3661,26 @@ impl Model {
                             }
                             continue;
                         }
-                        // decode, short prefill (< 8 rows), and verify spans: gather directly through the row cache
-                        for r0 in (sp.offset..sp.offset + sp.len).step_by(GATHER_ROWS) {
-                            let n = (sp.offset + sp.len - r0).min(GATHER_ROWS);
-                            let cap = (n * QSA_TABLE_STRIDE) as c_int;
-                            check(unsafe { sys::cudaMemsetAsync(h.fill_n.ptr(), 0, 4, s.0) }, "fill count")?;
-                            check(
-                                unsafe {
-                                    sys::blz_kv_host_gather(view, cache, table.at::<i32>(r0 * QSA_TABLE_STRIDE), QSA_TABLE_STRIDE as i64,
-                                                            counts.at::<i32>(r0), n as c_int, QSA_TABLE_STRIDE as c_int, compact,
-                                                            QSA_TABLE_STRIDE as i64, h.fills.ptr(), h.fill_n.ptr(), cap, s.0)
-                                },
-                                "kv host gather",
-                            )?;
-                            check(unsafe { sys::blz_kv_host_fill(cache, compact, h.fills.ptr(), h.fill_n.ptr(), cap, s.0) }, "kv host fill")?;
-                            mha(r0, n, compact, h.identity.ptr())?;
+                        match run_start {
+                            Some(_) if run_end == sp.offset => {
+                                run_end = sp.offset + sp.len;
+                                run_multi |= sp.len >= 2;
+                            }
+                            Some(s0) => {
+                                flush_host(s0, run_end, run_multi)?;
+                                run_start = Some(sp.offset);
+                                run_end = sp.offset + sp.len;
+                                run_multi = sp.len >= 2;
+                            }
+                            None => {
+                                run_start = Some(sp.offset);
+                                run_end = sp.offset + sp.len;
+                                run_multi = sp.len >= 2;
+                            }
                         }
+                    }
+                    if let Some(s0) = run_start {
+                        flush_host(s0, run_end, run_multi)?;
                     }
                 }
             }

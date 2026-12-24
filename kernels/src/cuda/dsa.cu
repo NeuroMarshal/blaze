@@ -194,8 +194,9 @@ __device__ __forceinline__ unsigned float_to_sortable(float score) {
   return bits ^ (bits >> 31 ? ~0u : 0x80000000u);
 }
 
-// Tiled FP8 Tensor-Core indexer for all row counts (rows >= 1): up to 16 query rows x 64 key positions per block.
-// Shares every vectorized 128-bit 64-key HBM gather across all query rows (decode, MTP verify, prefill) and heads.
+// Tiled FP8 Tensor-Core indexer for all row counts (rows >= 1) and both single-owner and multi-owner tiles:
+// up to 16 query rows x 64 key positions per block, grouping distinct owners inside the tile so multi-request
+// concurrent decode/verify shares LDG.128 key gathers and mma.m16n8k32 FP8 Tensor Cores instead of scalar FMA.
 __global__ void __launch_bounds__(256) scores_prefill_tc(
     const B* __restrict__ q, const B* __restrict__ weights, int heads, const F* __restrict__ keys,
     const float* __restrict__ scales, const int* __restrict__ table, int stride, const int* __restrict__ owners,
@@ -205,7 +206,9 @@ __global__ void __launch_bounds__(256) scores_prefill_tc(
   constexpr int kBN = 64;
   constexpr int kStr = D + 4;  // 132B (33 banks): bank-conflict-free 32-bit loads
   extern __shared__ uint8_t smem[];
-  __shared__ int s_j0[kBM], s_n[kBM], s_phys[kBN], s_owner0, s_same, s_any, s_pmin, s_pmax;
+  __shared__ int s_j0[kBM], s_n[kBM], s_phys[kBN];
+  __shared__ int s_n_owners, s_owner_id[kBM], s_owner_pmin[kBM], s_owner_pmax[kBM];
+  __shared__ uint16_t s_owner_mask[kBM];
 
   const int row0 = int(blockIdx.y) * kBM;
   const int valid_m = min(kBM, rows - row0);
@@ -225,23 +228,34 @@ __global__ void __launch_bounds__(256) scores_prefill_tc(
   }
   __syncthreads();
   if (tid == 0) {
-    s_owner0 = owners[row0];
-    s_same = 1;
-    s_any = 0;
-    s_pmin = INT_MAX;
-    s_pmax = 0;
+    int nu = 0;
     for (int m = 0; m < valid_m; ++m) {
-      if (owners[row0 + m] != s_owner0) s_same = 0;
-      if (s_n[m] > budget) {
-        s_any = 1;
-        s_pmin = min(s_pmin, s_j0[m]);
-        s_pmax = max(s_pmax, s_j0[m] + s_n[m]);
+      if (s_n[m] <= budget) continue;
+      const int ow = owners[row0 + m];
+      int u = -1;
+      for (int i = 0; i < nu; ++i) {
+        if (s_owner_id[i] == ow) {
+          u = i;
+          break;
+        }
       }
+      if (u < 0) {
+        u = nu++;
+        s_owner_id[u] = ow;
+        s_owner_mask[u] = 0u;
+        s_owner_pmin[u] = INT_MAX;
+        s_owner_pmax[u] = 0;
+      }
+      s_owner_mask[u] |= uint16_t(1u << m);
+      s_owner_pmin[u] = min(s_owner_pmin[u], s_j0[m]);
+      s_owner_pmax[u] = max(s_owner_pmax[u], s_j0[m] + s_n[m]);
     }
+    s_n_owners = nu;
   }
   __syncthreads();
-  if (!s_any) return;
-  if (s_same && s_pmin + int(blockIdx.x) * kBN >= s_pmax) return;
+  const int n_owners = s_n_owners;
+  if (n_owners == 0) return;
+  if (n_owners == 1 && s_owner_pmin[0] + int(blockIdx.x) * kBN >= s_owner_pmax[0]) return;
 
   const float inv_norm = rsqrtf(float(heads * D));
   uint8_t* sQ = smem;
@@ -282,113 +296,104 @@ __global__ void __launch_bounds__(256) scores_prefill_tc(
   }
   __syncthreads();
 
-  if (!s_same) {
-    // Mixed-owner multi-request tile fallback: exact per-row scoring using cached FP8 sQ.
-    for (int m = 0; m < valid_m; ++m) {
-      const int n = s_n[m];
-      if (n <= budget) continue;
-      const int64_t r = row0 + m;
-      const int* map = table + int64_t(owners[r]) * stride + s_j0[m];
-      for (int j = int(blockIdx.x) * 8 + warp; j < n; j += int(gridDim.x) * 8) {
-        const int64_t k = map[j];
-        const uint32_t raw = *reinterpret_cast<const uint32_t*>(keys + k * D + lane * 4);
-        F kb[4];
-        std::memcpy(kb, &raw, 4);
-        const float v0 = float(kb[0]), v1 = float(kb[1]), v2 = float(kb[2]), v3 = float(kb[3]);
-        float sum = 0.f;
-        for (int h = 0; h < heads; ++h) {
-          const uint32_t qraw = *reinterpret_cast<const uint32_t*>(sQ + (h * kBM + m) * kStr + lane * 4);
-          F qb[4];
-          std::memcpy(qb, &qraw, 4);
-          float dot = fmaf(v0, float(qb[0]), fmaf(v1, float(qb[1]), fmaf(v2, float(qb[2]), v3 * float(qb[3]))));
-          for (int i = 16; i; i >>= 1) dot += __shfl_xor_sync(~0u, dot, i);
-          sum = fmaf(fmaxf(dot, 0.f), sQW[h * kBM + m], sum);
-        }
-        if (!lane) out[r * scratch_stride + j] = float_to_sortable(sum * scales[k] * inv_norm);
-      }
-    }
-    return;
-  }
-
-  const int* map = table + int64_t(s_owner0) * stride;
   const int g = lane >> 2, t = lane & 3;
   const int kn_base = warp * 8;
-  const int c0 = kn_base + 2 * t, c1 = c0 + 1;
-  const int m0 = g, m1 = g + 8;
 
-  for (int p0 = s_pmin + int(blockIdx.x) * kBN; p0 < s_pmax; p0 += int(gridDim.x) * kBN) {
-    const int n_k = min(kBN, s_pmax - p0);
-    if (tid < kBN) {
-      if (tid < n_k) {
-        const int phys = map[p0 + tid];
-        s_phys[tid] = phys;
-        sKS[tid] = scales[phys];
-      } else {
-        s_phys[tid] = -1;
-        sKS[tid] = 0.f;
-      }
-    }
-    __syncthreads();
-    // 256 threads x 16B = 4096B per iter -> 2 LDG.128 passes load all 64 x 128B keys (8 KiB).
-#pragma unroll
-    for (int it = 0; it < 2; ++it) {
-      const int idx = it * 256 + tid;
-      const int ki = idx >> 3;
-      const int qi = idx & 7;
-      const int phys = s_phys[ki];
-      uint4 v = make_uint4(0u, 0u, 0u, 0u);
-      if (phys >= 0) {
-        v = *reinterpret_cast<const uint4*>(keys + int64_t(phys) * D + qi * 16);
-      }
-      uint32_t* dst = reinterpret_cast<uint32_t*>(sK + ki * kStr + qi * 16);
-      dst[0] = v.x;
-      dst[1] = v.y;
-      dst[2] = v.z;
-      dst[3] = v.w;
-    }
-    __syncthreads();
+  for (int u = 0; u < n_owners; ++u) {
+    const int pmin = s_owner_pmin[u];
+    const int pmax = s_owner_pmax[u];
+    if (pmin + int(blockIdx.x) * kBN >= pmax) continue;
+    const int* map = table + int64_t(s_owner_id[u]) * stride;
 
-    float sum[4] = {0.f, 0.f, 0.f, 0.f};
-    for (int h = 0; h < heads; ++h) {
-      float d[4] = {0.f, 0.f, 0.f, 0.f};
-      const uint8_t* qh = sQ + h * kBM * kStr;
-#pragma unroll
-      for (int ks = 0; ks < 4; ++ks) {
-        const int col0 = ks * 32 + 4 * t;
-        const int col1 = col0 + 16;
-        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(qh + m0 * kStr + col0);
-        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(qh + m1 * kStr + col0);
-        const uint32_t a2 = *reinterpret_cast<const uint32_t*>(qh + m0 * kStr + col1);
-        const uint32_t a3 = *reinterpret_cast<const uint32_t*>(qh + m1 * kStr + col1);
-        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(sK + (kn_base + g) * kStr + col0);
-        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(sK + (kn_base + g) * kStr + col1);
-        mma_e4m3(d, a0, a1, a2, a3, b0, b1);
+    for (int p0 = pmin + int(blockIdx.x) * kBN; p0 < pmax; p0 += int(gridDim.x) * kBN) {
+      const int n_k = min(kBN, pmax - p0);
+      if (tid < kBN) {
+        if (tid < n_k) {
+          const int phys = map[p0 + tid];
+          s_phys[tid] = phys;
+          sKS[tid] = scales[phys];
+        } else {
+          s_phys[tid] = -1;
+          sKS[tid] = 0.f;
+        }
       }
-      const float w0 = sQW[h * kBM + m0];
-      const float w1 = sQW[h * kBM + m1];
-      sum[0] = fmaf(fmaxf(d[0], 0.f), w0, sum[0]);
-      sum[1] = fmaf(fmaxf(d[1], 0.f), w0, sum[1]);
-      sum[2] = fmaf(fmaxf(d[2], 0.f), w1, sum[2]);
-      sum[3] = fmaf(fmaxf(d[3], 0.f), w1, sum[3]);
+      __syncthreads();
+      // 256 threads x 16B = 4096B per iter -> 2 LDG.128 passes load all 64 x 128B keys (8 KiB).
+#pragma unroll
+      for (int it = 0; it < 2; ++it) {
+        const int idx = it * 256 + tid;
+        const int ki = idx >> 3;
+        const int qi = idx & 7;
+        const int phys = s_phys[ki];
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (phys >= 0) {
+          v = *reinterpret_cast<const uint4*>(keys + int64_t(phys) * D + qi * 16);
+        }
+        uint32_t* dst = reinterpret_cast<uint32_t*>(sK + ki * kStr + qi * 16);
+        dst[0] = v.x;
+        dst[1] = v.y;
+        dst[2] = v.z;
+        dst[3] = v.w;
+      }
+      __syncthreads();
+
+      float sum[4] = {0.f, 0.f, 0.f, 0.f};
+      for (int h = 0; h < heads; ++h) {
+        float d[4] = {0.f, 0.f, 0.f, 0.f};
+        const uint8_t* qh = sQ + h * kBM * kStr;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+          const int col0 = ks * 32 + 4 * t;
+          const int col1 = col0 + 16;
+          const uint32_t a0 = *reinterpret_cast<const uint32_t*>(qh + g * kStr + col0);
+          const uint32_t a1 = *reinterpret_cast<const uint32_t*>(qh + (g + 8) * kStr + col0);
+          const uint32_t a2 = *reinterpret_cast<const uint32_t*>(qh + g * kStr + col1);
+          const uint32_t a3 = *reinterpret_cast<const uint32_t*>(qh + (g + 8) * kStr + col1);
+          const uint32_t b0 = *reinterpret_cast<const uint32_t*>(sK + (kn_base + g) * kStr + col0);
+          const uint32_t b1 = *reinterpret_cast<const uint32_t*>(sK + (kn_base + g) * kStr + col1);
+          mma_e4m3(d, a0, a1, a2, a3, b0, b1);
+        }
+        const float w0 = sQW[h * kBM + g];
+        const float w1 = sQW[h * kBM + g + 8];
+        sum[0] = fmaf(fmaxf(d[0], 0.f), w0, sum[0]);
+        sum[1] = fmaf(fmaxf(d[1], 0.f), w0, sum[1]);
+        sum[2] = fmaf(fmaxf(d[2], 0.f), w1, sum[2]);
+        sum[3] = fmaf(fmaxf(d[3], 0.f), w1, sum[3]);
+      }
+      const int c0 = kn_base + 2 * t, c1 = c0 + 1;
+      const float ks0 = sKS[c0] * inv_norm;
+      const float ks1 = sKS[c1] * inv_norm;
+      const int p_c0 = p0 + c0, p_c1 = p0 + c1;
+      const uint16_t mask = s_owner_mask[u];
+      if ((mask & (1u << g)) != 0u) {
+        const int j0 = s_j0[g], n = s_n[g];
+        const int64_t dst_row = int64_t(row0 + g) * scratch_stride;
+        if (p_c0 >= j0 && p_c0 < j0 + n) out[dst_row + (p_c0 - j0)] = float_to_sortable(sum[0] * ks0);
+        if (p_c1 >= j0 && p_c1 < j0 + n) out[dst_row + (p_c1 - j0)] = float_to_sortable(sum[1] * ks1);
+      }
+      if ((mask & (1u << (g + 8))) != 0u) {
+        const int j0 = s_j0[g + 8], n = s_n[g + 8];
+        const int64_t dst_row = int64_t(row0 + g + 8) * scratch_stride;
+        if (p_c0 >= j0 && p_c0 < j0 + n) out[dst_row + (p_c0 - j0)] = float_to_sortable(sum[2] * ks0);
+        if (p_c1 >= j0 && p_c1 < j0 + n) out[dst_row + (p_c1 - j0)] = float_to_sortable(sum[3] * ks1);
+      }
+      __syncthreads();
     }
-    const float ks0 = sKS[c0] * inv_norm;
-    const float ks1 = sKS[c1] * inv_norm;
-    const int p_c0 = p0 + c0, p_c1 = p0 + c1;
-    if (m0 < valid_m && s_n[m0] > budget) {
-      const int j0 = s_j0[m0], n = s_n[m0];
-      const int64_t dst_row = int64_t(row0 + m0) * scratch_stride;
-      if (p_c0 >= j0 && p_c0 < j0 + n) out[dst_row + (p_c0 - j0)] = float_to_sortable(sum[0] * ks0);
-      if (p_c1 >= j0 && p_c1 < j0 + n) out[dst_row + (p_c1 - j0)] = float_to_sortable(sum[1] * ks1);
-    }
-    if (m1 < valid_m && s_n[m1] > budget) {
-      const int j0 = s_j0[m1], n = s_n[m1];
-      const int64_t dst_row = int64_t(row0 + m1) * scratch_stride;
-      if (p_c0 >= j0 && p_c0 < j0 + n) out[dst_row + (p_c0 - j0)] = float_to_sortable(sum[2] * ks0);
-      if (p_c1 >= j0 && p_c1 < j0 + n) out[dst_row + (p_c1 - j0)] = float_to_sortable(sum[3] * ks1);
-    }
-    __syncthreads();
   }
 #endif
+}
+
+__global__ void fill_causal_kernel(const int* __restrict__ table, int stride, const int* __restrict__ owners,
+                                   const int64_t* __restrict__ pos, int budget, int window, int* __restrict__ out,
+                                   int ld, int* __restrict__ counts) {
+  const int row = blockIdx.x;
+  const int end = int(pos[row]) + 1;
+  const int j0 = (window > 0 && end > window) ? (end - window) : 0;
+  const int n = min(max(end - j0, 0), budget);
+  if (threadIdx.x == 0) counts[row] = n;
+  const int* src = table + int64_t(owners[row]) * stride + j0;
+  int* dst = out + int64_t(row) * ld;
+  for (int j = threadIdx.x; j < n; j += blockDim.x) dst[j] = src[j];
 }
 
 // Single-block-per-row 4-pass 8-bit radix selection (optimal for small spans <= 8K or huge batches rows >= 2*SMs).
@@ -809,6 +814,14 @@ extern "C" cudaError_t blz_dsa_prepare(void) {
 extern "C" cudaError_t blz_dsa_store(B* x,void* keys,float* scales,const int64_t* slots,int rows,cudaStream_t s) {
   if (!slots || rows<=0) return cudaErrorInvalidValue;
   quantize<<<rows,32,0,s>>>(x,static_cast<F*>(keys),scales,slots);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_dsa_fill_causal(const int* table, int stride, const int* owners, const int64_t* pos,
+                                           int budget, int window, int* out, int ld, int* counts, int rows,
+                                           cudaStream_t s) {
+  if (rows <= 0 || budget <= 0 || ld < budget || stride <= 0 || window < 0) return cudaErrorInvalidValue;
+  fill_causal_kernel<<<rows, 256, 0, s>>>(table, stride, owners, pos, budget, window, out, ld, counts);
   return cudaGetLastError();
 }
 

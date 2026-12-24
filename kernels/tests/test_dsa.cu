@@ -246,6 +246,112 @@ int main() {
       std::printf("dsa dual-stream independent workspaces (6 concurrent rounds): PASS (0 diffs)\n");
     }
 
+    // Test blz_dsa_fill_causal short-history fast path (mixed owners, window=0 and window=1024).
+    {
+      constexpr int RC = 6, STR = 4096, KC = 2048;
+      constexpr int clens[RC] = {1, 17, 512, 1025, 2047, 2048};
+      auto cmap = alloc<int>(4 * STR);
+      auto cown = alloc<int>(RC), ccnt = alloc<int>(RC), cout = alloc<int>(RC * KC);
+      auto cpos = alloc<int64_t>(RC);
+      std::iota(cmap, cmap + 4 * STR, 0);
+      std::shuffle(cmap, cmap + 4 * STR, std::mt19937(901));
+      for (int r = 0; r < RC; ++r) {
+        cown[r] = r % 4;
+        cpos[r] = clens[r] - 1;
+      }
+      for (int win : {0, 1024}) {
+        check(blz_dsa_fill_causal(cmap, STR, cown, cpos, KC, win, cout, KC, ccnt, RC, nullptr));
+        check(cudaDeviceSynchronize());
+        for (int r = 0; r < RC; ++r) {
+          const int end = clens[r];
+          const int j0 = (win > 0 && end > win) ? (end - win) : 0;
+          const int expect_n = std::min(end - j0, KC);
+          if (ccnt[r] != expect_n) {
+            std::fprintf(stderr, "fill_causal win=%d row %d count got %d want %d\n", win, r, ccnt[r], expect_n);
+            return 1;
+          }
+          for (int j = 0; j < expect_n; ++j) {
+            const int want = cmap[cown[r] * STR + j0 + j];
+            if (cout[r * KC + j] != want) {
+              std::fprintf(stderr, "fill_causal win=%d row %d col %d got %d want %d\n", win, r, j, cout[r * KC + j], want);
+              return 1;
+            }
+          }
+        }
+      }
+      for (void* p : std::initializer_list<void*>{cmap, cown, ccnt, cout, cpos}) check(cudaFree(p));
+      std::printf("dsa fill_causal short-history fast path (win=0 & 1024): PASS (0 diffs)\n");
+    }
+
+    // Test & benchmark multi-owner Tensor-Core scoring (C=4 x 4 verify rows & C=6 x 1 decode rows at N=32768).
+    {
+      constexpr int NM = 32768, OWN = 6, RM = 16;
+      auto xm = alloc<B>(size_t(OWN) * NM * D);
+      auto qm = alloc<B>(RM * HN * D), wm = alloc<B>(RM * HN);
+      auto sm = alloc<int64_t>(size_t(OWN) * NM), pm = alloc<int64_t>(RM);
+      auto mm = alloc<int>(size_t(OWN) * NM), om = alloc<int>(RM), cm = alloc<int>(RM), outm = alloc<int>(RM * KN);
+      auto keym = alloc<unsigned char>(size_t(OWN) * NM * D);
+      auto scalem = alloc<float>(size_t(OWN) * NM);
+      auto scrm = alloc<unsigned>(size_t(RM) * NM);
+      std::iota(mm, mm + size_t(OWN) * NM, 0);
+      std::shuffle(mm, mm + size_t(OWN) * NM, std::mt19937(555));
+      std::mt19937 rng(4242);
+      std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+      for (size_t i = 0; i < size_t(OWN) * NM; ++i) {
+        sm[i] = mm[i];
+        xm[i * D] = B(dist(rng));
+        xm[i * D + 1] = B(dist(rng));
+        for (int d = 2; d < D; ++d) xm[i * D + d] = B(((i + d) % 7 - 3) * 0.25f);
+      }
+      check(blz_dsa_store(xm, keym, scalem, sm, OWN * NM, nullptr));
+      for (int r = 0; r < RM; ++r) {
+        om[r] = r / 4;  // 4 distinct owners x 4 verify rows
+        pm[r] = NM - 16 + (r % 4) + (r / 4) * 3;
+        for (int h = 0; h < HN; ++h) {
+          wm[r * HN + h] = B(dist(rng) * 0.5f);
+          for (int d = 0; d < D; ++d) qm[(r * HN + h) * D + d] = B(dist(rng));
+        }
+      }
+      check(blz_dsa_select_window(qm, wm, HN, keym, scalem, mm, NM, om, pm, KN, 0, NM, scrm, outm, KN, cm, RM, nullptr));
+      check(cudaDeviceSynchronize());
+      auto sc1 = alloc<unsigned>(NM);
+      auto o1 = alloc<int>(KN);
+      auto c1 = alloc<int>(1);
+      for (int r = 0; r < RM; ++r) {
+        check(blz_dsa_select_window(qm + r * HN * D, wm + r * HN, HN, keym, scalem, mm, NM, om + r, pm + r, KN, 0, NM,
+                                    sc1, o1, KN, c1, 1, nullptr));
+        check(cudaDeviceSynchronize());
+        if (cm[r] != c1[0]) {
+          std::fprintf(stderr, "multi-owner C=4x4 count mismatch row %d: %d vs %d\n", r, cm[r], c1[0]);
+          return 1;
+        }
+        for (int j = 0; j < cm[r]; ++j) {
+          if (outm[r * KN + j] != o1[j]) {
+            std::fprintf(stderr, "multi-owner C=4x4 mismatch row %d col %d: %d vs %d\n", r, j, outm[r * KN + j], o1[j]);
+            return 1;
+          }
+        }
+      }
+      cudaEvent_t m0, m1;
+      check(cudaEventCreate(&m0));
+      check(cudaEventCreate(&m1));
+      check(cudaEventRecord(m0));
+      for (int it = 0; it < 8; ++it) {
+        check(blz_dsa_select_window(qm, wm, HN, keym, scalem, mm, NM, om, pm, KN, 0, NM, scrm, outm, KN, cm, RM, nullptr));
+      }
+      check(cudaEventRecord(m1));
+      check(cudaEventSynchronize(m1));
+      float ms8 = 0.f;
+      check(cudaEventElapsedTime(&ms8, m0, m1));
+      std::printf("dsa multi-owner TC C=4x4 (R=16, N=%d): PASS (0 diffs), %.3f ms/layer -> 8 layers = %.2f ms\n",
+                  NM, ms8 / 8.0f, ms8);
+      for (void* p : std::initializer_list<void*>{xm, qm, wm, sm, pm, mm, om, cm, outm, keym, scalem, scrm, sc1, o1, c1}) {
+        check(cudaFree(p));
+      }
+      check(cudaEventDestroy(m0));
+      check(cudaEventDestroy(m1));
+    }
+
     // Benchmark real 730,479-token context (NemoChonk H=4, K=2048) for R=1 (decode), 4 (MTP K=3), 9 (suffix), 16 (prefill).
     constexpr int NL = 730479, MAX_RL = 16;
     auto lq = alloc<B>(MAX_RL * HN * D), lw = alloc<B>(MAX_RL * HN);

@@ -276,7 +276,7 @@ impl Runner {
         let n = meta.logit_rows.len();
         let eligible = allow_graph && meta.tokens.len() <= self.graph_rows && !meta.mrope && meta.segs.is_empty()
             && (verify || meta.spans.iter().all(|sp| sp.len == 1));
-        let key = eligible.then(|| graph_key(meta, verify, self.model.has_qsa())).filter(|key| {
+        let key = eligible.then(|| graph_key(meta, verify, self.model.uses_sparse_kv_bucket())).filter(|key| {
             !verify || self.graphs.contains(key) || self.graphs.keys().filter(|k| k.3).count() < MAX_VERIFY_GRAPHS
         });
         if verify && let Some((every, c)) = self.graph_log.as_mut() {
