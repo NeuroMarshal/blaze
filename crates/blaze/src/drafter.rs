@@ -134,11 +134,12 @@ impl Drafter {
         }
     }
 
-    /// Draft trees (EAGLE-4 only).
+    /// Draft trees (EAGLE-4 and checkpoint MTP).
     pub fn run_tree(&mut self, model: &Model, plan: &DraftPlan) -> Result<Vec<DraftTree>> {
         match self {
             Self::Eagle(d) => d.run_tree(model, plan),
-            Self::DFlash(_) | Self::Mtp(_) => bail!("draft trees need an EAGLE-4 drafter"),
+            Self::Mtp(d) => d.run_tree(model, plan),
+            Self::DFlash(_) => bail!("draft trees need an EAGLE-4 or MTP drafter"),
         }
     }
 

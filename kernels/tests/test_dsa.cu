@@ -391,5 +391,142 @@ int main() {
       std::printf("dsa 730K bench (R=%2d, H=4, N=%d): %.3f ms/layer -> 8 layers = %.2f ms\n", rl, NL, ms8 / 8.0f, ms8);
     }
   }
+  // 8. Tree verification: blz_dsa_fill_tree, blz_dsa_select_tree_ws (short, boundary 2045+8, long single-block 4096,
+  //    long multi-block 16384), and blz_dsa_append_tail. Verify ZERO sibling leakage and exact ancestor inclusion.
+  {
+    const int HT = 4, KT = 2048;
+    // Two sequences in one batch: seq 0 has 7 tree rows (root 0 -> {1,2}, 1->{3,4}, 2->{5,6}), seq 1 has 5 tree rows.
+    const uint64_t masks_h[12] = {
+      0b0000001ULL, 0b0000011ULL, 0b0000101ULL, 0b0001011ULL, 0b0010011ULL, 0b0100101ULL, 0b1000101ULL,
+      0b00001ULL,   0b00011ULL,   0b00101ULL,   0b01011ULL,   0b10101ULL,
+    };
+    const int seq_start_h[3] = {0, 7, 12};
+    const int owners_h[12] = {0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1};
+    auto d_sstart = alloc<int>(3);
+    auto d_kvl = alloc<int>(2);
+    auto d_mask = alloc<uint64_t>(12);
+    auto d_own = alloc<int>(12);
+    std::copy_n(seq_start_h, 3, d_sstart);
+    std::copy_n(masks_h, 12, d_mask);
+    std::copy_n(owners_h, 12, d_own);
+
+    // 8a. Short history fill_tree (seq0 kv_len=107, seq1 kv_len=65 -> both <= 2048)
+    {
+      const int S = 256;
+      auto tbl = alloc<int>(2 * S);
+      for (int i = 0; i < 2 * S; ++i) tbl[i] = 1000 + i;
+      d_kvl[0] = 107;
+      d_kvl[1] = 65;
+      auto out = alloc<int>(12 * KT);
+      auto cnt = alloc<int>(12);
+      check(blz_dsa_fill_tree(tbl, S, d_own, d_sstart, d_kvl, 2, d_mask, KT, 0, out, KT, cnt, 12, nullptr));
+      check(cudaDeviceSynchronize());
+      for (int r = 0; r < 12; ++r) {
+        const int si = r < 7 ? 0 : 1;
+        const int slen = seq_start_h[si + 1] - seq_start_h[si];
+        const int base = d_kvl[si] - slen;
+        std::vector<int> exp;
+        for (int p = 0; p < base; ++p) exp.push_back(tbl[si * S + p]);
+        for (int j = 0; j < slen; ++j)
+          if ((masks_h[r] >> j) & 1ULL) exp.push_back(tbl[si * S + base + j]);
+        if (cnt[r] != int(exp.size())) {
+          std::fprintf(stderr, "fill_tree row %d count %d != %zu\n", r, cnt[r], exp.size());
+          std::abort();
+        }
+        for (int j = 0; j < cnt[r]; ++j) {
+          if (out[r * KT + j] != exp[j]) {
+            std::fprintf(stderr, "fill_tree row %d idx %d got %d != %d\n", r, j, out[r * KT + j], exp[j]);
+            std::abort();
+          }
+        }
+      }
+      // Verify append_tail on top of fill_tree
+      auto tail = alloc<int32_t>(12 * 4);
+      for (int r = 0; r < 12; ++r)
+        for (int j = 0; j < 4; ++j) tail[r * 4 + j] = 90000 + r * 10 + j;
+      check(blz_dsa_append_tail(out, KT, cnt, tail, 3, 4, 12, nullptr));
+      check(cudaDeviceSynchronize());
+      for (int r = 0; r < 12; ++r) {
+        const int c = cnt[r];
+        for (int j = 0; j < 3; ++j) {
+          if (out[r * KT + c - 3 + j] != 90000 + r * 10 + j) {
+            std::fprintf(stderr, "append_tail mismatch row %d j %d\n", r, j);
+            std::abort();
+          }
+        }
+      }
+      std::printf("dsa fill_tree + append_tail: 0 diffs ok\n");
+    }
+
+    // 8b. Select tree across boundary (seq0 base=2045 + 7 = 2052 > 2048, seq1 base=100 + 5 = 105),
+    //     single-block long (4096), and multi-block long (16384): give masked siblings HUGE keys so any leak fails!
+    for (int mode = 0; mode < 3; ++mode) {
+      const int S = mode == 0 ? 4096 : (mode == 1 ? 4096 : 16384);
+      d_kvl[0] = mode == 0 ? 2052 : (mode == 1 ? 4007 : 16007);
+      d_kvl[1] = mode == 0 ? 105 : (mode == 1 ? 3005 : 12005);
+      auto tbl = alloc<int>(2 * S);
+      for (int i = 0; i < 2 * S; ++i) tbl[i] = i;
+      auto keys = alloc<uint8_t>(size_t(2 * S) * D);
+      auto scales = alloc<float>(2 * S);
+      std::fill_n(keys, size_t(2 * S) * D, uint8_t(0));
+      for (int i = 0; i < 2 * S; ++i) {
+        scales[i] = 1.0f;
+        keys[size_t(i) * D] = uint8_t(0x38);  // 1.0 in E4M3
+      }
+      // Make all tree slots have HUGE scale (1000.0) so any leaked non-ancestor sibling would win top-2048!
+      for (int si = 0; si < 2; ++si) {
+        const int slen = seq_start_h[si + 1] - seq_start_h[si];
+        const int base = d_kvl[si] - slen;
+        for (int j = 0; j < slen; ++j) scales[si * S + base + j] = 1000.0f;
+      }
+      auto q = alloc<B>(12 * HT * D);
+      auto w = alloc<B>(12 * HT);
+      for (int i = 0; i < 12 * HT * D; ++i) q[i] = B(0.f);
+      for (int r = 0; r < 12; ++r)
+        for (int h = 0; h < HT; ++h) {
+          w[r * HT + h] = B(1.0f);
+          q[(r * HT + h) * D] = B(1.0f);
+        }
+      auto scr = alloc<unsigned>(size_t(12) * S);
+      auto out = alloc<int>(12 * KT);
+      auto cnt = alloc<int>(12);
+      check(blz_dsa_select_tree_ws(q, w, HT, keys, scales, tbl, S, d_own, d_sstart, d_kvl, 2, d_mask, 0, KT, 0, S, scr,
+                                   out, KT, cnt, 12, nullptr, nullptr));
+      check(cudaDeviceSynchronize());
+      for (int r = 0; r < 12; ++r) {
+        const int si = r < 7 ? 0 : 1;
+        const int slen = seq_start_h[si + 1] - seq_start_h[si];
+        const int base = d_kvl[si] - slen;
+        const int pop = __builtin_popcountll(masks_h[r]);
+        const int exp_cnt = std::min(KT, base + pop);
+        if (cnt[r] != exp_cnt) {
+          std::fprintf(stderr, "select_tree mode=%d row=%d count %d != %d\n", mode, r, cnt[r], exp_cnt);
+          std::abort();
+        }
+        int anc_seen = 0;
+        for (int j = 0; j < cnt[r]; ++j) {
+          const int slot = out[r * KT + j];
+          const int pos_in_seq = slot - si * S;
+          if (pos_in_seq < 0 || pos_in_seq >= d_kvl[si]) {
+            std::fprintf(stderr, "select_tree mode=%d row=%d out of range slot %d\n", mode, r, slot);
+            std::abort();
+          }
+          if (pos_in_seq >= base) {
+            const int bit = pos_in_seq - base;
+            if (((masks_h[r] >> bit) & 1ULL) == 0ULL) {
+              std::fprintf(stderr, "select_tree mode=%d row=%d SIBLING LEAK bit=%d!\n", mode, r, bit);
+              std::abort();
+            }
+            ++anc_seen;
+          }
+        }
+        if (anc_seen != pop) {
+          std::fprintf(stderr, "select_tree mode=%d row=%d expected %d ancestors, got %d\n", mode, r, pop, anc_seen);
+          std::abort();
+        }
+      }
+      std::printf("dsa select_tree mode=%d (S=%d): 0 sibling leaks, all ancestors selected ok\n", mode, S);
+    }
+  }
   check(cudaDeviceReset());
 }

@@ -1805,14 +1805,17 @@ impl Model {
                     rows.push(sys::blz_row_buf { ptr: beta.ptr(), row_bytes: (dims.v_heads * updates * 4) as i64 });
                 }
             }
-            let kvb = kv_row_bufs(&kv, kv_row);
+            let mut kvb = kv_row_bufs(&kv, kv_row);
+            if let Some(d) = &dsa {
+                d.append_tree_kv_bufs(&mut kvb);
+            }
             if rows.iter().chain(&kvb).any(|b| b.row_bytes % 4 != 0) {
                 bail!("draft trees: a row of a moved buffer is not a multiple of 4 bytes");
             }
             tree_row_bufs = Some((DevBuf::from_slice(&rows)?, rows.len()));
             tree_kv_bufs = Some((DevBuf::from_slice(&kvb)?, kvb.len()));
         }
-        let tree_pairs = DevBuf::zeroed(opts.max_seqs.max(1) * 4 * opts.max_verify.max(1) * 4, s)?;
+        let tree_pairs = DevBuf::zeroed(opts.max_seqs.max(1) * 5 * opts.max_verify.max(1) * 4, s)?;
         mark("draft-tree scratch", s)?;
         let tokenizer = crate::text::Text::tokenizer_json_path(dir);
         let valid_ids = if tokenizer.is_file() {
@@ -2214,7 +2217,10 @@ impl Model {
             }
         }
         if self.tree_kv_bufs.is_some() {
-            let kvb = kv_row_bufs(&self.kv, kv_row);
+            let mut kvb = kv_row_bufs(&self.kv, kv_row);
+            if let Some(d) = &self.dsa {
+                d.append_tree_kv_bufs(&mut kvb);
+            }
             self.tree_kv_bufs = Some((DevBuf::from_slice(&kvb)?, kvb.len()));
         }
         s.sync()?;
@@ -3347,7 +3353,7 @@ impl Model {
         let plain = matches!(a.prep, AttentionPrep::Plain(_));
         let dsa_topk = plain && sparse;
         let dsa_table = plain && (sparse || self.host_kv.is_some());
-        if let AttentionPrep::Plain(index) = &a.prep { index.run(self, slot, t, spans, dsa_topk, dsa_table, verify)?; }
+        if let AttentionPrep::Plain(index) = &a.prep { index.run(self, slot, t, spans, dsa_topk, dsa_table, verify, tree)?; }
         if plain { wide::round_mx(w.normed.ptr(),t*cfg.hidden,s)?; }
         let ld = a.qkv.n;
         a.qkv.run(&self.lin, w.normed.ptr(), cfg.hidden, t, w.proj.ptr(), ld, s)?;
@@ -3893,7 +3899,7 @@ impl Model {
             bail!("tree commit of {} rows (max {mv})", rows.len().max(slots.len()));
         }
         let flat = |p: &[(i32, i32)]| -> Vec<i32> { p.iter().flat_map(|&(a, b)| [a, b]).collect() };
-        let base = k * 4 * mv * 4;
+        let base = k * 5 * mv * 4;
         let s = &self.stream;
         if !rows.is_empty() {
             self.tree_pairs.upload_at(base, &flat(rows))?;
@@ -3905,6 +3911,17 @@ impl Model {
                 unsafe { sys::blz_move_rows(kb.ptr(), *nk as c_int, self.tree_pairs.at::<u8>(base + 2 * mv * 4).cast(), slots.len() as c_int, s.0) },
                 "tree kv moves",
             )?;
+            if let Some(h) = &self.host_kv {
+                let dsts: Vec<i32> = slots.iter().map(|&(_, dst)| dst).collect();
+                self.tree_pairs.upload_at(base + 4 * mv * 4, &dsts)?;
+                let idx = sys::blz_index_ptr { ptr: self.tree_pairs.at::<u8>(base + 4 * mv * 4).cast(), kind: sys::BLZ_I32 };
+                for layer_slot in 0..self.kv.len() {
+                    check(
+                        unsafe { sys::blz_nvfp4_row_cache_invalidate(h.cache(layer_slot), idx, dsts.len() as i64, s.0) },
+                        "tree row cache invalidate",
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -4080,15 +4097,23 @@ impl Model {
         }
         if let Some(p) = &cfg.mistral {
             let u = p.updates as i32;
-            let (ws_ptr, ws_bytes) = if w.gdn_prefill_ws.bytes() > 0 {
-                (w.gdn_prefill_ws.ptr(), w.gdn_prefill_ws.bytes())
-            } else {
-                (null_mut(), 0)
-            };
             check(unsafe{sys::blz_delta_gates(b,ld as i32,g.a_log.ptr(),g.dt_bias.ptr(),t as i32,vh as i32,u,g_out,beta_out,s.0)},"GDP gates")?;
-            check(unsafe{sys::blz_gdn_multi_update_ws(w.conv.ptr(),g_out,beta_out,self.meta_ptr(m.seq_start),self.meta_ptr(m.seq_slots),
-                seqs as i32,t as i32,kh as i32,vh as i32,gc.k_dim as i32,gc.v_dim as i32,u,self.rec_state[slot].ptr(),w.core.ptr(),
-                write,ws_ptr,ws_bytes,s.0)},"GDP recurrence")?;
+            if tree {
+                let scratch = self.tree_scratch.as_ref().unwrap();
+                check(unsafe{sys::blz_gdn_multi_update_tree(w.conv.ptr(),g_out,beta_out,self.meta_ptr(m.tree_prog),
+                    self.meta_ptr(m.seq_start),self.meta_ptr(m.seq_slots),seqs as i32,kh as i32,vh as i32,
+                    gc.k_dim as i32,gc.v_dim as i32,u,self.rec_state[slot].ptr(),scratch.ptr(),
+                    self.opts.tree_levels as i32,w.core.ptr(),s.0)},"GDP recurrence tree")?;
+            } else {
+                let (ws_ptr, ws_bytes) = if w.gdn_prefill_ws.bytes() > 0 {
+                    (w.gdn_prefill_ws.ptr(), w.gdn_prefill_ws.bytes())
+                } else {
+                    (null_mut(), 0)
+                };
+                check(unsafe{sys::blz_gdn_multi_update_ws(w.conv.ptr(),g_out,beta_out,self.meta_ptr(m.seq_start),self.meta_ptr(m.seq_slots),
+                    seqs as i32,t as i32,kh as i32,vh as i32,gc.k_dim as i32,gc.v_dim as i32,u,self.rec_state[slot].ptr(),w.core.ptr(),
+                    write,ws_ptr,ws_bytes,s.0)},"GDP recurrence")?;
+            }
             check(unsafe{sys::blz_gated_rmsnorm(w.core.ptr(),(vh*gc.v_dim) as i64,z,ld as i64,g.norm.ptr(),cfg.rms_eps,
                 t as i32,vh as i32,gc.v_dim as i32,2,w.core_normed.ptr(),s.0)},"GDP gate before norm")?;
             return g.out.run(&self.lin,w.core_normed.ptr(),vh*gc.v_dim,t,w.x.ptr(),cfg.hidden,s);

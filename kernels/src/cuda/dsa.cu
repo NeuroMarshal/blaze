@@ -138,26 +138,91 @@ __global__ void quantize(B* x, F* keys, float* scales, const int64_t* slots) {
   }
 }
 
+__device__ __forceinline__ unsigned float_to_sortable(float score) {
+  unsigned bits = score == 0.f ? 0u : __float_as_uint(score);
+  return bits ^ (bits >> 31 ? ~0u : 0x80000000u);
+}
+
+struct DsaRowBounds {
+  int j0;
+  int end;
+  int base;
+  int n;
+  int valid_n;
+  uint64_t mask;
+};
+
+__device__ __forceinline__ DsaRowBounds dsa_row_bounds(int row, const int64_t* pos, const int* seq_start,
+                                                       const int* kv_lens, int seqs, const uint64_t* tree_mask,
+                                                       int row_offset, int window) {
+  DsaRowBounds b{};
+  if (tree_mask == nullptr) {
+    b.end = int(pos[row]) + 1;
+    b.j0 = (window > 0 && b.end > window) ? (b.end - window) : 0;
+    b.base = b.end;
+    b.n = max(0, b.end - b.j0);
+    b.valid_n = b.n;
+    b.mask = ~0ULL;
+    return b;
+  }
+  const int abs_row = row_offset + row;
+  int si = 0;
+  for (; si + 1 < seqs; ++si) {
+    if (abs_row < seq_start[si + 1]) break;
+  }
+  const int span_len = seq_start[si + 1] - seq_start[si];
+  b.end = kv_lens[si];
+  b.base = b.end - span_len;
+  b.j0 = (window > 0 && b.end > window) ? (b.end - window) : 0;
+  b.n = max(0, b.end - b.j0);
+  b.mask = tree_mask[abs_row];
+  const int prefix_n = max(0, b.base - b.j0);
+  const int tree_lo = max(0, b.j0 - b.base);
+  const uint64_t span_mask = span_len >= 64 ? ~0ULL : ((1ULL << span_len) - 1ULL);
+  const uint64_t win_mask = tree_lo >= 64 ? 0ULL : ((b.mask & span_mask) >> tree_lo);
+  b.valid_n = prefix_n + __popcll(win_mask);
+  return b;
+}
+
+__device__ __forceinline__ void fill_row_bounds(const int* __restrict__ map_owner, const DsaRowBounds& b, int budget,
+                                                int* __restrict__ dst, int* __restrict__ count_out) {
+  const int prefix_n = min(max(0, b.base - b.j0), budget);
+  for (int j = threadIdx.x; j < prefix_n; j += blockDim.x) dst[j] = map_owner[b.j0 + j];
+  if (threadIdx.x == 0) {
+    int cnt = prefix_n;
+    const int span_len = b.end - b.base;
+    const int j_start = max(0, b.j0 - b.base);
+    for (int j = j_start; j < span_len && cnt < budget; ++j) {
+      if ((b.mask >> j) & 1ULL) dst[cnt++] = map_owner[b.base + j];
+    }
+    if (count_out) *count_out = cnt;
+  }
+}
+
 __global__ void scores(const B* __restrict__ q,const B* __restrict__ weights,int heads,const F* __restrict__ keys,
                        const float* __restrict__ scales,const int* __restrict__ table,int stride,
-                       const int* __restrict__ owners,const int64_t* __restrict__ pos,int budget,
-                       int window,int scratch_stride,unsigned* __restrict__ out) {
+                       const int* __restrict__ owners,const int64_t* __restrict__ pos,const int* __restrict__ seq_start,
+                       const int* __restrict__ kv_lens,int seqs,const uint64_t* __restrict__ tree_mask,int row_offset,
+                       int budget,int window,int scratch_stride,unsigned* __restrict__ out) {
   extern __shared__ float sm[];
-  int64_t row=blockIdx.y;
-  int end=int(pos[row])+1;
-  int j0=(window>0 && end>window) ? (end-window) : 0;
-  int n=end-j0;
-  if (n<=budget) return;
+  const int row = int(blockIdx.y);
+  const DsaRowBounds b = dsa_row_bounds(row, pos, seq_start, kv_lens, seqs, tree_mask, row_offset, window);
+  if (b.valid_n <= budget) return;
   float* sq=sm;
   float* sw=sm+heads*D;
   const int tid=threadIdx.x;
-  for (int idx=tid; idx<heads*D; idx+=blockDim.x) sq[idx]=float(q[row*heads*D+idx]);
-  for (int h=tid; h<heads; h+=blockDim.x) sw[h]=float(weights[row*heads+h]);
+  for (int idx=tid; idx<heads*D; idx+=blockDim.x) sq[idx]=float(q[int64_t(row)*heads*D+idx]);
+  for (int h=tid; h<heads; h+=blockDim.x) sw[h]=float(weights[int64_t(row)*heads+h]);
   __syncthreads();
   const int lane=tid&31, warp=tid>>5;
   const float inv_norm=rsqrtf(float(heads*D));
-  const int* map=table+int64_t(owners[row])*stride+j0;
-  for (int j=blockIdx.x*8+warp;j<n;j+=gridDim.x*8) {
+  const int* map=table+int64_t(owners[row])*stride+b.j0;
+  for (int j=blockIdx.x*8+warp;j<b.n;j+=gridDim.x*8) {
+    const int p = b.j0 + j;
+    if (p >= b.base && ((b.mask >> (p - b.base)) & 1ULL) == 0ULL) {
+      if (!lane) out[int64_t(row)*scratch_stride+j] = 0u;
+      continue;
+    }
     int64_t k=map[j];
     uint32_t raw=*reinterpret_cast<const uint32_t*>(keys+k*D+lane*4);
     F kb[4];
@@ -171,9 +236,7 @@ __global__ void scores(const B* __restrict__ q,const B* __restrict__ weights,int
       sum=fmaf(fmaxf(dot,0.f),sw[h],sum);
     }
     if (!lane) {
-      float score=sum*scales[k]*inv_norm;
-      unsigned bits=score==0.f ? 0u : __float_as_uint(score);
-      out[row*scratch_stride+j]=bits ^ (bits>>31 ? ~0u : 0x80000000u);
+      out[int64_t(row)*scratch_stride+j] = float_to_sortable(sum*scales[k]*inv_norm);
     }
   }
 }
@@ -189,24 +252,22 @@ __device__ __forceinline__ void mma_e4m3(float (&d)[4], uint32_t a0, uint32_t a1
 }
 #endif
 
-__device__ __forceinline__ unsigned float_to_sortable(float score) {
-  unsigned bits = score == 0.f ? 0u : __float_as_uint(score);
-  return bits ^ (bits >> 31 ? ~0u : 0x80000000u);
-}
-
 // Tiled FP8 Tensor-Core indexer for all row counts (rows >= 1) and both single-owner and multi-owner tiles:
 // up to 16 query rows x 64 key positions per block, grouping distinct owners inside the tile so multi-request
 // concurrent decode/verify shares LDG.128 key gathers and mma.m16n8k32 FP8 Tensor Cores instead of scalar FMA.
 __global__ void __launch_bounds__(256) scores_prefill_tc(
     const B* __restrict__ q, const B* __restrict__ weights, int heads, const F* __restrict__ keys,
     const float* __restrict__ scales, const int* __restrict__ table, int stride, const int* __restrict__ owners,
-    const int64_t* __restrict__ pos, int budget, int window, int scratch_stride, int rows, unsigned* __restrict__ out) {
+    const int64_t* __restrict__ pos, const int* __restrict__ seq_start, const int* __restrict__ kv_lens, int seqs,
+    const uint64_t* __restrict__ tree_mask, int row_offset, int budget, int window, int scratch_stride, int rows,
+    unsigned* __restrict__ out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   constexpr int kBM = 16;
   constexpr int kBN = 64;
   constexpr int kStr = D + 4;  // 132B (33 banks): bank-conflict-free 32-bit loads
   extern __shared__ uint8_t smem[];
-  __shared__ int s_j0[kBM], s_n[kBM], s_phys[kBN];
+  __shared__ int s_j0[kBM], s_n[kBM], s_base[kBM], s_valid_n[kBM], s_phys[kBN];
+  __shared__ uint64_t s_tmask[kBM];
   __shared__ int s_n_owners, s_owner_id[kBM], s_owner_pmin[kBM], s_owner_pmax[kBM];
   __shared__ uint16_t s_owner_mask[kBM];
 
@@ -217,20 +278,25 @@ __global__ void __launch_bounds__(256) scores_prefill_tc(
 
   if (tid < kBM) {
     if (tid < valid_m) {
-      const int end = int(pos[row0 + tid]) + 1;
-      const int j0 = (window > 0 && end > window) ? (end - window) : 0;
-      s_j0[tid] = j0;
-      s_n[tid] = end - j0;
+      const DsaRowBounds b = dsa_row_bounds(row0 + tid, pos, seq_start, kv_lens, seqs, tree_mask, row_offset, window);
+      s_j0[tid] = b.j0;
+      s_n[tid] = b.n;
+      s_base[tid] = b.base;
+      s_valid_n[tid] = b.valid_n;
+      s_tmask[tid] = b.mask;
     } else {
       s_j0[tid] = 0;
       s_n[tid] = 0;
+      s_base[tid] = 0;
+      s_valid_n[tid] = 0;
+      s_tmask[tid] = ~0ULL;
     }
   }
   __syncthreads();
   if (tid == 0) {
     int nu = 0;
     for (int m = 0; m < valid_m; ++m) {
-      if (s_n[m] <= budget) continue;
+      if (s_valid_n[m] <= budget) continue;
       const int ow = owners[row0 + m];
       int u = -1;
       for (int i = 0; i < nu; ++i) {
@@ -365,18 +431,21 @@ __global__ void __launch_bounds__(256) scores_prefill_tc(
       const float ks1 = sKS[c1] * inv_norm;
       const int p_c0 = p0 + c0, p_c1 = p0 + c1;
       const uint16_t mask = s_owner_mask[u];
-      if ((mask & (1u << g)) != 0u) {
-        const int j0 = s_j0[g], n = s_n[g];
-        const int64_t dst_row = int64_t(row0 + g) * scratch_stride;
-        if (p_c0 >= j0 && p_c0 < j0 + n) out[dst_row + (p_c0 - j0)] = float_to_sortable(sum[0] * ks0);
-        if (p_c1 >= j0 && p_c1 < j0 + n) out[dst_row + (p_c1 - j0)] = float_to_sortable(sum[1] * ks1);
-      }
-      if ((mask & (1u << (g + 8))) != 0u) {
-        const int j0 = s_j0[g + 8], n = s_n[g + 8];
-        const int64_t dst_row = int64_t(row0 + g + 8) * scratch_stride;
-        if (p_c0 >= j0 && p_c0 < j0 + n) out[dst_row + (p_c0 - j0)] = float_to_sortable(sum[2] * ks0);
-        if (p_c1 >= j0 && p_c1 < j0 + n) out[dst_row + (p_c1 - j0)] = float_to_sortable(sum[3] * ks1);
-      }
+      auto store_score = [&](int m_row, float v0, float v1) {
+        const int j0 = s_j0[m_row], n = s_n[m_row], base = s_base[m_row];
+        const uint64_t tmask = s_tmask[m_row];
+        const int64_t dst_row = int64_t(row0 + m_row) * scratch_stride;
+        if (p_c0 >= j0 && p_c0 < j0 + n) {
+          const bool masked = p_c0 >= base && (((tmask >> (p_c0 - base)) & 1ULL) == 0ULL);
+          out[dst_row + (p_c0 - j0)] = masked ? 0u : float_to_sortable(v0);
+        }
+        if (p_c1 >= j0 && p_c1 < j0 + n) {
+          const bool masked = p_c1 >= base && (((tmask >> (p_c1 - base)) & 1ULL) == 0ULL);
+          out[dst_row + (p_c1 - j0)] = masked ? 0u : float_to_sortable(v1);
+        }
+      };
+      if ((mask & (1u << g)) != 0u) store_score(g, sum[0] * ks0, sum[1] * ks1);
+      if ((mask & (1u << (g + 8))) != 0u) store_score(g + 8, sum[2] * ks0, sum[3] * ks1);
       __syncthreads();
     }
   }
@@ -396,33 +465,57 @@ __global__ void fill_causal_kernel(const int* __restrict__ table, int stride, co
   for (int j = threadIdx.x; j < n; j += blockDim.x) dst[j] = src[j];
 }
 
+__global__ void fill_tree_kernel(const int* __restrict__ table, int stride, const int* __restrict__ owners,
+                                 const int* __restrict__ seq_start, const int* __restrict__ kv_lens, int seqs,
+                                 const uint64_t* __restrict__ tree_mask, int budget, int window, int* __restrict__ out,
+                                 int ld, int* __restrict__ counts) {
+  const int row = blockIdx.x;
+  const DsaRowBounds b = dsa_row_bounds(row, nullptr, seq_start, kv_lens, seqs, tree_mask, 0, window);
+  const int* map_owner = table + int64_t(owners[row]) * stride;
+  fill_row_bounds(map_owner, b, budget, out + int64_t(row) * ld, counts + row);
+}
+
+__global__ void append_tail_kernel(int* __restrict__ out, int ld, int* __restrict__ counts,
+                                   const int32_t* __restrict__ tail, int tail_len, int tail_stride, int rows) {
+  const int r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= rows) return;
+  const int base = counts[r];
+  const int take = min(tail_len, max(0, ld - base));
+  int* dst = out + int64_t(r) * ld + base;
+  const int32_t* src = tail + int64_t(r) * tail_stride;
+  for (int j = 0; j < take; ++j) dst[j] = src[j];
+  counts[r] = base + take;
+}
+
 // Single-block-per-row 4-pass 8-bit radix selection (optimal for small spans <= 8K or huge batches rows >= 2*SMs).
 // Ties take the earliest logical positions. Stable compaction returns physical addresses in causal order.
 __global__ void select_tokens(const unsigned* __restrict__ all, int budget, const int* __restrict__ table, int stride,
-                              const int* __restrict__ owners, const int64_t* __restrict__ pos, int window,
-                              int scratch_stride, int* __restrict__ output, int ld, int* __restrict__ counts) {
+                              const int* __restrict__ owners, const int64_t* __restrict__ pos,
+                              const int* __restrict__ seq_start, const int* __restrict__ kv_lens, int seqs,
+                              const uint64_t* __restrict__ tree_mask, int row_offset, int window, int scratch_stride,
+                              int* __restrict__ output, int ld, int* __restrict__ counts) {
   using Scan = cub::BlockScan<int, 256>;
   __shared__ typename Scan::TempStorage tmp;
   __shared__ unsigned hist[256], prefix, remaining, active_mask;
   __shared__ int done;
-  const int64_t row = blockIdx.x;
+  const int row = int(blockIdx.x);
   const int tid = threadIdx.x;
-  const int end = int(pos[row]) + 1;
-  const int j0 = (window > 0 && end > window) ? (end - window) : 0;
-  const int n = end - j0;
-  const int* map = table + int64_t(owners[row]) * stride + j0;
-  const unsigned* a = all + row * scratch_stride;
-  int* dst = output + row * ld;
+  const DsaRowBounds b = dsa_row_bounds(row, pos, seq_start, kv_lens, seqs, tree_mask, row_offset, window);
+  const int n = b.n;
+  const int* map_owner = table + int64_t(owners[row]) * stride;
+  const int* map = map_owner + b.j0;
+  const unsigned* a = all + int64_t(row) * scratch_stride;
+  int* dst = output + int64_t(row) * ld;
+  if (b.valid_n <= budget) {
+    fill_row_bounds(map_owner, b, budget, dst, counts + row);
+    return;
+  }
   if (!tid) {
-    counts[row] = min(n, budget);
+    counts[row] = budget;
     remaining = budget;
     prefix = 0;
     active_mask = 0;
     done = 0;
-  }
-  if (n <= budget) {
-    for (int j = tid; j < n; j += 256) dst[j] = map[j];
-    return;
   }
   __syncthreads();
   for (int shift = 24; shift >= 0; shift -= 8) {
@@ -488,34 +581,34 @@ __device__ __forceinline__ void warp_hist_add(unsigned* s_hist, unsigned bin) {
   if ((threadIdx.x & 31) == leader) atomicAdd(&s_hist[bin], __popc(eq));
 }
 
-__global__ void select_mb_init(const int64_t* __restrict__ pos, int budget, int window, int* __restrict__ counts,
+__global__ void select_mb_init(const int64_t* __restrict__ pos, const int* __restrict__ seq_start,
+                               const int* __restrict__ kv_lens, int seqs, const uint64_t* __restrict__ tree_mask,
+                               int row_offset, int budget, int window, int* __restrict__ counts,
                                DsaRowState* __restrict__ states, unsigned* __restrict__ g_hist) {
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   unsigned* hrow = g_hist + size_t(row) * kHistBins;
   for (int i = tid; i < kHistBins; i += 256) hrow[i] = 0u;
   if (tid == 0) {
-    const int end = int(pos[row]) + 1;
-    const int j0 = (window > 0 && end > window) ? (end - window) : 0;
-    const int n = end - j0;
-    counts[row] = min(n, budget);
-    states[row] = {0u, 0u, unsigned(budget), n <= budget ? 1u : 0u};
+    const DsaRowBounds b = dsa_row_bounds(row, pos, seq_start, kv_lens, seqs, tree_mask, row_offset, window);
+    counts[row] = min(b.valid_n, budget);
+    states[row] = {0u, 0u, unsigned(budget), b.valid_n <= budget ? 1u : 0u};
   }
 }
 
 template <int Shift, int NBits, bool FirstPass>
 __global__ void __launch_bounds__(256) select_mb_hist(
-    const unsigned* __restrict__ all, const int64_t* __restrict__ pos, int window, int scratch_stride,
-    const DsaRowState* __restrict__ states, unsigned* __restrict__ g_hist) {
+    const unsigned* __restrict__ all, const int64_t* __restrict__ pos, const int* __restrict__ seq_start,
+    const int* __restrict__ kv_lens, int seqs, const uint64_t* __restrict__ tree_mask, int row_offset, int window,
+    int scratch_stride, const DsaRowState* __restrict__ states, unsigned* __restrict__ g_hist) {
   constexpr int kBins = 1 << NBits;
   constexpr unsigned kMask = unsigned(kBins - 1);
   const int row = blockIdx.y;
   const DsaRowState st = states[row];
   if (st.done) return;
 
-  const int end = int(pos[row]) + 1;
-  const int j0 = (window > 0 && end > window) ? (end - window) : 0;
-  const int n = end - j0;
+  const DsaRowBounds b = dsa_row_bounds(row, pos, seq_start, kv_lens, seqs, tree_mask, row_offset, window);
+  const int n = b.n;
   int start_b, end_b;
   block_slice(n, gridDim.x, blockIdx.x, start_b, end_b);
   if (start_b >= end_b) return;
@@ -615,16 +708,17 @@ __global__ void select_mb_find_bucket(DsaRowState* __restrict__ states, unsigned
 }
 
 __global__ void __launch_bounds__(256) select_mb_compact_count(
-    const unsigned* __restrict__ all, int budget, const int64_t* __restrict__ pos, int window, int scratch_stride,
-    const DsaRowState* __restrict__ states, int* __restrict__ chunk_gt, int* __restrict__ chunk_eq) {
+    const unsigned* __restrict__ all, int budget, const int64_t* __restrict__ pos, const int* __restrict__ seq_start,
+    const int* __restrict__ kv_lens, int seqs, const uint64_t* __restrict__ tree_mask, int row_offset, int window,
+    int scratch_stride, const DsaRowState* __restrict__ states, int* __restrict__ chunk_gt,
+    int* __restrict__ chunk_eq) {
   using Reduce = cub::BlockReduce<int, 256>;
   __shared__ typename Reduce::TempStorage tmp_gt, tmp_eq;
 
   const int row = blockIdx.y;
-  const int end = int(pos[row]) + 1;
-  const int j0 = (window > 0 && end > window) ? (end - window) : 0;
-  const int n = end - j0;
-  if (n <= budget) return;
+  const DsaRowBounds b = dsa_row_bounds(row, pos, seq_start, kv_lens, seqs, tree_mask, row_offset, window);
+  const int n = b.n;
+  if (b.valid_n <= budget) return;
 
   int start_b, end_b;
   block_slice(n, gridDim.x, blockIdx.x, start_b, end_b);
@@ -669,7 +763,9 @@ __global__ void __launch_bounds__(256) select_mb_compact_count(
   }
 }
 
-__global__ void select_mb_compact_scan(int budget, const int64_t* __restrict__ pos, int window, int g,
+__global__ void select_mb_compact_scan(int budget, const int64_t* __restrict__ pos, const int* __restrict__ seq_start,
+                                       const int* __restrict__ kv_lens, int seqs,
+                                       const uint64_t* __restrict__ tree_mask, int row_offset, int window, int g,
                                        const DsaRowState* __restrict__ states, const int* __restrict__ chunk_gt,
                                        const int* __restrict__ chunk_eq, int* __restrict__ chunk_out_off,
                                        int* __restrict__ chunk_eq_keep) {
@@ -677,10 +773,8 @@ __global__ void select_mb_compact_scan(int budget, const int64_t* __restrict__ p
   __shared__ typename Scan::TempStorage tmp;
 
   const int row = blockIdx.x;
-  const int end = int(pos[row]) + 1;
-  const int j0 = (window > 0 && end > window) ? (end - window) : 0;
-  const int n = end - j0;
-  if (n <= budget) return;
+  const DsaRowBounds b = dsa_row_bounds(row, pos, seq_start, kv_lens, seqs, tree_mask, row_offset, window);
+  if (b.valid_n <= budget) return;
 
   const int tid = threadIdx.x;
   const size_t idx = size_t(row) * kMaxBlocksPerRow + tid;
@@ -705,28 +799,30 @@ __global__ void select_mb_compact_scan(int budget, const int64_t* __restrict__ p
 
 __global__ void __launch_bounds__(256) select_mb_compact_write(
     const unsigned* __restrict__ all, int budget, const int* __restrict__ table, int stride,
-    const int* __restrict__ owners, const int64_t* __restrict__ pos, int window, int scratch_stride,
-    const DsaRowState* __restrict__ states, const int* __restrict__ chunk_gt, const int* __restrict__ chunk_out_off,
-    const int* __restrict__ chunk_eq_keep, int* __restrict__ output, int ld) {
+    const int* __restrict__ owners, const int64_t* __restrict__ pos, const int* __restrict__ seq_start,
+    const int* __restrict__ kv_lens, int seqs, const uint64_t* __restrict__ tree_mask, int row_offset, int window,
+    int scratch_stride, const DsaRowState* __restrict__ states, const int* __restrict__ chunk_gt,
+    const int* __restrict__ chunk_out_off, const int* __restrict__ chunk_eq_keep, int* __restrict__ output, int ld) {
   using Scan = cub::BlockScan<int, 256>;
   __shared__ typename Scan::TempStorage tmp;
 
   const int row = blockIdx.y;
-  const int end = int(pos[row]) + 1;
-  const int j0 = (window > 0 && end > window) ? (end - window) : 0;
-  const int n = end - j0;
+  const DsaRowBounds b = dsa_row_bounds(row, pos, seq_start, kv_lens, seqs, tree_mask, row_offset, window);
+  const int n = b.n;
+  const int* map_owner = table + int64_t(owners[row]) * stride;
+  int* dst = output + int64_t(row) * ld;
+
+  if (b.valid_n <= budget) {
+    if (blockIdx.x == 0) fill_row_bounds(map_owner, b, budget, dst, nullptr);
+    return;
+  }
+
   int start_b, end_b;
   block_slice(n, gridDim.x, blockIdx.x, start_b, end_b);
   if (start_b >= end_b) return;
 
   const int tid = threadIdx.x;
-  const int* map = table + int64_t(owners[row]) * stride + j0;
-  int* dst = output + int64_t(row) * ld;
-
-  if (n <= budget) {
-    for (int j = start_b + tid; j < end_b; j += 256) dst[j] = map[j];
-    return;
-  }
+  const int* map = map_owner + b.j0;
 
   const size_t cidx = size_t(row) * kMaxBlocksPerRow + blockIdx.x;
   const int gt_cnt = chunk_gt[cidx];
@@ -766,23 +862,74 @@ __global__ void __launch_bounds__(256) select_mb_compact_write(
 }
 
 void launch_select_mb(const unsigned* scratch, int budget, const int* table, int stride, const int* owners,
-                      const int64_t* pos, int window, int scratch_stride, int* out, int ld, int* counts, int rows,
-                      int g, blz_dsa_workspace* ws, cudaStream_t s) {
+                      const int64_t* pos, const int* seq_start, const int* kv_lens, int seqs,
+                      const uint64_t* tree_mask, int row_offset, int window, int scratch_stride, int* out, int ld,
+                      int* counts, int rows, int g, blz_dsa_workspace* ws, cudaStream_t s) {
   auto* state = reinterpret_cast<DsaRowState*>(ws->state);
   const dim3 grid_mb(g, rows);
-  select_mb_init<<<rows, 256, 0, s>>>(pos, budget, window, counts, state, ws->hist);
-  select_mb_hist<21, 11, true><<<grid_mb, 256, 0, s>>>(scratch, pos, window, scratch_stride, state, ws->hist);
+  select_mb_init<<<rows, 256, 0, s>>>(pos, seq_start, kv_lens, seqs, tree_mask, row_offset, budget, window, counts,
+                                      state, ws->hist);
+  select_mb_hist<21, 11, true><<<grid_mb, 256, 0, s>>>(scratch, pos, seq_start, kv_lens, seqs, tree_mask, row_offset,
+                                                       window, scratch_stride, state, ws->hist);
   select_mb_find_bucket<21, 11, true><<<rows, 256, 0, s>>>(state, ws->hist);
-  select_mb_hist<10, 11, false><<<grid_mb, 256, 0, s>>>(scratch, pos, window, scratch_stride, state, ws->hist);
+  select_mb_hist<10, 11, false><<<grid_mb, 256, 0, s>>>(scratch, pos, seq_start, kv_lens, seqs, tree_mask, row_offset,
+                                                        window, scratch_stride, state, ws->hist);
   select_mb_find_bucket<10, 11, true><<<rows, 256, 0, s>>>(state, ws->hist);
-  select_mb_hist<0, 10, false><<<grid_mb, 256, 0, s>>>(scratch, pos, window, scratch_stride, state, ws->hist);
+  select_mb_hist<0, 10, false><<<grid_mb, 256, 0, s>>>(scratch, pos, seq_start, kv_lens, seqs, tree_mask, row_offset,
+                                                       window, scratch_stride, state, ws->hist);
   select_mb_find_bucket<0, 10, false><<<rows, 256, 0, s>>>(state, ws->hist);
-  select_mb_compact_count<<<grid_mb, 256, 0, s>>>(scratch, budget, pos, window, scratch_stride, state,
-                                                  ws->chunk_gt, ws->chunk_eq);
-  select_mb_compact_scan<<<rows, kMaxBlocksPerRow, 0, s>>>(budget, pos, window, g, state, ws->chunk_gt,
-                                                           ws->chunk_eq, ws->chunk_out_off, ws->chunk_eq_keep);
-  select_mb_compact_write<<<grid_mb, 256, 0, s>>>(scratch, budget, table, stride, owners, pos, window, scratch_stride,
-                                                  state, ws->chunk_gt, ws->chunk_out_off, ws->chunk_eq_keep, out, ld);
+  select_mb_compact_count<<<grid_mb, 256, 0, s>>>(scratch, budget, pos, seq_start, kv_lens, seqs, tree_mask, row_offset,
+                                                  window, scratch_stride, state, ws->chunk_gt, ws->chunk_eq);
+  select_mb_compact_scan<<<rows, kMaxBlocksPerRow, 0, s>>>(budget, pos, seq_start, kv_lens, seqs, tree_mask, row_offset,
+                                                           window, g, state, ws->chunk_gt, ws->chunk_eq,
+                                                           ws->chunk_out_off, ws->chunk_eq_keep);
+  select_mb_compact_write<<<grid_mb, 256, 0, s>>>(scratch, budget, table, stride, owners, pos, seq_start, kv_lens, seqs,
+                                                  tree_mask, row_offset, window, scratch_stride, state, ws->chunk_gt,
+                                                  ws->chunk_out_off, ws->chunk_eq_keep, out, ld);
+}
+
+cudaError_t dsa_select_impl(B* q, const B* weights, int heads, const void* keys, const float* scales, const int* table,
+                            int stride, const int* owners, const int64_t* pos, const int* seq_start,
+                            const int* kv_lens, int seqs, const uint64_t* tree_mask, int row_offset, int budget,
+                            int window, int scratch_stride, unsigned* scratch, int* out, int ld, int* counts, int rows,
+                            blz_dsa_workspace* caller_ws, cudaStream_t s) {
+  if (rows <= 0 || budget <= 0 || ld < budget || heads <= 0 || stride <= 0 || scratch_stride <= 0 || window < 0)
+    return cudaErrorInvalidValue;
+  if (tree_mask != nullptr && (!seq_start || !kv_lens || seqs <= 0 || row_offset < 0)) return cudaErrorInvalidValue;
+  const int span = window > 0 ? min(stride, window) : min(stride, scratch_stride);
+  if (window > 0 && scratch_stride < span) return cudaErrorInvalidValue;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  const DevProps props = get_dev_props(dev);
+  const size_t tc_smem = (size_t(heads) * 16 + 64) * (D + 4) + (size_t(heads) * 16 + 64) * sizeof(float);
+  if (rows >= 1 && heads <= 16 && props.sm >= 89 && tc_smem <= 48u * 1024u) {
+    const int row_tiles = (rows + 15) / 16;
+    const int max_bx = max(1, (span + 63) / 64);
+    const int target_blocks = props.sms * 4;
+    const int blocks_x = min(max_bx, min(512, max(1, (target_blocks + row_tiles - 1) / row_tiles)));
+    scores_prefill_tc<<<dim3(blocks_x, row_tiles), 256, tc_smem, s>>>(
+        q, weights, heads, static_cast<const F*>(keys), scales, table, stride, owners, pos, seq_start, kv_lens, seqs,
+        tree_mask, row_offset, budget, window, scratch_stride, rows, scratch);
+  } else {
+    quantize<<<rows * heads, 32, 0, s>>>(q, nullptr, nullptr, nullptr);
+    const size_t smem = size_t(heads) * (D + 1) * sizeof(float);
+    if (smem > 48u * 1024u) return cudaErrorInvalidValue;
+    int blocks_x = min(512, (span + 7) / 8);
+    if (rows > 1) blocks_x = min(blocks_x, max(1, (props.sms * 8 + rows - 1) / rows));
+    scores<<<dim3(blocks_x, rows), 256, smem, s>>>(q, weights, heads, static_cast<const F*>(keys), scales, table,
+                                                   stride, owners, pos, seq_start, kv_lens, seqs, tree_mask, row_offset,
+                                                   budget, window, scratch_stride, scratch);
+  }
+  blz_dsa_workspace* ws = caller_ws ? caller_ws : ensure_fallback_workspace(dev, s);
+  if (ws && span > 8192 && rows <= kMaxRowsMb && rows < props.sms * 2) {
+    const int g = min(kMaxBlocksPerRow, max(2, (props.sms * 2) / rows));
+    launch_select_mb(scratch, budget, table, stride, owners, pos, seq_start, kv_lens, seqs, tree_mask, row_offset,
+                     window, scratch_stride, out, ld, counts, rows, g, ws, s);
+  } else {
+    select_tokens<<<rows, 256, 0, s>>>(scratch, budget, table, stride, owners, pos, seq_start, kv_lens, seqs, tree_mask,
+                                       row_offset, window, scratch_stride, out, ld, counts);
+  }
+  return cudaGetLastError();
 }
 }
 
@@ -825,42 +972,43 @@ extern "C" cudaError_t blz_dsa_fill_causal(const int* table, int stride, const i
   return cudaGetLastError();
 }
 
-extern "C" cudaError_t blz_dsa_select_window_ws(B* q,const B* weights,int heads,const void* keys,const float* scales,
-  const int* table,int stride,const int* owners,const int64_t* pos,int budget,int window,int scratch_stride,
-  unsigned* scratch,int* out,int ld,int* counts,int rows,blz_dsa_workspace* caller_ws,cudaStream_t s) {
-  if (rows<=0 || budget<=0 || ld<budget || heads<=0 || stride<=0 || scratch_stride<=0 || window<0) return cudaErrorInvalidValue;
-  const int span = window>0 ? min(stride,window) : min(stride,scratch_stride);
-  if (window>0 && scratch_stride < span) return cudaErrorInvalidValue;
-  int dev = 0;
-  cudaGetDevice(&dev);
-  const DevProps props = get_dev_props(dev);
-  const size_t tc_smem = (size_t(heads) * 16 + 64) * (D + 4) + (size_t(heads) * 16 + 64) * sizeof(float);
-  if (rows >= 1 && heads <= 16 && props.sm >= 89 && tc_smem <= 48u * 1024u) {
-    const int row_tiles = (rows + 15) / 16;
-    const int max_bx = max(1, (span + 63) / 64);
-    const int target_blocks = props.sms * 4;
-    const int blocks_x = min(max_bx, min(512, max(1, (target_blocks + row_tiles - 1) / row_tiles)));
-    scores_prefill_tc<<<dim3(blocks_x, row_tiles), 256, tc_smem, s>>>(
-        q, weights, heads, static_cast<const F*>(keys), scales, table, stride, owners, pos, budget, window,
-        scratch_stride, rows, scratch);
-  } else {
-    quantize<<<rows*heads,32,0,s>>>(q,nullptr,nullptr,nullptr);
-    const size_t smem=size_t(heads)*(D+1)*sizeof(float);
-    if (smem > 48u*1024u) return cudaErrorInvalidValue;
-    int blocks_x=min(512,(span+7)/8);
-    if (rows>1) blocks_x=min(blocks_x,max(1,(props.sms*8+rows-1)/rows));
-    scores<<<dim3(blocks_x,rows),256,smem,s>>>(q,weights,heads,static_cast<const F*>(keys),scales,
-      table,stride,owners,pos,budget,window,scratch_stride,scratch);
-  }
-  blz_dsa_workspace* ws = caller_ws ? caller_ws : ensure_fallback_workspace(dev, s);
-  if (ws && span > 8192 && rows <= kMaxRowsMb && rows < props.sms * 2) {
-    const int g = min(kMaxBlocksPerRow, max(2, (props.sms * 2) / rows));
-    launch_select_mb(scratch, budget, table, stride, owners, pos, window, scratch_stride, out, ld, counts, rows, g,
-                     ws, s);
-  } else {
-    select_tokens<<<rows,256,0,s>>>(scratch,budget,table,stride,owners,pos,window,scratch_stride,out,ld,counts);
-  }
+extern "C" cudaError_t blz_dsa_fill_tree(const int* table, int stride, const int* owners, const int* seq_start,
+                                         const int* kv_lens, int seqs, const uint64_t* tree_mask, int budget,
+                                         int window, int* out, int ld, int* counts, int rows, cudaStream_t s) {
+  if (rows <= 0 || budget <= 0 || ld < budget || stride <= 0 || window < 0 || !seq_start || !kv_lens || seqs <= 0 ||
+      !tree_mask)
+    return cudaErrorInvalidValue;
+  fill_tree_kernel<<<rows, 256, 0, s>>>(table, stride, owners, seq_start, kv_lens, seqs, tree_mask, budget, window,
+                                        out, ld, counts);
   return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_dsa_append_tail(int* out, int ld, int* counts, const int32_t* tail, int tail_len,
+                                           int tail_stride, int rows, cudaStream_t s) {
+  if (rows <= 0 || tail_len <= 0) return cudaSuccess;
+  if (!out || !counts || !tail || ld <= 0 || tail_stride < tail_len) return cudaErrorInvalidValue;
+  append_tail_kernel<<<unsigned((rows + 63) / 64), 64, 0, s>>>(out, ld, counts, tail, tail_len, tail_stride, rows);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_dsa_select_window_ws(B* q, const B* weights, int heads, const void* keys,
+                                                const float* scales, const int* table, int stride, const int* owners,
+                                                const int64_t* pos, int budget, int window, int scratch_stride,
+                                                unsigned* scratch, int* out, int ld, int* counts, int rows,
+                                                blz_dsa_workspace* caller_ws, cudaStream_t s) {
+  return dsa_select_impl(q, weights, heads, keys, scales, table, stride, owners, pos, nullptr, nullptr, 0, nullptr, 0,
+                         budget, window, scratch_stride, scratch, out, ld, counts, rows, caller_ws, s);
+}
+
+extern "C" cudaError_t blz_dsa_select_tree_ws(B* q, const B* weights, int heads, const void* keys, const float* scales,
+                                              const int* table, int stride, const int* owners, const int* seq_start,
+                                              const int* kv_lens, int seqs, const uint64_t* tree_mask, int row_offset,
+                                              int budget, int window, int scratch_stride, unsigned* scratch, int* out,
+                                              int ld, int* counts, int rows, blz_dsa_workspace* caller_ws,
+                                              cudaStream_t s) {
+  return dsa_select_impl(q, weights, heads, keys, scales, table, stride, owners, nullptr, seq_start, kv_lens, seqs,
+                         tree_mask, row_offset, budget, window, scratch_stride, scratch, out, ld, counts, rows,
+                         caller_ws, s);
 }
 
 extern "C" cudaError_t blz_dsa_select_window(B* q,const B* weights,int heads,const void* keys,const float* scales,

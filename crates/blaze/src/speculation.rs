@@ -93,21 +93,29 @@ impl DraftOverrides {
             _ => (9, 0, 8),
         };
         let tree_width = self.tree_width.unwrap_or(width);
-        ensure!(tree_width <= 1 || kind == Some(Kind::Eagle),
-            "--draft-tree-width {tree_width}: only EAGLE-4 can expand a draft frontier");
+        let tree_supported = kind == Some(Kind::Eagle) || method == Method::Mtp;
+        ensure!(tree_width <= 1 || tree_supported,
+            "--draft-tree-width {tree_width}: only EAGLE-4 or checkpoint MTP can expand a draft frontier");
+        ensure!(tree_width <= 8, "--draft-tree-width {tree_width}: at most 8 frontier lanes supported");
         ensure!(self.tree_depth.unwrap_or(0) == 0 || tree_width > 1,
             "--draft-tree-depth: the selected speculation operation emits a chain without tree levels");
-        let tree_depth = if tree_width > 1 { self.tree_depth.unwrap_or(8) } else { 0 };
-        ensure!(tree_width <= 1 || tree_depth > 0, "--draft-tree-depth: EAGLE-4 tree expansion needs at least one level");
-        let assist_supported = tree_width <= 1 && (method == Method::Mtp || kind.is_some());
+        let default_depth = if method == Method::Mtp { 3 } else { 8 };
+        let tree_depth = if tree_width > 1 { self.tree_depth.unwrap_or(default_depth) } else { 0 };
+        ensure!(tree_width <= 1 || tree_depth >= 2, "--draft-tree-depth: tree expansion needs at least 2 levels");
+        let assist_supported = method == Method::Mtp || (tree_width <= 1 && kind.is_some());
         ensure!(self.suffix_assist.unwrap_or(0) == 0 || assist_supported,
-            "--suffix-assist: suffix replacement requires a neural drafter that proposes a chain");
+            "--suffix-assist: suffix replacement requires an MTP or chain neural drafter");
         let assist = if assist_supported {
             self.suffix_assist.unwrap_or(if method == Method::Mtp { 8 } else { 0 })
         } else { 0 };
         let tokens = self.tokens.or(default_tokens).unwrap_or(tokens);
+        let tree_verify = if tree_width > 1 {
+            (tree_width + (tree_depth - 1) * tree_width * tree_width + 1).min(16)
+        } else {
+            0
+        };
         let verify = if method == Method::None { 0 } else {
-            self.verify.unwrap_or(verify.max(tokens.max(assist).saturating_add(1))).min(row_capacity)
+            self.verify.unwrap_or(verify.max(tree_verify).max(tokens.max(assist).saturating_add(1))).min(row_capacity)
         };
         let budget = verify.saturating_sub(1);
         Ok(DraftLimits { verify, tree_width, tree_depth, tokens: tokens.min(budget), suffix_assist: assist.min(budget) })
@@ -619,6 +627,7 @@ impl SpecCost {
         let mut d = vec![0usize; n];
         let mut tokens = n as f64;
         let (mut best, mut rate) = (d.clone(), n as f64 / decode);
+        let mut probe_idx = None;
         loop {
             let next = (0..n).filter(|&i| d[i] < gains[i].len()).map(|i| (i, gains[i][d[i]])).max_by(|a, b| a.1.total_cmp(&b.1));
             let Some((i, g)) = next else { break };
@@ -627,7 +636,13 @@ impl SpecCost {
             let r = tokens / self.verify_time(n, n + d.iter().sum::<usize>(), decode);
             if r > rate {
                 (best, rate) = (d.clone(), r);
+                probe_idx = None;
+            } else if probe_idx.is_none() {
+                probe_idx = Some(i);
             }
+        }
+        if self.rounds > 0 && self.rounds.is_multiple_of(32) && let Some(i) = probe_idx {
+            best[i] += 1;
         }
         best
     }
@@ -809,7 +824,9 @@ mod tests {
         cost.verify[1][2] = 0.040; // artificially slow verify(1, 2) so normal choose picks 0
         cost.rounds = 32;
         assert_eq!(cost.choose(&[3], &[&acc]), vec![1]);
+        assert_eq!(cost.choose_gains(&[vec![0.05, 0.02, 0.01]]), vec![1]);
         cost.rounds = 31;
         assert_eq!(cost.choose(&[3], &[&acc]), vec![0]);
+        assert_eq!(cost.choose_gains(&[vec![0.05, 0.02, 0.01]]), vec![0]);
     }
 }

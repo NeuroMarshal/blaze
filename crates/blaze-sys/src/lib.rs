@@ -455,6 +455,10 @@ unsafe extern "C" {
                                   seq_start: *const i32, slots: *const i32, seqs: c_int, k_heads: c_int, v_heads: c_int,
                                   dk: c_int, dv: c_int, state: *const f32, scratch: *mut f32, levels: c_int,
                                   out: *mut bf16, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_gdn_multi_update_tree(qkv: *const bf16, g: *const f32, beta: *const f32, prog: *const i32,
+                                     seq_start: *const i32, slots: *const i32, seqs: c_int, k_heads: c_int,
+                                     v_heads: c_int, dk: c_int, dv: c_int, updates: c_int, state: *const f32,
+                                     scratch: *mut f32, levels: c_int, out: *mut bf16, s: cudaStream_t) -> cudaError_t;
     pub fn blz_gdn_tree_scratch_floats(seqs: c_int, v_heads: c_int, dv: c_int, levels: c_int) -> usize;
     pub fn blz_move_rows(bufs: *const blz_row_buf, nbuf: c_int, pairs: *const i32, n: c_int, s: cudaStream_t) -> cudaError_t;
     pub fn blz_candidate_topk(logits: *const f32, ids: *const i32, rows: c_int, c: c_int, k: c_int, probs: *mut f32,
@@ -491,6 +495,14 @@ unsafe extern "C" {
                                      bits: *const u32, scales: *const f32, table: *const bf16, col0: c_int,
                                      cand_buf: *mut i32, scratch: *mut f32, pairs: *mut f32, tok_out: *mut i64,
                                      record_out: *mut i64, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_candidate_topk_large(logits: *const f32, ids: *const i32, col0: c_int, rows: c_int, c: c_int, k: c_int,
+                                    probs: *mut f32, tokens: *mut i64, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_binary_lm_head_topk(hidden: *const bf16, ld_hidden: i64, rows: c_int, vocab: c_int, dim: c_int,
+                                   bits: *const u32, scales: *const f32, table: *const bf16, col0: c_int,
+                                   cand_buf: *mut i32, logits_buf: *mut f32, k: c_int, probs_out: *mut f32,
+                                   tokens_out: *mut i64, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_bf16_softmax_topk(logits: *const bf16, ld: i64, rows: c_int, cols: c_int, col0: c_int, k: c_int,
+                                 probs_out: *mut f32, tokens_out: *mut i64, s: cudaStream_t) -> cudaError_t;
     pub fn blz_cand_merge(pairs: *const f32, world: c_int, rows: c_int, k: c_int, ids: *mut i32, vals: *mut f32,
                           s: cudaStream_t) -> cudaError_t;
     pub fn blz_head_rmsnorm(x: *mut bf16, ld: i64, tokens: c_int, heads: c_int, head_dim: c_int, w: *const bf16, eps: f32,
@@ -853,6 +865,11 @@ unsafe extern "C" {
     pub fn blz_dsa_store(x:*mut bf16, keys:*mut u8, scales:*mut f32, slots:*const i64,rows:i32,s:cudaStream_t)->cudaError_t;
     pub fn blz_dsa_fill_causal(table:*const i32, stride:i32, owners:*const i32, pos:*const i64,
         budget:i32, window:i32, out:*mut i32, ld:i32, counts:*mut i32, rows:i32, s:cudaStream_t)->cudaError_t;
+    pub fn blz_dsa_fill_tree(table:*const i32, stride:i32, owners:*const i32, seq_start:*const i32,
+        kv_lens:*const i32, seqs:i32, tree_mask:*const u64, budget:i32, window:i32, out:*mut i32, ld:i32,
+        counts:*mut i32, rows:i32, s:cudaStream_t)->cudaError_t;
+    pub fn blz_dsa_append_tail(out:*mut i32, ld:i32, counts:*mut i32, tail:*const i32, tail_len:i32,
+        tail_stride:i32, rows:i32, s:cudaStream_t)->cudaError_t;
     pub fn blz_dsa_select(q:*mut bf16, weights:*const bf16, heads:i32,keys:*const u8,scales:*const f32,
         table:*const i32,stride:i32,owners:*const i32,pos:*const i64,budget:i32,scratch:*mut u32,
         out:*mut i32,ld:i32,counts:*mut i32,rows:i32,s:cudaStream_t)->cudaError_t;
@@ -862,6 +879,10 @@ unsafe extern "C" {
     pub fn blz_dsa_select_window_ws(q:*mut bf16, weights:*const bf16, heads:i32,keys:*const u8,scales:*const f32,
         table:*const i32,stride:i32,owners:*const i32,pos:*const i64,budget:i32,window:i32,scratch_stride:i32,
         scratch:*mut u32,out:*mut i32,ld:i32,counts:*mut i32,rows:i32,ws:*mut blz_dsa_workspace,s:cudaStream_t)->cudaError_t;
+    pub fn blz_dsa_select_tree_ws(q:*mut bf16, weights:*const bf16, heads:i32,keys:*const u8,scales:*const f32,
+        table:*const i32,stride:i32,owners:*const i32,seq_start:*const i32,kv_lens:*const i32,seqs:i32,
+        tree_mask:*const u64,row_offset:i32,budget:i32,window:i32,scratch_stride:i32,scratch:*mut u32,
+        out:*mut i32,ld:i32,counts:*mut i32,rows:i32,ws:*mut blz_dsa_workspace,s:cudaStream_t)->cudaError_t;
     pub fn blz_stream_read(x:*const bf16, coeff:*const f32, t:i32,c:i32,h:i32,out:*mut bf16,s:cudaStream_t)->cudaError_t;
     pub fn blz_stream_write(x:*mut bf16, update:*const bf16, coeff:*const f32,t:i32,c:i32,h:i32,s:cudaStream_t)->cudaError_t;
     pub fn blz_stream_read_rmsnorm(streams:*const bf16, r_coeff:*const f32, norm_w:*const bf16, eps:f32,

@@ -38,6 +38,12 @@ cudaError_t blz_gdn_recurrent_tree(const uint16_t* qkv, const float* g, const fl
                                    const int32_t* seq_start, const int32_t* slots, int seqs, int k_heads, int v_heads,
                                    int dk, int dv, const float* state, float* scratch, int levels, uint16_t* out,
                                    cudaStream_t stream);
+/// \brief Multi-update (GDP) blz_gdn_multi_update over tree rows, state read-only (updates >= 1; updates == 1 matches
+/// blz_gdn_recurrent_tree).
+cudaError_t blz_gdn_multi_update_tree(const uint16_t* qkv, const float* g, const float* beta, const int32_t* prog,
+                                      const int32_t* seq_start, const int32_t* slots, int seqs, int k_heads,
+                                      int v_heads, int dk, int dv, int updates, const float* state, float* scratch,
+                                      int levels, uint16_t* out, cudaStream_t stream);
 size_t blz_gdn_tree_scratch_floats(int seqs, int v_heads, int dv, int levels);
 
 /// \brief A buffer of fixed-size rows (row_bytes a multiple of 4).

@@ -58,6 +58,13 @@ impl Cache {
         self.layers.iter().flatten().map(DevBuf::bytes).sum()
     }
 
+    pub(super) fn append_tree_kv_bufs(&self, kvb: &mut Vec<sys::blz_row_buf>) {
+        for [keys, scales] in &self.layers {
+            kvb.push(sys::blz_row_buf { ptr: keys.ptr(), row_bytes: DIM as i64 });
+            kvb.push(sys::blz_row_buf { ptr: scales.ptr(), row_bytes: 4 });
+        }
+    }
+
     #[allow(dead_code)]
     pub(super) fn bytes(&self) -> usize {
         self.token_layer_bytes()
@@ -134,6 +141,7 @@ impl Index {
         need_topk: bool,
         need_table: bool,
         verify: bool,
+        tree: bool,
     ) -> Result<()> {
         let (w, s, h) = (&m.work, &m.stream, m.cfg.hidden);
         let cache = m.dsa.as_ref().context("missing DSA state")?;
@@ -177,6 +185,30 @@ impl Index {
         let budget = m.qsa_budget();
         let ctx_stride = m.ctx_stride();
         if !need_topk {
+            if tree {
+                // Short history (<= budget) tree verify: write committed prefix + ancestor tree slots only.
+                return check(
+                    unsafe {
+                        sys::blz_dsa_fill_tree(
+                            m.req_to_token.ptr(),
+                            ctx_stride as i32,
+                            m.meta_ptr::<i32>(m.meta.tok_row),
+                            m.meta_ptr::<i32>(m.meta.seq_start),
+                            m.meta_ptr::<i32>(m.meta.kv_lens),
+                            spans.len() as i32,
+                            m.meta_ptr::<u64>(m.meta.tree_mask),
+                            budget as i32,
+                            0,
+                            w.qsa_table.as_ref().unwrap().ptr(),
+                            QSA_TABLE_STRIDE as i32,
+                            w.qsa_counts.as_ref().unwrap().ptr(),
+                            t as i32,
+                            s.0,
+                        )
+                    },
+                    "tree physical slot fill",
+                );
+            }
             // Short history (<= budget) with host KV: every visible token attends causally, so skip query
             // projections, FP8 scoring, and top-k selection and write the exact physical page slots directly.
             return check(
@@ -229,32 +261,65 @@ impl Index {
             (bucket, TILE)
         };
         for r in (0..t).step_by(tile) {
-            check(
-                unsafe {
-                    sys::blz_dsa_select_window_ws(
-                        cache.query.at(r * heads * DIM),
-                        cache.weights.at(r * heads),
-                        heads as i32,
-                        keys.ptr(),
-                        scales.ptr(),
-                        m.req_to_token.ptr(),
-                        ctx_stride as i32,
-                        m.meta_ptr::<i32>(m.meta.tok_row).add(r),
-                        m.meta_ptr::<i64>(m.meta.positions).add(r),
-                        budget as i32,
-                        0,
-                        scratch_stride as i32,
-                        cache.scores.ptr(),
-                        w.qsa_table.as_ref().unwrap().at(r * QSA_TABLE_STRIDE),
-                        QSA_TABLE_STRIDE as i32,
-                        w.qsa_counts.as_ref().unwrap().at(r),
-                        (t - r).min(tile) as i32,
-                        cache.ws.ptr(),
-                        s.0,
-                    )
-                },
-                "causal top-k token selection",
-            )?;
+            if tree {
+                check(
+                    unsafe {
+                        sys::blz_dsa_select_tree_ws(
+                            cache.query.at(r * heads * DIM),
+                            cache.weights.at(r * heads),
+                            heads as i32,
+                            keys.ptr(),
+                            scales.ptr(),
+                            m.req_to_token.ptr(),
+                            ctx_stride as i32,
+                            m.meta_ptr::<i32>(m.meta.tok_row).add(r),
+                            m.meta_ptr::<i32>(m.meta.seq_start),
+                            m.meta_ptr::<i32>(m.meta.kv_lens),
+                            spans.len() as i32,
+                            m.meta_ptr::<u64>(m.meta.tree_mask),
+                            r as i32,
+                            budget as i32,
+                            0,
+                            scratch_stride as i32,
+                            cache.scores.ptr(),
+                            w.qsa_table.as_ref().unwrap().at(r * QSA_TABLE_STRIDE),
+                            QSA_TABLE_STRIDE as i32,
+                            w.qsa_counts.as_ref().unwrap().at(r),
+                            (t - r).min(tile) as i32,
+                            cache.ws.ptr(),
+                            s.0,
+                        )
+                    },
+                    "tree top-k token selection",
+                )?;
+            } else {
+                check(
+                    unsafe {
+                        sys::blz_dsa_select_window_ws(
+                            cache.query.at(r * heads * DIM),
+                            cache.weights.at(r * heads),
+                            heads as i32,
+                            keys.ptr(),
+                            scales.ptr(),
+                            m.req_to_token.ptr(),
+                            ctx_stride as i32,
+                            m.meta_ptr::<i32>(m.meta.tok_row).add(r),
+                            m.meta_ptr::<i64>(m.meta.positions).add(r),
+                            budget as i32,
+                            0,
+                            scratch_stride as i32,
+                            cache.scores.ptr(),
+                            w.qsa_table.as_ref().unwrap().at(r * QSA_TABLE_STRIDE),
+                            QSA_TABLE_STRIDE as i32,
+                            w.qsa_counts.as_ref().unwrap().at(r),
+                            (t - r).min(tile) as i32,
+                            cache.ws.ptr(),
+                            s.0,
+                        )
+                    },
+                    "causal top-k token selection",
+                )?;
+            }
         }
         Ok(())
     }

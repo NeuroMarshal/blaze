@@ -1,7 +1,7 @@
 //! Checkpoint MTP drafter (vLLM qwen3_5_mtp / SGLang Qwen3_5ForCausalLMMTP).
 //! A BF16 KV ring bounds draft context; target verification decides which tokens are accepted.
 
-use crate::eagle::MAX_CHAIN;
+use crate::eagle::{DraftTree, MAX_CHAIN};
 use crate::graph::WarmGraphCache;
 use crate::gpu::{DevBuf, HostMapped, Stream, check};
 use crate::kv::{self, KvDtype, KvRow};
@@ -199,6 +199,22 @@ struct BinHead {
     cand_stride: usize,
 }
 
+/// GPU-side draft tree buffers for `Mtp::run_tree` (identical layout to EAGLE-4 `TreeBufs` / `blz_draft_tree`).
+struct MtpTreeBufs {
+    scores: DevBuf,
+    tokens: DevBuf,
+    parents: DevBuf,
+    front_scores: DevBuf,
+    front_tokens: DevBuf,
+    front_node: DevBuf,
+    front_hidden: DevBuf,
+    ancestors: DevBuf,
+    probs: DevBuf,
+    cand_tokens: DevBuf,
+    slot_base: usize,
+    cap: usize,
+}
+
 pub struct Mtp {
     pub cfg: MtpConfig,
     body: Body,
@@ -258,6 +274,9 @@ pub struct Mtp {
     meta: DevBuf,
     meta_copied: Option<crate::gpu::Event>,
     graphs: WarmGraphCache<(usize, usize, bool, usize, bool)>,
+    tree: Option<MtpTreeBufs>,
+    tree_shape: (usize, usize),
+    tree_graphs: WarmGraphCache<(usize, usize, usize, bool, usize, bool)>,
     dumped: bool,
 }
 
@@ -408,13 +427,23 @@ impl Mtp {
         let kv_dtype = if model.opts.kv_dtype == KvDtype::Tq3 { KvDtype::Bf16 } else { model.opts.kv_dtype };
         let kv_row = KvRow::new(kv_dtype, kv_heads, hd)?;
         anyhow::ensure!(slots >= max_items, "MTP KV slot pool ({slots}) < max_items ({max_items})");
+        let tree_shape = if model.opts.tree_width > 1 && model.opts.tree_levels >= 2 {
+            ensure!(world == 1, "MTP draft trees currently require --tp 1 (got --tp {world})");
+            (model.opts.tree_width, model.opts.tree_levels)
+        } else {
+            (0, 0)
+        };
+        let max_front = max_items * tree_shape.0.max(1);
+        ensure!(max_front <= ROWS, "MTP tree frontier ({max_front}) exceeds row workspace ({ROWS})");
         let ring_len = window.checked_add(MAX_CHAIN).context("MTP KV window overflows")?;
-        let ring = slots.checked_mul(ring_len).context("MTP KV pool size overflows")?;
+        let base_slots = slots.checked_mul(ring_len).context("MTP KV pool size overflows")?;
+        let tree_slots = if tree_shape.0 > 1 { max_items * tree_shape.0 * tree_shape.1 } else { 0 };
+        let ring = base_slots.checked_add(tree_slots).context("MTP KV pool size overflows")?;
         anyhow::ensure!(ring <= i32::MAX as usize, "MTP KV pool exceeds slot index range");
         let stride = stride.checked_add(MAX_CHAIN).context("MTP position table overflows")?;
         let table: Vec<i32> = (0..max_items).flat_map(|row| (0..stride).map(move |p| (row * ring_len + p % ring_len) as i32)).collect();
         let parts_decode = unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, kv_heads as c_int, 1, 64) } as usize;
-        let partial_rows = (ROWS * heads).max(max_items * heads * parts_decode);
+        let partial_rows = (ROWS * heads).max(max_front * heads * parts_decode);
         let shard = model.dims.vocab;
         // a restricted head: the first `head_vocab` ids split evenly over the ranks (each reads its own rows of the
         // checkpoint's head, whatever the target's cut)
@@ -451,7 +480,7 @@ impl Mtp {
                 let n_tiles = shard.div_ceil(32);
                 let bits_bytes = n_tiles * (h / 32) * 32 * 4;
                 let scales_bytes = n_tiles * 32 * 4;
-                let cands_bytes = max_items * c_stride * 4;
+                let cands_bytes = max_front * c_stride * 4;
                 let bits = DevBuf::new(bits_bytes)?;
                 let scales = DevBuf::new(scales_bytes)?;
                 let cands = b(cands_bytes)?;
@@ -463,11 +492,12 @@ impl Mtp {
                 (Some(BinHead { bits, scales, cands, cand_stride: c_stride }), Some(tbl), 0)
             }
         };
-        let no_pairs: Vec<f32> = (0..max_items).flat_map(|_| [-3.0e38f32, 0.0]).collect();
-        // metadata of one call (prepare): candidate ids + extend/chain Fwd arrays (pos, ring_pos, loc, tok, row_owner, req, kvl)
-        let fwd_meta = 4 * ROWS * 8 + ROWS * 4 + 2 * ((max_items + 1) * 4).next_multiple_of(64) + 512;
+        let no_pairs: Vec<f32> = (0..max_front).flat_map(|_| [-3.0e38f32, 0.0]).collect();
+        // metadata of one call (prepare): candidate ids + extend/chain/tree Fwd arrays (pos, ring_pos, loc, tok, row_owner, req, kvl)
+        let fwd_meta = 4 * ROWS * 8 + ROWS * 4 + 2 * ((max_front + 1) * 4).next_multiple_of(64) + 512;
         let ext_fwds = (model.opts.max_chunk + max_items * (MAX_CHAIN + 1)).div_ceil(ROWS) + 2;
-        let meta_bytes = (max_items * cand_cap * 4).next_multiple_of(64) + (ext_fwds + MAX_CHAIN) * fwd_meta + 4096;
+        let max_steps = MAX_CHAIN.max(tree_shape.1 + 1);
+        let meta_bytes = (max_items * cand_cap * 4).next_multiple_of(64) + (ext_fwds + max_steps) * fwd_meta + 4096;
         let body = if let Some(plan) = &tc.mistral {
             let crate::config::MlpConfig::Moe { experts, top_k, .. } = tc.mlp else { unreachable!() };
             if r == 0 {
@@ -493,7 +523,7 @@ impl Mtp {
             ensure!(router_bias_info.dtype == Dtype::F32 && router_bias_info.shape == [experts], "MTP router_biases shape/dtype mismatch");
             let router_bias = DevBuf::from_slice(ckpt.bytes(&format!("{p}.router_biases"))?)?;
             let idx_score_stride = window.min(stride);
-            let idx_rows_host: Vec<i32> = (0..max_items as i32).collect();
+            let idx_rows_host: Vec<i32> = (0..max_front as i32).collect();
             Body::Mistral(Box::new(Mistral {
                 pre_emb: vec("mtp_norm_e.weight", h)?,
                 pre_hid: vec("mtp_norm_h.weight", h)?,
@@ -534,22 +564,22 @@ impl Mtp {
                 ffn_in: b(ROWS * h * 2)?,
                 idx_normed: b(ROWS * h * 2)?,
                 idx_key: b(ROWS * DSA_DIM * 2)?,
-                idx_query: b(max_items * idx_heads * DSA_DIM * 2)?,
-                idx_weights: b(max_items * idx_heads * 2)?,
-                idx_scores: b(max_items.min(DSA_TILE).max(1) * idx_score_stride * 4)?,
-                idx_table: b(max_items * crate::config::QSA_TABLE_STRIDE * 4)?,
-                idx_counts: b(max_items * 4)?,
+                idx_query: b(max_front * idx_heads * DSA_DIM * 2)?,
+                idx_weights: b(max_front * idx_heads * 2)?,
+                idx_scores: b(max_front.min(DSA_TILE).max(1) * idx_score_stride * 4)?,
+                idx_table: b(max_front * crate::config::QSA_TABLE_STRIDE * 4)?,
+                idx_counts: b(max_front * 4)?,
                 idx_rows: DevBuf::from_slice(&idx_rows_host)?,
                 idx_ws: crate::model::dsa::Workspace::new()?,
-                routed_in: b(max_items * h * 2)?,
-                router: b(max_items * experts * 4)?,
-                ids: b(max_items * top_k * 4)?,
-                weights: b(max_items * top_k * 4)?,
-                latent_in: b(max_items * plan.latent * 2)?,
-                moe_out: b(max_items * plan.latent * 2)?,
-                routed_out: b(max_items * h * 2)?,
-                sact: b(max_items * inter_r * 2)?,
-                shared: b(max_items * h * 2)?,
+                routed_in: b(max_front * h * 2)?,
+                router: b(max_front * experts * 4)?,
+                ids: b(max_front * top_k * 4)?,
+                weights: b(max_front * top_k * 4)?,
+                latent_in: b(max_front * plan.latent * 2)?,
+                moe_out: b(max_front * plan.latent * 2)?,
+                routed_out: b(max_front * h * 2)?,
+                sact: b(max_front * inter_r * 2)?,
+                shared: b(max_front * h * 2)?,
             }))
         } else if let Some(hc) = &tc.hc {
             let crate::config::MlpConfig::Moe { experts, top_k, norm_topk, .. } = tc.mlp else { unreachable!() };
@@ -654,13 +684,36 @@ impl Mtp {
             b((ring * kv_row.scales).max(16))?,
             b((ring * kv_row.scales).max(16))?,
         ];
+        let tree = if tree_shape.0 > 1 {
+            let (tk, td) = tree_shape;
+            let cap = tk + (td - 1) * tk * tk;
+            Some(MtpTreeBufs {
+                scores: b(max_items * cap * 4)?,
+                tokens: b(max_items * cap * 8)?,
+                parents: b(max_items * cap * 4)?,
+                front_scores: b(max_items * tk * 4)?,
+                front_tokens: b(max_items * tk * 8)?,
+                front_node: b(max_items * tk * 4)?,
+                front_hidden: b(max_items * tk * width * 2)?,
+                ancestors: b(max_items * tk * td * 4)?,
+                probs: b(max_items * tk * tk * 4)?,
+                cand_tokens: b(max_items * tk * tk * 8)?,
+                slot_base: base_slots,
+                cap,
+            })
+        } else {
+            None
+        };
+        let has_bin_head = bin_head.is_some();
+        let bin_cstride = bin_head.as_ref().map_or(0, |bh| bh.cand_stride);
+        let cand_logit_cols = bin_cstride.max(cand_cap).max(512);
         let m = Self {
             head_lin,
             head_rows,
             head_first,
             cand_cap,
             table: head_table,
-            cand_logits: b(if head_table.is_some() { max_items * model.opts.mtp_head_cands.max(512) * 4 } else { 16 })?,
+            cand_logits: b(if head_table.is_some() { max_front * cand_logit_cols * 4 } else { 16 })?,
             bin_head,
             use_cands: false,
             no_pairs: DevBuf::from_slice(&no_pairs)?,
@@ -692,7 +745,7 @@ impl Mtp {
             partial_o: b(partial_rows * hd * 4)?,
             partial_ml: b(partial_rows * 2 * 4)?,
             last_normed: b(max_items * h * 2)?,
-            logits: b(max_items * shard * 2)?,
+            logits: b(if has_bin_head { 16 } else { max_front * shard * 2 })?,
             pairs: b((world * max_items * 8).next_multiple_of(16))?,
             pick: b(max_items * 4)?,
             tok: b(max_items * 8)?,
@@ -702,6 +755,9 @@ impl Mtp {
             meta: b(meta_bytes)?,
             meta_copied: None,
             graphs: WarmGraphCache::new(if model.opts.draft_graphs { MAX_GRAPHS } else { 0 }),
+            tree,
+            tree_shape,
+            tree_graphs: WarmGraphCache::new(if model.opts.draft_graphs { MAX_GRAPHS } else { 0 }),
             dumped: false,
             cfg,
         };
@@ -896,10 +952,17 @@ impl Mtp {
             }
         };
         // the candidate ids of every item at the start of the metadata: their address depends on the shape only
-        self.use_cands = self.bin_head.is_none() && self.cand_cap > 0 && plan.k > 0 && plan.cands.len() == n_items && plan.cands.iter().all(|c| !c.is_empty());
+        let is_tree = plan.tree.is_some();
+        let (tk, td) = plan.tree.unwrap_or((0, 0));
+        self.use_cands = !is_tree && self.bin_head.is_none() && self.cand_cap > 0 && plan.k > 0 && plan.cands.len() == n_items && plan.cands.iter().all(|c| !c.is_empty());
         let cand_at = if self.use_cands { alloc(n_items * self.cand_cap, 4) } else { 0 };
-        let n_chain = plan.k;
-        if plan.k > 0 {
+        let n_chain = if is_tree { td } else { plan.k };
+        if is_tree {
+            fwds.push(layout((0..n_items).map(|i| (i, 1)).collect(), &mut alloc));
+            for _ in 1..td {
+                fwds.push(layout((0..n_items * tk).map(|r| (r / tk, 1)).collect(), &mut alloc));
+            }
+        } else if plan.k > 0 {
             fwds.push(layout((0..n_items).map(|i| (i, 1)).collect(), &mut alloc));
             for _ in 1..plan.k {
                 fwds.push(layout((0..n_items).map(|i| (i, 1)).collect(), &mut alloc));
@@ -910,7 +973,7 @@ impl Mtp {
         let mut kv_start: Vec<Vec<usize>> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
         for (i, it) in plan.items.iter().enumerate() {
-            let end_kv = if plan.k > 0 { it.tokens.len().saturating_sub(1) } else { it.tokens.len() };
+            let end_kv = if n_chain > 0 { it.tokens.len().saturating_sub(1) } else { it.tokens.len() };
             let mut r = it.tokens.len().saturating_sub(w).min(end_kv);
             while r < end_kv {
                 let take = (end_kv - r).min(ROWS - cur_rows);
@@ -944,6 +1007,8 @@ impl Mtp {
             }
             self.put(cand_at, &ids);
         }
+        let slot_base = self.tree.as_ref().map_or(0, |t| t.slot_base);
+        let max_td = self.tree_shape.1;
         let mut max_kvl = 0usize;
         for (f, fwd) in fwds.iter().enumerate() {
             let (mut pos, mut ring_pos, mut loc, mut tok, mut row_owner, mut req, mut kvl) =
@@ -952,6 +1017,20 @@ impl Mtp {
                 let it = &plan.items[i];
                 let history = it.history_offset()?;
                 let end = it.pos0 + it.tokens.len();
+                if is_tree && f >= 1 && f < n_chain {
+                    // Tree frontier step j = f (1..td-1): write K/V + DSA keys to scratch slot, attend to
+                    // frozen committed window [0..committed_kvl) plus `j` ancestor tail slots.
+                    let (j, lane) = (f, si % tk);
+                    let committed_kvl = history + it.tokens.len();
+                    pos.push((end + j - 1) as i64);
+                    ring_pos.push(committed_kvl.saturating_sub(1) as i64);
+                    loc.push((slot_base + (i * max_td + j - 1) * tk + lane) as i64);
+                    row_owner.push(it.row as i32);
+                    req.push(it.row as i32);
+                    kvl.push((committed_kvl + j) as i32);
+                    max_kvl = max_kvl.max(committed_kvl.min(w));
+                    continue;
+                }
                 let first = if f < n_chain {
                     if f == 0 {
                         let r0 = it.tokens.len() - 1;
@@ -1043,21 +1122,21 @@ impl Mtp {
                 return Err(error);
             }
             let key = (plan.k, n_items, self.use_cands, fused_kv, sparse);
-            let enqueue = self.graphs.launch(key, &model.stream, || {
-                self.extend_kv_only_from_hid(model, &fwds[n_chain], fused_kv, &[])?;
-                check(
-                    unsafe {
-                        sys::cudaMemcpyAsync(self.hid.ptr(), self.hid.at::<u16>(16 * wd).cast(), n_items * wd * 2, sys::MEMCPY_D2D, s.0)
-                    },
-                    "MTP stage last hidden",
-                )?;
-                let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
-                self.layer(model, &fwds[0], last_tok, sparse)?;
-                for i in 0..n_items {
-                    self.keep_last(i, i, s)?;
-                }
-                self.chain(model, n_items, &fwds[1..n_chain], sparse)
-            });
+        let enqueue = self.graphs.launch(key, &model.stream, || {
+            self.extend_kv_only_from_hid(model, &fwds[n_chain], fused_kv, &[])?;
+            check(
+                unsafe {
+                    sys::cudaMemcpyAsync(self.hid.ptr(), self.hid.at::<u16>(16 * wd).cast(), n_items * wd * 2, sys::MEMCPY_D2D, s.0)
+                },
+                "MTP stage last hidden",
+            )?;
+            let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
+            self.layer(model, &fwds[0], last_tok, sparse, None)?;
+            for i in 0..n_items {
+                self.keep_last(i, i, s)?;
+            }
+            self.chain(model, n_items, &fwds[1..n_chain], sparse)
+        });
             if let Err(error) = enqueue {
                 let _ = s.sync();
                 return Err(error);
@@ -1094,7 +1173,7 @@ impl Mtp {
         if let Some(dir) = dump {
             self.dumped = true;
             let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
-            self.layer(model, &fwds[0], last_tok, sparse)?;
+            self.layer(model, &fwds[0], last_tok, sparse, None)?;
             for i in 0..n_items {
                 self.keep_last(i, i, s)?;
             }
@@ -1103,7 +1182,7 @@ impl Mtp {
         let key = (plan.k, n_items, self.use_cands, 0, sparse);
         let enqueue = self.graphs.launch(key, &model.stream, || {
             let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
-            self.layer(model, &fwds[0], last_tok, sparse)?;
+            self.layer(model, &fwds[0], last_tok, sparse, None)?;
             for i in 0..n_items {
                 self.keep_last(i, i, s)?;
             }
@@ -1115,6 +1194,199 @@ impl Mtp {
         }
         let rec = self.readback.read(&self.record, plan.k * n_items, s)?;
         Ok((0..n_items).map(|i| (0..plan.k).map(|j| rec[j * n_items + i]).collect()).collect())
+    }
+
+    /// Extend over `plan.items`, then grow a draft tree of `plan.tree` = (K, D) after each item via one CUDA graph
+    /// per shape and a single host sync at the end. Works across all MTP bodies (Dense, Hyper, Mistral) and heads
+    /// (Binary, Full, Cands).
+    pub fn run_tree(&mut self, model: &Model, plan: &DraftPlan) -> Result<Vec<DraftTree>> {
+        let n_items = plan.items.len();
+        let Some((tk, td)) = plan.tree else { bail!("MTP tree draft without a tree shape") };
+        if n_items == 0 {
+            return Ok(Vec::new());
+        }
+        if n_items > self.max_items || tk != self.tree_shape.0 || td < 2 || td > self.tree_shape.1 {
+            bail!("MTP tree draft of {n_items} items, shape {:?} (buffers: {} items, shape {:?})", (tk, td), self.max_items, self.tree_shape);
+        }
+        anyhow::ensure!(plan.items.iter().all(|it| !it.tokens.is_empty()), "MTP tree draft requires non-empty item tokens");
+        let (fwds, n_steps, kv_start, sparse) = self.prepare(model, plan)?;
+        let s = &model.stream;
+        let has_mm_kv = plan.items.iter().any(|it| it.mm.is_some());
+        let fused_kv = if !has_mm_kv && fwds.len() == n_steps + 1 {
+            let n_kv: usize = fwds[n_steps].spans.iter().map(|sp| sp.1).sum();
+            if n_kv > 0 && n_kv <= 16 && 16 + n_items <= ROWS { n_kv } else { 0 }
+        } else {
+            0
+        };
+        let wd = self.width();
+        let aux = model.aux.as_ref().ok_or_else(|| anyhow!("MTP without captured hidden states"))?;
+        if fused_kv > 0 {
+            let copy_all = || -> Result<()> {
+                let mut row = 0;
+                for (si, &(i, len)) in fwds[n_steps].spans.iter().enumerate() {
+                    let a: *const u16 = aux.at((plan.items[i].aux_row + kv_start[0][si]) * wd);
+                    check(unsafe { sys::cudaMemcpyAsync(self.hid.at::<u16>(row * wd).cast(), a.cast(), len * wd * 2, sys::MEMCPY_D2D, s.0) }, "MTP tree extend hidden")?;
+                    row += len;
+                }
+                for (i, it) in plan.items.iter().enumerate() {
+                    let a: *const u16 = aux.at((it.aux_row + it.tokens.len() - 1) * wd);
+                    check(unsafe { sys::cudaMemcpyAsync(self.hid.at::<u16>((16 + i) * wd).cast(), a.cast(), wd * 2, sys::MEMCPY_D2D, s.0) }, "MTP tree last hidden")?;
+                }
+                Ok(())
+            };
+            if let Err(error) = copy_all() {
+                let _ = s.sync();
+                return Err(error);
+            }
+            let key = (tk, td, n_items, self.use_cands, fused_kv, sparse);
+            let enqueue = self.tree_graphs.launch(key, s, || {
+                self.extend_kv_only_from_hid(model, &fwds[n_steps], fused_kv, &[])?;
+                check(
+                    unsafe { sys::cudaMemcpyAsync(self.hid.ptr(), self.hid.at::<u16>(16 * wd).cast(), n_items * wd * 2, sys::MEMCPY_D2D, s.0) },
+                    "MTP tree stage last hidden",
+                )?;
+                let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
+                self.layer(model, &fwds[0], last_tok, sparse, None)?;
+                for i in 0..n_items {
+                    self.keep_last(i, i, s)?;
+                }
+                self.grow(model, n_items, &fwds[1..n_steps], sparse)
+            });
+            if let Err(error) = enqueue {
+                let _ = s.sync();
+                return Err(error);
+            }
+        } else {
+            if let Err(error) = self.extend_kv_only(model, plan, &fwds[n_steps..], &kv_start) {
+                let _ = s.sync();
+                return Err(error);
+            }
+            let copy_last = || -> Result<()> {
+                for (i, it) in plan.items.iter().enumerate() {
+                    let a: *const u16 = aux.at((it.aux_row + it.tokens.len() - 1) * wd);
+                    check(unsafe { sys::cudaMemcpyAsync(self.hid.at::<u16>(i * wd).cast(), a.cast(), wd * 2, sys::MEMCPY_D2D, s.0) }, "MTP tree last hidden")?;
+                }
+                Ok(())
+            };
+            if let Err(error) = copy_last() {
+                let _ = s.sync();
+                return Err(error);
+            }
+            let key = (tk, td, n_items, self.use_cands, 0, sparse);
+            let enqueue = self.tree_graphs.launch(key, s, || {
+                let last_tok: *const i64 = self.meta.at::<u8>(fwds[0].tok).cast();
+                self.layer(model, &fwds[0], last_tok, sparse, None)?;
+                for i in 0..n_items {
+                    self.keep_last(i, i, s)?;
+                }
+                self.grow(model, n_items, &fwds[1..n_steps], sparse)
+            });
+            if let Err(error) = enqueue {
+                let _ = s.sync();
+                return Err(error);
+            }
+        }
+        s.sync()?;
+        let t = self.tree.as_ref().unwrap();
+        let (cap, used) = (t.cap, tk + (td - 1) * tk * tk);
+        let scores: Vec<f32> = t.scores.download(n_items * cap)?;
+        let tokens: Vec<i64> = t.tokens.download(n_items * cap)?;
+        let parents: Vec<i32> = t.parents.download(n_items * cap)?;
+        Ok((0..n_items)
+            .map(|i| DraftTree {
+                tokens: tokens[i * cap..i * cap + used].to_vec(),
+                scores: scores[i * cap..i * cap + used].to_vec(),
+                parents: parents[i * cap..i * cap + used].to_vec(),
+                top_k: tk,
+                depth: td,
+            })
+            .collect())
+    }
+
+    /// Capturable tree growth after the root extend layer: root top-K candidates, then `D - 1` frontier steps.
+    fn grow(&self, model: &Model, items: usize, steps: &[Fwd], sparse: bool) -> Result<()> {
+        let s = &model.stream;
+        let wd = self.width();
+        let t = self.tree.as_ref().unwrap();
+        let (tk, max_td) = self.tree_shape;
+        let dt = sys::blz_draft_tree {
+            scores: t.scores.ptr(),
+            tokens: t.tokens.ptr(),
+            parents: t.parents.ptr(),
+            front_scores: t.front_scores.ptr(),
+            front_tokens: t.front_tokens.ptr(),
+            front_node: t.front_node.ptr(),
+            ancestors: t.ancestors.ptr(),
+            slot_base: t.slot_base as i32,
+            top_k: tk as i32,
+            max_depth: max_td as i32,
+            cap: t.cap as i32,
+        };
+        self.head_topk(model, self.last_normed.ptr(), items, tk, t.probs.ptr(), t.cand_tokens.ptr())?;
+        let root_hid: *const u16 = match &self.body {
+            Body::Dense(_) | Body::Mistral(_) => self.last_normed.ptr(),
+            Body::Hyper(y) => y.last_streams.ptr(),
+        };
+        check(
+            unsafe {
+                sys::blz_tree_begin(dt, items as c_int, t.probs.ptr(), t.cand_tokens.ptr(), root_hid, wd as c_int,
+                                    t.front_hidden.ptr(), s.0)
+            },
+            "MTP tree begin",
+        )?;
+        let rows = items * tk;
+        let next_hid: *const u16 = match &self.body {
+            Body::Dense(_) | Body::Mistral(_) => self.normed.ptr(),
+            Body::Hyper(y) => y.streams.ptr(),
+        };
+        for (j, fwd) in steps.iter().enumerate() {
+            let step = j + 1;
+            check(
+                unsafe { sys::cudaMemcpyAsync(self.hid.ptr(), t.front_hidden.ptr::<u8>().cast(), rows * wd * 2, sys::MEMCPY_D2D, s.0) },
+                "MTP tree hidden",
+            )?;
+            self.layer(model, fwd, t.front_tokens.ptr(), sparse, Some(step))?;
+            self.head_topk(model, self.normed.ptr(), rows, tk, t.probs.ptr(), t.cand_tokens.ptr())?;
+            check(
+                unsafe {
+                    sys::blz_tree_step(dt, items as c_int, step as c_int, t.probs.ptr(), t.cand_tokens.ptr(), next_hid,
+                                       wd as c_int, t.front_hidden.ptr(), s.0)
+                },
+                "MTP tree step",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Top-K softmax probabilities and global token IDs for `rows` hidden vectors (single-rank tree drafting).
+    fn head_topk(&self, model: &Model, input: *const u16, rows: usize, k: usize, probs: *mut f32, tokens: *mut i64) -> Result<()> {
+        let (s, h) = (&model.stream, self.cfg.hidden);
+        if let Some(bin) = &self.bin_head {
+            return check(
+                unsafe {
+                    sys::blz_binary_lm_head_topk(
+                        input, h as i64, rows as c_int, model.dims.vocab as c_int, h as c_int,
+                        bin.bits.ptr(), bin.scales.ptr(), self.table.unwrap(), self.head_first as c_int,
+                        bin.cands.ptr(), self.cand_logits.ptr(), k as c_int, probs, tokens, s.0,
+                    )
+                },
+                "MTP binary lm_head topk",
+            );
+        }
+        let head_rows = self.head_rows;
+        match &self.head_lin {
+            Some(l) => l.run(model.lin_ctx(), input, h, rows, self.logits.ptr(), head_rows, s)?,
+            None => model.lm_head().run(model.lin_ctx(), input, h, rows, self.logits.ptr(), model.dims.vocab, s)?,
+        }
+        check(
+            unsafe {
+                sys::blz_bf16_softmax_topk(
+                    self.logits.ptr(), head_rows as i64, rows as c_int, head_rows as c_int,
+                    self.head_first as c_int, k as c_int, probs, tokens, s.0,
+                )
+            },
+            "MTP full lm_head topk",
+        )
     }
 
     /// BLAZE_MTP_DUMP=dir: the first drafting call of item 0 for the reference (scripts/ref_mtp.py): its tokens, first
@@ -1134,7 +1406,7 @@ impl Mtp {
         let mut normed = vec![self.last_normed.download::<u16>(n_items * h)?[..h].to_vec()];
         for (j, fwd) in steps.iter().enumerate() {
             self.next_hidden(n_items, s)?;
-            self.layer(model, fwd, self.tok.ptr(), false)?;
+            self.layer(model, fwd, self.tok.ptr(), false, None)?;
             for i in 0..n_items {
                 self.keep_last(i, i, s)?;
             }
@@ -1362,7 +1634,7 @@ impl Mtp {
         self.head(model, items, 0)?;
         for (j, fwd) in steps.iter().enumerate() {
             self.next_hidden(items, s)?;
-            self.layer(model, fwd, self.tok.ptr(), sparse)?;
+            self.layer(model, fwd, self.tok.ptr(), sparse, None)?;
             for i in 0..items {
                 self.keep_last(i, i, s)?;
             }
@@ -1399,16 +1671,17 @@ impl Mtp {
     }
 
     /// The draft layer over the forward's rows: hidden inputs in `hid`, tokens at `tok`; every row's head input in
-    /// `normed` (and its streams in the hyper body's `streams`).
-    fn layer(&self, model: &Model, fwd: &Fwd, tok: *const i64, sparse: bool) -> Result<()> {
+    /// `normed` (and its streams in the hyper body's `streams`). When `tree_step` is `Some(j)`, rows are depth-`j`
+    /// frontier lanes attending to their committed window plus `j` tree ancestor tail slots.
+    fn layer(&self, model: &Model, fwd: &Fwd, tok: *const i64, sparse: bool, tree_step: Option<usize>) -> Result<()> {
         match &self.body {
-            Body::Dense(d) => self.layer_dense(model, d, fwd, tok),
-            Body::Hyper(y) => self.layer_hyper(model, y, fwd, tok),
-            Body::Mistral(ms) => self.layer_mistral(model, ms, fwd, tok, sparse),
+            Body::Dense(d) => self.layer_dense(model, d, fwd, tok, tree_step),
+            Body::Hyper(y) => self.layer_hyper(model, y, fwd, tok, tree_step),
+            Body::Mistral(ms) => self.layer_mistral(model, ms, fwd, tok, sparse, tree_step),
         }
     }
 
-    fn layer_mistral(&self, model: &Model, ms: &Mistral, fwd: &Fwd, tok: *const i64, sparse: bool) -> Result<()> {
+    fn layer_mistral(&self, model: &Model, ms: &Mistral, fwd: &Fwd, tok: *const i64, sparse: bool, tree_step: Option<usize>) -> Result<()> {
         let (c, s, lin) = (&self.cfg, &model.stream, model.lin_ctx());
         let h = c.hidden;
         let n: usize = fwd.spans.iter().map(|s| s.1).sum();
@@ -1454,7 +1727,7 @@ impl Mtp {
             unsafe { sys::blz_rmsnorm(ms.hin.ptr(), null_mut(), ms.attn_norm.ptr(), c.eps, n as c_int, h as c_int, 0, ms.attn_in.ptr(), s.0) },
             "MTP attn norm",
         )?;
-        self.attention_mistral(model, ms, fwd, sparse)?;
+        self.attention_mistral(model, ms, fwd, sparse, tree_step)?;
         // 4. hin += all_reduce(o_out); ffn_in = ffn_norm(hin)
         self.collective.sum_rmsnorm(self.o_out.ptr(), ms.hin.ptr(), ms.ffn_norm.ptr(), c.eps, n, h, false, ms.ffn_in.ptr(), s)?;
         // 5. Shared expert: w2(round_mx(clamped_relu2(w1(round_mx(ffn_in)))))
@@ -1478,7 +1751,7 @@ impl Mtp {
         self.collective.sum_rmsnorm(ms.shared.ptr(), ms.hin.ptr(), ms.norm.ptr(), c.eps, n, h, false, self.normed.ptr(), s)
     }
 
-    fn attention_mistral(&self, model: &Model, ms: &Mistral, fwd: &Fwd, sparse: bool) -> Result<()> {
+    fn attention_mistral(&self, model: &Model, ms: &Mistral, fwd: &Fwd, sparse: bool, tree_step: Option<usize>) -> Result<()> {
         let (c, s, lin) = (&self.cfg, &model.stream, model.lin_ctx());
         let (h, hd) = (c.hidden, c.head_dim);
         let (heads, kv_heads) = (self.heads, self.kv_heads);
@@ -1500,6 +1773,8 @@ impl Mtp {
             ms.idx_weights_proj.run(lin, ms.attn_in.ptr(), h, n, ms.idx_weights.ptr(), ms.idx_heads, s)?;
             let owners: *const i32 = self.meta.at::<u8>(fwd.row_owner).cast();
             let ring_pos: *const i64 = self.meta.at::<u8>(fwd.ring_pos).cast();
+            let tail_len = tree_step.unwrap_or(0);
+            let committed_budget = ms.idx_topk.saturating_sub(tail_len).max(1);
             for r in (0..n).step_by(DSA_TILE) {
                 let take = (n - r).min(DSA_TILE);
                 check(
@@ -1514,7 +1789,7 @@ impl Mtp {
                             self.stride as i32,
                             owners.add(r),
                             ring_pos.add(r),
-                            ms.idx_topk as i32,
+                            committed_budget as i32,
                             c.window as i32,
                             ms.idx_score_stride as i32,
                             ms.idx_scores.ptr(),
@@ -1527,6 +1802,24 @@ impl Mtp {
                         )
                     },
                     "MTP DSA select",
+                )?;
+            }
+            if tail_len > 0 {
+                let t = self.tree.as_ref().unwrap();
+                check(
+                    unsafe {
+                        sys::blz_dsa_append_tail(
+                            ms.idx_table.ptr(),
+                            crate::config::QSA_TABLE_STRIDE as i32,
+                            ms.idx_counts.ptr(),
+                            t.ancestors.ptr(),
+                            tail_len as i32,
+                            self.tree_shape.1 as i32,
+                            n as i32,
+                            s.0,
+                        )
+                    },
+                    "MTP DSA tree append tail",
                 )?;
             }
         }
@@ -1572,6 +1865,8 @@ impl Mtp {
                 },
                 "MTP DSA sparse attention",
             )?;
+        } else if let Some(step) = tree_step {
+            self.run_tree_tail_attention(model, fwd, pool, qd, hd, n, step)?;
         } else {
             self.run_dense_attention(model, fwd, pool, qd, hd)?;
         }
@@ -1579,7 +1874,7 @@ impl Mtp {
         self.o.run(lin, self.attn.ptr(), qd, n, self.o_out.ptr(), h, s)
     }
 
-    fn layer_dense(&self, model: &Model, d: &Dense, fwd: &Fwd, tok: *const i64) -> Result<()> {
+    fn layer_dense(&self, model: &Model, d: &Dense, fwd: &Fwd, tok: *const i64, tree_step: Option<usize>) -> Result<()> {
         let (c, s, lin) = (&self.cfg, &model.stream, model.lin_ctx());
         let h = c.hidden;
         let n: usize = fwd.spans.iter().map(|s| s.1).sum();
@@ -1601,7 +1896,7 @@ impl Mtp {
             unsafe { sys::blz_rmsnorm(d.hin.ptr(), std::ptr::null_mut(), d.input_ln.ptr(), c.eps, n as c_int, h as c_int, 1, d.normed1.ptr(), s.0) },
             "MTP input norm",
         )?;
-        self.attention(model, fwd, d.normed1.ptr())?;
+        self.attention(model, fwd, d.normed1.ptr(), tree_step)?;
         // x += attention (summed over the ranks); x2 = norm(x)
         self.add_norm(d, self.o_out.ptr(), d.post_ln.ptr(), d.x2.ptr(), n, s)?;
         d.gu.run(lin, d.x2.ptr(), h, n, d.gu_out.ptr(), 2 * d.inter, s)?;
@@ -1654,7 +1949,7 @@ impl Mtp {
         )
     }
 
-    fn layer_hyper(&self, model: &Model, y: &Hyper, fwd: &Fwd, tok: *const i64) -> Result<()> {
+    fn layer_hyper(&self, model: &Model, y: &Hyper, fwd: &Fwd, tok: *const i64, tree_step: Option<usize>) -> Result<()> {
         let (c, s, lin) = (&self.cfg, &model.stream, model.lin_ctx());
         let h = c.hidden;
         let hw = y.count * h;
@@ -1679,7 +1974,7 @@ impl Mtp {
         check(unsafe { sys::blz_add(y.streams.ptr(), y.hproj.ptr(), (n * hw) as i64, y.streams.ptr(), s.0) }, "MTP fusion")?;
         // attention between its mix and combine
         self.hc_mix(y, &y.attn_hc, n, y.block.ptr(), s)?;
-        self.attention(model, fwd, y.block.ptr())?;
+        self.attention(model, fwd, y.block.ptr(), tree_step)?;
         self.hc_combine_norm(y, &y.attn_hc, &y.mlp_hc.norm, self.o_out.ptr(), n, s)?;
         // the routed MLP (the experts in the expert engine) and the shared expert, gated
         self.hc_mix_only(y, &y.mlp_hc, n, y.block.ptr(), s)?;
@@ -1725,7 +2020,7 @@ impl Mtp {
 
     /// The layer's attention on x (its rows of the forward): gated query, q / k norms, partial rotary, KV into the ring;
     /// the output projection in `o_out` (this rank's partial sums).
-    fn attention(&self, model: &Model, fwd: &Fwd, x: *const u16) -> Result<()> {
+    fn attention(&self, model: &Model, fwd: &Fwd, x: *const u16, tree_step: Option<usize>) -> Result<()> {
         let (c, s, lin) = (&self.cfg, &model.stream, model.lin_ctx());
         let (h, hd) = (c.hidden, c.head_dim);
         let (heads, kv_heads) = (self.heads, self.kv_heads);
@@ -1754,10 +2049,58 @@ impl Mtp {
             kv::store(self.kv_dtype, [k.cast_const(), v], ldq, slots, n, kv_heads, hd, self.kv_pool.each_ref().map(DevBuf::ptr), self.one.ptr(), s)?;
         }
         let pool = kv::pool_view(self.kv_pool.each_ref().map(DevBuf::ptr), self.one.ptr(), kv_heads, hd, self.kv_dtype.format());
-        self.run_dense_attention(model, fwd, pool, qd, hd)?;
+        if let Some(step) = tree_step {
+            self.run_tree_tail_attention(model, fwd, pool, qd, hd, n, step)?;
+        } else {
+            self.run_dense_attention(model, fwd, pool, qd, hd)?;
+        }
         check(unsafe { sys::blz_mul_sigmoid(self.attn.ptr(), self.gate.ptr(), (n * qd) as i64, s.0) }, "MTP attention gate")?;
         self.o.run(lin, self.attn.ptr(), qd, n, self.o_out.ptr(), h, s)?;
         Ok(())
+    }
+
+    fn run_tree_tail_attention(&self, model: &Model, fwd: &Fwd, pool: sys::blz_nvfp4_pool, qd: usize, hd: usize, n: usize, step: usize) -> Result<()> {
+        let (c, s) = (&self.cfg, &model.stream);
+        let (heads, kv_heads) = (self.heads, self.kv_heads);
+        let t = self.tree.as_ref().unwrap();
+        let cap = self.partial_o.bytes() / (heads * hd * 4);
+        let max_splits = (c.window / 64).clamp(1, 64);
+        let mut splits = (4 * model.sms() / (n * kv_heads).max(1)).clamp(1, max_splits);
+        while splits > 1
+            && n * unsafe { sys::blz_nvfp4_mha_parts(heads as c_int, kv_heads as c_int, 1, splits as c_int) } as usize > cap
+        {
+            splits /= 2;
+        }
+        check(
+            unsafe {
+                sys::blz_mha_decode_tail(
+                    self.q_out.ptr::<u16>().cast(),
+                    qd as i64,
+                    hd as i64,
+                    heads as c_int,
+                    pool,
+                    self.r2t.ptr(),
+                    self.stride as i64,
+                    sys::blz_index_ptr { ptr: self.meta.at::<u8>(fwd.req).cast(), kind: sys::BLZ_I32 },
+                    sys::blz_index_ptr { ptr: self.meta.at::<u8>(fwd.kvl).cast(), kind: sys::BLZ_I32 },
+                    n as c_int,
+                    splits as c_int,
+                    1.0 / (hd as f32).sqrt(),
+                    (c.window + step) as c_int,
+                    t.ancestors.ptr(),
+                    step as c_int,
+                    self.tree_shape.1 as c_int,
+                    self.partial_o.ptr(),
+                    self.partial_ml.ptr(),
+                    sys::BLZ_BF16,
+                    self.attn.ptr::<u16>().cast(),
+                    qd as i64,
+                    hd as i64,
+                    s.0,
+                )
+            },
+            "MTP tree tail attention",
+        )
     }
 
     fn run_dense_attention(&self, model: &Model, fwd: &Fwd, pool: sys::blz_nvfp4_pool, qd: usize, hd: usize) -> Result<()> {

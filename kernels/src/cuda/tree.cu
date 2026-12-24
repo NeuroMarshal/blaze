@@ -61,19 +61,22 @@ constexpr int kRows = kDk / 4;
 constexpr int kPad = kRows + 1;
 
 // gdn_recurrent_kernel (gdn_recurrent.cu) over a depth-first program of tree rows; saved states per level in scratch
-// ([cta][level][kRows][128 threads], each thread its own column of registers).
+// ([cta][level][kRows][128 threads], each thread its own column of registers). Supports both single-update GDN
+// (Multi=false, updates=1) and multi-update GDP (Multi=true, updates>=1).
+template <bool Multi = false>
 __global__ void __launch_bounds__(128) gdn_recurrent_tree_kernel(
     const uint16_t* __restrict__ qkv, const float* __restrict__ g, const float* __restrict__ beta,
     const int32_t* __restrict__ prog, const int32_t* __restrict__ seq_start, const int32_t* __restrict__ slots,
     int k_heads, int v_heads, int dv, const float* __restrict__ state, float* __restrict__ scratch, int levels,
-    uint16_t* __restrict__ out) {
+    uint16_t* __restrict__ out, int updates = 1) {
   __shared__ float sq[4 * kPad], sk[4 * kPad], sv[kSlice], sgb[2];
   const int s = blockIdx.x, vh = blockIdx.y, slice = blockIdx.z;
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int col = warp * 8 + (lane & 7), rg = lane >> 3;
   const int j = slice * kSlice + col;
   const int kh = vh / (v_heads / k_heads);
-  const int64_t ld = int64_t(2) * k_heads * kDk + int64_t(v_heads) * dv;
+  const int steps = Multi ? updates : 1;
+  const int64_t ld = int64_t(1 + steps) * k_heads * kDk + int64_t(steps) * v_heads * dv;
   const float* st = state + (int64_t(slots[s]) * v_heads + vh) * kDk * dv;
   float* sc = scratch + ((int64_t(s) * v_heads + vh) * gridDim.z + slice) * levels * kRows * 128;
 
@@ -90,47 +93,57 @@ __global__ void __launch_bounds__(128) gdn_recurrent_tree_kernel(
       for (int r = 0; r < kRows; ++r) S[r] = sc[(int64_t(load) * kRows + r) * 128 + tid];
     }
     const uint16_t* row = qkv + int64_t(t) * ld;
-    __syncthreads();
-    sq[(tid / kRows) * kPad + tid % kRows] = bf(row[kh * kDk + tid]);
-    sk[(tid / kRows) * kPad + tid % kRows] = bf(row[k_heads * kDk + kh * kDk + tid]);
-    if (tid < kSlice) sv[tid] = bf(row[2 * k_heads * kDk + vh * dv + slice * kSlice + tid]);
-    if (tid == 0) {
-      sgb[0] = __expf(g[int64_t(t) * v_heads + vh]);
-      sgb[1] = beta[int64_t(t) * v_heads + vh];
-    }
-    __syncthreads();
+    for (int step = 0; step < steps; ++step) {
+      const bool emit = !Multi || (step + 1 == steps);
+      __syncthreads();
+      if (emit) sq[(tid / kRows) * kPad + tid % kRows] = bf(row[kh * kDk + tid]);
+      sk[(tid / kRows) * kPad + tid % kRows] = bf(row[k_heads * kDk + (kh * steps + step) * kDk + tid]);
+      if (tid < kSlice) sv[tid] = bf(row[(steps + 1) * k_heads * kDk + (vh * steps + step) * dv + slice * kSlice + tid]);
+      if (tid == 0) {
+        sgb[0] = step == 0 ? __expf(g[int64_t(t) * v_heads + vh]) : 1.0f;
+        sgb[1] = beta[(int64_t(t) * v_heads + vh) * steps + step];
+      }
+      __syncthreads();
 
-    const float* q = sq + rg * kPad;
-    const float* k = sk + rg * kPad;
-    float qq = 0.0f, kk = 0.0f;
+      const float* k = sk + rg * kPad;
+      float kk = 0.0f;
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) qq += q[r] * q[r], kk += k[r] * k[r];
-    qq += __shfl_xor_sync(0xffffffffu, qq, 8);
-    qq += __shfl_xor_sync(0xffffffffu, qq, 16);
-    kk += __shfl_xor_sync(0xffffffffu, kk, 8);
-    kk += __shfl_xor_sync(0xffffffffu, kk, 16);
-    const float inv_q = rsqrtf(qq + 1e-6f) * q_scale, inv_k = rsqrtf(kk + 1e-6f);
-    const float decay = sgb[0], b = sgb[1];
+      for (int r = 0; r < kRows; ++r) kk += k[r] * k[r];
+      kk += __shfl_xor_sync(0xffffffffu, kk, 8);
+      kk += __shfl_xor_sync(0xffffffffu, kk, 16);
+      const float inv_k = rsqrtf(kk + 1e-6f);
+      const float decay = sgb[0], b = sgb[1];
 
-    float kv = 0.0f;
+      float kv = 0.0f;
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      S[r] *= decay;
-      kv += S[r] * k[r];
-    }
-    kv += __shfl_xor_sync(0xffffffffu, kv, 8);
-    kv += __shfl_xor_sync(0xffffffffu, kv, 16);
-    const float delta = (sv[col] - kv * inv_k) * b;
-    const float dk_scaled = delta * inv_k;
-    float o = 0.0f;
+      for (int r = 0; r < kRows; ++r) {
+        S[r] *= decay;
+        kv += S[r] * k[r];
+      }
+      kv += __shfl_xor_sync(0xffffffffu, kv, 8);
+      kv += __shfl_xor_sync(0xffffffffu, kv, 16);
+      const float delta = (sv[col] - kv * inv_k) * b;
+      const float dk_scaled = delta * inv_k;
+      if (emit) {
+        const float* q = sq + rg * kPad;
+        float qq = 0.0f, o = 0.0f;
 #pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-      S[r] += k[r] * dk_scaled;
-      o += S[r] * q[r];
+        for (int r = 0; r < kRows; ++r) {
+          qq += q[r] * q[r];
+          S[r] += k[r] * dk_scaled;
+          o += S[r] * q[r];
+        }
+        qq += __shfl_xor_sync(0xffffffffu, qq, 8);
+        qq += __shfl_xor_sync(0xffffffffu, qq, 16);
+        o += __shfl_xor_sync(0xffffffffu, o, 8);
+        o += __shfl_xor_sync(0xffffffffu, o, 16);
+        const float inv_q = rsqrtf(qq + 1e-6f) * q_scale;
+        if (rg == 0) out[(int64_t(t) * v_heads + vh) * dv + j] = to_bf(o * inv_q);
+      } else {
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) S[r] += k[r] * dk_scaled;
+      }
     }
-    o += __shfl_xor_sync(0xffffffffu, o, 8);
-    o += __shfl_xor_sync(0xffffffffu, o, 16);
-    if (rg == 0) out[(int64_t(t) * v_heads + vh) * dv + j] = to_bf(o * inv_q);
     if (save >= 0) {
 #pragma unroll
       for (int r = 0; r < kRows; ++r) sc[(int64_t(save) * kRows + r) * 128 + tid] = S[r];
@@ -367,8 +380,27 @@ extern "C" cudaError_t blz_gdn_recurrent_tree(const uint16_t* qkv, const float* 
   if (seqs == 0) return cudaSuccess;
   if (dk != blaze::kDk || dv % blaze::kSlice || v_heads % k_heads || levels < 1) return cudaErrorInvalidValue;
   const dim3 grid(unsigned(seqs), unsigned(v_heads), unsigned(dv / blaze::kSlice));
-  blaze::gdn_recurrent_tree_kernel<<<grid, 128, 0, stream>>>(qkv, g, beta, prog, seq_start, slots, k_heads, v_heads,
-                                                             dv, state, scratch, levels, out);
+  blaze::gdn_recurrent_tree_kernel<false><<<grid, 128, 0, stream>>>(qkv, g, beta, prog, seq_start, slots, k_heads,
+                                                                    v_heads, dv, state, scratch, levels, out, 1);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_gdn_multi_update_tree(const uint16_t* qkv, const float* g, const float* beta,
+                                                 const int32_t* prog, const int32_t* seq_start, const int32_t* slots,
+                                                 int seqs, int k_heads, int v_heads, int dk, int dv, int updates,
+                                                 const float* state, float* scratch, int levels, uint16_t* out,
+                                                 cudaStream_t stream) {
+  if (seqs == 0) return cudaSuccess;
+  if (updates < 1 || dk != blaze::kDk || dv % blaze::kSlice || v_heads % k_heads || levels < 1)
+    return cudaErrorInvalidValue;
+  const dim3 grid(unsigned(seqs), unsigned(v_heads), unsigned(dv / blaze::kSlice));
+  if (updates == 1) {
+    blaze::gdn_recurrent_tree_kernel<false><<<grid, 128, 0, stream>>>(qkv, g, beta, prog, seq_start, slots, k_heads,
+                                                                      v_heads, dv, state, scratch, levels, out, 1);
+  } else {
+    blaze::gdn_recurrent_tree_kernel<true><<<grid, 128, 0, stream>>>(qkv, g, beta, prog, seq_start, slots, k_heads,
+                                                                     v_heads, dv, state, scratch, levels, out, updates);
+  }
   return cudaGetLastError();
 }
 

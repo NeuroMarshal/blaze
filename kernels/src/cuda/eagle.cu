@@ -802,3 +802,193 @@ extern "C" cudaError_t blz_candidate_pick(const float* logits, const int32_t* id
   candidate_pick_kernel<<<unsigned((rows * 32 + 255) / 256), 256, 0, stream>>>(logits, ids, rows, c, token, record);
   return cudaGetLastError();
 }
+
+namespace {
+
+constexpr int kTopkLargeMaxK = 16;
+
+__device__ __forceinline__ void block_reduce_max_id(float val, int id, int j_idx, float& out_v, int& out_id,
+                                                    int& out_j) {
+  __shared__ float sv[8];
+  __shared__ int sid[8], sj[8];
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, val, o);
+    const int oid = __shfl_xor_sync(0xffffffffu, id, o);
+    const int oj = __shfl_xor_sync(0xffffffffu, j_idx, o);
+    if (ov > val || (ov == val && oid < id)) val = ov, id = oid, j_idx = oj;
+  }
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (lane == 0) sv[warp] = val, sid[warp] = id, sj[warp] = j_idx;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float bv = sv[0];
+    int bid = sid[0], bj = sj[0];
+    for (int w = 1; w < 8; ++w) {
+      if (sv[w] > bv || (sv[w] == bv && sid[w] < bid)) bv = sv[w], bid = sid[w], bj = sj[w];
+    }
+    sv[0] = bv, sid[0] = bid, sj[0] = bj;
+  }
+  __syncthreads();
+  out_v = sv[0], out_id = sid[0], out_j = sj[0];
+}
+
+__device__ __forceinline__ float block_reduce_sum(float v) {
+  __shared__ float sv[8];
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (lane == 0) sv[warp] = v;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float s = 0.0f;
+    for (int w = 0; w < 8; ++w) s += sv[w];
+    sv[0] = s;
+  }
+  __syncthreads();
+  return sv[0];
+}
+
+__device__ __forceinline__ float block_reduce_max(float v) {
+  __shared__ float sv[8];
+  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (lane == 0) sv[warp] = v;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float m = sv[0];
+    for (int w = 1; w < 8; ++w) m = fmaxf(m, sv[w]);
+    sv[0] = m;
+  }
+  __syncthreads();
+  return sv[0];
+}
+
+// 1 block (256 threads) per row: exact softmax + top-k over arbitrary `c` candidate logits (no SMEM cap on c).
+__global__ void __launch_bounds__(256) candidate_topk_large_kernel(const float* __restrict__ logits,
+                                                                   const int32_t* __restrict__ ids, int col0, int c,
+                                                                   int k, float* __restrict__ probs,
+                                                                   int64_t* __restrict__ tokens) {
+  const int64_t r = blockIdx.x;
+  const float* lr = logits + r * c;
+  const int32_t* ir = ids + r * c;
+  float lmax = -FLT_MAX;
+  for (int j = threadIdx.x; j < c; j += 256) {
+    if (ir[j] >= 0) lmax = fmaxf(lmax, lr[j]);
+  }
+  const float mx = block_reduce_max(lmax);
+  float lsum = 0.0f;
+  for (int j = threadIdx.x; j < c; j += 256) {
+    if (ir[j] >= 0) {
+      const float v = lr[j];
+      if (v > -FLT_MAX) lsum += __expf(v - mx);
+    }
+  }
+  const float sum = block_reduce_sum(lsum);
+  __shared__ int picked_j[kTopkLargeMaxK];
+  for (int p = 0; p < k; ++p) {
+    float best = -INFINITY;
+    int best_id = 0x7fffffff, best_j = -1;
+    for (int j = threadIdx.x; j < c; j += 256) {
+      const int id = ir[j];
+      if (id < 0) continue;
+      bool skip = false;
+      for (int q = 0; q < p; ++q) skip |= (picked_j[q] == j);
+      if (skip) continue;
+      const float v = lr[j];
+      if (v > best || (v == best && id < best_id)) best = v, best_id = id, best_j = j;
+    }
+    float gv;
+    int gid, gj;
+    block_reduce_max_id(best, best_id, best_j, gv, gid, gj);
+    if (threadIdx.x == 0) {
+      picked_j[p] = gj;
+      const bool ok = gj >= 0 && gv > -FLT_MAX && sum > 0.0f;
+      probs[r * k + p] = ok ? __expf(gv - mx) / sum : 0.0f;
+      tokens[r * k + p] = ok ? int64_t(gid + col0) : 0;
+    }
+    __syncthreads();
+  }
+}
+
+// 1 block (256 threads) per row: exact softmax + top-k over dense BF16 vocabulary logits [rows, cols].
+__global__ void __launch_bounds__(256) bf16_softmax_topk_kernel(const uint16_t* __restrict__ logits, int64_t ld,
+                                                                int cols, int col0, int k, float* __restrict__ probs,
+                                                                int64_t* __restrict__ tokens) {
+  const int64_t r = blockIdx.x;
+  const uint16_t* lr = logits + r * ld;
+  float lmax = -FLT_MAX;
+  for (int j = threadIdx.x; j < cols; j += 256) {
+    lmax = fmaxf(lmax, __uint_as_float(uint32_t(lr[j]) << 16));
+  }
+  const float mx = block_reduce_max(lmax);
+  float lsum = 0.0f;
+  for (int j = threadIdx.x; j < cols; j += 256) {
+    const float v = __uint_as_float(uint32_t(lr[j]) << 16);
+    if (v > -FLT_MAX) lsum += __expf(v - mx);
+  }
+  const float sum = block_reduce_sum(lsum);
+  __shared__ int picked_j[kTopkLargeMaxK];
+  for (int p = 0; p < k; ++p) {
+    float best = -INFINITY;
+    int best_j = 0x7fffffff;
+    for (int j = threadIdx.x; j < cols; j += 256) {
+      bool skip = false;
+      for (int q = 0; q < p; ++q) skip |= (picked_j[q] == j);
+      if (skip) continue;
+      const float v = __uint_as_float(uint32_t(lr[j]) << 16);
+      if (v > best || (v == best && j < best_j)) best = v, best_j = j;
+    }
+    float gv;
+    int gid, gj;
+    block_reduce_max_id(best, best_j, best_j, gv, gid, gj);
+    if (threadIdx.x == 0) {
+      picked_j[p] = gj;
+      const bool ok = gj < cols && gv > -FLT_MAX && sum > 0.0f;
+      probs[r * k + p] = ok ? __expf(gv - mx) / sum : 0.0f;
+      tokens[r * k + p] = ok ? int64_t(col0 + gj) : 0;
+    }
+    __syncthreads();
+  }
+}
+
+}  // namespace
+
+extern "C" cudaError_t blz_candidate_topk_large(const float* logits, const int32_t* ids, int col0, int rows, int c,
+                                                int k, float* probs, int64_t* tokens, cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  if (c <= 0 || k <= 0 || k > kTopkLargeMaxK || !logits || !ids || !probs || !tokens) return cudaErrorInvalidValue;
+  candidate_topk_large_kernel<<<unsigned(rows), 256, 0, stream>>>(logits, ids, col0, c, k, probs, tokens);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_binary_lm_head_topk(const uint16_t* hidden, int64_t ld_hidden, int rows, int vocab, int dim,
+                                               const uint32_t* bits, const float* scales, const uint16_t* table,
+                                               int col0, int32_t* cand_buf, float* logits_buf, int k, float* probs_out,
+                                               int64_t* tokens_out, cudaStream_t stream) {
+  if (rows <= 0 || vocab <= 0) return cudaSuccess;
+  if ((dim % 32) != 0 || (ld_hidden % 8) != 0 || dim > 4096 || k <= 0 || k > kTopkLargeMaxK || !bits || !scales ||
+      !table || !cand_buf || !logits_buf || !probs_out || !tokens_out) {
+    return cudaErrorInvalidValue;
+  }
+  const int n_tiles = (vocab + 31) >> 5;
+  const int g = (n_tiles + kBinWarps - 1) / kBinWarps;
+  const int g_blocks = g < kBinMaxBlocks ? (g > 0 ? g : 1) : kBinMaxBlocks;
+  const int out_c = g_blocks * kBinWarps * kBinPerWarp;
+  const size_t smem = size_t(dim >> 2) * 16 * sizeof(float);
+  if (smem > 48 * 1024) {
+    const cudaError_t err = BLZ_ENSURE_MAX_DYNAMIC_SMEM(binary_lm_head_screen_kernel, smem);
+    if (err != cudaSuccess) return err;
+  }
+  binary_lm_head_screen_kernel<<<dim3(unsigned(g_blocks), unsigned(rows)), 256, smem, stream>>>(
+      hidden, ld_hidden, vocab, dim, bits, scales, cand_buf);
+  const cudaError_t err = blz_candidate_logits(hidden, ld_hidden, rows, dim, table, cand_buf, out_c, logits_buf, stream);
+  if (err != cudaSuccess) return err;
+  return blz_candidate_topk_large(logits_buf, cand_buf, col0, rows, out_c, k, probs_out, tokens_out, stream);
+}
+
+extern "C" cudaError_t blz_bf16_softmax_topk(const uint16_t* logits, int64_t ld, int rows, int cols, int col0, int k,
+                                             float* probs_out, int64_t* tokens_out, cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0) return cudaSuccess;
+  if (k <= 0 || k > kTopkLargeMaxK || ld < cols || !logits || !probs_out || !tokens_out) return cudaErrorInvalidValue;
+  bf16_softmax_topk_kernel<<<unsigned(rows), 256, 0, stream>>>(logits, ld, cols, col0, k, probs_out, tokens_out);
+  return cudaGetLastError();
+}

@@ -421,9 +421,84 @@ int main() {
     std::printf("binary_lm_head (%dx%d, cands=%d): %d mismatches, %.1f us/row %s\n", vocab, dim, c_stride, bad, ms * 10.0f,
                 bad ? "FAIL" : "ok");
     fails += bad;
+    // Verify blz_binary_lm_head_topk + blz_bf16_softmax_topk on the same table & queries.
+    {
+      const int k = 4;
+      float *dlog = nullptr, *dprobs = nullptr;
+      int64_t* dtop = nullptr;
+      check(cudaMalloc(&dlog, size_t(rows) * c_stride * sizeof(float)), "malloc dlog");
+      check(cudaMalloc(&dprobs, size_t(rows) * k * sizeof(float)), "malloc dprobs");
+      check(cudaMalloc(&dtop, size_t(rows) * k * sizeof(int64_t)), "malloc dtop");
+      check(blz_binary_lm_head_topk(dh, dim, rows, vocab, dim, dbits, dscales, dtbl, 0, dcands, dlog, k, dprobs, dtop, 0),
+            "binary topk");
+      check(cudaDeviceSynchronize(), "sync topk");
+      const auto gtop = down(dtop, size_t(rows) * k);
+      const auto gprobs = down(dprobs, size_t(rows) * k);
+      const auto gcands = down(dcands, size_t(rows) * c_stride);
+      const auto glog = down(dlog, size_t(rows) * c_stride);
+      int tbad = 0;
+      for (int r = 0; r < rows; ++r) {
+        // Check top-1 matches exact argmax and probs are strictly ordered in (0, 1] matching softmax over candidates.
+        tbad += (gtop[r * k] != gtok[r]);
+        float mx = -FLT_MAX;
+        for (int j = 0; j < c_stride; ++j)
+          if (gcands[r * c_stride + j] >= 0) mx = std::max(mx, glog[r * c_stride + j]);
+        double sum = 0.0;
+        for (int j = 0; j < c_stride; ++j)
+          if (gcands[r * c_stride + j] >= 0) sum += std::exp(double(glog[r * c_stride + j] - mx));
+        for (int p = 0; p < k; ++p) {
+          if (p > 0) tbad += !(gprobs[r * k + p - 1] >= gprobs[r * k + p]);
+          // Find candidate logit for gtop[r*k+p]
+          float found = -FLT_MAX;
+          for (int j = 0; j < c_stride; ++j)
+            if (gcands[r * c_stride + j] == int(gtop[r * k + p])) found = std::max(found, glog[r * c_stride + j]);
+          const float ref_p = float(std::exp(double(found - mx)) / sum);
+          tbad += std::fabs(gprobs[r * k + p] - ref_p) > 1e-4f;
+        }
+      }
+      std::printf("binary_lm_head_topk (%dx%d, k=%d): %d bad %s\n", vocab, dim, k, tbad, tbad ? "FAIL" : "ok");
+      fails += tbad;
+      cudaFree(dlog), cudaFree(dprobs), cudaFree(dtop);
+    }
     cudaEventDestroy(e0), cudaEventDestroy(e1);
     cudaFree(dtbl), cudaFree(dh), cudaFree(dbits), cudaFree(dscales), cudaFree(dcands), cudaFree(dscratch);
     cudaFree(dpairs), cudaFree(dtok), cudaFree(drec);
+  }
+  // Verify blz_bf16_softmax_topk against host reference
+  {
+    const int rows = 3, cols = 4099, k = 4, col0 = 100;
+    std::vector<uint16_t> hlog(size_t(rows) * cols);
+    for (auto& x : hlog) x = bf(n01(rng) * 3.0f);
+    uint16_t* dlog = up(hlog);
+    float* dprobs = nullptr;
+    int64_t* dtok = nullptr;
+    check(cudaMalloc(&dprobs, size_t(rows) * k * sizeof(float)), "malloc bf16 probs");
+    check(cudaMalloc(&dtok, size_t(rows) * k * sizeof(int64_t)), "malloc bf16 tok");
+    check(blz_bf16_softmax_topk(dlog, cols, rows, cols, col0, k, dprobs, dtok, 0), "bf16 softmax topk");
+    check(cudaDeviceSynchronize(), "sync bf16 topk");
+    const auto gp = down(dprobs, size_t(rows) * k);
+    const auto gt = down(dtok, size_t(rows) * k);
+    int bad = 0;
+    for (int r = 0; r < rows; ++r) {
+      std::vector<std::pair<float, int>> v(cols);
+      float mx = -FLT_MAX;
+      for (int j = 0; j < cols; ++j) {
+        const float f = fb(hlog[size_t(r) * cols + j]);
+        v[j] = {f, j};
+        mx = std::max(mx, f);
+      }
+      double sum = 0.0;
+      for (int j = 0; j < cols; ++j) sum += std::exp(double(v[j].first - mx));
+      std::partial_sort(v.begin(), v.begin() + k, v.end(),
+                        [](auto a, auto b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+      for (int p = 0; p < k; ++p) {
+        const float rp = float(std::exp(double(v[p].first - mx)) / sum);
+        bad += (gt[r * k + p] != int64_t(col0 + v[p].second)) || (std::fabs(gp[r * k + p] - rp) > 1e-4f);
+      }
+    }
+    std::printf("bf16_softmax_topk (%dx%d, k=%d): %d bad %s\n", rows, cols, k, bad, bad ? "FAIL" : "ok");
+    fails += bad;
+    cudaFree(dlog), cudaFree(dprobs), cudaFree(dtok);
   }
   std::printf("%s\n", fails ? "FAILED" : "PASS");
   return fails ? 1 : 0;

@@ -418,8 +418,22 @@ pub enum SpecMethod {
     Eagle,
 }
 
-/// Node counts a tree round verifies per sequence (rows: one more).
-const TREE_NODES: [usize; 12] = [0, 1, 3, 5, 7, 11, 15, 23, 31, 39, 47, 63];
+/// Node counts a tree round verifies per sequence (rows: one more). Consecutive 1..=8 covers CPU-offloaded MoE
+/// sweet spots without truncating 2→1 or 4→3 while larger coarse buckets cover VRAM-resident models.
+const TREE_NODES: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 15, 23, 31, 39, 47, 63];
+
+/// Wrap a winning suffix-assist chain as a 1-branch `DraftTree` so tree mode keeps full suffix-assist speed on
+/// repetitive/code regions while using neural draft trees on novel prose.
+fn suffix_as_tree(chain: &[i64]) -> crate::eagle::DraftTree {
+    let n = chain.len();
+    crate::eagle::DraftTree {
+        tokens: chain.to_vec(),
+        scores: (0..n).map(|j| (0.98 - 0.005 * (j as f32)).max(0.5)).collect(),
+        parents: (0..n).map(|j| if j == 0 { -1 } else { (j - 1) as i32 }).collect(),
+        top_k: 1,
+        depth: n,
+    }
+}
 
 /// Counters the scheduler thread publishes for the server's metrics.
 #[derive(Default)]
@@ -880,6 +894,7 @@ impl Scheduler {
                     spec_log: SpecLog::default(),
                     tree_depth: 0,
                     tree_rate: Vec::new(),
+                    tree_depth_n: Vec::new(),
                     tree_rounds: 0,
                     tree_calib: TreeCalib::default(),
                     spec_cost: SpecCost::default(),
@@ -1252,6 +1267,7 @@ struct Loop {
     /// every few rounds
     tree_depth: usize,
     tree_rate: Vec<Vec<f64>>,
+    tree_depth_n: Vec<Vec<u32>>,
     tree_rounds: usize,
     tree_calib: TreeCalib,
     spec_cost: SpecCost,
@@ -1729,14 +1745,54 @@ impl Loop {
             return Ok(());
         }
         if self.tree_on() {
+            let all_prefill = items.iter().all(|(i, _)| self.active[*i].fed < self.active[*i].req.tokens.len());
+            if all_prefill {
+                // Chunked prefill: only extend drafter KV, never grow a throwaway draft tree mid-prompt.
+                let (_, items): (Vec<usize>, Vec<_>) = items.into_iter().unzip();
+                let _ = self.engine.draft(crate::eagle::DraftPlan { items, k: 0, tree: None, cands: Vec::new() })?;
+                return Ok(());
+            }
             if self.tree_depth == 0 {
                 self.tree_depth = self.engine.info.tree_levels;
             }
-            let shape = (self.engine.info.tree_width, self.tree_depth);
+            let suffix_chains: Vec<Option<Vec<i64>>> = if self.cfg.suffix_assist > 0 {
+                let cmp_len = self.tree_depth.max(2);
+                items
+                    .iter()
+                    .map(|&(i, _)| {
+                        let a = &self.active[i];
+                        if a.fed < a.req.tokens.len() || a.req.constraint.is_some() {
+                            return None;
+                        }
+                        let context = self.engine.info.ctx_stride.saturating_sub(a.seq.len());
+                        let room = (a.req.max_tokens - a.generated.len()).min(context.saturating_sub(1));
+                        let ks = self.cfg.suffix_assist.min(room.saturating_sub(1));
+                        if ks <= cmp_len {
+                            return None;
+                        }
+                        let proposal = self.suffix_draft_scored(i, ks);
+                        crate::speculation::suffix_assist(proposal, cmp_len)
+                    })
+                    .collect()
+            } else {
+                vec![None; items.len()]
+            };
+            let all_suffix = self.cfg.suffix_assist > 0
+                && items.iter().zip(&suffix_chains).all(|(&(i, _), sc)| {
+                    self.active[i].fed < self.active[i].req.tokens.len() || sc.is_some()
+                });
             let (idx, items): (Vec<usize>, Vec<_>) = items.into_iter().unzip();
+            if all_suffix {
+                let _ = self.engine.draft(crate::eagle::DraftPlan { items, k: 0, tree: None, cands: Vec::new() })?;
+                for (i, sc) in idx.into_iter().zip(suffix_chains) {
+                    self.active[i].tree = sc.map(|c| suffix_as_tree(&c));
+                }
+                return Ok(());
+            }
+            let shape = (self.engine.info.tree_width, self.tree_depth);
             let trees = self.engine.draft_tree(crate::eagle::DraftPlan { items, k: 0, tree: Some(shape), ..Default::default() })?;
-            for (i, t) in idx.into_iter().zip(trees) {
-                self.active[i].tree = Some(t);
+            for ((i, t), sc) in idx.into_iter().zip(trees).zip(suffix_chains) {
+                self.active[i].tree = Some(sc.map_or(t, |c| suffix_as_tree(&c)));
             }
             return Ok(());
         }
@@ -1994,8 +2050,13 @@ impl Loop {
                 .enumerate()
                 .map(|(i, c)| {
                     let a = &self.active[i];
-                    let cal = (a.tree_hit + 1.0) / (a.tree_pred + 1.0);
-                    c.iter().map(|x| (self.tree_calib.rate(x.0) * cal).min(1.0)).collect()
+                    if a.tree.as_ref().is_some_and(|t| t.top_k == 1) {
+                        // Suffix-assist linear chain: high-confidence match, do not dampen by neural tree calibration.
+                        c.iter().map(|x| (x.0 as f64).min(1.0)).collect()
+                    } else {
+                        let cal = (a.tree_hit + 1.0) / (a.tree_pred + 1.0);
+                        c.iter().map(|x| (self.tree_calib.rate(x.0) * cal).min(1.0)).collect()
+                    }
                 })
                 .collect();
             self.spec_cost.choose_gains(&gains)
@@ -2046,13 +2107,20 @@ impl Loop {
             let path = v.accept(|r| {
                 let (x, lp) = predictions.pick(batch_row, r, &mut self.active[i])
                     .expect("one target prediction per verified tree row");
+                if self.cfg.draft_cands
+                    && let VerifyPredictions::Sampled(cands_all) = &predictions
+                    && let Some(cand) = cands_all[batch_row].get(r)
+                {
+                    harvest_target_top(&mut self.active[i].cand_cache, &mut self.hot_vocab, &self.cfg.clusters, &cand.top);
+                }
                 let (tok, f) = self.emit(i, reservation.position_after(v.depth[r] + 1), x, lp);
                 let stop = f.is_some();
                 finish = f;
                 (tok as i64, stop)
             });
             let a = &mut self.active[i];
-            if v.len() > 1 && finish.is_none() {
+            let is_neural_tree = a.tree.as_ref().is_some_and(|t| t.top_k > 1);
+            if v.len() > 1 && finish.is_none() && is_neural_tree {
                 // the request's own factor over the binned forecast (how predictable its text is), and the bins
                 let predicted: f64 = v.scores[1..].iter().map(|&x| self.tree_calib.rate(x)).sum();
                 a.tree_hit = 0.9 * a.tree_hit + (path.len() - 1) as f64;
@@ -2076,6 +2144,7 @@ impl Loop {
             }
             paths.push(path);
         }
+        let had_neural_tree = order.iter().any(|&i| self.active[i].tree.as_ref().is_some_and(|t| t.top_k > 1));
         let mut seqs = Self::sequence_rows(&mut self.active, &order);
         let tc = Instant::now();
         self.engine.commit_many_tree(&mut seqs, &paths)?;
@@ -2101,7 +2170,9 @@ impl Loop {
         let total: usize = rows.iter().map(|r| r.len()).sum();
         let kept: usize = paths.iter().map(Vec::len).sum();
         let t_round = t0.elapsed().as_secs_f64();
-        self.tree_depth = self.next_tree_depth(n, cur, kept as f64 / t_round);
+        if had_neural_tree {
+            self.tree_depth = self.next_tree_depth(n, cur, kept as f64 / t_round);
+        }
         if self.spec_log.note(n, total, kept, t_verify, t_commit, t_draft, t_round, cur) {
             eprintln!("blaze: tree node acceptance by score bin (score > bound): {}", self.tree_calib.describe());
         }
@@ -2120,11 +2191,23 @@ impl Loop {
     /// and shallower, so that a change of the text's predictability moves the choice.
     fn next_tree_depth(&mut self, n: usize, cur: usize, rate: f64) -> usize {
         let max = self.engine.info.tree_levels;
+        if max <= 2 {
+            return max.max(2);
+        }
         if self.tree_rate.len() < n {
             self.tree_rate.resize(n, vec![0.0; max + 1]);
+            self.tree_depth_n.resize(n, vec![0; max + 1]);
         }
+        let c = &mut self.tree_depth_n[n - 1][cur];
         let r = &mut self.tree_rate[n - 1];
-        r[cur] = if r[cur] == 0.0 { rate } else { 0.8 * r[cur] + 0.2 * rate };
+        *c = c.saturating_add(1);
+        if *c > 2 {
+            // Skip calls #1 (eager warmup) and #2 (CUDA graph capture spike) so steady-state graph replay rates decide depth.
+            r[cur] = if r[cur] == 0.0 { rate } else { 0.8 * r[cur] + 0.2 * rate.max(r[cur] / 1.5) };
+        }
+        if *c <= 2 {
+            return cur;
+        }
         // depths never measured count as promising (the deepest first), so that each is tried once
         let best = (2..=max).max_by(|&a, &b| {
             let (ra, rb) = (if r[a] == 0.0 { f64::MAX } else { r[a] }, if r[b] == 0.0 { f64::MAX } else { r[b] });
@@ -2132,8 +2215,8 @@ impl Loop {
         });
         let best = best.unwrap_or(max);
         self.tree_rounds += 1;
-        if self.tree_rounds % 8 == 0 {
-            let up = self.tree_rounds % 16 == 0;
+        if self.tree_rounds % 16 == 0 {
+            let up = self.tree_rounds % 32 == 0;
             return if up { (best + 1).min(max) } else { best.saturating_sub(1).max(2) };
         }
         best

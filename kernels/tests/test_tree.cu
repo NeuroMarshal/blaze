@@ -177,6 +177,74 @@ void test_gdn_tree(std::mt19937& rng) {
   expect(conv_bad == 0 && core_bad == 0, "gdn tree == chains along the paths");
 }
 
+void test_gdp_tree(std::mt19937& rng) {
+  const int k_heads = 2, v_heads = 4, dk = 128, dv = 64, kernel = 4, updates = 3;
+  const int channels = (1 + updates) * k_heads * dk + updates * v_heads * dv;
+  const int seqs = 2, rows_per = 13;
+  const int T = seqs * rows_per;
+  auto qkv = random_bf16(size_t(T) * channels, rng, 0.5f);
+  auto weight = random_bf16(size_t(channels) * kernel, rng, 0.5f);
+  auto conv_state = random_bf16(size_t(seqs) * channels * (kernel - 1), rng);
+  std::vector<float> g(T * v_heads), beta(T * v_heads * updates), rec_state(size_t(seqs) * v_heads * dk * dv);
+  std::uniform_real_distribution<float> u(0.0f, 1.0f);
+  for (auto& x : g) x = -u(rng);
+  for (auto& x : beta) x = u(rng);
+  for (auto& x : rec_state) x = (u(rng) - 0.5f) * 0.2f;
+  std::vector<int> parent(T), seq_start = {0}, slots = {1, 0};
+  std::vector<std::vector<int>> trees;
+  std::vector<int> prog;
+  int levels = 1;
+  for (int s = 0; s < seqs; ++s) {
+    auto t = random_tree(rows_per, rng);
+    trees.push_back(t);
+    for (int r = 0; r < rows_per; ++r) parent[s * rows_per + r] = t[r] < 0 ? -1 : s * rows_per + t[r];
+    int used = 0;
+    auto p = dfs_program(t, s * rows_per, &used);
+    prog.insert(prog.end(), p.begin(), p.end());
+    levels = std::max(levels, used);
+    seq_start.push_back((s + 1) * rows_per);
+  }
+  Dev<uint16_t> dqkv(qkv), dw(weight), dconv(conv_state), dout(size_t(T) * channels);
+  Dev<int32_t> dparent(parent), dstart(seq_start), dslots(slots), dprog(prog);
+  Dev<uint16_t> dqkv_rec(size_t(T) * channels);
+  CHECK_CUDA(blz_gdn_conv_tree(dqkv.ptr, channels, dparent.ptr, dstart.ptr, dslots.ptr, seqs, channels, kernel, dw.ptr,
+                               dconv.ptr, dout.ptr, dqkv_rec.ptr, 0));
+  expect(dqkv_rec.get() == qkv, "gdp tree conv record == input rows");
+  Dev<float> dg(g), dbeta(beta), drec(rec_state);
+  Dev<float> scratch(blz_gdn_tree_scratch_floats(seqs, v_heads, dv, levels));
+  Dev<uint16_t> dcore(size_t(T) * v_heads * dv);
+  CHECK_CUDA(blz_gdn_multi_update_tree(dout.ptr, dg.ptr, dbeta.ptr, dprog.ptr, dstart.ptr, dslots.ptr, seqs, k_heads,
+                                       v_heads, dk, dv, updates, drec.ptr, scratch.ptr, levels, dcore.ptr, 0));
+  const auto conv = dout.get(), core = dcore.get();
+  int conv_bad = 0, core_bad = 0;
+  for (int s = 0; s < seqs; ++s)
+    for (int r = 0; r < rows_per; ++r) {
+      const auto path = path_of(trees[s], r);
+      const int n = int(path.size());
+      std::vector<uint16_t> pq(size_t(n) * channels);
+      std::vector<float> pg(n * v_heads), pb(n * v_heads * updates);
+      for (int i = 0; i < n; ++i) {
+        const int t = s * rows_per + path[i];
+        std::copy_n(&qkv[size_t(t) * channels], channels, &pq[size_t(i) * channels]);
+        std::copy_n(&g[t * v_heads], v_heads, &pg[i * v_heads]);
+        std::copy_n(&beta[t * v_heads * updates], v_heads * updates, &pb[i * v_heads * updates]);
+      }
+      Dev<uint16_t> a(pq), c(size_t(n) * channels), o(size_t(n) * v_heads * dv);
+      Dev<int32_t> st(std::vector<int32_t>{0, n}), sl(std::vector<int32_t>{slots[s]});
+      CHECK_CUDA(blz_gdn_conv_ex(a.ptr, channels, st.ptr, sl.ptr, 1, channels, kernel, dw.ptr, dconv.ptr, c.ptr, 0, 0));
+      Dev<float> gg(pg), bb(pb);
+      CHECK_CUDA(blz_gdn_multi_update(c.ptr, gg.ptr, bb.ptr, st.ptr, sl.ptr, 1, k_heads, v_heads, dk, dv, updates,
+                                      drec.ptr, o.ptr, 0, 0));
+      const auto rc = c.get(), ro = o.get();
+      const int t = s * rows_per + r;
+      conv_bad += std::memcmp(&rc[size_t(n - 1) * channels], &conv[size_t(t) * channels], channels * 2) != 0;
+      core_bad += std::memcmp(&ro[size_t(n - 1) * v_heads * dv], &core[size_t(t) * v_heads * dv], v_heads * dv * 2) != 0;
+    }
+  std::printf("gdp tree (U=%d): %d rows in %d trees (%d state levels): conv %d / recurrent %d rows differ from path chains\n",
+              updates, T, seqs, levels, conv_bad, core_bad);
+  expect(conv_bad == 0 && core_bad == 0, "gdp tree == blz_gdn_multi_update chains along paths");
+}
+
 void test_move_rows(std::mt19937& rng) {
   const int rows = 20;
   std::vector<int64_t> bytes = {16, 4 * 37, 10240};
@@ -449,6 +517,7 @@ void test_mha_tree(std::mt19937& rng) {
 int main() {
   std::mt19937 rng(7);
   test_gdn_tree(rng);
+  test_gdp_tree(rng);
   test_move_rows(rng);
   test_candidate_topk(rng);
   test_cand_merge(rng);

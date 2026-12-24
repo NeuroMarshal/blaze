@@ -62,6 +62,24 @@ cudaError_t blz_binary_lm_head_argmax(const uint16_t* hidden, int64_t ld_hidden,
                                       int32_t* cand_buf, float* scratch, float* pairs, int64_t* tok_out,
                                       int64_t* record_out, cudaStream_t stream);
 
+/// \brief Top-k of every row's softmax over `c` candidates (arbitrary c >= 1, 1 <= k <= 16): probs [rows][k] f32
+/// (descending, ties: lower global id), tokens [rows][k] int64 (ids[r,j] + col0). ids < 0 are padding.
+cudaError_t blz_candidate_topk_large(const float* logits, const int32_t* ids, int col0, int rows, int c, int k,
+                                     float* probs, int64_t* tokens, cudaStream_t stream);
+
+/// \brief 2-stage full-vocabulary draft top-k (tree drafting with --mtp-head binary): Stage 1 screens via 1-bit sign
+/// sketch into `cand_buf`, Stage 2 computes exact BF16 candidate logits into `logits_buf` [rows * cand_stride], then
+/// extracts top-k softmax probabilities and global token ids (1 <= k <= 16).
+cudaError_t blz_binary_lm_head_topk(const uint16_t* hidden, int64_t ld_hidden, int rows, int vocab, int dim,
+                                    const uint32_t* bits, const float* scales, const uint16_t* table, int col0,
+                                    int32_t* cand_buf, float* logits_buf, int k, float* probs_out, int64_t* tokens_out,
+                                    cudaStream_t stream);
+
+/// \brief Top-k of every row's softmax over dense BF16 logits [rows, cols] (row stride `ld`, 1 <= k <= 16):
+/// probs [rows][k] f32 and global tokens [rows][k] int64 (col0 + idx).
+cudaError_t blz_bf16_softmax_topk(const uint16_t* logits, int64_t ld, int rows, int cols, int col0, int k,
+                                  float* probs_out, int64_t* tokens_out, cudaStream_t stream);
+
 /// \brief Greedy pick per row: the candidate with the largest logit (ties: lower id) as token[r] (int64), and, with
 /// `record` non-null, also record[r] = token (a chain step's draft output).
 cudaError_t blz_candidate_pick(const float* logits, const int32_t* ids, int rows, int c, int64_t* token,
