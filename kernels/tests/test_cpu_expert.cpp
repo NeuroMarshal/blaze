@@ -182,10 +182,66 @@ static void test_q8(int ncols) {
   if (emax / amax > 2e-2) ++g_fail;
 }
 
+// Verify bit-identical sparse live-block execution (all-zero, 80% zero ReLU^2 pattern, mixed multi-column zeros)
+// for both exact AVX2 vs scalar and Q8 with vs without precomputed live-block indices.
+static void test_sparse_live() {
+  const expert::Geometry geo{768, 4096, expert::Layout::UpDown, 16};
+  std::mt19937 rng(99);
+  const auto rec = random_record(geo, rng);
+  const uint8_t* w2 = rec.data() + geo.gu_bytes();
+  const int blocks = geo.d_blocks(), G = geo.d_groups();
+  int bad_exact = 0, bad_q8 = 0;
+  for (int pattern : {0, 1, 2}) {  // 0: all-zero, 1: 80% zero ReLU^2, 2: disjoint non-zero blocks across columns
+    for (int ncols : {1, 2, 4, 8}) {
+      std::vector<std::vector<uint16_t>> hs(ncols, std::vector<uint16_t>(geo.inter, 0));
+      std::vector<cpu::ColumnBuffer> bufs(ncols);
+      std::vector<std::vector<uint8_t>> mem(ncols, std::vector<uint8_t>(4 * size_t(geo.inter) + 64));
+      std::vector<std::vector<int8_t>> q(ncols, std::vector<int8_t>(geo.inter));
+      std::vector<std::vector<uint8_t>> sh(ncols, std::vector<uint8_t>(blocks));
+      std::vector<cpu::Column> cols(ncols);
+      std::vector<cpu::QColumn> qcols(ncols);
+      for (int c = 0; c < ncols; ++c) {
+        if (pattern == 1) {
+          for (int b = 0; b < blocks; ++b)
+            if (rng() % 5 == 0) {
+              auto block_vals = random_column(16, rng);
+              std::copy(block_vals.begin(), block_vals.end(), hs[c].begin() + 16 * b);
+            }
+        } else if (pattern == 2) {
+          for (int b = c; b < blocks; b += std::max(1, ncols * 4)) {
+            auto block_vals = random_column(16, rng);
+            std::copy(block_vals.begin(), block_vals.end(), hs[c].begin() + 16 * b);
+          }
+        }
+        uint8_t* p = mem[c].data();
+        bufs[c].lo = p, bufs[c].mid = p + geo.inter, bufs[c].hi = reinterpret_cast<int8_t*>(p + 2 * geo.inter);
+        bufs[c].hi_sum = reinterpret_cast<int32_t*>(p + 3 * geo.inter);
+        cpu::encode_column(hs[c].data(), geo.inter, bufs[c]);
+        cols[c] = bufs[c].view();
+        cpu::quantize_column_q8(cols[c], geo.inter, q[c].data(), sh[c].data());
+        qcols[c] = {q[c].data(), sh[c].data()};
+      }
+      std::vector<uint16_t> live(blocks), live_q8(blocks);
+      const int nl = cpu::collect_live_blocks(cols.data(), ncols, blocks, live.data());
+      const int nlq = cpu::collect_live_blocks_q8(qcols.data(), ncols, blocks, live_q8.data());
+      std::vector<int64_t> ref(size_t(G) * 16 * ncols), got(ref.size()), q_auto(ref.size()), q_live(ref.size());
+      cpu::row_sums_scalar(w2, blocks, 0, G, cols.data(), ncols, ref.data());
+      cpu::row_sums_avx2(w2, blocks, 0, G, cols.data(), ncols, got.data(), live.data(), nl);
+      for (size_t i = 0; i < ref.size(); ++i) bad_exact += (got[i] != ref[i]);
+      cpu::row_sums_q8_avx2(w2, blocks, 0, G, qcols.data(), ncols, q_auto.data());
+      cpu::row_sums_q8_avx2(w2, blocks, 0, G, qcols.data(), ncols, q_live.data(), live_q8.data(), nlq);
+      for (size_t i = 0; i < ref.size(); ++i) bad_q8 += (q_auto[i] != q_live[i]);
+    }
+  }
+  std::printf("sparse live-block W2 (H=768 I=4096, 0%%/80%%/disjoint): exact %d, q8 %d diffs\n", bad_exact, bad_q8);
+  if (bad_exact || bad_q8) ++g_fail;
+}
+
 int main(int argc, char** argv) {
   test_exact({256, 64});
   test_exact({768, 4096, expert::Layout::UpDown, 16});
   test_exact(expert::kFlashNext);
+  test_sparse_live();
   for (int c : {1, 4, 8}) test_q8(c);
   if (argc > 1) {  // test_cpu_expert CPU_LIST: pinned workers, 1..8 columns
     const std::vector<int> cpus = cpu::parse_cpu_list(argv[1]);

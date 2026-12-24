@@ -64,6 +64,7 @@ struct Engine::Job {
     xq_shift = aligned_array<uint8_t>(size_t(kMaxCols) * (geo.hidden / 16));
     hq = aligned_array<int8_t>(size_t(BLZ_MAIL_ITEMS) * I);
     hq_shift = aligned_array<uint8_t>(size_t(BLZ_MAIL_ITEMS) * (I / 16));
+    down_live = aligned_array<uint16_t>(size_t(BLZ_MAIL_ITEMS) * size_t(geo.d_blocks()));
     uint8_t* p = h_mem;
     for (int i = 0; i < BLZ_MAIL_ITEMS; ++i) {
       ColumnBuffer& b = h_bufs[i];
@@ -78,7 +79,7 @@ struct Engine::Job {
     std::free(gu_sums);
     std::free(h_bits);
     std::free(h_mem);
-    std::free(xq), std::free(xq_shift), std::free(hq), std::free(hq_shift);
+    std::free(xq), std::free(xq_shift), std::free(hq), std::free(hq_shift), std::free(down_live);
   }
 
   expert::Geometry geo;
@@ -120,6 +121,8 @@ struct Engine::Job {
   uint8_t* xq_shift;                // [col][H / 16]
   int8_t* hq;                       // [item][col][I]
   uint8_t* hq_shift;                // [item][col][I / 16]
+  uint16_t* down_live;              // [item][d_blocks]: precomputed non-zero block indices for W2
+  int down_n_live[BLZ_MAIL_ITEMS];  // live block count per item for W2
   Clock::time_point t_start{};
 };
 
@@ -261,8 +264,33 @@ int read_cpu_numa_node(int cpu) {
 struct CoreTopology {
   std::vector<int> ordered_cores;
   int numa_nodes = 1;
+  int ram_numa_nodes = 1;
+  int local_ram_cores = 1;
   size_t total_l3_bytes = 0;
 };
+
+size_t read_numa_mem_bytes(int node) {
+#ifdef __linux__
+  std::ifstream f("/sys/devices/system/node/node" + std::to_string(node) + "/meminfo");
+  if (!f) return 1;  // unknown: assume populated
+  std::string line;
+  while (std::getline(f, line)) {
+    const size_t pos = line.find("MemTotal:");
+    if (pos == std::string::npos) continue;
+    size_t i = pos + 9;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    try {
+      return std::stoull(line.substr(i)) * 1024ULL;
+    } catch (...) {
+      return 1;
+    }
+  }
+  return 1;
+#else
+  (void)node;
+  return 1;
+#endif
+}
 
 size_t read_sysfs_size_bytes(const std::string& path) {
   std::ifstream f(path);
@@ -349,9 +377,10 @@ CoreTopology discover_ordered_physical_cores(const std::vector<int>& allowed_cor
     }
   }
 
-  // Build per-NUMA interleaved lists across L3 domains, then interleave across NUMA nodes.
-  std::vector<std::vector<int>> per_numa;
-  for (auto& [_, l3_map] : by_numa_l3) {
+  // Build per-NUMA interleaved lists across L3 domains, separating RAM-populated NUMA nodes from
+  // zero-RAM NUMA nodes so local-DRAM cores are saturated before spilling across remote interconnect hops.
+  std::vector<std::vector<int>> ram_numa_lists, ramless_numa_lists;
+  for (auto& [node, l3_map] : by_numa_l3) {
     std::vector<std::vector<PhysCore>> domains;
     for (auto& [__, vec] : l3_map) domains.push_back(std::move(vec));
     // Sort domains so higher-frequency (P-core) domains come first on hybrid CPUs.
@@ -371,24 +400,32 @@ CoreTopology discover_ordered_physical_cores(const std::vector<int>& allowed_cor
       }
       ++idx;
     }
-    per_numa.push_back(std::move(list));
+    if (read_numa_mem_bytes(node) > 0) ram_numa_lists.push_back(std::move(list));
+    else ramless_numa_lists.push_back(std::move(list));
   }
+  if (ram_numa_lists.empty()) ram_numa_lists.swap(ramless_numa_lists);
 
   CoreTopology out;
-  out.numa_nodes = std::max(1, int(per_numa.size()));
+  out.numa_nodes = std::max(1, int(ram_numa_lists.size() + ramless_numa_lists.size()));
+  out.ram_numa_nodes = std::max(1, int(ram_numa_lists.size()));
   for (const auto& [_, sz] : l3_domain_bytes) out.total_l3_bytes += sz;
-  size_t idx = 0;
-  bool progress = true;
-  while (progress) {
-    progress = false;
-    for (const auto& nl : per_numa) {
-      if (idx < nl.size()) {
-        out.ordered_cores.push_back(nl[idx]);
-        progress = true;
+  auto interleave_into = [&](const std::vector<std::vector<int>>& lists) {
+    size_t idx = 0;
+    bool progress = true;
+    while (progress) {
+      progress = false;
+      for (const auto& nl : lists) {
+        if (idx < nl.size()) {
+          out.ordered_cores.push_back(nl[idx]);
+          progress = true;
+        }
       }
+      ++idx;
     }
-    ++idx;
-  }
+  };
+  interleave_into(ram_numa_lists);
+  out.local_ram_cores = std::max(1, int(out.ordered_cores.size()));
+  interleave_into(ramless_numa_lists);
   return out;
 }
 
@@ -400,7 +437,9 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
   const int P = int(topo.ordered_cores.size());
   AutoThreads res;
   res.physical_cores = P;
+  res.local_ram_cores = topo.local_ram_cores;
   res.numa_nodes = topo.numa_nodes;
+  res.ram_numa_nodes = topo.ram_numa_nodes;
   if (P <= 2) {
     res.threads = std::max(1, P);
     res.cores = topo.ordered_cores;
@@ -408,22 +447,28 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
     return res;
   }
 
-  // Generate 4..6 hardware-agnostic candidate counts spanning physical cores (zero hardcoded CPU models).
+  // Generate hardware-agnostic candidate counts spanning both RAM-local cores and total physical cores.
   std::vector<int> cands;
   auto add_cand = [&](int n) {
     n = std::clamp(n, 2, P);
     if (std::find(cands.begin(), cands.end(), n) == cands.end()) cands.push_back(n);
   };
+  const int L = topo.local_ram_cores;
   if (P <= 6) {
     add_cand(std::max(2, P / 2));
     add_cand(P - 1);
     add_cand(P);
   } else {
-    add_cand((P + 3) / 4);
-    add_cand((P + 2) / 3);
-    add_cand((P + 1) / 2);
-    add_cand((2 * P + 1) / 3);
-    add_cand((3 * P + 2) / 4);
+    add_cand((L + 1) / 2);
+    add_cand((3 * L + 2) / 4);
+    add_cand(L);
+    if (L < P) {
+      add_cand((L + P) / 2);
+      add_cand((3 * P + 2) / 4);
+    } else {
+      add_cand((P + 3) / 4);
+      add_cand((2 * P + 1) / 3);
+    }
     add_cand(P);
   }
   std::sort(cands.begin(), cands.end());
@@ -438,9 +483,9 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
   const size_t n_slices = std::max<size_t>(2, (target_ring + slice_bytes - 1) / slice_bytes);
   const size_t bank_bytes = n_slices * slice_bytes;
   uint8_t* bank = aligned_array<uint8_t>(bank_bytes);
-  // First-touch across NUMA-interleaved cores to mirror realistic interleaved RAM placement.
+  // First-touch across RAM-populated NUMA cores so pages land evenly on local memory controllers.
   {
-    const int init_t = std::min(P, 32);
+    const int init_t = std::min(L, 32);
     std::vector<std::thread> init_pool;
     for (int t = 0; t < init_t; ++t) {
       init_pool.emplace_back([&, t] {
@@ -762,17 +807,30 @@ void Engine::activate_gu_chunk_impl(Job& job, int item, int g0, int g1) {
 void Engine::finalize_item(Job& job, int item) {
   const blz_moe_item& it = job.items[item];
   const int I = cfg_.geo.inter;
+  const int d_blocks = cfg_.geo.d_blocks();
   const bool is_fast = cfg_.fast_min_cols > 0 && it.ncols >= cfg_.fast_min_cols;
-  for (int c = 0; c < it.ncols; ++c) {
-    const size_t rslot = size_t(it.route0) + c;
-    const uint16_t* h = job.h_bits + rslot * I;
-    if (is_fast) {
+  if (is_fast) {
+    QColumn qcols[kMaxCols];
+    for (int c = 0; c < it.ncols; ++c) {
+      const size_t rslot = size_t(it.route0) + c;
+      const uint16_t* h = job.h_bits + rslot * I;
       // Fast Q8 down path skips the unused 3-plane A16 limb buffers while preserving exact emax & q/shift.
       job.h_bufs[rslot].emax =
           quantize_bf16_q8(h, I, job.hq + rslot * I, job.hq_shift + rslot * (I / 16));
-    } else {
-      encode_column(h, I, job.h_bufs[rslot]);
+      qcols[c] = {job.hq + rslot * I, job.hq_shift + rslot * (I / 16)};
     }
+    job.down_n_live[item] =
+        collect_live_blocks_q8(qcols, it.ncols, d_blocks, job.down_live + size_t(item) * d_blocks);
+  } else {
+    Column cols[kMaxCols];
+    for (int c = 0; c < it.ncols; ++c) {
+      const size_t rslot = size_t(it.route0) + c;
+      const uint16_t* h = job.h_bits + rslot * I;
+      encode_column(h, I, job.h_bufs[rslot]);
+      cols[c] = job.h_bufs[rslot].view();
+    }
+    job.down_n_live[item] =
+        collect_live_blocks(cols, it.ncols, d_blocks, job.down_live + size_t(item) * d_blocks);
   }
 }
 
@@ -873,6 +931,8 @@ void Engine::run_tasks(Job& job, int index) {
         else push_down(job.down_lock_def, job.down_tail_def, job.down_def, item, down_per_item);
       }
     } else {
+      const uint16_t* live = job.down_live + size_t(item) * geo.d_blocks();
+      const int n_live = job.down_n_live[item];
       for (int c = 0; c < it.ncols; ++c) cols[c] = job.h_bufs[size_t(it.route0) + c].view();
       if (cfg_.fast_min_cols > 0 && it.ncols >= cfg_.fast_min_cols) {
         const int I = geo.inter;
@@ -881,9 +941,9 @@ void Engine::run_tasks(Job& job, int index) {
           const size_t rslot = size_t(it.route0) + c;
           q[c] = {job.hq + rslot * I, job.hq_shift + rslot * (I / 16)};
         }
-        row_sums_q8_avx2(record + geo.gu_bytes(), geo.d_blocks(), g0, g1, q, it.ncols, down_sums.data());
+        row_sums_q8_avx2(record + geo.gu_bytes(), geo.d_blocks(), g0, g1, q, it.ncols, down_sums.data(), live, n_live);
       } else {
-        row_sums_avx2(record + geo.gu_bytes(), geo.d_blocks(), g0, g1, cols, it.ncols, down_sums.data());
+        row_sums_avx2(record + geo.gu_bytes(), geo.d_blocks(), g0, g1, cols, it.ncols, down_sums.data(), live, n_live);
       }
       const float md = mult_[(size_t(job.layer) * cfg_.num_experts + it.expert) * 3 + 2];
       for (int c = 0; c < it.ncols; ++c) {

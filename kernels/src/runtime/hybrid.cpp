@@ -245,9 +245,9 @@ HybridMoe::HybridMoe(const HybridConfig& cfg) : cfg_(cfg) {
       const cpu::AutoThreads tuned = cpu::select_worker_threads(geo, cfg_.cpu_fast_cols == 1, cfg_.cpu_cores);
       cfg_.cpu_threads = tuned.threads;
       cfg_.cpu_cores = tuned.cores;
-      log("blaze: CPU experts auto: %d of %d physical cores (%d NUMA node%s, %.1f GB/s in %.0f ms)",
-          tuned.threads, tuned.physical_cores, tuned.numa_nodes, tuned.numa_nodes == 1 ? "" : "s", tuned.gbs,
-          tuned.probe_ms);
+      log("blaze: CPU experts auto: %d of %d physical cores (%d local-RAM across %d/%d NUMA node%s, %.1f GB/s in %.0f ms)",
+          tuned.threads, tuned.physical_cores, tuned.local_ram_cores, tuned.ram_numa_nodes, tuned.numa_nodes,
+          tuned.numa_nodes == 1 ? "" : "s", tuned.gbs, tuned.probe_ms);
     }
   }
 

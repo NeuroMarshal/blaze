@@ -31,9 +31,14 @@ struct ColumnBuffer {
 /// \brief Encode a BF16 column (bits) into `buf` (arrays of >= n bytes, n / 16 sums).
 void encode_column(const uint16_t* v, int n, ColumnBuffer& buf);
 
+/// \brief Collect indices `b in [0, blocks)` where at least one column in `cols[0..ncols)` has a non-zero element.
+/// Returns the count `n_live <= blocks` written into `live`.
+int collect_live_blocks(const Column* cols, int ncols, int blocks, uint16_t* live);
+
 /// \brief Exact row sums of row groups [g0, g1): out[(16 * g + r) * ncols + c], int64. `blocks` = K / 16.
-/// ncols <= BLZ_MOE_MAX_TOKENS. Requires AVX2.
-void row_sums_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const Column* cols, int ncols, int64_t* out);
+/// ncols <= BLZ_MOE_MAX_TOKENS. Optional precomputed `live[0..n_live)` skips zero blocks and dead prefetches.
+void row_sums_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const Column* cols, int ncols, int64_t* out,
+                   const uint16_t* live = nullptr, int n_live = -1);
 
 /// \brief Block-floating-point view of a column for the approximate CPU path: per 16-value block the A16 integer is
 /// kept to its top 8 bits, q = round(X >> shift) in [-127, 127]. Sums computed from it are P' << shift (in the same
@@ -50,9 +55,13 @@ void quantize_column_q8(const Column& col, int n, int8_t* q, uint8_t* shift);
 /// Bit-identical to `encode_column` followed by `quantize_column_q8`, skipping the intermediate 3-plane buffers.
 int quantize_bf16_q8(const uint16_t* v, int n, int8_t* q, uint8_t* shift);
 
+/// \brief Collect indices `b in [0, blocks)` where at least one Q8 column in `cols[0..ncols)` has a non-zero element.
+int collect_live_blocks_q8(const QColumn* cols, int ncols, int blocks, uint16_t* live);
+
 /// \brief Approximate row sums from block-floating-point columns: half the AVX2 work of row_sums_avx2 (one byte
 /// product per weight instead of three). Same output layout. ncols <= BLZ_MOE_MAX_TOKENS.
-void row_sums_q8_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const QColumn* cols, int ncols, int64_t* out);
+void row_sums_q8_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const QColumn* cols, int ncols, int64_t* out,
+                      const uint16_t* live = nullptr, int n_live = -1);
 
 /// \brief Portable reference of row_sums_avx2 (same output).
 void row_sums_scalar(const uint8_t* matrix, int blocks, int g0, int g1, const Column* cols, int ncols,

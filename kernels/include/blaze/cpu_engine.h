@@ -51,7 +51,9 @@ struct AutoThreads {
   int threads = 1;
   std::vector<int> cores;
   int physical_cores = 1;
+  int local_ram_cores = 1;
   int numa_nodes = 1;
+  int ram_numa_nodes = 1;
   double gbs = 0.0;
   double probe_ms = 0.0;
 };

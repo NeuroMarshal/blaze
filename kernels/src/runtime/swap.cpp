@@ -681,7 +681,7 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count();
   const int64_t last_w = last_wide_ns_.load(std::memory_order_relaxed);
-  if (wide_inflight_.load(std::memory_order_relaxed) > 0 || (last_w > 0 && now_ns - last_w < 250'000'000LL)) {
+  if (wide_inflight_.load(std::memory_order_relaxed) > 0 || (last_w > 0 && now_ns - last_w < 40'000'000LL)) {
     stat_skipped_rounds_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
