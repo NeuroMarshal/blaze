@@ -21,8 +21,9 @@ void check(cudaError_t e, const char* w) {
 
 }  // namespace
 
-int main() {
-  const int heads = 2, dim = 256, slots = 5000, lines = 1024, rows = 6, stride = 300;
+int run_case(int heads, int dim) {
+  const int slots = 5000, lines = 1024, rows = 6, stride = 300;
+  std::printf("=== kv_host test (heads=%d, dim=%d) ===\n", heads, dim);
   const size_t data_row = heads * dim / 2, scale_row = heads * dim / 16;
   std::mt19937 rng(5);
   std::uniform_int_distribution<int> byte(0, 255);
@@ -235,6 +236,16 @@ int main() {
     cudaEventElapsedTime(&ms, a0, a1);
     const double bytes = double(rws) * cnt * 2 * (data_row + scale_row);
     std::printf("gather from host memory: %.1f MB in %.2f ms, %.1f GB/s\n", bytes / 1e6, ms / 5, bytes / (ms / 5) / 1e6);
+    cudaEventDestroy(a0), cudaEventDestroy(a1);
+    cudaFree(dt), cudaFree(dc), cudaFree(gk), cudaFree(gv), cudaFree(gks), cudaFree(gvs);
+    cudaFreeHost(bk), cudaFreeHost(bv), cudaFreeHost(bks), cudaFreeHost(bvs);
   }
+  cudaFree(cache.tag), cudaFree(cache.k_data), cudaFree(cache.v_data), cudaFree(cache.k_scale), cudaFree(cache.v_scale);
+  cudaFree(ok), cudaFree(ov), cudaFree(oks), cudaFree(ovs), cudaFree(table), cudaFree(counts), cudaFree(fills), cudaFree(fill_n);
+  cudaFreeHost(hk), cudaFreeHost(hv), cudaFreeHost(hks), cudaFreeHost(hvs);
   return bad ? 1 : 0;
+}
+
+int main() {
+  return run_case(2, 256) | run_case(1, 256);
 }

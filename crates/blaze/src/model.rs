@@ -1375,11 +1375,11 @@ impl Model {
             ensure!(tp.world == 1 || opts.experts.gpu1_gib.unwrap_or(0.0) == 0.0,
                 "--expert-gpu1-gib cannot be combined with --tp > 1 (GPU1 is a tensor-parallel rank)");
             ensure!(opts.capture_layers.is_empty(), "wide residual does not support intermediate activation taps");
-            ensure!(opts.kv_rotate.kind().is_none() && !opts.kv_host, "plain MQA requires device KV with --kv-rotate off");
+            ensure!(opts.kv_rotate.kind().is_none(), "plain MQA requires --kv-rotate off");
         }
         if opts.kv_host {
             ensure!(cfg.layers.iter().any(|kind| kind.uses_kv()), "--kv-host: the stage plan has no Attention KV rows to place");
-            ensure!(cfg.qsa.is_none() || matches!(opts.kv_dtype, KvDtype::Nvfp4FourOverSix | KvDtype::Nvfp4),
+            ensure!((cfg.qsa.is_none() && cfg.mistral.is_none()) || matches!(opts.kv_dtype, KvDtype::Nvfp4FourOverSix | KvDtype::Nvfp4),
                 "--kv-host: the sparse Attention gather and row cache require NVFP4 KV storage");
         }
         let ckpt = Checkpoint::open(dir)?;
@@ -2014,7 +2014,7 @@ impl Model {
             }
             logging::block(Level::Info, "kernels", &format!("kernels for SM {major}.{minor} ({num_sms} SMs)"), &rows);
         }
-        if model.opts.kv_host && model.cfg.qsa.is_some() {
+        if model.opts.kv_host && (model.cfg.qsa.is_some() || model.cfg.mistral.is_some()) {
             let st = if model.tp.rank == 0 { logging::stage("KV cache in pinned host RAM") } else { Stage::none() };
             model.init_host_kv()?;
             st.done("");
@@ -2050,10 +2050,10 @@ impl Model {
     /// sequence's prefix.
     fn init_host_kv(&mut self) -> Result<()> {
         let s = &self.stream;
-        let q = self.cfg.qsa.as_ref().unwrap();
+        let budget = self.qsa_budget();
         let KvRow { codes: row_codes, scales: row_scales } =
             KvRow::new(self.opts.kv_dtype, self.dims.kv_heads, self.cfg.attn.head_dim)?;
-        let lines = (4 * q.budget * self.opts.max_seqs.max(1)).next_power_of_two();
+        let lines = (4 * budget * self.opts.max_seqs.max(1)).next_power_of_two();
         let mut caches = Vec::new();
         for _ in 0..self.kv.len() {
             let tag = DevBuf::new(lines * 4)?;
@@ -3321,8 +3321,9 @@ impl Model {
     fn attention(&self, a: &Attn, slot: usize, t: usize, spans: &[Span], sparse: bool, verify: bool, tree: bool) -> Result<()> {
         let (cfg, w, s, m) = (&self.cfg, &self.work, &self.stream, &self.meta);
         let (heads, kvh, hd) = (self.dims.heads, self.dims.kv_heads, cfg.attn.head_dim);
-        let plain=matches!(a.prep,AttentionPrep::Plain(_));
-        if let AttentionPrep::Plain(index)=&a.prep {index.run(self,slot,t,spans,sparse)?;}
+        let plain = matches!(a.prep, AttentionPrep::Plain(_));
+        let dsa_select = plain && (sparse || self.host_kv.is_some());
+        if let AttentionPrep::Plain(index) = &a.prep { index.run(self, slot, t, spans, dsa_select, verify)?; }
         if plain { wide::round_mx(w.normed.ptr(),t*cfg.hidden,s)?; }
         let ld = a.qkv.n;
         a.qkv.run(&self.lin, w.normed.ptr(), cfg.hidden, t, w.proj.ptr(), ld, s)?;
@@ -3407,7 +3408,7 @@ impl Model {
             self.qsa_index(a, slot, t, spans, select, sparse, verify)?;
             select
         } else {
-            plain && sparse
+            dsa_select
         };
         if sparse {
             // every row attends to its selected slots: the selection table is a KV table of one-row "sequences"
@@ -3503,7 +3504,7 @@ impl Model {
                     let no_cache = sys::blz_nvfp4_row_cache { tag: null_mut(), k_data: null_mut(), v_data: null_mut(), k_scale: null_mut(), v_scale: null_mut(), lines: 0 };
                     // BLAZE_KV_HOST_NOCACHE / BLAZE_KV_HOST_STAGE_ALL (checks): gathers without the row cache, every span staged
                     let cache = if h.use_cache { h.cache(slot) } else { no_cache };
-                    let budget = self.cfg.qsa.as_ref().unwrap().budget;
+                    let budget = self.qsa_budget();
                     let can_sparse_prefill = hd == 256 && heads % kvh == 0 && heads / kvh <= 16 && format == sys::BLZ_KV_NVFP4 && !verify;
                     let sparse_prefill = |r0: usize, n: usize, idx_tab: *const i32| -> Result<()> {
                         check(
@@ -3539,7 +3540,9 @@ impl Model {
                         )
                     };
                     for (i, sp) in spans.iter().enumerate() {
-                        if h.should_stage(sp.len > 1, verify, sp.kv_len, budget) {
+                        // Plain DSA always writes physical slots into `table` (never identity logical indices),
+                        // so route it through dedup_gather / gather + VRAM row cache rather than logical staging.
+                        if !plain && h.should_stage(sp.len > 1, verify, sp.kv_len, budget) {
                             // short prefill span (or STAGE_ALL): stage the prefix sequentially
                             check(
                                 unsafe {

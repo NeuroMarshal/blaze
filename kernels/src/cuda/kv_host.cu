@@ -30,6 +30,21 @@ __device__ __forceinline__ void copy_row(const uint8_t* ak, const uint8_t* av, c
                                          int64_t src, uint8_t* bk, uint8_t* bv, uint8_t* bks, uint8_t* bvs, int64_t dst,
                                          RowWords rw, int lane) {
   const int db = rw.data * 4, sb = rw.scale * 4;
+  // Plain MQA NVFP4 geometry (1 KV head * dim 256): copy K (lanes 0..7), V (lanes 8..15),
+  // K scale (lane 16), and V scale (lane 17) in parallel in a single warp pass.
+  if (db == 128 && sb == 16) {
+    if (lane < 16) {
+      const bool is_v = lane >= 8;
+      const int col = lane & 7;
+      reinterpret_cast<uint4*>((is_v ? bv : bk) + dst * 128)[col] =
+          reinterpret_cast<const uint4*>((is_v ? av : ak) + src * 128)[col];
+    } else if (lane < 18) {
+      const bool sv = lane == 17;
+      *reinterpret_cast<uint4*>((sv ? bvs : bks) + dst * 16) =
+          *reinterpret_cast<const uint4*>((sv ? avs : aks) + src * 16);
+    }
+    return;
+  }
   // Common NVFP4 geometry (2 KV heads * dim 256): copy K (lanes 0..15) and V (lanes 16..31) side-by-side.
   if (db == 256 && sb == 32) {
     const bool is_v = lane >= 16;

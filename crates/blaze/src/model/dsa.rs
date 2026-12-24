@@ -91,7 +91,7 @@ impl Index {
         })
     }
 
-    pub(super) fn run(&self, m: &Model, slot: usize, t: usize, spans: &[Span], sparse: bool) -> Result<()> {
+    pub(super) fn run(&self, m: &Model, slot: usize, t: usize, spans: &[Span], sparse: bool, verify: bool) -> Result<()> {
         let (w, s, h) = (&m.work, &m.stream, m.cfg.hidden);
         let cache = m.dsa.as_ref().context("missing DSA state")?;
         let [keys, scales] = &cache.layers[slot];
@@ -147,9 +147,10 @@ impl Index {
             .run(&m.lin, w.normed.ptr(), h, t, cache.weights.ptr(), heads, s)?;
         let budget = m.qsa_budget();
         let ctx_stride = m.ctx_stride();
-        // Decode/verify (t <= TILE) stays CUDA-graph safe with fixed stride; eager prefill (t > TILE) packs the
-        // score scratch tightly to the step's max kv_len so select_tokens saturates all SMs in a handful of waves.
-        let (scratch_stride, tile) = if t > TILE {
+        // Decode/verify (including multi-seq verify where t > TILE inside a CUDA graph) stay graph-safe with fixed
+        // ctx_stride and TILE; eager prefill packs the score scratch tightly to max kv_len to saturate all SMs.
+        let eager_prefill = t > TILE && !verify && spans.iter().any(|sp| sp.len > 1);
+        let (scratch_stride, tile) = if eager_prefill {
             let max_len = spans.iter().map(|sp| sp.kv_len).max().unwrap_or(ctx_stride).clamp(1, ctx_stride);
             let rows_fit = ((cache.scores_u32s / max_len) & !15usize).clamp(TILE, t);
             (max_len, rows_fit)
