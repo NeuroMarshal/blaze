@@ -313,7 +313,7 @@ extern "C" cudaError_t blz_kv_host_dedup_gather(blz_nvfp4_pool pool, blz_nvfp4_r
   if (pool.format != BLZ_KV_NVFP4 || out.format != BLZ_KV_NVFP4) return cudaErrorNotSupported;
   if ((pool.heads * pool.dim) % 64 != 0) return cudaErrorInvalidValue;
   const int64_t total = int64_t(rows) * max_count;
-  if (ht_cap <= 0 || (ht_cap & (ht_cap - 1)) != 0 || int64_t(ht_cap) < 2 * total || int64_t(unique_cap) < total) {
+  if (ht_cap <= 0 || (ht_cap & (ht_cap - 1)) != 0 || unique_cap <= 0 || int64_t(ht_cap) < 2 * int64_t(unique_cap)) {
     return cudaErrorInvalidValue;
   }
   cudaError_t err = cudaMemsetAsync(ht_key, 0xff, size_t(ht_cap) * sizeof(int32_t), stream);
@@ -330,7 +330,8 @@ extern "C" cudaError_t blz_kv_host_dedup_gather(blz_nvfp4_pool pool, blz_nvfp4_r
                                                                   mask, unique_slots, unique_n, unique_cap);
   blaze::kv_host_dedup_remap_kernel<<<tblocks, 256, 0, stream>>>(table, ldt, counts, rows, max_count, ht_key, ht_val,
                                                                  mask, remapped, remap_stride);
-  const int wblocks = int((total + blaze::kWarps - 1) / blaze::kWarps < 2048 ? (total + blaze::kWarps - 1) / blaze::kWarps : 2048);
+  const int64_t ubound = total < unique_cap ? total : int64_t(unique_cap);
+  const int wblocks = int((ubound + blaze::kWarps - 1) / blaze::kWarps < 2048 ? (ubound + blaze::kWarps - 1) / blaze::kWarps : 2048);
   blaze::kv_host_gather_unique_kernel<<<wblocks, 32 * blaze::kWarps, 0, stream>>>(
       pool, cache, unique_slots, unique_n, unique_cap, out, fills, fill_n, fill_cap);
   return cudaGetLastError();

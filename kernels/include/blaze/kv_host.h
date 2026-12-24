@@ -38,8 +38,9 @@ cudaError_t blz_kv_host_fill(blz_nvfp4_row_cache cache, blz_nvfp4_pool out, cons
 
 /// \brief Deduplicate selected slots across `rows` rows (each up to `max_count`, length `counts[r]`) into compact rows
 /// `[0, *unique_n)` of `out` through `cache`, remapping each `table[r * ldt + j]` to its compact index in
-/// `remapped[r * remap_stride + j]`. `ht_cap` must be a power of two >= 2 * rows * max_count, and `unique_cap` >=
-/// rows * max_count. Resets `ht_key`, `unique_n`, and `fill_n` on `stream` before running (CUDA-graph capturable).
+/// `remapped[r * remap_stride + j]`. The caller guarantees at most `unique_cap` distinct non-negative slots appear in
+/// the window (e.g. `min(seq_kv_len, rows * max_count)`), and `ht_cap` must be a power of two >= 2 * unique_cap.
+/// Resets `ht_key`, `unique_n`, and `fill_n` on `stream` before running (CUDA-graph capturable).
 cudaError_t blz_kv_host_dedup_gather(blz_nvfp4_pool pool, blz_nvfp4_row_cache cache, const int32_t* table, int64_t ldt,
                                      const int32_t* counts, int rows, int max_count, int32_t* ht_key, int32_t* ht_val,
                                      int ht_cap, int32_t* unique_slots, int32_t* unique_n, int unique_cap,

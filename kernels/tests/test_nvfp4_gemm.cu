@@ -219,6 +219,86 @@ int main() {
                 ok ? "ok" : "FAIL", relq);
     cudaFree(dx), cudaFree(xc), cudaFree(xs), cudaFree(xr), cudaFree(wc), cudaFree(ws), cudaFree(wa), cudaFree(dy);
   }
+  // Verify quantizer exactness on sparse/all-zero blocks (mirrors ReLU^2 MoE intermediates).
+  {
+    const int m = 64, k = 4096;
+    std::vector<uint16_t> x(size_t(m) * k, 0);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    for (int r = 0; r < m; ++r) {
+      if (r == 0) continue;  // completely zero row
+      for (int b = 0; b < k / 16; ++b) {
+        if ((r + b) % 4 != 0) continue;  // 75% all-zero blocks
+        for (int j = 0; j < 16; ++j) x[size_t(r) * k + b * 16 + j] = bf(std::max(0.0f, nd(rng)));
+      }
+    }
+    uint16_t* dx = dev(x);
+    uint8_t *xc, *xs;
+    float* xr;
+    check(cudaMalloc(&xc, size_t(m) * k / 2), "malloc");
+    check(cudaMalloc(&xs, size_t(m) * k / 16), "malloc");
+    check(cudaMalloc(&xr, size_t(m) * 4), "malloc");
+    check(blz_nvfp4_quant_rows(dx, k, m, k, xc, xs, xr, 0), "sparse quant");
+    check(cudaDeviceSynchronize(), "sync");
+    std::vector<uint8_t> hc(size_t(m) * k / 2), hs(size_t(m) * k / 16);
+    std::vector<float> hr(m);
+    check(cudaMemcpy(hc.data(), xc, hc.size(), cudaMemcpyDeviceToHost), "copy");
+    check(cudaMemcpy(hs.data(), xs, hs.size(), cudaMemcpyDeviceToHost), "copy");
+    check(cudaMemcpy(hr.data(), xr, m * 4, cudaMemcpyDeviceToHost), "copy");
+    int qbad = 0;
+    for (int r = 0; r < m; ++r) {
+      float amax = 0.0f;
+      for (int i = 0; i < k; ++i) amax = std::fmax(amax, std::fabs(fb(x[size_t(r) * k + i])));
+      const float s = amax > 0.0f ? amax / (6.0f * 448.0f) : 1.0f;
+      if (std::fabs(hr[r] - s) > 1e-6f * std::fmax(1.0f, s)) ++qbad;
+      for (int b = 0; b < k / 16; ++b) {
+        float bmax = 0.0f;
+        float v[16];
+        for (int j = 0; j < 16; ++j) {
+          v[j] = fb(x[size_t(r) * k + b * 16 + j]);
+          bmax = std::fmax(bmax, std::fabs(v[j]));
+        }
+        if (bmax == 0.0f) {
+          if (hs[size_t(r) * (k / 16) + b] != 0) ++qbad;
+          for (int j = 0; j < 8; ++j)
+            if (hc[size_t(r) * (k / 2) + b * 8 + j] != 0) ++qbad;
+        } else {
+          // Verify exact 4-over-6 scale & code parity against software e2m1_index reference.
+          uint8_t best_sc = 0, best_bytes[8] = {};
+          float best_err = INFINITY;
+          for (int c = 0; c < 2; ++c) {
+            const uint8_t sc = blaze::float_to_e4m3_host(bmax / ((c ? 4.0f : 6.0f) * s));
+            const float bs = blaze::e4m3_to_float(sc) * s;
+            const float inv = bs > 0.0f ? 1.0f / bs : 0.0f;
+            uint8_t bytes[8] = {};
+            float err = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+              const float sv = v[j] * inv;
+              const uint8_t code = uint8_t((sv < 0.0f ? 8 : 0) | blaze::e2m1_index(std::fabs(sv)));
+              const float d = v[j] - blaze::e2m1_value(code) * bs;
+              err = std::fma(d, d, err);
+              bytes[j / 2] |= uint8_t(code << (4 * (j & 1)));
+            }
+            if (err < best_err) {
+              best_err = err;
+              best_sc = sc;
+              std::memcpy(best_bytes, bytes, 8);
+            }
+          }
+          if (hs[size_t(r) * (k / 16) + b] != best_sc) ++qbad;
+          for (int j = 0; j < 8; ++j) {
+            const uint8_t got = hc[size_t(r) * (k / 2) + b * 8 + j];
+            const uint8_t exp = best_bytes[j];
+            // Treat -0 (0x8) and +0 (0x0) nibbles as numerically identical.
+            auto norm0 = [](uint8_t nib) { return (nib & 7) == 0 ? 0 : nib; };
+            if (norm0(got & 15) != norm0(exp & 15) || norm0(got >> 4) != norm0(exp >> 4)) ++qbad;
+          }
+        }
+      }
+    }
+    bad += qbad != 0;
+    std::printf("sparse 4096-wide 4over6 quant (75%% zero blocks): %d mismatches %s\n", qbad, qbad == 0 ? "ok" : "FAIL");
+    cudaFree(dx), cudaFree(xc), cudaFree(xs), cudaFree(xr);
+  }
   // time at prefill shapes (27B, TP 2: per-rank shards), m = 2048
   blz_gemm* gemm = nullptr;
   if (blz_gemm_create(&gemm) != 0) return 1;

@@ -696,8 +696,11 @@ struct HostKv {
     fill_n: DevBuf,
 }
 
-/// Rows of one gather into the compact pool.
+/// Rows of one gather into the compact pool (worst-case decode/verify or unbounded long context).
 const GATHER_ROWS: usize = 64;
+/// Rows of one deduplicated prefill gather when the sequence length fits in the compact pool (guarantees
+/// unique slots <= sp.kv_len <= GATHER_ROWS * QSA_TABLE_STRIDE, filling all SMs in sparse prefill).
+const PREFILL_GATHER_ROWS: usize = 512;
 
 /// Power-of-two KV length bucket used to size QSA indexer score grids without scanning up to max_model_len.
 pub(crate) fn qsa_kv_bucket(max_kv_len: usize) -> usize {
@@ -2081,7 +2084,7 @@ impl Model {
             ht_cap,
             unique_slots: DevBuf::new(crow * 4)?,
             unique_n: DevBuf::zeroed(4, s)?,
-            remapped: DevBuf::new(crow * 4)?,
+            remapped: DevBuf::new(PREFILL_GATHER_ROWS * QSA_TABLE_STRIDE * 4)?,
             fills: DevBuf::new(crow * 12)?,
             fill_n: DevBuf::zeroed(4, s)?,
         });
@@ -2140,7 +2143,9 @@ impl Model {
             let row_bytes = 2 * kv_row.codes + 2 * kv_row.scales.max(4) + 4;
             let caches = self.kv.len() * lines * row_bytes;
             let crow = GATHER_ROWS * QSA_TABLE_STRIDE;
-            let scratch = crow * (2 * kv_row.codes + 2 * kv_row.scales.max(4)) + (4 * crow + 4 * (2 * crow).next_power_of_two()) * 4;
+            let remap_elems = PREFILL_GATHER_ROWS * QSA_TABLE_STRIDE;
+            let scratch = crow * (2 * kv_row.codes + 2 * kv_row.scales.max(4))
+                + (3 * crow + remap_elems + 4 * (2 * crow).next_power_of_two()) * 4;
             caches + scratch
         } else {
             0
@@ -3634,11 +3639,17 @@ impl Model {
                                 run_multi = false;
                             }
                             // long prefill span: deduplicate selected KV slots across each window before gathering
-                            // through the row cache so shared rows cross PCIe once.
-                            for r0 in (sp.offset..sp.offset + sp.len).step_by(GATHER_ROWS) {
-                                let n = (sp.offset + sp.len - r0).min(GATHER_ROWS);
-                                let cap = (n * QSA_TABLE_STRIDE) as c_int;
-                                let win_ht_cap = (2 * n * QSA_TABLE_STRIDE).next_power_of_two().min(h.ht_cap) as c_int;
+                            // through the row cache so shared rows cross PCIe once. When the full sequence fits inside
+                            // the compact dedup buffer (<= GATHER_ROWS * QSA_TABLE_STRIDE = 131K slots), any query
+                            // window can touch at most sp.kv_len distinct slots — batch up to PREFILL_GATHER_ROWS
+                            // (512) rows so sparse prefill saturates every SM and eliminates 8x redundant re-gathers.
+                            let dedup_cap = GATHER_ROWS * QSA_TABLE_STRIDE;
+                            let dedup_rows = if sp.kv_len <= dedup_cap { PREFILL_GATHER_ROWS } else { GATHER_ROWS };
+                            for r0 in (sp.offset..sp.offset + sp.len).step_by(dedup_rows) {
+                                let n = (sp.offset + sp.len - r0).min(dedup_rows);
+                                let unique_cap = sp.kv_len.min(n * QSA_TABLE_STRIDE).min(dedup_cap).max(1);
+                                let cap = unique_cap as c_int;
+                                let win_ht_cap = (2 * unique_cap).next_power_of_two().min(h.ht_cap) as c_int;
                                 check(
                                     unsafe {
                                         sys::blz_kv_host_dedup_gather(

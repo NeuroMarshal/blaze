@@ -204,6 +204,57 @@ int run_case(int heads, int dim) {
     cudaFree(dt_d), cudaFree(dc_d), cudaFree(ht_k), cudaFree(ht_v), cudaFree(uniq), cudaFree(uniq_n), cudaFree(remap);
     cudaFree(dfills), cudaFree(dfill_n), cudaFree(ok_d), cudaFree(ov_d), cudaFree(oks_d), cudaFree(ovs_d);
   }
+  // Bounded-prefix multi-row dedup (512 rows x 128 cols = 65536 refs into <= 512 distinct physical slots).
+  {
+    const int drws = 512, dstride = 128, remap_elems = drws * dstride, ucap = 512, ht_cap = 1024;
+    std::vector<int32_t> dt_h(remap_elems, -1), dc_h(drws);
+    for (int r = 0; r < drws; ++r) {
+      dc_h[r] = 64 + (r % 65);
+      for (int j = 0; j < dc_h[r]; ++j) dt_h[r * dstride + j] = (r + j * 7) % ucap;
+    }
+    int32_t *dt_d = nullptr, *dc_d = nullptr, *ht_k = nullptr, *ht_v = nullptr, *uniq = nullptr, *uniq_n = nullptr, *remap = nullptr;
+    int32_t *dfills = nullptr, *dfill_n = nullptr;
+    uint8_t *ok_d = nullptr, *ov_d = nullptr, *oks_d = nullptr, *ovs_d = nullptr;
+    check(cudaMalloc(&dt_d, size_t(remap_elems) * 4), "dt");
+    check(cudaMalloc(&dc_d, size_t(drws) * 4), "dc");
+    check(cudaMalloc(&ht_k, size_t(ht_cap) * 4), "htk");
+    check(cudaMalloc(&ht_v, size_t(ht_cap) * 4), "htv");
+    check(cudaMalloc(&uniq, size_t(ucap) * 4), "uniq");
+    check(cudaMalloc(&uniq_n, 4), "uniqn");
+    check(cudaMalloc(&remap, size_t(remap_elems) * 4), "remap");
+    check(cudaMalloc(&dfills, size_t(ucap) * 12), "fills");
+    check(cudaMalloc(&dfill_n, 4), "filln");
+    check(cudaMalloc(&ok_d, size_t(ucap) * data_row), "ok");
+    check(cudaMalloc(&ov_d, size_t(ucap) * data_row), "ov");
+    check(cudaMalloc(&oks_d, size_t(ucap) * scale_row), "oks");
+    check(cudaMalloc(&ovs_d, size_t(ucap) * scale_row), "ovs");
+    check(cudaMemcpy(dt_d, dt_h.data(), size_t(remap_elems) * 4, cudaMemcpyHostToDevice), "cp dt");
+    check(cudaMemcpy(dc_d, dc_h.data(), size_t(drws) * 4, cudaMemcpyHostToDevice), "cp dc");
+    blz_nvfp4_pool dout{ok_d, ov_d, oks_d, ovs_d, nullptr, nullptr, heads, dim, 0};
+    check(blz_kv_host_dedup_gather(pool, cache, dt_d, dstride, dc_d, drws, dstride, ht_k, ht_v, ht_cap, uniq, uniq_n, ucap,
+                                   remap, dstride, dout, dfills, dfill_n, ucap, 0), "bounded dedup gather");
+    check(blz_kv_host_fill(cache, dout, dfills, dfill_n, ucap, 0), "bounded dedup fill");
+    int32_t un = 0;
+    check(cudaMemcpy(&un, uniq_n, 4, cudaMemcpyDeviceToHost), "cp uniqn");
+    std::vector<int32_t> remap_h(remap_elems);
+    std::vector<uint8_t> gk(size_t(un) * data_row), gks(size_t(un) * scale_row);
+    check(cudaMemcpy(remap_h.data(), remap, size_t(remap_elems) * 4, cudaMemcpyDeviceToHost), "cp remap");
+    check(cudaMemcpy(gk.data(), ok_d, gk.size(), cudaMemcpyDeviceToHost), "cp gk");
+    check(cudaMemcpy(gks.data(), oks_d, gks.size(), cudaMemcpyDeviceToHost), "cp gks");
+    int dbad = (un <= 0 || un > ucap) ? 1 : 0;
+    for (int r = 0; r < drws; ++r)
+      for (int j = 0; j < dc_h[r]; ++j) {
+        const int s = dt_h[r * dstride + j], u = remap_h[r * dstride + j];
+        if (u < 0 || u >= un || std::memcmp(&gk[size_t(u) * data_row], &hk[size_t(s) * data_row], data_row) ||
+            std::memcmp(&gks[size_t(u) * scale_row], &hks[size_t(s) * scale_row], scale_row))
+          ++dbad;
+      }
+    std::printf("bounded dedup gather (%dx%d -> <=%d): %d unique, %d mismatches %s\n", drws, dstride, ucap, un, dbad,
+                dbad ? "FAIL" : "ok");
+    bad += dbad;
+    cudaFree(dt_d), cudaFree(dc_d), cudaFree(ht_k), cudaFree(ht_v), cudaFree(uniq), cudaFree(uniq_n), cudaFree(remap);
+    cudaFree(dfills), cudaFree(dfill_n), cudaFree(ok_d), cudaFree(ov_d), cudaFree(oks_d), cudaFree(ovs_d);
+  }
   // bandwidth of gathers from host memory without the cache: 64 rows x 2048 slots of a 200k-slot pool
   {
     const int big = 200000, rws = 64, cnt = 2048;

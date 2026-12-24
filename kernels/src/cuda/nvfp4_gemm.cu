@@ -14,6 +14,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 
 #include <atomic>
@@ -30,7 +31,7 @@ constexpr int kQuantThreads = 256;
 
 __device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float(uint32_t(b) << 16); }
 
-__device__ __forceinline__ uint32_t e2m1_code(float v) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t e2m1_code(float v) {
   const uint32_t s = v < 0.0f ? 8u : 0u;
   return s | uint32_t(blaze::e2m1_index(fabsf(v)));
 }
@@ -51,6 +52,13 @@ __device__ __forceinline__ float load_block16_vec(const uint16_t* p, float (&v)[
 
 __device__ __forceinline__ void quant_store_block16(const float (&v)[16], float bmax, float s, uint8_t* codes,
                                                     uint8_t* scales, int r, int k, int blocks, int b) {
+  uint2* dst = reinterpret_cast<uint2*>(codes + int64_t(r) * (k / 2) + b * 8);
+  // Fast path for all-zero blocks (common after ReLU^2 / gated activations): bit-exact with the search below.
+  if (bmax == 0.0f) {
+    *dst = make_uint2(0, 0);
+    scales[int64_t(r) * blocks + b] = 0;
+    return;
+  }
   // four over six: the block's largest value at 6 or at 4 of the E2M1 grid (4: finer steps for the rest, the
   // largest exact), the one with the smaller squared error
   uint32_t lo = 0, hi = 0;
@@ -63,6 +71,21 @@ __device__ __forceinline__ void quant_store_block16(const float (&v)[16], float 
     const float inv = bs > 0.0f ? 1.0f / bs : 0.0f;
     uint32_t l = 0, h = 0;
     float err = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float x0 = v[2 * j], x1 = v[2 * j + 1];
+      const uint8_t pair = __nv_cvt_float2_to_fp4x2(make_float2(x0 * inv, x1 * inv), __NV_E2M1, cudaRoundNearest);
+      const __half2_raw dq_raw = __nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1);
+      const float2 dq = __half22float2(*reinterpret_cast<const __half2*>(&dq_raw));
+      const float d0 = x0 - dq.x * bs;
+      const float d1 = x1 - dq.y * bs;
+      err = fmaf(d0, d0, err);
+      err = fmaf(d1, d1, err);
+      if (j < 4) l |= uint32_t(pair) << (8 * j);
+      else h |= uint32_t(pair) << (8 * (j - 4));
+    }
+#else
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
       const uint32_t code = e2m1_code(v[j] * inv);
@@ -71,9 +94,9 @@ __device__ __forceinline__ void quant_store_block16(const float (&v)[16], float 
       if (j < 8) l |= code << (4 * j);
       else h |= code << (4 * (j - 8));
     }
+#endif
     if (err < best) best = err, lo = l, hi = h, sc = cand;
   }
-  uint2* dst = reinterpret_cast<uint2*>(codes + int64_t(r) * (k / 2) + b * 8);
   *dst = make_uint2(lo, hi);
   scales[int64_t(r) * blocks + b] = sc.__x;
 }
@@ -193,7 +216,17 @@ __global__ void __launch_bounds__(kThreads) w4a4_kernel(const uint8_t* __restric
   extern __shared__ __align__(16) uint8_t smem[];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int wm = warp >> 2, wn = warp & 3, g = lane >> 2, t = lane & 3;
-  const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+  // 2D L2-friendly tile swizzling in 8-row M-groups to maximize A/B reuse across neighboring CTAs.
+  const int grid_n = gridDim.x, grid_m = gridDim.y;
+  const int linear = blockIdx.y * grid_n + blockIdx.x;
+  constexpr int kGroupM = 8;
+  const int group_tiles = kGroupM * grid_n;
+  const int grp = linear / group_tiles;
+  const int first_m = grp * kGroupM;
+  const int gm = min(grid_m - first_m, kGroupM);
+  const int in_grp = linear % group_tiles;
+  const int m0 = (first_m + (in_grp % gm)) * BM;
+  const int n0 = (in_grp / gm) * BN;
   const int kc = k / 2, ks = k / 16, tiles = k / BK;
   auto stage = [&](int s) { return smem + s * kTileBytes; };
   auto load = [&](int kt, int s) {
@@ -332,7 +365,16 @@ __global__ void __launch_bounds__(kThreads) w4a16_kernel(const uint16_t* __restr
   extern __shared__ __align__(16) uint8_t smem[];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int wm = warp >> 2, wn = warp & 3, g = lane >> 2, t = lane & 3;
-  const int m0 = blockIdx.y * FBM, n0 = blockIdx.x * FBN;
+  const int grid_n = gridDim.x, grid_m = gridDim.y;
+  const int linear = blockIdx.y * grid_n + blockIdx.x;
+  constexpr int kGroupM = 8;
+  const int group_tiles = kGroupM * grid_n;
+  const int grp = linear / group_tiles;
+  const int first_m = grp * kGroupM;
+  const int gm = min(grid_m - first_m, kGroupM);
+  const int in_grp = linear % group_tiles;
+  const int m0 = (first_m + (in_grp % gm)) * FBM;
+  const int n0 = (in_grp / gm) * FBN;
   const int kc = k / 2, ks = k / 16, tiles = k / FBK;
   const float wscale = ldexpf(1.0f, -wshift);
   auto stage = [&](int s) { return smem + s * kFTile; };
