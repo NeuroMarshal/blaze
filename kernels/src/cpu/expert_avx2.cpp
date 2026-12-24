@@ -89,11 +89,11 @@ __attribute__((target("avx2,fma"))) inline void store_rows(__m256i even, __m256i
 
 // One row group, all columns in one pass over its units: each unit's codes are decoded once (c2 and the biased
 // c2 + 12 for both row halves) and every column's int64 accumulators live in a small L1 array, so a unit is read
-// once whatever the column count. Sparse mode walks only precomputed live blocks and prefetches only live units
-// (zero dead DDR prefetch traffic on ReLU^2 / sparse activations).
+// once whatever the column count. Sparse mode walks only precomputed live blocks/quads and prefetches only live
+// 64-byte halves (eliminating dead DDR4 traffic and AVX2 work on ReLU^2 / sparse activations).
 template <int FixedCols, bool Sparse>
 __attribute__((target("avx2,fma"))) void group_sums(const uint8_t* unit0, int blocks, const Column* cols, int count,
-                                                    int64_t* out, int row0, const uint16_t* live, int n_live) {
+                                                    int64_t* out, int row0, const LiveBlock* live, int n_live) {
   const int ncols = FixedCols ? FixedCols : count;
   const __m256i lut = _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,  //
                                        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
@@ -106,14 +106,16 @@ __attribute__((target("avx2,fma"))) void group_sums(const uint8_t* unit0, int bl
 
   const int iter_end = Sparse ? n_live : blocks;
   for (int it = 0; it < iter_end; ++it) {
-    const int b = Sparse ? int(live[it]) : it;
+    const int b = Sparse ? int(live[it].b) : it;
+    const uint8_t qmask = Sparse ? live[it].qmask : 0xFu;
     const uint8_t* unit = unit0 + size_t(b) * expert::kUnitBytes;
     const int k0 = 16 * b;
     if constexpr (Sparse) {
       if (it + 4 < n_live) {
-        const uint8_t* pf = unit0 + size_t(live[it + 4]) * expert::kUnitBytes;
-        _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(pf + 64), _MM_HINT_T0);
+        const LiveBlock nb = live[it + 4];
+        const uint8_t* pf = unit0 + size_t(nb.b) * expert::kUnitBytes;
+        if (nb.qmask & 0x3u) _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+        if (nb.qmask & 0xCu) _mm_prefetch(reinterpret_cast<const char*>(pf + 64), _MM_HINT_T0);
         _mm_prefetch(reinterpret_cast<const char*>(pf + 128), _MM_HINT_T0);
       }
     } else {
@@ -126,6 +128,9 @@ __attribute__((target("avx2,fma"))) void group_sums(const uint8_t* unit0, int bl
     }
     __m256i clo[4], chi[4], blo[4], bhi[4];
     for (int q = 0; q < 4; ++q) {
+      if constexpr (Sparse) {
+        if ((qmask & (1u << q)) == 0u) continue;
+      }
       const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(unit + 32 * q));
       clo[q] = _mm256_shuffle_epi8(lut, _mm256_and_si256(w, nib));
       chi[q] = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(w, 4), nib));
@@ -138,6 +143,9 @@ __attribute__((target("avx2,fma"))) void group_sums(const uint8_t* unit0, int bl
       const Column& col = cols[c];
       __m256i l0 = _mm256_setzero_si256(), m0 = l0, h0 = l0, l1 = l0, m1 = l0, h1 = l0;
       for (int q = 0; q < 4; ++q) {
+        if constexpr (Sparse) {
+          if ((qmask & (1u << q)) == 0u) continue;
+        }
         int32_t lw, mw, hw;
         std::memcpy(&lw, col.lo + k0 + 4 * q, 4);
         std::memcpy(&mw, col.mid + k0 + 4 * q, 4);
@@ -166,44 +174,69 @@ __attribute__((target("avx2,fma"))) void group_sums(const uint8_t* unit0, int bl
   }
 }
 
+bool live_all_dense(const LiveBlock* live, int n_live, int blocks) {
+  if (n_live != blocks) return false;
+  uint8_t all = 0xFu;
+  for (int i = 0; i < n_live; ++i) all &= live[i].qmask;
+  return all == 0xFu;
+}
+
 }  // namespace
 
-__attribute__((target("avx2,fma"))) int collect_live_blocks(const Column* cols, int ncols, int blocks, uint16_t* live) {
+int collect_live_blocks(const Column* cols, int ncols, int blocks, LiveBlock* live) {
   int n_live = 0;
   for (int b = 0; b < blocks; ++b) {
     const int k0 = 16 * b;
-    __m128i any = _mm_setzero_si128();
+    uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
     for (int c = 0; c < ncols; ++c) {
       const Column& col = cols[c];
-      any = _mm_or_si128(any, _mm_loadu_si128(reinterpret_cast<const __m128i*>(col.lo + k0)));
-      any = _mm_or_si128(any, _mm_loadu_si128(reinterpret_cast<const __m128i*>(col.mid + k0)));
-      any = _mm_or_si128(any, _mm_loadu_si128(reinterpret_cast<const __m128i*>(col.hi + k0)));
+      for (const uint8_t* p : {col.lo + k0, col.mid + k0, reinterpret_cast<const uint8_t*>(col.hi + k0)}) {
+        uint32_t t0, t1, t2, t3;
+        std::memcpy(&t0, p + 0, 4);
+        std::memcpy(&t1, p + 4, 4);
+        std::memcpy(&t2, p + 8, 4);
+        std::memcpy(&t3, p + 12, 4);
+        w0 |= t0;
+        w1 |= t1;
+        w2 |= t2;
+        w3 |= t3;
+      }
     }
-    if (!_mm_testz_si128(any, any)) live[n_live++] = uint16_t(b);
+    const uint8_t qmask = uint8_t((w0 != 0) | ((w1 != 0) << 1) | ((w2 != 0) << 2) | ((w3 != 0) << 3));
+    if (qmask != 0) live[n_live++] = {uint16_t(b), qmask, 0};
   }
   return n_live;
 }
 
-__attribute__((target("avx2,fma"))) int collect_live_blocks_q8(const QColumn* cols, int ncols, int blocks,
-                                                               uint16_t* live) {
+int collect_live_blocks_q8(const QColumn* cols, int ncols, int blocks, LiveBlock* live) {
   int n_live = 0;
   for (int b = 0; b < blocks; ++b) {
     const int k0 = 16 * b;
-    __m128i any = _mm_setzero_si128();
+    uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
     for (int c = 0; c < ncols; ++c) {
-      any = _mm_or_si128(any, _mm_loadu_si128(reinterpret_cast<const __m128i*>(cols[c].q + k0)));
+      const int8_t* p = cols[c].q + k0;
+      uint32_t t0, t1, t2, t3;
+      std::memcpy(&t0, p + 0, 4);
+      std::memcpy(&t1, p + 4, 4);
+      std::memcpy(&t2, p + 8, 4);
+      std::memcpy(&t3, p + 12, 4);
+      w0 |= t0;
+      w1 |= t1;
+      w2 |= t2;
+      w3 |= t3;
     }
-    if (!_mm_testz_si128(any, any)) live[n_live++] = uint16_t(b);
+    const uint8_t qmask = uint8_t((w0 != 0) | ((w1 != 0) << 1) | ((w2 != 0) << 2) | ((w3 != 0) << 3));
+    if (qmask != 0) live[n_live++] = {uint16_t(b), qmask, 0};
   }
   return n_live;
 }
 
 void row_sums_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const Column* cols, int ncols, int64_t* out,
-                   const uint16_t* live, int n_live) {
-  uint16_t stack_live[1024];
-  std::vector<uint16_t> heap_live;
+                   const LiveBlock* live, int n_live) {
+  LiveBlock stack_live[1024];
+  std::vector<LiveBlock> heap_live;
   if (live == nullptr || n_live < 0) {
-    uint16_t* buf = blocks <= 1024 ? stack_live : (heap_live.resize(size_t(blocks)), heap_live.data());
+    LiveBlock* buf = blocks <= 1024 ? stack_live : (heap_live.resize(size_t(blocks)), heap_live.data());
     n_live = collect_live_blocks(cols, ncols, blocks, buf);
     live = buf;
   }
@@ -211,7 +244,7 @@ void row_sums_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const Colu
     std::memset(out + size_t(16 * g0) * ncols, 0, size_t(16 * (g1 - g0)) * ncols * sizeof(int64_t));
     return;
   }
-  if (n_live < blocks) {
+  if (!live_all_dense(live, n_live, blocks)) {
     const auto group = ncols == 1 ? group_sums<1, true> : ncols == 2 ? group_sums<2, true> :
                        ncols == 3 ? group_sums<3, true> : ncols == 4 ? group_sums<4, true> : group_sums<0, true>;
     for (int g = g0; g < g1; ++g)
@@ -283,7 +316,7 @@ namespace {
 
 template <int FixedCols, bool Sparse>
 __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int blocks, const QColumn* cols,
-                                                       int count, int64_t* out, int row0, const uint16_t* live,
+                                                       int count, int64_t* out, int row0, const LiveBlock* live,
                                                        int n_live) {
   const int ncols = FixedCols ? FixedCols : count;
   const __m256i lut = _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,  //
@@ -298,14 +331,16 @@ __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int
     __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0;
     const QColumn& col = cols[0];
     for (int it = 0; it < iter_end; ++it) {
-      const int b = Sparse ? int(live[it]) : it;
+      const int b = Sparse ? int(live[it].b) : it;
+      const uint8_t qmask = Sparse ? live[it].qmask : 0xFu;
       const uint8_t* unit = unit0 + size_t(b) * expert::kUnitBytes;
       const int k0 = 16 * b;
       if constexpr (Sparse) {
         if (it + 4 < n_live) {
-          const uint8_t* pf = unit0 + size_t(live[it + 4]) * expert::kUnitBytes;
-          _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
-          _mm_prefetch(reinterpret_cast<const char*>(pf + 64), _MM_HINT_T0);
+          const LiveBlock nb = live[it + 4];
+          const uint8_t* pf = unit0 + size_t(nb.b) * expert::kUnitBytes;
+          if (nb.qmask & 0x3u) _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+          if (nb.qmask & 0xCu) _mm_prefetch(reinterpret_cast<const char*>(pf + 64), _MM_HINT_T0);
           _mm_prefetch(reinterpret_cast<const char*>(pf + 128), _MM_HINT_T0);
         }
       } else {
@@ -318,6 +353,9 @@ __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int
       }
       __m256i p0 = _mm256_setzero_si256(), p1 = p0;
       for (int q = 0; q < 4; ++q) {
+        if constexpr (Sparse) {
+          if ((qmask & (1u << q)) == 0u) continue;
+        }
         const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(unit + 32 * q));
         const __m256i clo = _mm256_shuffle_epi8(lut, _mm256_and_si256(w, nib));
         const __m256i chi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(w, 4), nib));
@@ -342,14 +380,16 @@ __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int
   for (int c = 0; c < ncols; ++c)
     for (auto& a : acc[c]) a = _mm256_setzero_si256();
   for (int it = 0; it < iter_end; ++it) {
-    const int b = Sparse ? int(live[it]) : it;
+    const int b = Sparse ? int(live[it].b) : it;
+    const uint8_t qmask = Sparse ? live[it].qmask : 0xFu;
     const uint8_t* unit = unit0 + size_t(b) * expert::kUnitBytes;
     const int k0 = 16 * b;
     if constexpr (Sparse) {
       if (it + 4 < n_live) {
-        const uint8_t* pf = unit0 + size_t(live[it + 4]) * expert::kUnitBytes;
-        _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(pf + 64), _MM_HINT_T0);
+        const LiveBlock nb = live[it + 4];
+        const uint8_t* pf = unit0 + size_t(nb.b) * expert::kUnitBytes;
+        if (nb.qmask & 0x3u) _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+        if (nb.qmask & 0xCu) _mm_prefetch(reinterpret_cast<const char*>(pf + 64), _MM_HINT_T0);
         _mm_prefetch(reinterpret_cast<const char*>(pf + 128), _MM_HINT_T0);
       }
     } else {
@@ -362,6 +402,9 @@ __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int
     }
     __m256i clo[4], chi[4], alo[4], ahi[4];
     for (int q = 0; q < 4; ++q) {
+      if constexpr (Sparse) {
+        if ((qmask & (1u << q)) == 0u) continue;
+      }
       const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(unit + 32 * q));
       clo[q] = _mm256_shuffle_epi8(lut, _mm256_and_si256(w, nib));
       chi[q] = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(w, 4), nib));
@@ -374,6 +417,9 @@ __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int
       const QColumn& col = cols[c];
       __m256i p0 = _mm256_setzero_si256(), p1 = p0;
       for (int q = 0; q < 4; ++q) {
+        if constexpr (Sparse) {
+          if ((qmask & (1u << q)) == 0u) continue;
+        }
         int32_t qw;
         std::memcpy(&qw, col.q + k0 + 4 * q, 4);
         const __m256i xq = _mm256_set1_epi32(qw);
@@ -395,11 +441,11 @@ __attribute__((target("avx2,fma"))) void group_sums_q8(const uint8_t* unit0, int
 }  // namespace
 
 void row_sums_q8_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const QColumn* cols, int ncols, int64_t* out,
-                      const uint16_t* live, int n_live) {
-  uint16_t stack_live[1024];
-  std::vector<uint16_t> heap_live;
+                      const LiveBlock* live, int n_live) {
+  LiveBlock stack_live[1024];
+  std::vector<LiveBlock> heap_live;
   if (live == nullptr || n_live < 0) {
-    uint16_t* buf = blocks <= 1024 ? stack_live : (heap_live.resize(size_t(blocks)), heap_live.data());
+    LiveBlock* buf = blocks <= 1024 ? stack_live : (heap_live.resize(size_t(blocks)), heap_live.data());
     n_live = collect_live_blocks_q8(cols, ncols, blocks, buf);
     live = buf;
   }
@@ -407,7 +453,7 @@ void row_sums_q8_avx2(const uint8_t* matrix, int blocks, int g0, int g1, const Q
     std::memset(out + size_t(16 * g0) * ncols, 0, size_t(16 * (g1 - g0)) * ncols * sizeof(int64_t));
     return;
   }
-  if (n_live < blocks) {
+  if (!live_all_dense(live, n_live, blocks)) {
     const auto group = ncols == 1 ? group_sums_q8<1, true> : ncols == 2 ? group_sums_q8<2, true> :
                        ncols == 3 ? group_sums_q8<3, true> : ncols == 4 ? group_sums_q8<4, true> : group_sums_q8<0, true>;
     for (int g = g0; g < g1; ++g)

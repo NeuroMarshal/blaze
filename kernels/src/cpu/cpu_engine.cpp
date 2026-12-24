@@ -64,7 +64,7 @@ struct Engine::Job {
     xq_shift = aligned_array<uint8_t>(size_t(kMaxCols) * (geo.hidden / 16));
     hq = aligned_array<int8_t>(size_t(BLZ_MAIL_ITEMS) * I);
     hq_shift = aligned_array<uint8_t>(size_t(BLZ_MAIL_ITEMS) * (I / 16));
-    down_live = aligned_array<uint16_t>(size_t(BLZ_MAIL_ITEMS) * size_t(geo.d_blocks()));
+    down_live = aligned_array<LiveBlock>(size_t(BLZ_MAIL_ITEMS) * size_t(geo.d_blocks()));
     uint8_t* p = h_mem;
     for (int i = 0; i < BLZ_MAIL_ITEMS; ++i) {
       ColumnBuffer& b = h_bufs[i];
@@ -121,7 +121,7 @@ struct Engine::Job {
   uint8_t* xq_shift;                // [col][H / 16]
   int8_t* hq;                       // [item][col][I]
   uint8_t* hq_shift;                // [item][col][I / 16]
-  uint16_t* down_live;              // [item][d_blocks]: precomputed non-zero block indices for W2
+  LiveBlock* down_live;             // [item][d_blocks]: precomputed active blocks & quad masks for W2
   int down_n_live[BLZ_MAIL_ITEMS];  // live block count per item for W2
   Clock::time_point t_start{};
 };
@@ -931,7 +931,7 @@ void Engine::run_tasks(Job& job, int index) {
         else push_down(job.down_lock_def, job.down_tail_def, job.down_def, item, down_per_item);
       }
     } else {
-      const uint16_t* live = job.down_live + size_t(item) * geo.d_blocks();
+      const LiveBlock* live = job.down_live + size_t(item) * geo.d_blocks();
       const int n_live = job.down_n_live[item];
       for (int c = 0; c < it.ncols; ++c) cols[c] = job.h_bufs[size_t(it.route0) + c].view();
       if (cfg_.fast_min_cols > 0 && it.ncols >= cfg_.fast_min_cols) {

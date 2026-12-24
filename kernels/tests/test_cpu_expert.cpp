@@ -191,7 +191,7 @@ static void test_sparse_live() {
   const uint8_t* w2 = rec.data() + geo.gu_bytes();
   const int blocks = geo.d_blocks(), G = geo.d_groups();
   int bad_exact = 0, bad_q8 = 0;
-  for (int pattern : {0, 1, 2}) {  // 0: all-zero, 1: 80% zero ReLU^2, 2: disjoint non-zero blocks across columns
+  for (int pattern : {0, 1, 2, 3}) {  // 0: all-zero, 1: 80% zero blocks, 2: disjoint multi-col, 3: 82% element-level ReLU^2 sparsity
     for (int ncols : {1, 2, 4, 8}) {
       std::vector<std::vector<uint16_t>> hs(ncols, std::vector<uint16_t>(geo.inter, 0));
       std::vector<cpu::ColumnBuffer> bufs(ncols);
@@ -212,6 +212,10 @@ static void test_sparse_live() {
             auto block_vals = random_column(16, rng);
             std::copy(block_vals.begin(), block_vals.end(), hs[c].begin() + 16 * b);
           }
+        } else if (pattern == 3) {
+          auto vals = random_column(geo.inter, rng);
+          for (int j = 0; j < geo.inter; ++j)
+            if (rng() % 100 < 18) hs[c][j] = vals[j];  // ~82% element-level ReLU^2 sparsity (partial quad zeros!)
         }
         uint8_t* p = mem[c].data();
         bufs[c].lo = p, bufs[c].mid = p + geo.inter, bufs[c].hi = reinterpret_cast<int8_t*>(p + 2 * geo.inter);
@@ -221,7 +225,7 @@ static void test_sparse_live() {
         cpu::quantize_column_q8(cols[c], geo.inter, q[c].data(), sh[c].data());
         qcols[c] = {q[c].data(), sh[c].data()};
       }
-      std::vector<uint16_t> live(blocks), live_q8(blocks);
+      std::vector<cpu::LiveBlock> live(blocks), live_q8(blocks);
       const int nl = cpu::collect_live_blocks(cols.data(), ncols, blocks, live.data());
       const int nlq = cpu::collect_live_blocks_q8(qcols.data(), ncols, blocks, live_q8.data());
       std::vector<int64_t> ref(size_t(G) * 16 * ncols), got(ref.size()), q_auto(ref.size()), q_live(ref.size());
@@ -233,7 +237,8 @@ static void test_sparse_live() {
       for (size_t i = 0; i < ref.size(); ++i) bad_q8 += (q_auto[i] != q_live[i]);
     }
   }
-  std::printf("sparse live-block W2 (H=768 I=4096, 0%%/80%%/disjoint): exact %d, q8 %d diffs\n", bad_exact, bad_q8);
+  std::printf("sparse quad-level W2 (H=768 I=4096, 0%%/80%%blk/disjoint/82%%elem): exact %d, q8 %d diffs\n",
+              bad_exact, bad_q8);
   if (bad_exact || bad_q8) ++g_fail;
 }
 
