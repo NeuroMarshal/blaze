@@ -869,6 +869,9 @@ unsafe extern "C" {
     pub fn blz_stream_write_read_rmsnorm(streams:*mut bf16, update:*const bf16, w_coeff:*const f32,
         r_coeff:*const f32, norm_w:*const bf16, eps:f32, t:i32, c:i32, h:i32, round_mx:i32, out:*mut bf16,
         s:cudaStream_t)->cudaError_t;
+    pub fn blz_stream_write_read_rmsnorm_mxfp8(streams:*mut bf16, update:*const bf16, w_coeff:*const f32,
+        r_coeff:*const f32, norm_w:*const bf16, eps:f32, t:i32, c:i32, h:i32, codes:*mut u8, scales:*mut u8,
+        s:cudaStream_t)->cudaError_t;
     pub fn blz_stream_read2_rmsnorm(streams:*const bf16, r1_coeff:*const f32, norm1_w:*const bf16,
         r2_coeff:*const f32, norm2_w:*const bf16, eps:f32, t:i32, c:i32, h:i32, out1:*mut bf16, out2:*mut bf16,
         s:cudaStream_t)->cudaError_t;
@@ -883,6 +886,11 @@ unsafe extern "C" {
         workspace:*mut c_void,workspace_bytes:usize,s:cudaStream_t)->cudaError_t;
     pub fn blz_clamped_relu2(x:*mut bf16,t:i32,h:i32,cap:f32,s:cudaStream_t)->cudaError_t;
     pub fn blz_clamped_relu2_mx(x:*mut bf16,t:i32,h:i32,cap:f32,s:cudaStream_t)->cudaError_t;
+    pub fn blz_clamped_relu2_to_mxfp8(x:*const bf16,t:i32,h:i32,cap:f32,codes:*mut u8,scales:*mut u8,s:cudaStream_t)->cudaError_t;
+    pub fn blz_rmsnorm_to_mxfp8(x:*const bf16,residual:*mut bf16,w:*const bf16,eps:f32,rows:i32,dim:i32,zero_centered:i32,
+        codes:*mut u8,scales:*mut u8,s:cudaStream_t)->cudaError_t;
+    pub fn blz_silu_mul_to_mxfp8(gate:*const bf16,ld_gate:i64,up:*const bf16,ld_up:i64,rows:i32,n:i32,
+        codes:*mut u8,scales:*mut u8,s:cudaStream_t)->cudaError_t;
     pub fn blz_gate_silu(x:*mut bf16,gate:*const bf16,ld:i32,t:i32,h:i32,s:cudaStream_t)->cudaError_t;
     pub fn blz_round_mxfp8(x:*mut bf16,n:i32,s:cudaStream_t)->cudaError_t;
 }

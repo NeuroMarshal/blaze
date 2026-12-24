@@ -4167,14 +4167,25 @@ impl Model {
                 }
                 shared.gu.run(&self.lin, w.normed.ptr(), h, t, w.gu.ptr(), gu_ld, s)?;
                 let up: *const u16 = w.gu.at(shared_intermediate);
-                check(
-                    unsafe {
-                        sys::blz_silu_mul(w.gu.ptr(), gu_ld as i64, up, gu_ld as i64, t as c_int, shared_intermediate as c_int,
-                                          w.shared_act.ptr(), s.0)
-                    },
-                    "silu_mul",
-                )?;
-                shared.down.run(&self.lin, w.shared_act.ptr(), shared_intermediate, t, w.shared.ptr(), h, s)?;
+                if let Some((xc, xs)) = shared.down.mxfp8_prequant_buf(&self.lin, t) {
+                    check(
+                        unsafe {
+                            sys::blz_silu_mul_to_mxfp8(w.gu.ptr(), gu_ld as i64, up, gu_ld as i64, t as c_int,
+                                                       shared_intermediate as c_int, xc, xs, s.0)
+                        },
+                        "silu_mul -> MXFP8",
+                    )?;
+                    shared.down.run_mxfp8_prequant(&self.lin, xc, xs, t, w.shared.ptr(), h, s)?;
+                } else {
+                    check(
+                        unsafe {
+                            sys::blz_silu_mul(w.gu.ptr(), gu_ld as i64, up, gu_ld as i64, t as c_int, shared_intermediate as c_int,
+                                              w.shared_act.ptr(), s.0)
+                        },
+                        "silu_mul",
+                    )?;
+                    shared.down.run(&self.lin, w.shared_act.ptr(), shared_intermediate, t, w.shared.ptr(), h, s)?;
+                }
                 if split {
                     self.moe_forward_end(*expert_slot, t, w.weights.ptr(), w.moe_out.ptr())?;
                 }
@@ -4195,11 +4206,19 @@ impl Model {
                 let inter = gu.n / 2;
                 gu.run(&self.lin, w.normed.ptr(), h, t, w.proj.ptr(), gu.n, s)?;
                 let up: *const u16 = w.proj.at(inter);
-                check(
-                    unsafe { sys::blz_silu_mul(w.proj.ptr(), gu.n as i64, up, gu.n as i64, t as c_int, inter as c_int, w.shared_act.ptr(), s.0) },
-                    "silu_mul",
-                )?;
-                down.run(&self.lin, w.shared_act.ptr(), inter, t, w.x.ptr(), h, s)?;
+                if let Some((xc, xs)) = down.mxfp8_prequant_buf(&self.lin, t) {
+                    check(
+                        unsafe { sys::blz_silu_mul_to_mxfp8(w.proj.ptr(), gu.n as i64, up, gu.n as i64, t as c_int, inter as c_int, xc, xs, s.0) },
+                        "silu_mul -> MXFP8",
+                    )?;
+                    down.run_mxfp8_prequant(&self.lin, xc, xs, t, w.x.ptr(), h, s)?;
+                } else {
+                    check(
+                        unsafe { sys::blz_silu_mul(w.proj.ptr(), gu.n as i64, up, gu.n as i64, t as c_int, inter as c_int, w.shared_act.ptr(), s.0) },
+                        "silu_mul",
+                    )?;
+                    down.run(&self.lin, w.shared_act.ptr(), inter, t, w.x.ptr(), h, s)?;
+                }
                 if let Some(next) = self.visits.get(vi + 1) {
                     self.prefetch(self.layers[next.weight].mixer.projections()[0], t)?;
                 }

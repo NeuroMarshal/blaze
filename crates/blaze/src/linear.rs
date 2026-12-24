@@ -797,6 +797,46 @@ impl Linear {
         self.parts.iter().filter(|p| !matches!(p.store, Store::Bf16(_))).map(|p| p.n * self.k).max().unwrap_or(0)
     }
 
+    /// If every part of this `Linear` will execute `m` rows via native SM120a MXFP8 GEMM in one scratch-resident pass,
+    /// return `(codes, scales)` scratch pointers so a fused producer (RMSNorm / ReLU² / SiLU*up) can quantize directly
+    /// into scratch without an intermediate BF16 round-trip.
+    pub fn mxfp8_prequant_buf(&self, ctx: &LinCtx, m: usize) -> Option<(*mut u8, *mut u8)> {
+        if m <= sys::BLZ_MXFP8_MMA_MAX_ROWS || self.k % 64 != 0 || self.parts.is_empty() {
+            return None;
+        }
+        if !self.parts.iter().all(|p| matches!(p.store, Store::Mxfp8 { .. }) && ctx.use_mxfp8_gemm(p.n, self.k)) {
+            return None;
+        }
+        let xc_bytes = (m * self.k).next_multiple_of(256);
+        let xs_bytes = m * (self.k / 32);
+        if xc_bytes + xs_bytes > ctx.scratch_elems * 2 {
+            return None;
+        }
+        let xc = ctx.scratch.cast::<u8>();
+        let xs = unsafe { xc.add(xc_bytes) };
+        Some((xc, xs))
+    }
+
+    /// Execute all native MXFP8 parts from pre-quantized `(xc, xs)` produced into `mxfp8_prequant_buf`.
+    pub fn run_mxfp8_prequant(&self, ctx: &LinCtx, xc: *const u8, xs: *const u8, m: usize, out: *mut u16, ldo: usize,
+                              s: &Stream) -> Result<()> {
+        let _ = ctx;
+        for p in &self.parts {
+            let Store::Mxfp8 { codes, scales } = &p.store else {
+                bail!("run_mxfp8_prequant called on non-MXFP8 part");
+            };
+            let o = unsafe { out.add(p.col) };
+            check(
+                unsafe {
+                    sys::blz_mxfp8_gemm(xc, xs, codes.ptr(), scales.ptr(), o, ldo as i64, m as c_int, p.n as c_int,
+                                        self.k as c_int, s.0)
+                },
+                "blz_mxfp8_gemm",
+            )?;
+        }
+        Ok(())
+    }
+
     /// out[m, 0..n] (row stride ldo) = x[m, 0..k] (row stride ldx) . W^T.
     pub fn run(&self, ctx: &LinCtx, x: *const u16, ldx: usize, m: usize, out: *mut u16, ldo: usize, s: &Stream) -> Result<()> {
         let k = self.k;

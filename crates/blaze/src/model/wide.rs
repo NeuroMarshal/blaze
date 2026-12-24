@@ -494,16 +494,50 @@ impl Wide {
             Mlp::Moe { shared: Some(shared), .. } => (&shared.gu, &shared.down),
             _ => bail!("missing wide FFN projections"),
         };
-        // Fused seam: mixer stream_write + ffn stream_read + ffn RMSNorm + MXFP8 activation rounding in one kernel.
-        self.mixer.update_and_read(m, t, &ffn.read, true)?;
-        up.run(&m.lin, w.normed.ptr(), h, t, w.shared_act.ptr(), up.n, s)?;
-        check(
-            unsafe {
-                sys::blz_clamped_relu2_mx(w.shared_act.ptr(), t as i32, up.n as i32, self.cap, s.0)
-            },
-            "clamped ReLU squared + MXFP8",
-        )?;
-        down.run(&m.lin, w.shared_act.ptr(), up.n, t, w.x.ptr(), h, s)?;
+        // Fused seam: mixer stream_write + ffn stream_read + ffn RMSNorm + MXFP8 (directly to scratch when `up`
+        // runs native MXFP8 GEMM, eliminating the intermediate BF16 round-trip and separate quant launch).
+        if let Some((xc, xs)) = up.mxfp8_prequant_buf(&m.lin, t) {
+            check(
+                unsafe {
+                    sys::blz_stream_write_read_rmsnorm_mxfp8(
+                        w.streams.as_ref().unwrap().ptr(),
+                        w.x.ptr(),
+                        self.mixer.write.ptr(),
+                        ffn.read.factors.ptr(),
+                        ffn.read.norm.ptr(),
+                        m.cfg.rms_eps,
+                        t as i32,
+                        self.mixer.read.count as i32,
+                        h as i32,
+                        xc,
+                        xs,
+                        s.0,
+                    )
+                },
+                "wide residual update + read + RMSNorm -> MXFP8",
+            )?;
+            up.run_mxfp8_prequant(&m.lin, xc, xs, t, w.shared_act.ptr(), up.n, s)?;
+        } else {
+            self.mixer.update_and_read(m, t, &ffn.read, true)?;
+            up.run(&m.lin, w.normed.ptr(), h, t, w.shared_act.ptr(), up.n, s)?;
+        }
+        if let Some((xc, xs)) = down.mxfp8_prequant_buf(&m.lin, t) {
+            check(
+                unsafe {
+                    sys::blz_clamped_relu2_to_mxfp8(w.shared_act.ptr(), t as i32, up.n as i32, self.cap, xc, xs, s.0)
+                },
+                "clamped ReLU squared -> MXFP8",
+            )?;
+            down.run_mxfp8_prequant(&m.lin, xc, xs, t, w.x.ptr(), h, s)?;
+        } else {
+            check(
+                unsafe {
+                    sys::blz_clamped_relu2_mx(w.shared_act.ptr(), t as i32, up.n as i32, self.cap, s.0)
+                },
+                "clamped ReLU squared + MXFP8",
+            )?;
+            down.run(&m.lin, w.shared_act.ptr(), up.n, t, w.x.ptr(), h, s)?;
+        }
         if let Some(r) = &self.routed {
             if let Some(slot) = moe_split {
                 m.moe_forward_end(slot, t, w.weights.ptr(), w.moe_out.ptr())?;
@@ -511,23 +545,44 @@ impl Wide {
                 let latent = w.moe_latent.as_ref().unwrap();
                 m.moe_forward(slot, latent.ptr(), t, w.ids.ptr(), w.weights.ptr(), w.moe_out.ptr())?;
             }
-            check(
-                unsafe {
-                    sys::blz_rmsnorm(
-                        w.moe_out.ptr(),
-                        null_mut(),
-                        r.norm.ptr(),
-                        m.cfg.rms_eps,
-                        t as i32,
-                        r.up.k as i32,
-                        0,
-                        w.normed.ptr(),
-                        s.0,
-                    )
-                },
-                "latent RMSNorm",
-            )?;
-            r.up.run(&m.lin, w.normed.ptr(), r.up.k, t, w.shared.ptr(), h, s)?;
+            if let Some((xc, xs)) = r.up.mxfp8_prequant_buf(&m.lin, t) {
+                check(
+                    unsafe {
+                        sys::blz_rmsnorm_to_mxfp8(
+                            w.moe_out.ptr(),
+                            null_mut(),
+                            r.norm.ptr(),
+                            m.cfg.rms_eps,
+                            t as i32,
+                            r.up.k as i32,
+                            0,
+                            xc,
+                            xs,
+                            s.0,
+                        )
+                    },
+                    "latent RMSNorm -> MXFP8",
+                )?;
+                r.up.run_mxfp8_prequant(&m.lin, xc, xs, t, w.shared.ptr(), h, s)?;
+            } else {
+                check(
+                    unsafe {
+                        sys::blz_rmsnorm(
+                            w.moe_out.ptr(),
+                            null_mut(),
+                            r.norm.ptr(),
+                            m.cfg.rms_eps,
+                            t as i32,
+                            r.up.k as i32,
+                            0,
+                            w.normed.ptr(),
+                            s.0,
+                        )
+                    },
+                    "latent RMSNorm",
+                )?;
+                r.up.run(&m.lin, w.normed.ptr(), r.up.k, t, w.shared.ptr(), h, s)?;
+            }
             check(
                 unsafe { sys::blz_add(w.x.ptr(), w.shared.ptr(), (t * h) as i64, w.x.ptr(), s.0) },
                 "shared plus routed",

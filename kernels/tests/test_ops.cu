@@ -13,6 +13,7 @@
 #include <random>
 #include <vector>
 
+#include "blaze/fp8_linear.h"
 #include "blaze/ops.h"
 #include "blaze/vision.h"
 
@@ -744,7 +745,45 @@ static void test_wide_seam() {
   CHECK_CUDA(blz_clamped_relu2_mx(da_fus.p, T, 4096, 16.0f, 0));
   const int bad_act = da_ref.down() != da_fus.down();
   EXPECT(bad_act == 0, "clamped_relu2_mx: mismatched");
-  std::printf("wide fused seams: streams bit-exact, write_read_rmsnorm rel=%.2e, read_rmsnorm rel=%.2e, read2 bit-exact, relu2_mx bit-exact\n", err_wrm, err_rm);
+
+  // Fused MXFP8 epilogues: verify bit-exact codes & scales vs unfused single-pass (op -> blz_mxfp8_quant_rows).
+  {
+    Dev<uint8_t> c_ref(T * 4096), s_ref(T * 4096 / 32), c_fus(T * 4096), s_fus(T * 4096 / 32);
+    Dev<uint16_t> da_orig(act_in), da_plain(act_in);
+    CHECK_CUDA(blz_clamped_relu2(da_plain.p, T, 4096, 16.0f, 0));
+    CHECK_CUDA(blz_mxfp8_quant_rows(da_plain.p, 4096, T, 4096, c_ref.p, s_ref.p, 0));
+    CHECK_CUDA(blz_clamped_relu2_to_mxfp8(da_orig.p, T, 4096, 16.0f, c_fus.p, s_fus.p, 0));
+    EXPECT(c_ref.down() == c_fus.down() && s_ref.down() == s_fus.down(), "clamped_relu2_to_mxfp8: mismatched");
+  }
+  {
+    Dev<uint16_t> ds_plain(streams), ds_mx(streams), dout_plain(T * H);
+    Dev<uint8_t> c_ref(T * H), s_ref(T * H / 32), c_fus(T * H), s_fus(T * H / 32);
+    CHECK_CUDA(blz_stream_write_read_rmsnorm(ds_plain.p, du.p, dwc.p, drc.p, dnw.p, eps, T, C, H, 0, dout_plain.p, 0));
+    CHECK_CUDA(blz_mxfp8_quant_rows(dout_plain.p, H, T, H, c_ref.p, s_ref.p, 0));
+    CHECK_CUDA(blz_stream_write_read_rmsnorm_mxfp8(ds_mx.p, du.p, dwc.p, drc.p, dnw.p, eps, T, C, H, c_fus.p, s_fus.p, 0));
+    EXPECT(ds_plain.down() == ds_mx.down(), "stream_write_read_rmsnorm_mxfp8: streams mismatched");
+    EXPECT(c_ref.down() == c_fus.down() && s_ref.down() == s_fus.down(), "stream_write_read_rmsnorm_mxfp8: mx mismatched");
+  }
+  {
+    auto g_in = rand_bf(T * 2048, 1.5f), u_in = rand_bf(T * 2048, 1.5f);
+    Dev<uint16_t> dg(g_in), dup(u_in), dsm(T * 2048);
+    Dev<uint8_t> c_ref(T * 2048), s_ref(T * 2048 / 32), c_fus(T * 2048), s_fus(T * 2048 / 32);
+    CHECK_CUDA(blz_silu_mul(dg.p, 2048, dup.p, 2048, T, 2048, dsm.p, 0));
+    CHECK_CUDA(blz_mxfp8_quant_rows(dsm.p, 2048, T, 2048, c_ref.p, s_ref.p, 0));
+    CHECK_CUDA(blz_silu_mul_to_mxfp8(dg.p, 2048, dup.p, 2048, T, 2048, c_fus.p, s_fus.p, 0));
+    EXPECT(c_ref.down() == c_fus.down() && s_ref.down() == s_fus.down(), "silu_mul_to_mxfp8: mismatched");
+  }
+  {
+    auto x_in = rand_bf(T * H, 1.5f), r_in = rand_bf(T * H, 1.0f);
+    Dev<uint16_t> dx(x_in), dr1(r_in), dr2(r_in), dn(T * H);
+    Dev<uint8_t> c_ref(T * H), s_ref(T * H / 32), c_fus(T * H), s_fus(T * H / 32);
+    CHECK_CUDA(blz_rmsnorm(dx.p, dr1.p, dnw.p, eps, T, H, 1, dn.p, 0));
+    CHECK_CUDA(blz_mxfp8_quant_rows(dn.p, H, T, H, c_ref.p, s_ref.p, 0));
+    CHECK_CUDA(blz_rmsnorm_to_mxfp8(dx.p, dr2.p, dnw.p, eps, T, H, 1, c_fus.p, s_fus.p, 0));
+    EXPECT(dr1.down() == dr2.down(), "rmsnorm_to_mxfp8: residual mismatched");
+    EXPECT(c_ref.down() == c_fus.down() && s_ref.down() == s_fus.down(), "rmsnorm_to_mxfp8: mx mismatched");
+  }
+  std::printf("wide fused seams + MXFP8 epilogues: bit-exact (write_read_rmsnorm rel=%.2e, read_rmsnorm rel=%.2e)\n", err_wrm, err_rm);
 }
 
 int main() {

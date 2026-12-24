@@ -3,6 +3,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cuda_fp8.h>
 #include <math_constants.h>
 
 #include <cfloat>
@@ -78,6 +79,105 @@ __global__ void __launch_bounds__(kNormThreads) rmsnorm_kernel(const uint16_t* _
   for (int i = threadIdx.x; i < dim; i += kNormThreads) {
     const float wi = zero_centered ? 1.0f + bf(w[i]) : bf(w[i]);
     out[row * dim + i] = to_bf(h[i] * inv * wi);
+  }
+}
+
+__device__ __forceinline__ void ops_mx_quant8_group4(const float (&v)[8], float peak, uint2& out_codes, uint8_t& out_e) {
+  peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
+  peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
+  const unsigned bits = __float_as_uint(peak * (1.0f / 448.0f));
+  unsigned e = bits >> 23;
+  const unsigned mant = bits & 0x7fffffu;
+  e = min(254u, e + unsigned(mant && (e || mant > 0x400000u)));
+  const float inv = peak == 0.0f ? 0.0f : (e == 254u ? exp2f(-127.0f) : __uint_as_float((254u - e) << 23));
+  uint32_t lo = 0, hi = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    lo |= uint32_t(__nv_fp8_e4m3(v[i] * inv).__x) << (8 * i);
+    hi |= uint32_t(__nv_fp8_e4m3(v[i + 4] * inv).__x) << (8 * i);
+  }
+  out_codes = make_uint2(lo, hi);
+  out_e = uint8_t(e);
+}
+
+// Vectorized fused RMSNorm -> MXFP8 (4 threads x 8 elements = 32-element OCP MXFP8 block).
+template <bool UseReg>
+__global__ void __launch_bounds__(kNormThreads) rmsnorm_to_mxfp8_kernel(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ residual, const uint16_t* __restrict__ w, float eps, int dim,
+    int zero_centered, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
+  __shared__ float red[kNormThreads / 32];
+  extern __shared__ float sm[];
+  const int64_t row = blockIdx.x;
+  const int sub = threadIdx.x & 3;
+  const int blk_in_cta = threadIdx.x >> 2;
+  const int nblk = dim >> 5;
+  float reg[UseReg ? 4 : 1][8];
+  float ss = 0.0f;
+  int it = 0;
+  for (int base_blk = 0; base_blk < nblk; base_blk += 64, ++it) {
+    const int blk = base_blk + blk_in_cta;
+    if (blk < nblk) {
+      const int col = (blk << 5) + (sub << 3);
+      const uint4 ux = *reinterpret_cast<const uint4*>(x + row * dim + col);
+      const uint32_t wx[4] = {ux.x, ux.y, ux.z, ux.w};
+      uint32_t wr[4] = {};
+      if (residual) {
+        const uint4 ur = *reinterpret_cast<const uint4*>(residual + row * dim + col);
+        wr[0] = ur.x, wr[1] = ur.y, wr[2] = ur.z, wr[3] = ur.w;
+      }
+      uint32_t wout[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        float v0 = __uint_as_float(wx[i] << 16);
+        float v1 = __uint_as_float(wx[i] & 0xffff0000u);
+        if (residual) {
+          const uint16_t s0 = to_bf(v0 + __uint_as_float(wr[i] << 16));
+          const uint16_t s1 = to_bf(v1 + __uint_as_float(wr[i] & 0xffff0000u));
+          wout[i] = uint32_t(s0) | (uint32_t(s1) << 16);
+          v0 = bf(s0);
+          v1 = bf(s1);
+        }
+        if constexpr (UseReg) {
+          reg[it][2 * i] = v0;
+          reg[it][2 * i + 1] = v1;
+        } else {
+          sm[col + 2 * i] = v0;
+          sm[col + 2 * i + 1] = v1;
+        }
+        ss = fmaf(v0, v0, fmaf(v1, v1, ss));
+      }
+      if (residual) *reinterpret_cast<uint4*>(residual + row * dim + col) = make_uint4(wout[0], wout[1], wout[2], wout[3]);
+    }
+  }
+  const float inv = rsqrtf(block_sum<kNormThreads>(ss, red) / float(dim) + eps);
+  it = 0;
+  for (int base_blk = 0; base_blk < nblk; base_blk += 64, ++it) {
+    const int blk = base_blk + blk_in_cta;
+    const bool active = blk < nblk;
+    const int col = (blk << 5) + (sub << 3);
+    float y[8] = {};
+    float peak = 0.0f;
+    if (active) {
+      const uint4 uw = *reinterpret_cast<const uint4*>(w + col);
+      const uint32_t ww[4] = {uw.x, uw.y, uw.z, uw.w};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float w0 = zero_centered ? 1.0f + __uint_as_float(ww[i] << 16) : __uint_as_float(ww[i] << 16);
+        const float w1 = zero_centered ? 1.0f + __uint_as_float(ww[i] & 0xffff0000u) : __uint_as_float(ww[i] & 0xffff0000u);
+        const float v0 = UseReg ? reg[it][2 * i] : sm[col + 2 * i];
+        const float v1 = UseReg ? reg[it][2 * i + 1] : sm[col + 2 * i + 1];
+        y[2 * i] = bf(to_bf(v0 * inv * w0));
+        y[2 * i + 1] = bf(to_bf(v1 * inv * w1));
+        peak = fmaxf(peak, fmaxf(fabsf(y[2 * i]), fabsf(y[2 * i + 1])));
+      }
+    }
+    uint2 q;
+    uint8_t sc;
+    ops_mx_quant8_group4(y, peak, q, sc);
+    if (active) {
+      *reinterpret_cast<uint2*>(codes + row * dim + col) = q;
+      if (sub == 0) scales[row * nblk + blk] = sc;
+    }
   }
 }
 
@@ -186,6 +286,55 @@ __global__ void silu_mul_kernel(const uint16_t* __restrict__ gate, int64_t ld_ga
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += int64_t(gridDim.x) * blockDim.x) {
     const int64_t r = i / n, c = i % n;
     out[i] = to_bf(siluf(bf(gate[r * ld_gate + c])) * bf(up[r * ld_up + c]));
+  }
+}
+
+__global__ void __launch_bounds__(256) silu_mul_to_mxfp8_kernel(const uint16_t* __restrict__ gate, int64_t ld_gate,
+                                                                const uint16_t* __restrict__ up, int64_t ld_up,
+                                                                int rows, int n, uint8_t* __restrict__ codes,
+                                                                uint8_t* __restrict__ scales) {
+  const int ks = n >> 5;
+  const int64_t total_blks = int64_t(rows) * ks;
+  const int sub = threadIdx.x & 3;
+  const int blk_in_cta = threadIdx.x >> 2;
+  const int64_t stride = int64_t(gridDim.x) * 64;
+  const bool vec = (ld_gate & 7) == 0 && (ld_up & 7) == 0 && (reinterpret_cast<uintptr_t>(gate) & 15) == 0 &&
+                   (reinterpret_cast<uintptr_t>(up) & 15) == 0;
+  for (int64_t base = int64_t(blockIdx.x) * 64; base < total_blks; base += stride) {
+    const int64_t b = base + blk_in_cta;
+    const bool active = b < total_blks;
+    const int64_t r = active ? b / ks : 0;
+    const int blk = active ? int(b % ks) : 0;
+    const int col = (blk << 5) + (sub << 3);
+    float v[8] = {};
+    float peak = 0.0f;
+    if (active) {
+      if (vec) {
+        const uint4 ug = *reinterpret_cast<const uint4*>(gate + r * ld_gate + col);
+        const uint4 uu = *reinterpret_cast<const uint4*>(up + r * ld_up + col);
+        const uint32_t wg[4] = {ug.x, ug.y, ug.z, ug.w};
+        const uint32_t wu[4] = {uu.x, uu.y, uu.z, uu.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          v[2 * i] = bf(to_bf(siluf(__uint_as_float(wg[i] << 16)) * __uint_as_float(wu[i] << 16)));
+          v[2 * i + 1] = bf(to_bf(siluf(__uint_as_float(wg[i] & 0xffff0000u)) * __uint_as_float(wu[i] & 0xffff0000u)));
+          peak = fmaxf(peak, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          v[i] = bf(to_bf(siluf(bf(gate[r * ld_gate + col + i])) * bf(up[r * ld_up + col + i])));
+          peak = fmaxf(peak, fabsf(v[i]));
+        }
+      }
+    }
+    uint2 q;
+    uint8_t sc;
+    ops_mx_quant8_group4(v, peak, q, sc);
+    if (active) {
+      *reinterpret_cast<uint2*>(codes + r * n + col) = q;
+      if (sub == 0) scales[b] = sc;
+    }
   }
 }
 
@@ -608,6 +757,24 @@ extern "C" cudaError_t blz_rmsnorm(const uint16_t* x, uint16_t* residual, const 
   return cudaGetLastError();
 }
 
+extern "C" cudaError_t blz_rmsnorm_to_mxfp8(const uint16_t* x, uint16_t* residual, const uint16_t* w, float eps,
+                                            int rows, int dim, int zero_centered, uint8_t* codes, uint8_t* scales,
+                                            cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  if (dim <= 0 || (dim & 31) != 0) return cudaErrorInvalidValue;
+  if (dim <= 8192) {
+    rmsnorm_to_mxfp8_kernel<true><<<rows, kNormThreads, 0, stream>>>(x, residual, w, eps, dim, zero_centered, codes,
+                                                                     scales);
+  } else {
+    const size_t smem = size_t(dim) * sizeof(float);
+    if (smem > 48 * 1024)
+      cudaFuncSetAttribute(rmsnorm_to_mxfp8_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem));
+    rmsnorm_to_mxfp8_kernel<false><<<rows, kNormThreads, smem, stream>>>(x, residual, w, eps, dim, zero_centered, codes,
+                                                                         scales);
+  }
+  return cudaGetLastError();
+}
+
 extern "C" cudaError_t blz_gated_rmsnorm(const uint16_t* x, int64_t ld_x, const uint16_t* z, int64_t ld_z,
                                          const uint16_t* w, float eps, int tokens, int heads, int dim, int act,
                                          uint16_t* out, cudaStream_t stream) {
@@ -669,6 +836,17 @@ extern "C" cudaError_t blz_silu_mul(const uint16_t* gate, int64_t ld_gate, const
                                     int n, uint16_t* out, cudaStream_t stream) {
   if (rows == 0) return cudaSuccess;
   silu_mul_kernel<<<grid_for(int64_t(rows) * n, 256), 256, 0, stream>>>(gate, ld_gate, up, ld_up, rows, n, out);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_silu_mul_to_mxfp8(const uint16_t* gate, int64_t ld_gate, const uint16_t* up, int64_t ld_up,
+                                             int rows, int n, uint8_t* codes, uint8_t* scales, cudaStream_t stream) {
+  if (rows <= 0 || n <= 0) return cudaSuccess;
+  if ((n & 31) != 0) return cudaErrorInvalidValue;
+  const int64_t blks = int64_t(rows) * (n >> 5);
+  const int64_t ctas = (blks + 63) / 64;
+  const int grid = int(ctas < 65535 * 8 ? ctas : 65535 * 8);
+  silu_mul_to_mxfp8_kernel<<<grid, 256, 0, stream>>>(gate, ld_gate, up, ld_up, rows, n, codes, scales);
   return cudaGetLastError();
 }
 

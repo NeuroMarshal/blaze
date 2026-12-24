@@ -18,6 +18,11 @@ extern "C" {
 cudaError_t blz_rmsnorm(const uint16_t* x, uint16_t* residual, const uint16_t* w, float eps, int rows, int dim,
                         int zero_centered, uint16_t* out, cudaStream_t stream);
 
+/// \brief Fused RMSNorm + OCP MXFP8 quantization directly to E4M3 codes [rows, dim] and UE8M0 scales [rows, dim / 32]
+/// (dim % 32 == 0), avoiding an intermediate BF16 HBM round-trip before native MXFP8 GEMM.
+cudaError_t blz_rmsnorm_to_mxfp8(const uint16_t* x, uint16_t* residual, const uint16_t* w, float eps, int rows,
+                                 int dim, int zero_centered, uint8_t* codes, uint8_t* scales, cudaStream_t stream);
+
 /// \brief Gated RMSNorm of linear attention, per (token, head) row of `dim` values: out = bf16(x / rms(x) * w * act(z))
 /// in FP32 (SGLang's fused RMSNormGated, norm before gate), act = silu (BLZ_GATE_SILU) or sigmoid (BLZ_GATE_SIGMOID,
 /// configs with output_gate_type "sigmoid"). Head h of token t is at x + t * ld_x + h * dim (likewise z); out is dense
@@ -56,6 +61,11 @@ cudaError_t blz_mul_sigmoid(uint16_t* x, const uint16_t* gate, int64_t n, cudaSt
 /// \brief out[r, i] = silu(gate[r, i]) * up[r, i] for i < n; gate / up rows `ld_gate` / `ld_up` apart, out dense.
 cudaError_t blz_silu_mul(const uint16_t* gate, int64_t ld_gate, const uint16_t* up, int64_t ld_up, int rows, int n,
                          uint16_t* out, cudaStream_t stream);
+
+/// \brief Fused SiLU(gate) * up + OCP MXFP8 quantization directly to E4M3 codes [rows, n] and UE8M0 scales
+/// [rows, n / 32] (n % 32 == 0), avoiding an intermediate BF16 round-trip before native MXFP8 down_proj GEMM.
+cudaError_t blz_silu_mul_to_mxfp8(const uint16_t* gate, int64_t ld_gate, const uint16_t* up, int64_t ld_up, int rows,
+                                  int n, uint8_t* codes, uint8_t* scales, cudaStream_t stream);
 
 /// \brief out[r, :] = a[r, :] + sigmoid(gate_logit[r * ld_gate]) * b[r, :] (shared expert added to the routed
 /// experts).
@@ -199,6 +209,9 @@ cudaError_t blz_stream_read_rmsnorm(const uint16_t* streams, const float* r_coef
 cudaError_t blz_stream_write_read_rmsnorm(uint16_t* streams, const uint16_t* update, const float* w_coeff,
                                           const float* r_coeff, const uint16_t* norm_w, float eps, int t, int c, int h,
                                           int round_mx, uint16_t* out, cudaStream_t s);
+cudaError_t blz_stream_write_read_rmsnorm_mxfp8(uint16_t* streams, const uint16_t* update, const float* w_coeff,
+                                                const float* r_coeff, const uint16_t* norm_w, float eps, int t, int c,
+                                                int h, uint8_t* codes, uint8_t* scales, cudaStream_t s);
 cudaError_t blz_stream_read2_rmsnorm(const uint16_t* streams, const float* r1_coeff, const uint16_t* norm1_w,
                                      const float* r2_coeff, const uint16_t* norm2_w, float eps, int t, int c, int h,
                                      uint16_t* out1, uint16_t* out2, cudaStream_t s);
@@ -208,6 +221,8 @@ cudaError_t blz_stream_write_read2_rmsnorm(uint16_t* streams, const uint16_t* up
                                            uint16_t* out2, cudaStream_t s);
 cudaError_t blz_clamped_relu2(uint16_t* x, int t, int h, float cap, cudaStream_t s);
 cudaError_t blz_clamped_relu2_mx(uint16_t* x, int t, int h, float cap, cudaStream_t s);
+cudaError_t blz_clamped_relu2_to_mxfp8(const uint16_t* x, int t, int h, float cap, uint8_t* codes, uint8_t* scales,
+                                       cudaStream_t s);
 cudaError_t blz_round_mxfp8(uint16_t* x, int n, cudaStream_t s);
 
 #ifdef __cplusplus

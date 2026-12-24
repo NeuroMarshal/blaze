@@ -642,19 +642,38 @@ __device__ __forceinline__ void mx_cp_async16(void* dst, const void* src, bool v
   const int n = valid ? 16 : 0;
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src), "r"(n));
 }
+
+__device__ __forceinline__ void mx_cp_async4(void* dst, const void* src, bool valid) {
+  const uint32_t d = uint32_t(__cvta_generic_to_shared(dst));
+  const int n = valid ? 4 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(d), "l"(src), "r"(n));
+}
+
+__device__ __forceinline__ void mx_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+                                               const void* smem_ptr) {
+  const uint32_t addr = uint32_t(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(addr));
+}
 #endif
 
-constexpr int kMxBM = 128, kMxBN = 128, kMxBK = 64, kMxStages = 3, kMxRow = 80, kMxThreads = 256;
-constexpr int kMxTileBytes = (kMxBM + kMxBN) * kMxRow + (kMxBM + kMxBN) * 4;
-constexpr int kMxSmem = kMxStages * kMxTileBytes;
+constexpr int kMxBM = 128, kMxBN = 128, kMxBK = 64, kMxThreads = 256;
 
-__global__ void __launch_bounds__(kMxThreads) mxfp8_gemm_kernel(const uint8_t* __restrict__ xc,
-                                                                const uint8_t* __restrict__ xs,
-                                                                const uint8_t* __restrict__ wc,
-                                                                const uint8_t* __restrict__ ws,
-                                                                uint16_t* __restrict__ y, int64_t ldy, int m, int n,
-                                                                int k) {
+// Templated SM120a block-scaled MXFP8 GEMM:
+//   - kBK=64,  kStages=3: 63 KiB SMEM, handles any k % 64 == 0
+//   - kBK=128, kStages=2: 75 KiB SMEM, cp.async 4B scales + 4 MMA K-steps per barrier for k % 128 == 0
+//   - kBK=128, kStages=3, kSwizzle=true: 99 KiB SMEM (XOR-swizzled 128B rows, 0 padding, 3-stage pipeline)
+template <int kBK, int kStages, bool kSwizzle = false>
+__global__ void __launch_bounds__(kMxThreads, 1)
+mxfp8_gemm_kernel(const uint8_t* __restrict__ xc, const uint8_t* __restrict__ xs,
+                  const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws,
+                  uint16_t* __restrict__ y, int64_t ldy, int m, int n, int k) {
 #ifdef BLZ_MXFP8_MMA
+  constexpr int kRow = kSwizzle ? kBK : (kBK + 16);
+  constexpr int kChunksPerRow = kBK / 16;    // 4 or 8 (16-byte cp.async chunks per row)
+  constexpr int kScalesPerTile = kBK / 32;   // 2 or 4 (UE8M0 scales per row per K-tile)
+  constexpr int kTileBytes = (kMxBM + kMxBN) * kRow + (kMxBM + kMxBN) * 4;
   extern __shared__ __align__(16) uint8_t smem[];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int wm = warp >> 2, wn = warp & 3, g = lane >> 2, t = lane & 3;
@@ -670,31 +689,45 @@ __global__ void __launch_bounds__(kMxThreads) mxfp8_gemm_kernel(const uint8_t* _
   const int bm = first_m + (in_grp % gm);
   const int bn = in_grp / gm;
   const int m0 = bm * kMxBM, n0 = bn * kMxBN;
-  const int ks = k >> 5, tiles = k / kMxBK;
-  auto stage = [&](int s) { return smem + s * kMxTileBytes; };
+  const int ks = k >> 5, tiles = k / kBK;
+  auto swz = [](int row, int col_bytes) -> int {
+    if constexpr (kSwizzle) return col_bytes ^ ((row & 7) << 4);
+    else return col_bytes;
+  };
+  auto stage = [&](int s) { return smem + s * kTileBytes; };
   auto load = [&](int kt, int s) {
     uint8_t* A = stage(s);
-    uint8_t* B = A + kMxBM * kMxRow;
-    uint8_t* SA = B + kMxBN * kMxRow;
+    uint8_t* B = A + kMxBM * kRow;
+    uint8_t* SA = B + kMxBN * kRow;
     uint8_t* SB = SA + kMxBM * 4;
 #pragma unroll
-    for (int c = tid; c < kMxBM * 4; c += kMxThreads) {
-      const int r = c >> 2, ch = c & 3;
+    for (int c = tid; c < kMxBM * kChunksPerRow; c += kMxThreads) {
+      const int r = c / kChunksPerRow, ch = c % kChunksPerRow;
       const bool va = m0 + r < m, vb = n0 + r < n;
-      mx_cp_async16(A + r * kMxRow + ch * 16, xc + int64_t(va ? m0 + r : 0) * k + kt * 64 + ch * 16, va);
-      mx_cp_async16(B + r * kMxRow + ch * 16, wc + int64_t(vb ? n0 + r : 0) * k + kt * 64 + ch * 16, vb);
+      const int off = r * kRow + swz(r, ch * 16);
+      mx_cp_async16(A + off, xc + int64_t(va ? m0 + r : 0) * k + kt * kBK + ch * 16, va);
+      mx_cp_async16(B + off, wc + int64_t(vb ? n0 + r : 0) * k + kt * kBK + ch * 16, vb);
     }
-    if (tid < kMxBM) {
-      const bool v = m0 + tid < m;
-      const uint8_t* sp = xs + int64_t(v ? m0 + tid : 0) * ks + kt * 2;
-      SA[tid * 4] = v ? sp[0] : 0;
-      SA[tid * 4 + 1] = v ? sp[1] : 0;
+    if constexpr (kScalesPerTile == 4) {
+      if (tid < kMxBM) {
+        const bool v = m0 + tid < m;
+        mx_cp_async4(SA + tid * 4, xs + int64_t(v ? m0 + tid : 0) * ks + kt * 4, v);
+      } else {
+        const int r = tid - kMxBM;
+        const bool v = n0 + r < n;
+        mx_cp_async4(SB + r * 4, ws + int64_t(v ? n0 + r : 0) * ks + kt * 4, v);
+      }
     } else {
-      const int r = tid - kMxBM;
-      const bool v = n0 + r < n;
-      const uint8_t* sp = ws + int64_t(v ? n0 + r : 0) * ks + kt * 2;
-      SB[r * 4] = v ? sp[0] : 0;
-      SB[r * 4 + 1] = v ? sp[1] : 0;
+      if (tid < kMxBM) {
+        const bool v = m0 + tid < m;
+        const uint16_t sv = v ? *reinterpret_cast<const uint16_t*>(xs + int64_t(m0 + tid) * ks + kt * 2) : 0;
+        *reinterpret_cast<uint16_t*>(SA + tid * 4) = sv;
+      } else {
+        const int r = tid - kMxBM;
+        const bool v = n0 + r < n;
+        const uint16_t sv = v ? *reinterpret_cast<const uint16_t*>(ws + int64_t(n0 + r) * ks + kt * 2) : 0;
+        *reinterpret_cast<uint16_t*>(SB + r * 4) = sv;
+      }
     }
   };
   float acc[4][4][4];
@@ -705,42 +738,70 @@ __global__ void __launch_bounds__(kMxThreads) mxfp8_gemm_kernel(const uint8_t* _
 #pragma unroll
       for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
 #pragma unroll
-  for (int s = 0; s < kMxStages - 1; ++s) {
+  for (int s = 0; s < kStages - 1; ++s) {
     if (s < tiles) load(s, s);
     asm volatile("cp.async.commit_group;\n");
   }
+  const int a_ld_row = wm * 64 + (lane & 15);
+  const int a_ld_col = (lane >> 4) << 4;
+  const int b_ld_row = wn * 32 + (lane & 7) + ((lane >> 4) << 3);
+  const int b_ld_col = ((lane >> 3) & 1) << 4;
   for (int kt = 0; kt < tiles; ++kt) {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(kMxStages - 2));
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(kStages - 2));
     __syncthreads();
-    const uint8_t* A = stage(kt % kMxStages);
-    const uint8_t* B = A + kMxBM * kMxRow;
-    const uint8_t* SA = B + kMxBN * kMxRow;
+    if constexpr (kStages == 2) {
+      if (kt + 1 < tiles) load(kt + 1, (kt + 1) & 1);
+      asm volatile("cp.async.commit_group;\n");
+    }
+    const uint8_t* A = stage(kt % kStages);
+    const uint8_t* B = A + kMxBM * kRow;
+    const uint8_t* SA = B + kMxBN * kRow;
     const uint8_t* SB = SA + kMxBM * 4;
+    uint32_t sfa_w[4], sfb_w[4];
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      uint32_t b[4][2], sfb[4];
+    for (int i = 0; i < 4; ++i) {
+      const int r = wm * 64 + i * 16 + g + (lane & 1) * 8;
+      sfa_w[i] = *reinterpret_cast<const uint32_t*>(SA + r * 4);
+    }
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const int c = wn * 32 + j * 8 + g;
-        b[j][0] = *reinterpret_cast<const uint32_t*>(B + c * kMxRow + h * 32 + t * 4);
-        b[j][1] = *reinterpret_cast<const uint32_t*>(B + c * kMxRow + h * 32 + 16 + t * 4);
-        sfb[j] = uint32_t(SB[c * 4 + h]);
-      }
+    for (int j = 0; j < 4; ++j) {
+      const int c = wn * 32 + j * 8 + g;
+      sfb_w[j] = *reinterpret_cast<const uint32_t*>(SB + c * 4);
+    }
+    uint32_t b_cur[4][2], b_nxt[4][2];
+    uint32_t a_cur[4][4], a_nxt[4][4];
+    auto load_frags = [&](int h, uint32_t (&a)[4][4], uint32_t (&b)[4][2]) {
+      const int k_off = h * 32;
+      mx_ldmatrix_x4(b[0][0], b[0][1], b[1][0], b[1][1], B + b_ld_row * kRow + swz(b_ld_row, k_off + b_ld_col));
+      mx_ldmatrix_x4(b[2][0], b[2][1], b[3][0], b[3][1], B + (b_ld_row + 16) * kRow + swz(b_ld_row + 16, k_off + b_ld_col));
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const int r = wm * 64 + i * 16 + g;
-        const uint32_t a0 = *reinterpret_cast<const uint32_t*>(A + r * kMxRow + h * 32 + t * 4);
-        const uint32_t a1 = *reinterpret_cast<const uint32_t*>(A + (r + 8) * kMxRow + h * 32 + t * 4);
-        const uint32_t a2 = *reinterpret_cast<const uint32_t*>(A + r * kMxRow + h * 32 + 16 + t * 4);
-        const uint32_t a3 = *reinterpret_cast<const uint32_t*>(A + (r + 8) * kMxRow + h * 32 + 16 + t * 4);
-        const uint32_t sfa = uint32_t(SA[(r + (lane & 1) * 8) * 4 + h]);
+        const int r = a_ld_row + i * 16;
+        mx_ldmatrix_x4(a[i][0], a[i][1], a[i][2], a[i][3], A + r * kRow + swz(r, k_off + a_ld_col));
+      }
+    };
+    load_frags(0, a_cur, b_cur);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) mxfp8_mma(acc[i][j], a0, a1, a2, a3, b[j][0], b[j][1], sfa, sfb[j]);
+    for (int h = 0; h < kScalesPerTile; ++h) {
+      if (h + 1 < kScalesPerTile) load_frags(h + 1, (h & 1) ? a_cur : a_nxt, (h & 1) ? b_cur : b_nxt);
+      const auto& a = (h & 1) ? a_nxt : a_cur;
+      const auto& b = (h & 1) ? b_nxt : b_cur;
+      const int shift = h * 8;
+      uint32_t sfb[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) sfb[j] = (sfb_w[j] >> shift) & 0xffu;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t sfa = (sfa_w[i] >> shift) & 0xffu;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) mxfp8_mma(acc[i][j], a[i][0], a[i][1], a[i][2], a[i][3], b[j][0], b[j][1], sfa, sfb[j]);
       }
     }
-    const int next = kt + kMxStages - 1;
-    if (next < tiles) load(next, next % kMxStages);
-    asm volatile("cp.async.commit_group;\n");
+    if constexpr (kStages > 2) {
+      const int next = kt + kStages - 1;
+      if (next < tiles) load(next, next % kStages);
+      asm volatile("cp.async.commit_group;\n");
+    }
   }
   asm volatile("cp.async.wait_group 0;\n");
 #pragma unroll
@@ -766,6 +827,18 @@ __global__ void __launch_bounds__(kMxThreads) mxfp8_gemm_kernel(const uint8_t* _
     }
   }
 #endif
+}
+
+template <int kBK, int kStages, bool kSwizzle = false>
+cudaError_t launch_mxfp8_gemm(const uint8_t* xc, const uint8_t* xs, const uint8_t* wc, const uint8_t* ws,
+                              uint16_t* y, int64_t ldy, int m, int n, int k, cudaStream_t stream) {
+  constexpr int kRow = kSwizzle ? kBK : (kBK + 16);
+  constexpr int kSmem = kStages * ((kMxBM + kMxBN) * kRow + (kMxBM + kMxBN) * 4);
+  const cudaError_t attr_err = BLZ_ENSURE_MAX_DYNAMIC_SMEM((mxfp8_gemm_kernel<kBK, kStages, kSwizzle>), kSmem);
+  if (attr_err != cudaSuccess) return attr_err;
+  const dim3 grid((n + kMxBN - 1) / kMxBN, (m + kMxBM - 1) / kMxBM);
+  mxfp8_gemm_kernel<kBK, kStages, kSwizzle><<<grid, kMxThreads, kSmem, stream>>>(xc, xs, wc, ws, y, ldy, m, n, k);
+  return cudaGetLastError();
 }
 
 }  // namespace
@@ -812,9 +885,15 @@ extern "C" cudaError_t blz_mxfp8_gemm(const uint8_t* xc, const uint8_t* xs, cons
                                       uint16_t* y, int64_t ldy, int m, int n, int k, cudaStream_t stream) {
   if (m <= 0 || n <= 0) return cudaSuccess;
   if (k % kMxBK != 0 || !blz_mxfp8_gemm_supported()) return cudaErrorNotSupported;
-  const cudaError_t attr_err = BLZ_ENSURE_MAX_DYNAMIC_SMEM(mxfp8_gemm_kernel, kMxSmem);
-  if (attr_err != cudaSuccess) return attr_err;
-  const dim3 grid((n + kMxBN - 1) / kMxBN, (m + kMxBM - 1) / kMxBM);
-  mxfp8_gemm_kernel<<<grid, kMxThreads, kMxSmem, stream>>>(xc, xs, wc, ws, y, ldy, m, n, k);
-  return cudaGetLastError();
+  if (k % 128 == 0) {
+    // Prefer 3-stage XOR-swizzled 128x128x128 (99 KiB SMEM, 250 TFLOPS on SM120); adaptively fall back to
+    // 2-stage XOR-swizzled (66 KiB SMEM, 240 TFLOPS) on any GPU whose opt-in SMEM ceiling is smaller.
+    constexpr int kSmem3 = 3 * ((kMxBM + kMxBN) * 128 + (kMxBM + kMxBN) * 4);
+    if (BLZ_ENSURE_MAX_DYNAMIC_SMEM((mxfp8_gemm_kernel<128, 3, true>), kSmem3) == cudaSuccess) {
+      return launch_mxfp8_gemm<128, 3, true>(xc, xs, wc, ws, y, ldy, m, n, k, stream);
+    }
+    cudaGetLastError();
+    return launch_mxfp8_gemm<128, 2, true>(xc, xs, wc, ws, y, ldy, m, n, k, stream);
+  }
+  return launch_mxfp8_gemm<64, 3, false>(xc, xs, wc, ws, y, ldy, m, n, k, stream);
 }
