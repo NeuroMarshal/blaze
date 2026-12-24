@@ -1688,6 +1688,39 @@ impl Loop {
         d
     }
 
+    /// True when request `i` will NOT consume neural draft tokens on the next step (still in prefill, no room,
+    /// constrained, or `suffix_assist` already produces a winning suffix proposal that beats a `neural_len` chain).
+    fn suffix_covers_draft(&mut self, i: usize, neural_len: usize) -> bool {
+        if self.cfg.suffix_assist == 0 {
+            return false;
+        }
+        let ctx_stride = self.engine.info.ctx_stride;
+        let spec_tokens = self.cfg.spec_tokens;
+        let suffix_assist_k = self.cfg.suffix_assist;
+        let (ks, k_req) = {
+            let a = &self.active[i];
+            if a.fed < a.req.tokens.len() || a.pending.is_none() || a.req.constraint.is_some() {
+                return true;
+            }
+            if let Some(tb) = a.req.think.as_ref()
+                && tb.budget < usize::MAX
+                && (a.in_think || !a.forced.is_empty())
+                && a.think_count + spec_tokens >= tb.budget
+            {
+                return true;
+            }
+            let context = ctx_stride.saturating_sub(a.seq.len());
+            let room = (a.req.max_tokens - a.generated.len()).min(context.saturating_sub(1));
+            let k_req = neural_len.min(spec_tokens).min(room.saturating_sub(1));
+            if k_req == 0 {
+                return true;
+            }
+            (suffix_assist_k.min(room.saturating_sub(1)), k_req)
+        };
+        let proposal = self.suffix_draft_scored(i, ks);
+        crate::speculation::suffix_assist(proposal, k_req).is_some()
+    }
+
     /// EAGLE-4: extend the drafter over the rows the last step kept (`items`) and keep its next drafts per request.
     fn eagle_extend(&mut self, mut items: Vec<(usize, crate::eagle::DraftItem)>) -> Result<()> {
         // the drafter has no image embeddings or M-RoPE positions: requests with images decode without its drafts
@@ -1708,11 +1741,17 @@ impl Loop {
             return Ok(());
         }
         let all_prefill = items.iter().all(|(i, _)| self.active[*i].fed < self.active[*i].req.tokens.len());
-        let k = if all_prefill {
+        let k_want = if all_prefill {
             0
         } else {
             idx_k(&items, &self.active).min(self.cfg.spec_tokens).min(crate::eagle::MAX_CHAIN).max(1)
         };
+        // If suffix-assist already produces a winning draft for every decoding request in the batch, skip the
+        // sequential neural draft chain (k = 0 -> extend_kv_only keeps drafter KV in sync with zero wasted work).
+        let suffix_skip = k_want > 0
+            && self.cfg.suffix_assist > 0
+            && items.iter().all(|(i, _)| self.suffix_covers_draft(*i, k_want));
+        let k = if suffix_skip { 0 } else { k_want };
         let (idx, items): (Vec<usize>, Vec<_>) = items.into_iter().unzip();
         let cands: Vec<Vec<i32>> = if self.cfg.draft_cands && k > 0 {
             let cap = self.cfg.draft_cand_cap;
@@ -1732,6 +1771,10 @@ impl Loop {
         if k > 0 {
             for (i, d) in idx.into_iter().zip(drafts) {
                 self.active[i].eagle = d;
+            }
+        } else if suffix_skip {
+            for i in idx {
+                self.active[i].eagle.clear();
             }
         }
         Ok(())
@@ -1902,7 +1945,7 @@ impl Loop {
         }
         self.cache_prompt_snapshots(&order, &finished);
         let total: usize = rows.iter().map(Vec::len).sum();
-        self.spec_cost.note_verify(total, t0.elapsed().as_secs_f64());
+        self.spec_cost.note_verify(order.len(), total, t0.elapsed().as_secs_f64());
         finished.sort_by(|a, b| b.0.cmp(&a.0));
         for (i, reason) in finished {
             let a = self.active.swap_remove(i);
@@ -2062,7 +2105,7 @@ impl Loop {
         if self.spec_log.note(n, total, kept, t_verify, t_commit, t_draft, t_round, cur) {
             eprintln!("blaze: tree node acceptance by score bin (score > bound): {}", self.tree_calib.describe());
         }
-        self.spec_cost.note_verify(total, t0.elapsed().as_secs_f64());
+        self.spec_cost.note_verify(order.len(), total, t0.elapsed().as_secs_f64());
         finished.sort_by(|a, b| b.0.cmp(&a.0));
         for (i, reason) in finished {
             let a = self.active.swap_remove(i);

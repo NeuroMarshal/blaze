@@ -455,20 +455,22 @@ impl<T: Copy + Eq> ChainTracker<T> {
     }
 }
 
-/// Online cost model of speculation: seconds of a one-token decode step and of a verify round of n rows (verify +
-/// commit and the next draft), as decayed means. A round with a draft of d tokens emits 1 + sum_{j=1..d} prod_{i<=j} c_i tokens on
-/// average (c_i: the request's acceptance at depth i); the draft is cut to the length with the most tokens per second,
-/// and a plain step runs instead when it is faster.
+const NARROW_BATCH: usize = 16;
+
+/// Online cost model of speculation: seconds of a one-token decode step and of a verify round of `(sequences, rows)`
+/// (verify + commit and the next draft), as decayed means. A round with a draft of d tokens emits
+/// `1 + sum_{j=1..d} prod_{i<=j} c_i` tokens on average (c_i: the request's acceptance at depth i); the draft is cut to
+/// the length with the most tokens per second, and a plain step runs instead when it is faster.
 #[derive(Default)]
 pub(crate) struct SpecCost {
     /// seconds of a plain decode step including the next draft, by batch size
     decode: Vec<f64>,
     /// sample counts per decode batch size (#1: eager warmup, #2: CUDA graph capture/instantiate, #3: anchors EMA)
     decode_n: Vec<u32>,
-    /// seconds of a verify round (verify + commit + next draft), by rows in the step
-    verify: Vec<f64>,
-    /// sample counts per verify row count (#1: eager warmup, #2: CUDA graph capture/instantiate, #3: anchors EMA)
-    verify_n: Vec<u32>,
+    /// seconds of a verify round (verify + commit + next draft), indexed by `[sequences][rows]`
+    verify: Vec<Vec<f64>>,
+    /// sample counts per `[sequences][rows]` verify shape
+    verify_n: Vec<Vec<u32>>,
     /// total recorded rounds, used for periodic +1 draft exploration so stale buckets can recover
     rounds: u64,
 }
@@ -482,7 +484,7 @@ impl SpecCost {
     }
 
     pub(crate) fn note_round(&mut self, sequences: usize, rows: usize, seconds: f64) {
-        if rows == sequences { self.note_decode(sequences, seconds); } else { self.note_verify(rows, seconds); }
+        if rows == sequences { self.note_decode(sequences, seconds); } else { self.note_verify(sequences, rows, seconds); }
     }
 
     pub(crate) fn note_decode(&mut self, sequences: usize, seconds: f64) {
@@ -490,9 +492,13 @@ impl SpecCost {
         Self::note(&mut self.decode, &mut self.decode_n, sequences, seconds);
     }
 
-    pub(crate) fn note_verify(&mut self, rows: usize, seconds: f64) {
+    pub(crate) fn note_verify(&mut self, sequences: usize, rows: usize, seconds: f64) {
         self.rounds = self.rounds.wrapping_add(1);
-        Self::note(&mut self.verify, &mut self.verify_n, rows, seconds);
+        if self.verify.len() <= sequences {
+            self.verify.resize_with(sequences + 1, Vec::new);
+            self.verify_n.resize_with(sequences + 1, Vec::new);
+        }
+        Self::note(&mut self.verify[sequences], &mut self.verify_n[sequences], rows, seconds);
     }
 
     fn note(table: &mut Vec<f64>, counts: &mut Vec<u32>, n: usize, t: f64) {
@@ -534,22 +540,37 @@ impl SpecCost {
         }
     }
 
-    /// Verify seconds of `rows` rows in a batch of `n`: measured, interpolated (anchored at `(n, decode)` below the
-    /// smallest measured verify row count), or slightly above decode past the largest measured size so deeper drafts
-    /// are probed instead of extrapolated flat.
+    /// Verify seconds of `rows` rows in a batch of `n`: measured for this concurrency `n`, interpolated within the
+    /// same narrow-MoE chunk bucket (`NARROW_BATCH = 16` rows), or extrapolated with a step penalty when crossing a
+    /// narrow-batch boundary (16 -> 17 forces a second narrow MoE pass) until directly measured.
     fn verify_time(&self, n: usize, rows: usize, decode: f64) -> f64 {
-        if let Some(&t) = self.verify.get(rows).filter(|&&t| t > 0.0) {
+        let row_table = self.verify.get(n).map(Vec::as_slice).unwrap_or(&[]);
+        if let Some(&t) = row_table.get(rows).filter(|&&t| t > 0.0) {
             return t;
         }
+        let chunk_of = |r: usize| r.saturating_sub(1) / NARROW_BATCH;
+        let target_chunk = chunk_of(rows);
         let measured = |(_, value): &(usize, f64)| *value > 0.0;
-        let split = rows.min(self.verify.len());
-        let lower = self.verify[..split].iter().copied().enumerate().rev().find(measured)
+        let split = rows.min(row_table.len());
+        let lower = row_table[..split].iter().copied().enumerate().rev().find(measured)
             .filter(|&(lo, _)| lo > n)
             .or(Some((n, decode)));
-        let upper = self.verify[split..].iter().copied().enumerate()
+        let upper = row_table[split..].iter().copied().enumerate()
             .map(|(i, value)| (i + split, value)).find(measured);
         match (lower, upper) {
-            (Some((lo, a)), Some((hi, b))) if hi > lo => a + (b - a) * (rows as f64 - lo as f64) / (hi as f64 - lo as f64),
+            (Some((lo, a)), Some((hi, b))) if hi > lo && chunk_of(lo) == target_chunk && chunk_of(hi) == target_chunk => {
+                a + (b - a) * (rows as f64 - lo as f64) / (hi as f64 - lo as f64)
+            }
+            (Some((lo, a)), _) if chunk_of(lo) == target_chunk => {
+                a * (1.0 + 0.05 * rows.saturating_sub(lo) as f64)
+            }
+            (Some((lo, a)), _) => {
+                // Crossing into an unmeasured higher narrow-batch chunk (e.g. 16 -> 17 rows): penalize by the extra
+                // narrow pass until the periodic +1 probe records a real sample above the boundary.
+                let extra_chunks = target_chunk.saturating_sub(chunk_of(lo)) as f64;
+                let base = a * (1.0 + 0.55 * extra_chunks);
+                base * (1.0 + 0.03 * rows.saturating_sub(target_chunk * NARROW_BATCH + 1) as f64)
+            }
             _ => decode * (1.0 + 0.05 * rows.saturating_sub(n) as f64),
         }
     }
@@ -646,13 +667,13 @@ mod tests {
         // Call #1: eager warmup; call #2: CUDA graph capture/instantiate spike.
         cost.note_decode(1, 0.025);
         cost.note_decode(1, 0.060);
-        cost.note_verify(5, 0.030);
-        cost.note_verify(5, 0.080);
+        cost.note_verify(1, 5, 0.030);
+        cost.note_verify(1, 5, 0.080);
         // Neither bucket is anchored until call #3 (first steady-state graph replay).
         assert_eq!(SpecCost::lookup(&cost.decode, 1), None);
-        assert_eq!(SpecCost::lookup(&cost.verify, 5), None);
+        assert_eq!(cost.verify.get(1).and_then(|t| SpecCost::lookup(t, 5)), None);
         cost.note_decode(1, 0.010);
-        cost.note_verify(5, 0.012);
+        cost.note_verify(1, 5, 0.012);
         let mut acc = Acceptance::default();
         for _ in 0..8 {
             acc.note(3, 4);
@@ -678,9 +699,20 @@ mod tests {
         let mut interp = SpecCost::default();
         for _ in 0..3 {
             interp.note_decode(4, 0.010);
-            interp.note_verify(16, 0.034);
+            interp.note_verify(4, 16, 0.034);
         }
         assert!((interp.verify_time(4, 8, 0.010) - 0.018).abs() < 1e-9);
+        // Concurrency isolation: C=1 measurements must not pollute C=4 buckets, and 16 -> 17 applies chunk cliff penalty.
+        for _ in 0..3 {
+            interp.note_verify(1, 8, 0.011);
+        }
+        assert!((interp.verify_time(4, 8, 0.010) - 0.018).abs() < 1e-9);
+        assert!(interp.verify_time(4, 17, 0.010) > 0.050);
+        // Once rows=17 is actually measured (e.g., on an all-GPU model), the measured value wins directly.
+        for _ in 0..3 {
+            interp.note_verify(4, 17, 0.036);
+        }
+        assert!((interp.verify_time(4, 17, 0.010) - 0.036).abs() < 1e-9);
     }
 
     #[test]
@@ -764,17 +796,17 @@ mod tests {
         // Anchor decode(1) = 18 ms and verify(4) = 19 ms (3 calls to pass warmup + graph capture).
         for _ in 0..3 {
             cost.note_decode(1, 0.018);
-            cost.note_verify(4, 0.019);
+            cost.note_verify(1, 4, 0.019);
         }
         // Single 45 ms swap spike must be clamped at 1.5x (28.5 ms), keeping EMA <= 20.9 ms.
-        cost.note_verify(4, 0.045);
-        assert!(cost.verify[4] < 0.0215, "verify EMA poisoned by spike: {}", cost.verify[4]);
+        cost.note_verify(1, 4, 0.045);
+        assert!(cost.verify[1][4] < 0.0215, "verify EMA poisoned by spike: {}", cost.verify[1][4]);
         // Probe triggers at rounds % 32 == 0 when a deeper draft was trimmed.
         let mut acc = Acceptance::default();
         for _ in 0..4 {
             acc.note(0, 1);
         }
-        cost.verify[2] = 0.040; // artificially slow verify(2) so normal choose picks 0
+        cost.verify[1][2] = 0.040; // artificially slow verify(1, 2) so normal choose picks 0
         cost.rounds = 32;
         assert_eq!(cost.choose(&[3], &[&acc]), vec![1]);
         cost.rounds = 31;

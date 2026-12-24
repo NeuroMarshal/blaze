@@ -256,6 +256,7 @@ pub struct Mtp {
     readback: DraftReadback,
     staging: HostMapped,
     meta: DevBuf,
+    meta_copied: Option<crate::gpu::Event>,
     graphs: WarmGraphCache<(usize, usize, bool, usize, bool)>,
     dumped: bool,
 }
@@ -699,6 +700,7 @@ impl Mtp {
             readback: DraftReadback::new(MAX_CHAIN * max_items)?,
             staging: HostMapped::new(meta_bytes)?,
             meta: b(meta_bytes)?,
+            meta_copied: None,
             graphs: WarmGraphCache::new(if model.opts.draft_graphs { MAX_GRAPHS } else { 0 }),
             dumped: false,
             cfg,
@@ -868,6 +870,9 @@ impl Mtp {
         if plan.k > 0 {
             anyhow::ensure!(plan.items.iter().all(|it| !it.tokens.is_empty()), "MTP draft requires non-empty item tokens");
         }
+        if let Some(ev) = &self.meta_copied {
+            check(unsafe { sys::cudaEventSynchronize(ev.0) }, "MTP meta copy done")?;
+        }
         let w = self.cfg.window;
         let mut fwds: Vec<Fwd> = Vec::new();
         let mut off = 0usize;
@@ -985,6 +990,12 @@ impl Mtp {
             self.put(fwd.kvl, &kvl);
         }
         unsafe { self.staging.upload_regions(&self.meta, [(0, off)], &model.stream) }?;
+        let ev = match self.meta_copied.take() {
+            Some(e) => e,
+            None => crate::gpu::Event::new()?,
+        };
+        check(unsafe { sys::cudaEventRecord(ev.0, model.stream.0) }, "MTP meta copy event")?;
+        self.meta_copied = Some(ev);
         let sparse = matches!(&self.body, Body::Mistral(ms) if max_kvl > ms.idx_topk);
         Ok((fwds, n_chain, kv_start, sparse))
     }
@@ -1060,7 +1071,11 @@ impl Mtp {
             return Err(error);
         }
         if plan.k == 0 {
-            s.sync()?;
+            // Only sync when multimodal host image embeddings were copied asynchronously from `plan`;
+            // otherwise `extend_kv_only` pipelines seamlessly with the next target step on `model.stream`.
+            if has_mm_kv {
+                s.sync()?;
+            }
             return Ok(vec![Vec::new(); n_items]);
         }
         let copy_last_hid = || -> Result<()> {

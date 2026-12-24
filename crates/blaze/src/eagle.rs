@@ -180,6 +180,7 @@ pub struct Draft {
     record: DevBuf,
     staging: HostMapped,
     meta: DevBuf,
+    meta_copied: Option<crate::gpu::Event>,
     graphs: WarmGraphCache<DraftKey>,
     /// draft trees: (K, D) of the buffers, the device tree, the frontier's hidden inputs, every row's top-K
     tree_shape: (usize, usize),
@@ -387,6 +388,7 @@ impl Draft {
             record: b(MAX_CHAIN * max_items * 8)?,
             staging: HostMapped::new(meta_bytes)?,
             meta: b(meta_bytes)?,
+            meta_copied: None,
             graphs: WarmGraphCache::new(if model.opts.draft_graphs { MAX_DRAFT_GRAPHS } else { 0 }),
             tree_shape: (tk, td),
             tree,
@@ -464,6 +466,9 @@ impl Draft {
     fn prepare(&mut self, model: &Model, plan: &DraftPlan) -> Result<(Vec<Fwd>, usize, Vec<Vec<usize>>)> {
         let n_items = plan.items.len();
         anyhow::ensure!(plan.items.iter().all(|it| it.row < self.slots), "EAGLE-4 draft row outside KV pool");
+        if let Some(ev) = &self.meta_copied {
+            check(unsafe { sys::cudaEventSynchronize(ev.0) }, "draft meta copy done")?;
+        }
         let w = self.cfg.window;
         let mut fwds: Vec<Fwd> = Vec::new();
         let mut off = 0usize;
@@ -561,6 +566,12 @@ impl Draft {
             unsafe { sys::cudaMemcpyAsync(self.meta.ptr(), self.staging.host_ptr(), off, sys::MEMCPY_H2D, s.0) },
             "draft meta copy",
         )?;
+        let ev = match self.meta_copied.take() {
+            Some(e) => e,
+            None => crate::gpu::Event::new()?,
+        };
+        check(unsafe { sys::cudaEventRecord(ev.0, s.0) }, "draft meta copy event")?;
+        self.meta_copied = Some(ev);
         Ok((fwds, n_ext, ext_start))
     }
 
@@ -584,7 +595,9 @@ impl Draft {
             self.graphs.launch(key, &model.stream, || self.chain(model, n_items, &fwds[n_ext..]))?;
         }
         if plan.k == 0 {
-            s.sync()?;
+            if plan.items.iter().any(|it| it.mm.is_some()) {
+                s.sync()?;
+            }
             return Ok(vec![Vec::new(); n_items]);
         }
         s.sync()?;

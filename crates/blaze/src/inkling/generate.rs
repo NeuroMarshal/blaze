@@ -211,7 +211,7 @@ impl GenerationState {
             return Ok(false);
         };
         self.verify_time += start.elapsed();
-        if let Some(cost) = &mut model.spec_cost { cost.note_verify(draft.len() + 1, round.elapsed().as_secs_f64()); }
+        if let Some(cost) = &mut model.spec_cost { cost.note_verify(1, draft.len() + 1, round.elapsed().as_secs_f64()); }
         Ok(self.accept(&draft, kept, next, is_stop, cancelled, publish))
     }
 
