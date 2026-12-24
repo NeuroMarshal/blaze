@@ -22,6 +22,28 @@ extern "C" {
 
 #define BLZ_MOE_MAX_TOKENS 16
 #define BLZ_MOE_MAX_TOPK 16
+#define BLZ_SLOT_QUEUE_CAP 4096
+
+/// \brief One pending table write applied in-stream on GPU0 strictly before plan_kernel (zero async swap race).
+typedef struct {
+  uint32_t table;  // 0 = slot0_dev, 1 = slot1_dev
+  uint32_t index;  // layer * num_experts + expert
+  int32_t value;
+} blz_slot_update;
+
+/// \brief Mapped pinned host->GPU0 ring buffer for atomic in-stream slot-table publication (CUDA-graph safe).
+typedef struct {
+  uint32_t head;     // host-written (release), GPU0-read (acquire)
+  uint8_t pad0[60];
+  uint32_t applied;  // GPU0-written (release), host-read (acquire)
+  uint8_t pad1[60];
+  uint32_t tail;     // owned exclusively by GPU0 compute stream
+  uint32_t cap;      // power of 2 == BLZ_SLOT_QUEUE_CAP
+  blz_slot_update entries[BLZ_SLOT_QUEUE_CAP];
+} blz_slot_queue;
+
+/// \brief Apply any host-published slot-table updates in-stream before plan_kernel reads slot0/slot1.
+cudaError_t blz_moe_apply_slot_updates(blz_slot_queue* queue, int32_t* slot0, int32_t* slot1, cudaStream_t stream);
 
 /// \brief One expert's routed columns in a forward.
 typedef struct {

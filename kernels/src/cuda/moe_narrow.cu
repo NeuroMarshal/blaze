@@ -161,10 +161,32 @@ __device__ __forceinline__ void st_release_sys_u64(uint64_t* p, uint64_t v) {
   asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
 
+__device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
 __device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* p) {
   uint32_t v;
   asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
+}
+
+// Single-thread in-stream table applier: drains any pending host swap updates strictly before plan_kernel so
+// block 0 (plan) and blocks 1..T (token encode) always see an identical, atomic snapshot of slot0 and slot1.
+__global__ void apply_slot_updates_kernel(blz_slot_queue* q, int32_t* slot0, int32_t* slot1) {
+  const uint32_t head = ld_acquire_sys_u32(&q->head);
+  uint32_t tail = q->tail;
+  if (tail == head) return;
+  const uint32_t mask = q->cap - 1u;
+  while (tail != head) {
+    const blz_slot_update u = q->entries[tail & mask];
+    if (u.table == 0u) slot0[u.index] = u.value;
+    else if (slot1 != nullptr) slot1[u.index] = u.value;
+    ++tail;
+  }
+  q->tail = tail;
+  __threadfence_system();
+  st_release_sys_u32(&q->applied, tail);
 }
 
 // Last block of the plan kernel: publish the request to the CPU engine (all blocks' mailbox writes are fenced).
@@ -885,6 +907,13 @@ extern "C" void blz_moe_workspace_carve(void* base, int hidden, int inter, blz_m
   ws->mail = nullptr;
   ws->seq = nullptr;
   ws->blocks_done = nullptr;
+}
+
+extern "C" cudaError_t blz_moe_apply_slot_updates(blz_slot_queue* queue, int32_t* slot0, int32_t* slot1,
+                                                  cudaStream_t stream) {
+  if (queue == nullptr || slot0 == nullptr) return cudaSuccess;
+  apply_slot_updates_kernel<<<1, 1, 0, stream>>>(queue, slot0, slot1);
+  return cudaGetLastError();
 }
 
 extern "C" cudaError_t blz_moe_defer_collect(int hidden, int tokens, const blz_moe_workspace* ws,

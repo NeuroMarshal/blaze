@@ -9,6 +9,18 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
+
+struct blz_dsa_workspace {
+  int dev = 0;
+  uint8_t* base = nullptr;
+  unsigned* hist = nullptr;       // [kMaxRowsMb * kHistBins]
+  void* state = nullptr;          // DsaRowState[kMaxRowsMb]
+  int* chunk_gt = nullptr;        // [kMaxRowsMb * kMaxBlocksPerRow]
+  int* chunk_eq = nullptr;        // [kMaxRowsMb * kMaxBlocksPerRow]
+  int* chunk_out_off = nullptr;   // [kMaxRowsMb * kMaxBlocksPerRow]
+  int* chunk_eq_keep = nullptr;   // [kMaxRowsMb * kMaxBlocksPerRow]
+};
 
 namespace {
 using B = __nv_bfloat16;
@@ -23,16 +35,29 @@ struct DevProps {
   int sms = 0;
 };
 
+static std::mutex g_dev_mu;
+static std::unordered_map<int, DevProps> g_props;
+
 DevProps get_dev_props(int dev) {
-  static DevProps props[16] = {};
-  DevProps& p = props[dev & 15];
-  if (!p.sm) {
-    int maj = 0, mino = 0, sms = 0;
-    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&mino, cudaDevAttrComputeCapabilityMinor, dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    p.sm = maj * 10 + mino;
-    p.sms = sms > 0 ? sms : 1;
+  static constexpr int kFastDevs = 32;
+  static std::atomic<int> fast_sm[kFastDevs];
+  static std::atomic<int> fast_sms[kFastDevs];
+  if (dev >= 0 && dev < kFastDevs) {
+    const int sm = fast_sm[dev].load(std::memory_order_acquire);
+    if (sm > 0) return {sm, fast_sms[dev].load(std::memory_order_relaxed)};
+  }
+  std::lock_guard<std::mutex> lk(g_dev_mu);
+  auto it = g_props.find(dev);
+  if (it != g_props.end()) return it->second;
+  int maj = 0, mino = 0, sms = 0;
+  cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+  cudaDeviceGetAttribute(&mino, cudaDevAttrComputeCapabilityMinor, dev);
+  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+  DevProps p{maj * 10 + mino, sms > 0 ? sms : 1};
+  g_props[dev] = p;
+  if (dev >= 0 && dev < kFastDevs) {
+    fast_sms[dev].store(p.sms, std::memory_order_relaxed);
+    fast_sm[dev].store(p.sm, std::memory_order_release);
   }
   return p;
 }
@@ -44,27 +69,10 @@ struct DsaRowState {
   unsigned done;
 };
 
-struct DsaWorkspace {
-  unsigned* hist = nullptr;          // [kMaxRowsMb * kHistBins]
-  DsaRowState* state = nullptr;      // [kMaxRowsMb]
-  int* chunk_gt = nullptr;           // [kMaxRowsMb * kMaxBlocksPerRow]
-  int* chunk_eq = nullptr;           // [kMaxRowsMb * kMaxBlocksPerRow]
-  int* chunk_out_off = nullptr;      // [kMaxRowsMb * kMaxBlocksPerRow]
-  int* chunk_eq_keep = nullptr;      // [kMaxRowsMb * kMaxBlocksPerRow]
-};
-
-static std::atomic<DsaWorkspace*> g_ws[16];
 static std::mutex g_ws_mu;
+static std::unordered_map<int, blz_dsa_workspace*> g_ws_map;
 
-DsaWorkspace* ensure_workspace(int dev, cudaStream_t s) {
-  const int idx = dev & 15;
-  if (DsaWorkspace* p = g_ws[idx].load(std::memory_order_acquire)) return p;
-  if (s) {
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return nullptr;
-  }
-  std::lock_guard<std::mutex> lk(g_ws_mu);
-  if (DsaWorkspace* p = g_ws[idx].load(std::memory_order_relaxed)) return p;
+blz_dsa_workspace* alloc_workspace(int dev) {
   const auto align256 = [](size_t n) { return (n + 255u) & ~size_t(255u); };
   const size_t hist_bytes = align256(size_t(kMaxRowsMb) * kHistBins * sizeof(unsigned));
   const size_t state_bytes = align256(size_t(kMaxRowsMb) * sizeof(DsaRowState));
@@ -72,15 +80,36 @@ DsaWorkspace* ensure_workspace(int dev, cudaStream_t s) {
   const size_t total = hist_bytes + state_bytes + 4 * chunk_bytes;
   uint8_t* base = nullptr;
   if (cudaMalloc(&base, total) != cudaSuccess || !base) return nullptr;
-  auto* ws = new DsaWorkspace();
+  auto* ws = new blz_dsa_workspace();
+  ws->dev = dev;
+  ws->base = base;
   size_t off = 0;
   ws->hist = reinterpret_cast<unsigned*>(base + off); off += hist_bytes;
-  ws->state = reinterpret_cast<DsaRowState*>(base + off); off += state_bytes;
+  ws->state = base + off; off += state_bytes;
   ws->chunk_gt = reinterpret_cast<int*>(base + off); off += chunk_bytes;
   ws->chunk_eq = reinterpret_cast<int*>(base + off); off += chunk_bytes;
   ws->chunk_out_off = reinterpret_cast<int*>(base + off); off += chunk_bytes;
   ws->chunk_eq_keep = reinterpret_cast<int*>(base + off);
-  g_ws[idx].store(ws, std::memory_order_release);
+  return ws;
+}
+
+blz_dsa_workspace* ensure_fallback_workspace(int dev, cudaStream_t s) {
+  static constexpr int kFastDevs = 32;
+  static std::atomic<blz_dsa_workspace*> fast_ws[kFastDevs];
+  if (dev >= 0 && dev < kFastDevs) {
+    if (blz_dsa_workspace* p = fast_ws[dev].load(std::memory_order_acquire)) return p;
+  }
+  if (s) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return nullptr;
+  }
+  std::lock_guard<std::mutex> lk(g_ws_mu);
+  auto it = g_ws_map.find(dev);
+  if (it != g_ws_map.end()) return it->second;
+  blz_dsa_workspace* ws = alloc_workspace(dev);
+  if (!ws) return nullptr;
+  g_ws_map[dev] = ws;
+  if (dev >= 0 && dev < kFastDevs) fast_ws[dev].store(ws, std::memory_order_release);
   return ws;
 }
 
@@ -733,44 +762,59 @@ __global__ void __launch_bounds__(256) select_mb_compact_write(
 
 void launch_select_mb(const unsigned* scratch, int budget, const int* table, int stride, const int* owners,
                       const int64_t* pos, int window, int scratch_stride, int* out, int ld, int* counts, int rows,
-                      int g, DsaWorkspace* ws, cudaStream_t s) {
+                      int g, blz_dsa_workspace* ws, cudaStream_t s) {
+  auto* state = reinterpret_cast<DsaRowState*>(ws->state);
   const dim3 grid_mb(g, rows);
-  select_mb_init<<<rows, 256, 0, s>>>(pos, budget, window, counts, ws->state, ws->hist);
-  select_mb_hist<21, 11, true><<<grid_mb, 256, 0, s>>>(scratch, pos, window, scratch_stride, ws->state, ws->hist);
-  select_mb_find_bucket<21, 11, true><<<rows, 256, 0, s>>>(ws->state, ws->hist);
-  select_mb_hist<10, 11, false><<<grid_mb, 256, 0, s>>>(scratch, pos, window, scratch_stride, ws->state, ws->hist);
-  select_mb_find_bucket<10, 11, true><<<rows, 256, 0, s>>>(ws->state, ws->hist);
-  select_mb_hist<0, 10, false><<<grid_mb, 256, 0, s>>>(scratch, pos, window, scratch_stride, ws->state, ws->hist);
-  select_mb_find_bucket<0, 10, false><<<rows, 256, 0, s>>>(ws->state, ws->hist);
-  select_mb_compact_count<<<grid_mb, 256, 0, s>>>(scratch, budget, pos, window, scratch_stride, ws->state,
+  select_mb_init<<<rows, 256, 0, s>>>(pos, budget, window, counts, state, ws->hist);
+  select_mb_hist<21, 11, true><<<grid_mb, 256, 0, s>>>(scratch, pos, window, scratch_stride, state, ws->hist);
+  select_mb_find_bucket<21, 11, true><<<rows, 256, 0, s>>>(state, ws->hist);
+  select_mb_hist<10, 11, false><<<grid_mb, 256, 0, s>>>(scratch, pos, window, scratch_stride, state, ws->hist);
+  select_mb_find_bucket<10, 11, true><<<rows, 256, 0, s>>>(state, ws->hist);
+  select_mb_hist<0, 10, false><<<grid_mb, 256, 0, s>>>(scratch, pos, window, scratch_stride, state, ws->hist);
+  select_mb_find_bucket<0, 10, false><<<rows, 256, 0, s>>>(state, ws->hist);
+  select_mb_compact_count<<<grid_mb, 256, 0, s>>>(scratch, budget, pos, window, scratch_stride, state,
                                                   ws->chunk_gt, ws->chunk_eq);
-  select_mb_compact_scan<<<rows, kMaxBlocksPerRow, 0, s>>>(budget, pos, window, g, ws->state, ws->chunk_gt,
+  select_mb_compact_scan<<<rows, kMaxBlocksPerRow, 0, s>>>(budget, pos, window, g, state, ws->chunk_gt,
                                                            ws->chunk_eq, ws->chunk_out_off, ws->chunk_eq_keep);
   select_mb_compact_write<<<grid_mb, 256, 0, s>>>(scratch, budget, table, stride, owners, pos, window, scratch_stride,
-                                                  ws->state, ws->chunk_gt, ws->chunk_out_off, ws->chunk_eq_keep, out,
-                                                  ld);
+                                                  state, ws->chunk_gt, ws->chunk_out_off, ws->chunk_eq_keep, out, ld);
 }
+}
+
+extern "C" cudaError_t blz_dsa_workspace_create(blz_dsa_workspace** out) {
+  if (!out) return cudaErrorInvalidValue;
+  *out = nullptr;
+  int dev = 0;
+  cudaError_t err = cudaGetDevice(&dev);
+  if (err != cudaSuccess) return err;
+  blz_dsa_workspace* ws = alloc_workspace(dev);
+  if (!ws) return cudaErrorMemoryAllocation;
+  *out = ws;
+  return cudaSuccess;
+}
+
+extern "C" void blz_dsa_workspace_destroy(blz_dsa_workspace* ws) {
+  if (!ws) return;
+  if (ws->base) cudaFree(ws->base);
+  delete ws;
 }
 
 extern "C" cudaError_t blz_dsa_prepare(void) {
   int dev = 0;
   cudaError_t err = cudaGetDevice(&dev);
   if (err != cudaSuccess) return err;
-  return ensure_workspace(dev, nullptr) ? cudaSuccess : cudaErrorMemoryAllocation;
+  return ensure_fallback_workspace(dev, nullptr) ? cudaSuccess : cudaErrorMemoryAllocation;
 }
 
 extern "C" cudaError_t blz_dsa_store(B* x,void* keys,float* scales,const int64_t* slots,int rows,cudaStream_t s) {
   if (!slots || rows<=0) return cudaErrorInvalidValue;
-  int dev = 0;
-  cudaGetDevice(&dev);
-  ensure_workspace(dev, s);
   quantize<<<rows,32,0,s>>>(x,static_cast<F*>(keys),scales,slots);
   return cudaGetLastError();
 }
 
-extern "C" cudaError_t blz_dsa_select_window(B* q,const B* weights,int heads,const void* keys,const float* scales,
+extern "C" cudaError_t blz_dsa_select_window_ws(B* q,const B* weights,int heads,const void* keys,const float* scales,
   const int* table,int stride,const int* owners,const int64_t* pos,int budget,int window,int scratch_stride,
-  unsigned* scratch,int* out,int ld,int* counts,int rows,cudaStream_t s) {
+  unsigned* scratch,int* out,int ld,int* counts,int rows,blz_dsa_workspace* caller_ws,cudaStream_t s) {
   if (rows<=0 || budget<=0 || ld<budget || heads<=0 || stride<=0 || scratch_stride<=0 || window<0) return cudaErrorInvalidValue;
   const int span = window>0 ? min(stride,window) : min(stride,scratch_stride);
   if (window>0 && scratch_stride < span) return cudaErrorInvalidValue;
@@ -795,7 +839,7 @@ extern "C" cudaError_t blz_dsa_select_window(B* q,const B* weights,int heads,con
     scores<<<dim3(blocks_x,rows),256,smem,s>>>(q,weights,heads,static_cast<const F*>(keys),scales,
       table,stride,owners,pos,budget,window,scratch_stride,scratch);
   }
-  DsaWorkspace* ws = ensure_workspace(dev, s);
+  blz_dsa_workspace* ws = caller_ws ? caller_ws : ensure_fallback_workspace(dev, s);
   if (ws && span > 8192 && rows <= kMaxRowsMb && rows < props.sms * 2) {
     const int g = min(kMaxBlocksPerRow, max(2, (props.sms * 2) / rows));
     launch_select_mb(scratch, budget, table, stride, owners, pos, window, scratch_stride, out, ld, counts, rows, g,
@@ -804,6 +848,13 @@ extern "C" cudaError_t blz_dsa_select_window(B* q,const B* weights,int heads,con
     select_tokens<<<rows,256,0,s>>>(scratch,budget,table,stride,owners,pos,window,scratch_stride,out,ld,counts);
   }
   return cudaGetLastError();
+}
+
+extern "C" cudaError_t blz_dsa_select_window(B* q,const B* weights,int heads,const void* keys,const float* scales,
+  const int* table,int stride,const int* owners,const int64_t* pos,int budget,int window,int scratch_stride,
+  unsigned* scratch,int* out,int ld,int* counts,int rows,cudaStream_t s) {
+  return blz_dsa_select_window_ws(q,weights,heads,keys,scales,table,stride,owners,pos,budget,window,scratch_stride,
+                                  scratch,out,ld,counts,rows,nullptr,s);
 }
 
 extern "C" cudaError_t blz_dsa_select(B* q,const B* weights,int heads,const void* keys,const float* scales,

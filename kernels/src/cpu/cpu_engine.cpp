@@ -447,7 +447,10 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
         pin_to_core(topo.ordered_cores[size_t(t)]);
         const size_t b0 = (bank_bytes * size_t(t)) / size_t(init_t);
         const size_t b1 = (bank_bytes * size_t(t + 1)) / size_t(init_t);
-        for (size_t i = b0; i < b1; i += 4096) bank[i] = uint8_t((i * 131 + 17) & 0x77);
+        // Initialize every byte so neither zero-page coalescing nor uninitialized reads bias cold-DRAM timing.
+        const uint8_t pat = uint8_t(0x28 + (t * 7) % 0x30);
+        std::memset(bank + b0, pat, b1 - b0);
+        for (size_t i = b0; i < b1; i += 64) bank[i] = uint8_t((i * 131 + 17) & 0x77);
       });
     }
     for (auto& th : init_pool) th.join();
@@ -455,7 +458,7 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
 
   // Non-zero synthetic input column(s) matching exact `geo.hidden`.
   const int H = geo.hidden;
-  std::vector<uint16_t> x_bf16(size_t(H), 0x3C00);  // 0.5 in BF16 (non-zero, exercises all blocks)
+  std::vector<uint16_t> x_bf16(size_t(H), 0x3F00);  // 0.5f in BF16 (non-zero, exercises all blocks)
   std::vector<uint8_t> col_mem(4 * size_t(H) + 64);
   ColumnBuffer col_buf;
   col_buf.lo = col_mem.data();
@@ -480,6 +483,7 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
   alignas(64) std::atomic<const uint8_t*> cur_slice{bank};
   alignas(64) std::atomic<int> next_task{0};
   alignas(64) std::atomic<int> done_workers{0};
+  alignas(64) std::atomic<int> phase_acks{0};
   alignas(64) std::atomic<bool> stop_probe{false};
   int total_tasks = 0;
 
@@ -513,6 +517,9 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
           }
           done_workers.fetch_add(1, std::memory_order_release);
         }
+        // Every thread (including inactive ones) acknowledges the phase so the coordinator never mutates
+        // phase parameters while a lagging inactive thread is still observing the prior phase.
+        phase_acks.fetch_add(1, std::memory_order_release);
       }
     });
   }
@@ -528,10 +535,13 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
     slice_idx = (slice_idx + 1) % n_slices;
     next_task.store(0, std::memory_order_relaxed);
     done_workers.store(0, std::memory_order_relaxed);
+    phase_acks.store(0, std::memory_order_relaxed);
     const auto t0 = Clock::now();
     phase.fetch_add(1, std::memory_order_release);
     while (done_workers.load(std::memory_order_acquire) < n) _mm_pause();
-    return std::chrono::duration<double>(Clock::now() - t0).count();
+    const double dt = std::chrono::duration<double>(Clock::now() - t0).count();
+    while (phase_acks.load(std::memory_order_acquire) < P) _mm_pause();
+    return dt;
   };
 
   // One warmup pass across all P threads so pool threads are awake & pinned.
@@ -618,7 +628,7 @@ bool Engine::poll_request(Job& job, uint64_t next_gen) {
     job.item_record[i] = static_cast<const uint8_t*>(staging_[n_ssd++]);
     for (int c = 0; c < job.n_chunks; ++c) job.chunk_ready[size_t(i) * job.n_chunks + c].store(0, std::memory_order_relaxed);
   }
-  if (cfg_.gate_cap > 0) {
+  {
     uint64_t routes = 0;
     for (int i = 0; i < int(n); ++i) routes += job.items[i].ncols;
     routes_.fetch_add(routes, std::memory_order_relaxed);

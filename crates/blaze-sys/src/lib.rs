@@ -841,7 +841,14 @@ unsafe extern "C" {
                                        rows: c_int, hidden: c_int, stream: cudaStream_t) -> cudaError_t;
 }
 
+#[repr(C)]
+pub struct blz_dsa_workspace {
+    _private: [u8; 0],
+}
+
 unsafe extern "C" {
+    pub fn blz_dsa_workspace_create(out: *mut *mut blz_dsa_workspace) -> cudaError_t;
+    pub fn blz_dsa_workspace_destroy(ws: *mut blz_dsa_workspace);
     pub fn blz_dsa_prepare() -> cudaError_t;
     pub fn blz_dsa_store(x:*mut bf16, keys:*mut u8, scales:*mut f32, slots:*const i64,rows:i32,s:cudaStream_t)->cudaError_t;
     pub fn blz_dsa_select(q:*mut bf16, weights:*const bf16, heads:i32,keys:*const u8,scales:*const f32,
@@ -850,6 +857,9 @@ unsafe extern "C" {
     pub fn blz_dsa_select_window(q:*mut bf16, weights:*const bf16, heads:i32,keys:*const u8,scales:*const f32,
         table:*const i32,stride:i32,owners:*const i32,pos:*const i64,budget:i32,window:i32,scratch_stride:i32,
         scratch:*mut u32,out:*mut i32,ld:i32,counts:*mut i32,rows:i32,s:cudaStream_t)->cudaError_t;
+    pub fn blz_dsa_select_window_ws(q:*mut bf16, weights:*const bf16, heads:i32,keys:*const u8,scales:*const f32,
+        table:*const i32,stride:i32,owners:*const i32,pos:*const i64,budget:i32,window:i32,scratch_stride:i32,
+        scratch:*mut u32,out:*mut i32,ld:i32,counts:*mut i32,rows:i32,ws:*mut blz_dsa_workspace,s:cudaStream_t)->cudaError_t;
     pub fn blz_stream_read(x:*const bf16, coeff:*const f32, t:i32,c:i32,h:i32,out:*mut bf16,s:cudaStream_t)->cudaError_t;
     pub fn blz_stream_write(x:*mut bf16, update:*const bf16, coeff:*const f32,t:i32,c:i32,h:i32,s:cudaStream_t)->cudaError_t;
     pub fn blz_stream_read_rmsnorm(streams:*const bf16, r_coeff:*const f32, norm_w:*const bf16, eps:f32,

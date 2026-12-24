@@ -192,8 +192,11 @@ HybridMoe::HybridMoe(const HybridConfig& cfg) : cfg_(cfg) {
     std::memset(mail_, 0, ml.total);
   }
   check(cudaHostAlloc(reinterpret_cast<void**>(&heat_host_), n * 4, cudaHostAllocPortable), "heat snapshot");
-  check(cudaHostAlloc(reinterpret_cast<void**>(&table_host_), kTableStaging * 4, cudaHostAllocPortable),
-        "table staging");
+  check(cudaHostAlloc(reinterpret_cast<void**>(&slot_q_), sizeof(blz_slot_queue),
+                      cudaHostAllocMapped | cudaHostAllocPortable),
+        "slot update queue");
+  std::memset(slot_q_, 0, sizeof(blz_slot_queue));
+  slot_q_->cap = BLZ_SLOT_QUEUE_CAP;
   heat_last_.assign(n, 0);
   loading_.assign(n, 0);
 
@@ -210,6 +213,7 @@ HybridMoe::HybridMoe(const HybridConfig& cfg) : cfg_(cfg) {
   check(cudaMemset(heat_dev_, 0, n * 4), "heat");
   check(cudaMalloc(&ws_mem_, blz_moe_workspace_bytes(geo.hidden, geo.inter)), "workspace");
   blz_moe_workspace_carve(ws_mem_, geo.hidden, geo.inter, &ws_);
+  check(cudaHostGetDevicePointer(reinterpret_cast<void**>(&slot_q_dev_), slot_q_, 0), "slot queue device pointer");
   if (mail_) {
     check(cudaMemset(ws_.defer, 0, sizeof(blz_moe_defer)), "defer state");
     check(cudaMalloc(&counters_, 8), "counters");
@@ -238,7 +242,7 @@ HybridMoe::HybridMoe(const HybridConfig& cfg) : cfg_(cfg) {
     if (placement_.used[2] == 0 && placement_.used[3] == 0) {
       cfg_.cpu_threads = 1;
     } else {
-      const cpu::AutoThreads tuned = cpu::select_worker_threads(geo, cfg_.cpu_fast_cols > 0, cfg_.cpu_cores);
+      const cpu::AutoThreads tuned = cpu::select_worker_threads(geo, cfg_.cpu_fast_cols == 1, cfg_.cpu_cores);
       cfg_.cpu_threads = tuned.threads;
       cfg_.cpu_cores = tuned.cores;
       log("blaze: CPU experts auto: %d of %d physical cores (%d NUMA node%s, %.1f GB/s in %.0f ms)",
@@ -312,7 +316,7 @@ HybridMoe::~HybridMoe() {
   }
   if (mail_) cudaFreeHost(mail_);
   if (heat_host_) cudaFreeHost(heat_host_);
-  if (table_host_) cudaFreeHost(table_host_);
+  if (slot_q_) cudaFreeHost(slot_q_);
 }
 
 HybridStats HybridMoe::stats() const {
@@ -493,6 +497,9 @@ cudaError_t HybridMoe::forward_begin(int layer, const uint16_t* x, int tokens, c
   if (res) {
     ws_use.mail = nullptr;
     ws_use.defer = nullptr;
+  } else if (slot_q_dev_ != nullptr) {
+    const cudaError_t qerr = blz_moe_apply_slot_updates(slot_q_dev_, slot0_dev_, slot1_dev_, stream);
+    if (qerr != cudaSuccess) return qerr;
   }
   cudaError_t err = deferral ? blz_moe_defer_collect(l.hidden, tokens, &ws_use, stream) : cudaSuccess;
   if (err != cudaSuccess) return err;

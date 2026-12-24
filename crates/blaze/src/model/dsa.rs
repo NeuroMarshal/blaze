@@ -15,6 +15,32 @@ pub(super) struct Index {
     eps: f32,
 }
 
+pub(crate) struct Workspace(*mut sys::blz_dsa_workspace);
+
+// Handle is owned by a single Model / Mtp rank and only touched on that rank's ordered CUDA stream.
+unsafe impl Send for Workspace {}
+unsafe impl Sync for Workspace {}
+
+impl Workspace {
+    pub(crate) fn new() -> Result<Self> {
+        let mut ptr = std::ptr::null_mut();
+        check(unsafe { sys::blz_dsa_workspace_create(&mut ptr) }, "create DSA workspace")?;
+        Ok(Self(ptr))
+    }
+
+    pub(crate) fn ptr(&self) -> *mut sys::blz_dsa_workspace {
+        self.0
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { sys::blz_dsa_workspace_destroy(self.0) };
+        }
+    }
+}
+
 pub(super) struct Cache {
     layers: Vec<[DevBuf; 2]>,
     normed: DevBuf,
@@ -23,11 +49,18 @@ pub(super) struct Cache {
     weights: DevBuf,
     scores: DevBuf,
     scores_u32s: usize,
+    ws: Workspace,
 }
 
 impl Cache {
+    /// Bytes scaling linearly with KV token capacity (excluding fixed per-step scratch & score buffers).
+    pub(super) fn token_layer_bytes(&self) -> usize {
+        self.layers.iter().flatten().map(DevBuf::bytes).sum()
+    }
+
+    #[allow(dead_code)]
     pub(super) fn bytes(&self) -> usize {
-        self.layers.iter().flatten().map(DevBuf::bytes).sum::<usize>()
+        self.token_layer_bytes()
             + self.normed.bytes()
             + self.key.bytes()
             + self.query.bytes()
@@ -45,7 +78,7 @@ impl Cache {
         let Some(p) = &cfg.mistral else {
             return Ok(None);
         };
-        check(unsafe { sys::blz_dsa_prepare() }, "prepare DSA workspace")?;
+        let ws = Workspace::new()?;
         let alloc = |n| DevBuf::zeroed(n, s);
         let mut layers = Vec::with_capacity(count);
         for _ in 0..count {
@@ -61,6 +94,7 @@ impl Cache {
             weights: alloc(rows * p.index_heads * 2)?,
             scores: alloc(scores_u32s * 4)?,
             scores_u32s,
+            ws,
         }))
     }
 }
@@ -160,7 +194,7 @@ impl Index {
         for r in (0..t).step_by(tile) {
             check(
                 unsafe {
-                    sys::blz_dsa_select_window(
+                    sys::blz_dsa_select_window_ws(
                         cache.query.at(r * heads * DIM),
                         cache.weights.at(r * heads),
                         heads as i32,
@@ -178,6 +212,7 @@ impl Index {
                         QSA_TABLE_STRIDE as i32,
                         w.qsa_counts.as_ref().unwrap().at(r),
                         (t - r).min(tile) as i32,
+                        cache.ws.ptr(),
                         s.0,
                     )
                 },

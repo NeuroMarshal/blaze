@@ -79,7 +79,8 @@ int main() {
   ec.geo = geo, ec.num_layers = L, ec.num_experts = E, ec.threads = 4;
   ec.gu_chunk_groups = 1, ec.down_chunk_groups = 3;  // down tasks straddle the 8-group read chunks
   ec.store = &store, ec.ssd_io_threads = 3, ec.ssd_direct = true;
-  int bad = 0, outputs = 0, ssd_items = 0;
+  int bad = 0, outputs = 0, ssd_items = 0, route_mismatches = 0;
+  uint64_t expected_routes = 0;
   {
     cpu::Engine engine(ec, mail, records.data(), mult.data());
     for (uint32_t r = 1; r <= 200; ++r) {
@@ -111,11 +112,13 @@ int main() {
         next_route += items[i].ncols;
       }
       const int n = int(items.size());
+      for (int i = 0; i < n; ++i) expected_routes += uint64_t(items[i].ncols);
       hdr->tokens = T, hdr->layer = layer, hdr->n_cpu = n, hdr->n_gpu1 = 0;
       hdr->n_imm = int(rng() % (n + 1));
       std::copy(items.begin(), items.end(), hdr->items);
       __atomic_store_n(&hdr->req, (uint64_t(r) << 32) | uint64_t(n), __ATOMIC_RELEASE);
       while (__atomic_load_n(&hdr->done, __ATOMIC_ACQUIRE) != r) std::this_thread::yield();
+      if (engine.routes() != expected_routes) ++route_mismatches;
       std::vector<uint16_t> ref(H);
       for (int i = 0; i < n; ++i) {
         const size_t id = size_t(layer) * E + items[i].expert;
@@ -132,8 +135,8 @@ int main() {
   }
   std::free(mail);
   fs::remove_all(dir);
-  std::printf("cpu engine with SSD tier: %d of %d outputs differ from forward_ref (%d SSD-tier items)\n", bad, outputs,
-              ssd_items);
-  std::printf(bad || ssd_items == 0 ? "FAILED\n" : "PASSED\n");
-  return bad || ssd_items == 0 ? 1 : 0;
+  std::printf("cpu engine with SSD tier: %d of %d outputs differ from forward_ref (%d SSD-tier items, %d route counter mismatches)\n",
+              bad, outputs, ssd_items, route_mismatches);
+  std::printf(bad || ssd_items == 0 || route_mismatches ? "FAILED\n" : "PASSED\n");
+  return bad || ssd_items == 0 || route_mismatches ? 1 : 0;
 }

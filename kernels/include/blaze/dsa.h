@@ -3,7 +3,12 @@
 #include <cuda_runtime_api.h>
 #include <stdint.h>
 
-// Pre-allocate the small per-device multi-block top-k workspace before CUDA graph capture.
+typedef struct blz_dsa_workspace blz_dsa_workspace;
+
+// Allocate / free an independent per-caller multi-block top-k workspace on the current CUDA device.
+extern "C" cudaError_t blz_dsa_workspace_create(blz_dsa_workspace** out);
+extern "C" void blz_dsa_workspace_destroy(blz_dsa_workspace* ws);
+// Pre-allocate the fallback per-device multi-block top-k workspace before CUDA graph capture.
 extern "C" cudaError_t blz_dsa_prepare(void);
 // Keys and queries are normalized BF16 vectors of dimension 128. Store writes a
 // 128-byte E4M3 row and one FP32 scale per physical slot. Negative slots skip.
@@ -19,3 +24,8 @@ extern "C" cudaError_t blz_dsa_select_window(__nv_bfloat16* q, const __nv_bfloat
     const void* keys, const float* scales, const int* table, int stride, const int* owners,
     const int64_t* pos, int budget, int window, int scratch_stride, unsigned* scratch, int* out, int ld,
     int* counts, int rows, cudaStream_t s);
+// Same as blz_dsa_select_window using an explicit caller-owned workspace (safe across concurrent streams/graphs).
+extern "C" cudaError_t blz_dsa_select_window_ws(__nv_bfloat16* q, const __nv_bfloat16* weights, int heads,
+    const void* keys, const float* scales, const int* table, int stride, const int* owners,
+    const int64_t* pos, int budget, int window, int scratch_stride, unsigned* scratch, int* out, int ld,
+    int* counts, int rows, blz_dsa_workspace* ws, cudaStream_t s);

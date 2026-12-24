@@ -190,11 +190,12 @@ class HybridMoe {
   void recycle(bool force);
   uint32_t layer_calls() const;
   void save_profile() const;
-  void write_gpu_tables(const std::vector<std::pair<int32_t*, int32_t>>& writes);
+  void active_expert_range(size_t& begin, size_t& end) const;
+  size_t table_queue_free() const;
+  uint32_t write_gpu_tables(const std::vector<std::pair<int32_t*, int32_t>>& writes);
   uint8_t* gpu_slot(Tier tier, int slot) const;
   uint8_t* ram_slot(int slot) const { return ram_ + size_t(slot) * stride_; }
 
-  static constexpr int kTableStaging = 1024;
   static constexpr int32_t kSlotSsd = -2;  // planning-table mark of SSD-tier experts (blz_moe_layer::slot_of)
 
   HybridConfig cfg_;
@@ -233,14 +234,17 @@ class HybridMoe {
   struct PendingSlot {
     Tier tier;
     int slot;
-    uint32_t ready;                // layer_calls() value from which the slot may be reused
+    uint32_t ready = 0;            // layer_calls() value from which the slot may be reused (set once applied)
     int64_t clear_record = -1;     // expert whose stale RAM record pointer is dropped on reuse
+    uint32_t target_head = 0;      // slot_q_ head that removed this slot from GPU tables
+    bool applied = false;          // true once GPU0 compute stream has confirmed applied >= target_head
   };
   std::vector<double> score_;
   std::vector<double> score_long_;  // long-term scores: RAM vs SSD
   std::vector<uint32_t> heat_last_;
   uint32_t* heat_host_ = nullptr;  // pinned snapshot of heat_dev_
-  int32_t* table_host_ = nullptr;  // pinned staging for table writes (kTableStaging values)
+  blz_slot_queue* slot_q_ = nullptr;      // mapped pinned host view of in-stream slot-update ring
+  blz_slot_queue* slot_q_dev_ = nullptr;  // GPU0 device pointer to slot_q_
   struct SsdLoad {
     size_t expert;
     int slot;                      // RAM slot being filled

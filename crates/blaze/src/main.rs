@@ -345,8 +345,9 @@ impl EngineArgs {
             later_vram.iter_mut().for_each(|x| *x += b);
         } else if self.mtp_window > 0 {
             let b = blaze::mtp::vram_estimate(&self.model, self.mtp_model.as_deref(), world, self.mtp_window,
+                                              self.max_seqs,
                                               self.max_seqs.checked_add(self.cache_rows()).ok_or_else(|| anyhow::anyhow!("MTP KV slot count overflows"))?,
-                                              self.mtp_head_vocab, runtime.mtp_head, runtime.kv_dtype)?;
+                                              self.max_model_len, self.mtp_head_vocab, runtime.mtp_head, runtime.kv_dtype)?;
             later_vram.iter_mut().for_each(|x| *x += b);
         }
         let blaze::launch::DraftLimits { verify: max_verify, tree_width, .. } = limits;

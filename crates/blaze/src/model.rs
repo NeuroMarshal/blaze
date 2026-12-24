@@ -2,7 +2,7 @@
 //! Projections with a shared input are stacked at load time.
 
 mod wide;
-mod dsa;
+pub(crate) mod dsa;
 use crate::attention::{AttentionOperation, PrefillKernel};
 use crate::attention::paged::{Pages, PagedAttention, PagedBatch, PagedStep, PREFILL_KERNEL_ROWS, QueryGroup};
 use crate::config::{QSA_TABLE_STRIDE, LayerKind, MlpConfig, ModelConfig, RopeScaling};
@@ -2129,12 +2129,23 @@ impl Model {
         let moe = matches!(self.cfg.mlp, MlpConfig::Moe { .. });
         let later = self.later_vram(moe);
         let reserve = (self.opts.reserve_gib * gib) as usize;
-        // the probe pools are given back: they count as free
+        // the variable token-sized probe pools are given back: they count as free (fixed DSA score/work buffers stay)
         let probe: usize = self.kv.iter().flatten().map(DevBuf::owned_bytes).sum::<usize>()
             + self.qsa_comp.iter().map(DevBuf::bytes).sum::<usize>()
-            + self.dsa.as_ref().map_or(0, dsa::Cache::bytes);
-        let budget = (free + probe).saturating_sub(later + reserve);
+            + self.dsa.as_ref().map_or(0, dsa::Cache::token_layer_bytes);
         let kv_row = KvRow::new(self.opts.kv_dtype, self.dims.kv_heads, self.cfg.attn.head_dim)?;
+        // HostKv row caches + shared gather scratch are allocated right after size_kv on sparse --kv-host models.
+        let host_kv_vram = if self.opts.kv_host && (self.cfg.qsa.is_some() || self.cfg.mistral.is_some()) {
+            let lines = (4 * self.qsa_budget() * self.opts.max_seqs.max(1)).next_power_of_two();
+            let row_bytes = 2 * kv_row.codes + 2 * kv_row.scales.max(4) + 4;
+            let caches = self.kv.len() * lines * row_bytes;
+            let crow = GATHER_ROWS * QSA_TABLE_STRIDE;
+            let scratch = crow * (2 * kv_row.codes + 2 * kv_row.scales.max(4)) + (4 * crow + 4 * (2 * crow).next_power_of_two()) * 4;
+            caches + scratch
+        } else {
+            0
+        };
+        let budget = (free + probe).saturating_sub(later + reserve + host_kv_vram);
         let pool_bytes = kv_row.pools(self.kv.len())?.paired_bytes()?;
         let per_token = self.kv_token_bytes(pool_bytes);
         let positions = self.cfg.max_positions;

@@ -180,6 +180,7 @@ struct Mistral {
     idx_table: DevBuf,
     idx_counts: DevBuf,
     idx_rows: DevBuf,
+    idx_ws: crate::model::dsa::Workspace,
     routed_in: DevBuf,
     router: DevBuf,
     ids: DevBuf,
@@ -265,8 +266,9 @@ unsafe impl Send for Mtp {}
 /// VRAM of the MTP head on each rank beyond the target (weights, KV ring, work buffers, and optional 1-bit head sketch),
 /// for `--kv-tokens auto` and expert-slot sizing (`later_vram`). `mtp`: the MTP checkpoint (None: the target's); routed
 /// experts go to the expert engine's tiers, not counted here.
-pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize, slots: usize, head_vocab: usize,
-                     head: crate::model::MtpHead, kv_dtype: KvDtype) -> Result<usize> {
+pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize, max_items: usize, slots: usize,
+                     max_context: Option<usize>, head_vocab: usize, head: crate::model::MtpHead,
+                     kv_dtype: KvDtype) -> Result<usize> {
     let ckpt = Checkpoint::open(mtp.unwrap_or(dir))?;
     let world = world.max(1);
     let cfg = crate::config::ModelConfig::load(dir)?;
@@ -312,7 +314,10 @@ pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize
     let work = ROWS * (14 * h + streams + 3 * cfg.attn.heads * cfg.attn.head_dim + 4 * 17408usize.min(h * 4)) * 2 / world.max(1);
     let pool_bytes = window.checked_add(MAX_CHAIN).and_then(|n| n.checked_mul(slots))
         .and_then(|n| n.checked_mul(kv_row.paired_bytes().ok()? + dsa_row)).context("MTP KV pool size overflows")?;
-    Ok(bytes + pool_bytes + work + (96 << 20))
+    let ctx_stride = max_context.map_or(cfg.max_positions, |m| m.min(cfg.max_positions));
+    let r2t_bytes = max_items.max(1).checked_mul(ctx_stride.saturating_add(MAX_CHAIN))
+        .and_then(|n| n.checked_mul(4)).context("MTP position table size overflows")?;
+    Ok(bytes + pool_bytes + r2t_bytes + work + (96 << 20))
 }
 
 /// Does the checkpoint in `dir` carry an MTP head (`mtp.*` or `mtp_layers.*` tensors)?
@@ -519,10 +524,7 @@ impl Mtp {
                 idx_topk,
                 idx_eps,
                 idx_score_stride,
-                idx_keys: {
-                    check(unsafe { sys::blz_dsa_prepare() }, "prepare MTP DSA workspace")?;
-                    b(ring * DSA_DIM)?
-                },
+                idx_keys: b(ring * DSA_DIM)?,
                 idx_scales: b(ring * 4)?,
                 emb: b(ROWS * h * 2)?,
                 cat: b(ROWS * 2 * h * 2)?,
@@ -537,6 +539,7 @@ impl Mtp {
                 idx_table: b(max_items * crate::config::QSA_TABLE_STRIDE * 4)?,
                 idx_counts: b(max_items * 4)?,
                 idx_rows: DevBuf::from_slice(&idx_rows_host)?,
+                idx_ws: crate::model::dsa::Workspace::new()?,
                 routed_in: b(max_items * h * 2)?,
                 router: b(max_items * experts * 4)?,
                 ids: b(max_items * top_k * 4)?,
@@ -1486,7 +1489,7 @@ impl Mtp {
                 let take = (n - r).min(DSA_TILE);
                 check(
                     unsafe {
-                        sys::blz_dsa_select_window(
+                        sys::blz_dsa_select_window_ws(
                             ms.idx_query.at(r * ms.idx_heads * DSA_DIM),
                             ms.idx_weights.at(r * ms.idx_heads),
                             ms.idx_heads as i32,
@@ -1504,6 +1507,7 @@ impl Mtp {
                             crate::config::QSA_TABLE_STRIDE as i32,
                             ms.idx_counts.at(r),
                             take as i32,
+                            ms.idx_ws.ptr(),
                             s.0,
                         )
                     },

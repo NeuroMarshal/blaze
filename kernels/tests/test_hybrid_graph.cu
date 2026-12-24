@@ -357,6 +357,145 @@ int main() {
         if (bad) ++g_fail;
       }
   }
+  // Deterministic live-migration stress inside a captured CUDA graph: toggles RAM <-> GPU0 (and GPU1 <-> GPU0 when
+  // 2+ GPUs exist) via blz_slot_queue before every single replay with fresh inputs, checking exact bit equality.
+  {
+    const expert::Geometry geo{256, 64};
+    const int L = 2, E = 16, K = 4, T = 4, H = geo.hidden;
+    Model m = make_model(geo, L, E, K, rng);
+    std::vector<int32_t> ids;
+    std::vector<float> w;
+    std::vector<int> perm(E);
+    std::iota(perm.begin(), perm.end(), 0);
+    for (int l = 0; l < L; ++l)
+      for (int t = 0; t < T; ++t) {
+        std::shuffle(perm.begin(), perm.end(), rng);
+        float sum = 0;
+        for (int k = 0; k < K; ++k) {
+          ids.push_back(perm[k]);
+          w.push_back(std::uniform_real_distribution<float>(0.05f, 1.0f)(rng));
+          sum += w.back();
+        }
+        for (int k = 0; k < K; ++k) w[w.size() - 1 - k] /= sum;
+      }
+    const size_t n = size_t(L) * E;
+    uint8_t *pool0 = nullptr, *pool1 = nullptr;
+    int32_t *dslot0 = nullptr, *dslot1 = nullptr, *dids = nullptr;
+    float *dmult = nullptr, *dw = nullptr;
+    uint16_t* dx = nullptr;
+    void* wsmem = nullptr;
+    uint32_t* counters = nullptr;
+    uint8_t *mail_host = nullptr, *mail_dev = nullptr;
+    blz_slot_queue *sq_host = nullptr, *sq_dev = nullptr;
+    const blz_mail_layout ml = blz_mail_layout_for(H);
+    CHECK_CUDA(cudaMalloc(&pool0, n * m.stride));
+    CHECK_CUDA(cudaMemcpy(pool0, m.host.data(), n * m.stride, cudaMemcpyHostToDevice));
+    if (with_gpu1) {
+      CHECK_CUDA(cudaSetDevice(1));
+      CHECK_CUDA(cudaMalloc(&pool1, n * m.stride));
+      CHECK_CUDA(cudaMemcpy(pool1, m.host.data(), n * m.stride, cudaMemcpyHostToDevice));
+      CHECK_CUDA(cudaSetDevice(0));
+    }
+    std::vector<int32_t> slot0(n, -1), slot1(n, -1);
+    for (size_t i = 0; i < n; ++i) slot0[i] = (i % 2 == 0) ? int32_t(i) : -1;
+    CHECK_CUDA(cudaMalloc(&dslot0, n * 4));
+    CHECK_CUDA(cudaMemcpy(dslot0, slot0.data(), n * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&dslot1, n * 4));
+    CHECK_CUDA(cudaMemcpy(dslot1, slot1.data(), n * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&dmult, m.mult.size() * 4));
+    CHECK_CUDA(cudaMemcpy(dmult, m.mult.data(), m.mult.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&dids, ids.size() * 4));
+    CHECK_CUDA(cudaMemcpy(dids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&dw, w.size() * 4));
+    CHECK_CUDA(cudaMemcpy(dw, w.data(), w.size() * 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc(&dx, size_t(L + 1) * T * H * 2));
+    CHECK_CUDA(cudaMalloc(&wsmem, blz_moe_workspace_bytes(H, geo.inter)));
+    CHECK_CUDA(cudaMalloc(&counters, 8));
+    CHECK_CUDA(cudaMemset(counters, 0, 8));
+    CHECK_CUDA(cudaHostAlloc(&mail_host, ml.total, cudaHostAllocMapped | cudaHostAllocPortable));
+    std::memset(mail_host, 0, ml.total);
+    CHECK_CUDA(cudaHostGetDevicePointer(&mail_dev, mail_host, 0));
+    CHECK_CUDA(cudaHostAlloc(&sq_host, sizeof(blz_slot_queue), cudaHostAllocMapped | cudaHostAllocPortable));
+    std::memset(sq_host, 0, sizeof(blz_slot_queue));
+    sq_host->cap = BLZ_SLOT_QUEUE_CAP;
+    CHECK_CUDA(cudaHostGetDevicePointer(&sq_dev, sq_host, 0));
+    blz_moe_workspace ws{};
+    blz_moe_workspace_carve(wsmem, H, geo.inter, &ws);
+    ws.mail = mail_dev;
+    ws.seq = counters;
+    ws.blocks_done = counters + 1;
+    CHECK_CUDA(cudaMemset(ws.defer, 0, sizeof(blz_moe_defer)));
+    std::vector<const uint8_t*> recs(n);
+    for (size_t i = 0; i < n; ++i) recs[i] = m.host.data() + i * m.stride;
+    cpu::EngineConfig ec;
+    ec.geo = geo, ec.num_layers = L, ec.num_experts = E, ec.threads = std::min(threads, 8);
+    auto engine = std::make_unique<cpu::Engine>(ec, mail_host, recs.data(), m.mult.data());
+    std::unique_ptr<Gpu1Service> gpu1;
+    float* dmult1 = nullptr;
+    if (with_gpu1) {
+      CHECK_CUDA(cudaSetDevice(1));
+      CHECK_CUDA(cudaMalloc(&dmult1, m.mult.size() * 4));
+      CHECK_CUDA(cudaMemcpy(dmult1, m.mult.data(), m.mult.size() * 4, cudaMemcpyHostToDevice));
+      CHECK_CUDA(cudaSetDevice(0));
+      blz_moe_layer hlayer{H, geo.inter, E, K, nullptr, nullptr, pool1, int64_t(m.stride), dmult1, nullptr};
+      gpu1 = std::make_unique<Gpu1Service>(1, hlayer, mail_host);
+      CHECK_CUDA(cudaSetDevice(0));
+    }
+    cudaStream_t s;
+    CHECK_CUDA(cudaStreamCreate(&s));
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CHECK_CUDA(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+    for (int l = 0; l < L; ++l) {
+      blz_moe_layer layer{H, geo.inter, E, K, dslot0 + l * E, with_gpu1 ? dslot1 + l * E : nullptr, pool0,
+                          int64_t(m.stride), dmult + size_t(l) * E * 3, nullptr};
+      CHECK_CUDA(blz_moe_apply_slot_updates(sq_dev, dslot0, with_gpu1 ? dslot1 : nullptr, s));
+      CHECK_CUDA(blz_moe_gpu_route_layer(&layer, l, dx + size_t(l) * T * H, T, dids + size_t(l) * T * K, &ws, s));
+      CHECK_CUDA(blz_moe_wait_cpu(&ws, s));
+      CHECK_CUDA(blz_moe_combine(&layer, T, dw + size_t(l) * T * K, &ws,
+                                 reinterpret_cast<const uint16_t*>(mail_dev + ml.y), dx + size_t(l + 1) * T * H, s));
+    }
+    CHECK_CUDA(cudaStreamEndCapture(s, &graph));
+    CHECK_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+
+    int mig_bad = 0;
+    uint32_t head = 0;
+    for (int step = 0; step < 24; ++step) {
+      // Fresh inputs every step so stale mailbox planes would immediately corrupt output.
+      std::vector<uint16_t> x0(size_t(T) * H);
+      for (auto& v : x0) v = canon::bf16_rn(std::normal_distribution<float>(0, 1)(rng));
+      CHECK_CUDA(cudaMemcpy(dx, x0.data(), x0.size() * 2, cudaMemcpyHostToDevice));
+      // Migrate every expert across GPU0 <-> CPU <-> GPU1 via the atomic in-stream slot queue.
+      const uint32_t mask = sq_host->cap - 1u;
+      for (size_t i = 0; i < n; ++i) {
+        const int mode = (step + int(i)) % (with_gpu1 ? 3 : 2);
+        const int32_t s0 = (mode == 0) ? int32_t(i) : -1;
+        const int32_t s1 = (with_gpu1 && mode == 2) ? int32_t(i) : -1;
+        sq_host->entries[head++ & mask] = {0u, uint32_t(i), s0};
+        if (with_gpu1) sq_host->entries[head++ & mask] = {1u, uint32_t(i), s1};
+      }
+      __atomic_store_n(&sq_host->head, head, __ATOMIC_RELEASE);
+      CHECK_CUDA(cudaGraphLaunch(exec, s));
+      CHECK_CUDA(cudaStreamSynchronize(s));
+      const uint32_t applied = __atomic_load_n(&sq_host->applied, __ATOMIC_ACQUIRE);
+      if (applied != head) ++mig_bad;
+      std::vector<uint16_t> got(size_t(T) * H);
+      CHECK_CUDA(cudaMemcpy(got.data(), dx + size_t(L) * T * H, got.size() * 2, cudaMemcpyDeviceToHost));
+      const std::vector<uint16_t> ref = reference(m, T, x0, ids, w);
+      for (size_t i = 0; i < ref.size(); ++i) mig_bad += got[i] != ref[i];
+    }
+    std::printf("slot_queue live migrations (24 graph steps, %s): %d mismatches %s\n",
+                with_gpu1 ? "GPU0<->GPU1<->CPU" : "GPU0<->CPU", mig_bad, mig_bad ? "FAIL" : "ok");
+    if (mig_bad) ++g_fail;
+    gpu1.reset();
+    engine.reset();
+    cudaGraphExecDestroy(exec), cudaGraphDestroy(graph), cudaStreamDestroy(s);
+    if (with_gpu1) {
+      cudaSetDevice(1), cudaFree(pool1), cudaFree(dmult1), cudaSetDevice(0);
+    }
+    cudaFree(pool0), cudaFree(dslot0), cudaFree(dslot1), cudaFree(dmult), cudaFree(dids), cudaFree(dw), cudaFree(dx);
+    cudaFree(wsmem), cudaFree(counters), cudaFreeHost(mail_host), cudaFreeHost(sq_host);
+  }
   std::printf(g_fail ? "FAILED\n" : "PASSED\n");
   return g_fail ? 1 : 0;
 }

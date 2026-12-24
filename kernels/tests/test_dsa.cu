@@ -209,6 +209,43 @@ int main() {
     check(cudaStreamDestroy(gs));
     std::printf("dsa multi-block + CUDA graph exact check (R=%d, N=%d, ties+neg+short): PASS (0 diffs)\n", R_CHK, N_ODD);
 
+    // Verify two caller-owned blz_dsa_workspace handles run concurrently on two separate streams with 0 cross-talk.
+    {
+      blz_dsa_workspace *ws0 = nullptr, *ws1 = nullptr;
+      check(blz_dsa_workspace_create(&ws0));
+      check(blz_dsa_workspace_create(&ws1));
+      cudaStream_t s0, s1;
+      check(cudaStreamCreate(&s0));
+      check(cudaStreamCreate(&s1));
+      auto scr0 = alloc<unsigned>(size_t(R_CHK) * N_ODD), scr1 = alloc<unsigned>(size_t(R_CHK) * N_ODD);
+      auto out0 = alloc<int>(R_CHK * KN), out1 = alloc<int>(R_CHK * KN);
+      auto cnt0 = alloc<int>(R_CHK), cnt1 = alloc<int>(R_CHK);
+      for (int iter = 0; iter < 6; ++iter) {
+        check(blz_dsa_select_window_ws(qk, wk, HN, keyk, scalek, mk, N_ODD, ok, pk, KN, 0, N_ODD, scr0, out0, KN, cnt0, R_CHK, ws0, s0));
+        check(blz_dsa_select_window_ws(qk, wk, HN, keyk, scalek, mk, N_ODD, ok, pk, KN, 0, N_ODD, scr1, out1, KN, cnt1, R_CHK, ws1, s1));
+      }
+      check(cudaStreamSynchronize(s0));
+      check(cudaStreamSynchronize(s1));
+      for (int r = 0; r < R_CHK; ++r) {
+        if (cnt0[r] != ck[r] || cnt1[r] != ck[r]) {
+          std::fprintf(stderr, "dual-ws count mismatch row %d\n", r);
+          return 1;
+        }
+        for (int j = 0; j < ck[r]; ++j) {
+          if (out0[r * KN + j] != outk[r * KN + j] || out1[r * KN + j] != outk[r * KN + j]) {
+            std::fprintf(stderr, "dual-ws output mismatch row %d col %d\n", r, j);
+            return 1;
+          }
+        }
+      }
+      check(cudaStreamDestroy(s0));
+      check(cudaStreamDestroy(s1));
+      blz_dsa_workspace_destroy(ws0);
+      blz_dsa_workspace_destroy(ws1);
+      for (void* p : std::initializer_list<void*>{scr0, scr1, out0, out1, cnt0, cnt1}) check(cudaFree(p));
+      std::printf("dsa dual-stream independent workspaces (6 concurrent rounds): PASS (0 diffs)\n");
+    }
+
     // Benchmark real 730,479-token context (NemoChonk H=4, K=2048) for R=1 (decode), 4 (MTP K=3), 9 (suffix), 16 (prefill).
     constexpr int NL = 730479, MAX_RL = 16;
     auto lq = alloc<B>(MAX_RL * HN * D), lw = alloc<B>(MAX_RL * HN);

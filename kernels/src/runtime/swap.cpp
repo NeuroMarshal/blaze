@@ -249,6 +249,13 @@ cudaError_t HybridMoe::reserve_extra_gpu(size_t bytes, cudaStream_t stream) {
   cudaError_t err = cudaStreamSynchronize(stream);
   if (err != cudaSuccess) return err;
 
+  // Flush any queued in-stream table updates before rewriting slot0_dev_ at a request boundary.
+  if (slot_q_dev_) {
+    err = blz_moe_apply_slot_updates(slot_q_dev_, slot0_dev_, slot1_dev_, stream);
+    if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) return err;
+  }
+
   // The extra GPU records have RAM backing for immediate eviction at a request boundary.
   std::vector<int32_t> slots(placement_.tier.size(), -1);
   for (size_t i = 0; i < slots.size(); ++i) {
@@ -298,27 +305,71 @@ cudaError_t HybridMoe::reserve_extra_gpu(size_t bytes, cudaStream_t stream) {
   return cudaSuccess;
 }
 
-// Both planning tables live on GPU0: one 4-byte copy per entry from its own staging word, then one sync.
-void HybridMoe::write_gpu_tables(const std::vector<std::pair<int32_t*, int32_t>>& writes) {
-  for (size_t i = 0; i < writes.size(); i += kTableStaging) {
-    const size_t n = std::min(writes.size() - i, size_t(kTableStaging));
-    for (size_t k = 0; k < n; ++k) {
-      table_host_[k] = writes[i + k].second;
-      check(cudaMemcpyAsync(writes[i + k].first, &table_host_[k], 4, cudaMemcpyHostToDevice, swap_stream_[0]),
-            "table write");
+void HybridMoe::active_expert_range(size_t& begin, size_t& end) const {
+  const int L = num_layers(), E = num_experts();
+  const int lb = std::clamp(cfg_.layer_begin, 0, L);
+  const int le = cfg_.layer_end < 0 ? L : std::clamp(cfg_.layer_end, lb, L);
+  begin = size_t(lb) * size_t(E);
+  end = size_t(le) * size_t(E);
+}
+
+size_t HybridMoe::table_queue_free() const {
+  if (!slot_q_) return 0;
+  const uint32_t head = __atomic_load_n(&slot_q_->head, __ATOMIC_RELAXED);
+  const uint32_t applied = __atomic_load_n(&slot_q_->applied, __ATOMIC_ACQUIRE);
+  const uint32_t used = head - applied;
+  return used >= slot_q_->cap ? 0 : size_t(slot_q_->cap - used);
+}
+
+// Publish slot-table changes into the mapped ring buffer; GPU0's compute stream drains them atomically right before
+// plan_kernel so block 0 and token-encode blocks never see torn or inconsistent slot0/slot1 tables.
+uint32_t HybridMoe::write_gpu_tables(const std::vector<std::pair<int32_t*, int32_t>>& writes) {
+  if (!slot_q_) return 0;
+  uint32_t head = __atomic_load_n(&slot_q_->head, __ATOMIC_RELAXED);
+  if (writes.empty()) return head;
+  const size_t n = score_.size();
+  const uint32_t mask = slot_q_->cap - 1u;
+  for (const auto& [ptr, val] : writes) {
+    while (table_queue_free() == 0) {
+      if (swap_stop_.load(std::memory_order_acquire)) return head;
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
-    check(cudaStreamSynchronize(swap_stream_[0]), "table write");
+    uint32_t table = 0u, idx = 0u;
+    if (ptr >= slot0_dev_ && ptr < slot0_dev_ + n) {
+      table = 0u;
+      idx = uint32_t(ptr - slot0_dev_);
+    } else if (slot1_dev_ && ptr >= slot1_dev_ && ptr < slot1_dev_ + n) {
+      table = 1u;
+      idx = uint32_t(ptr - slot1_dev_);
+    } else {
+      throw std::runtime_error("blaze swap: table write target outside slot0/slot1 tables");
+    }
+    slot_q_->entries[head & mask] = {table, idx, val};
+    ++head;
   }
+  __atomic_store_n(&slot_q_->head, head, __ATOMIC_RELEASE);
+  return head;
 }
 
 void HybridMoe::recycle(bool force) {
   const uint32_t now = layer_calls();
+  const uint32_t applied_now = slot_q_ ? __atomic_load_n(&slot_q_->applied, __ATOMIC_ACQUIRE) : 0;
   const int E = num_experts();
   size_t keep = 0;
-  for (const PendingSlot& p : pending_) {
-    if (!force && int32_t(now - p.ready) < 0) {
-      pending_[keep++] = p;
-      continue;
+  for (PendingSlot& p : pending_) {
+    if (!force) {
+      if (!p.applied) {
+        if (int32_t(applied_now - p.target_head) >= 0) {
+          p.applied = true;
+          p.ready = now + kEpochCalls;
+        }
+        pending_[keep++] = p;
+        continue;
+      }
+      if (int32_t(now - p.ready) < 0) {
+        pending_[keep++] = p;
+        continue;
+      }
     }
     if (p.clear_record >= 0 && host_records_[size_t(p.clear_record)] == ram_slot(p.slot)) {
       host_records_[size_t(p.clear_record)] = nullptr;
@@ -334,8 +385,11 @@ void HybridMoe::recycle(bool force) {
 // either on another stream (device -> host, demote=pcie) or from the SSD pool (demote=ssd, completed in later rounds;
 // until then they keep serving from VRAM).
 void HybridMoe::swap_gpu_ram(int max_moves, double hysteresis, double min_gain) {
-  if (capacity_[0] + capacity_[1] == 0 || capacity_[2] == 0) return;
+  if (capacity_[0] + capacity_[1] == 0 || capacity_[2] == 0 || max_moves <= 0) return;
+  if (table_queue_free() < size_t(2 * max_moves) + BLZ_SLOT_QUEUE_CAP / 2) return;
   const int E = num_experts();
+  size_t e_begin = 0, e_end = 0;
+  active_expert_range(e_begin, e_end);
   const bool has_gpu1 = capacity_[1] > 0;
   const bool via_ssd = cfg_.swap.demote == "ssd";
   if (via_ssd) {
@@ -344,7 +398,7 @@ void HybridMoe::swap_gpu_ram(int max_moves, double hysteresis, double min_gain) 
     max_moves = int(std::min<size_t>(size_t(max_moves), max_inflight - ssd_inflight_.size()));
   }
   std::vector<size_t> hot, cold;
-  for (size_t i = 0; i < score_.size(); ++i) {
+  for (size_t i = e_begin; i < e_end; ++i) {
     if (loading_[i]) continue;
     const Tier t = placement_.tier[i];
     if (t == Tier::kRam) hot.push_back(i);
@@ -414,14 +468,13 @@ void HybridMoe::swap_gpu_ram(int max_moves, double hysteresis, double min_gain) 
       writes.push_back({table + m.b, -1});
     }
   }
-  write_gpu_tables(writes);
-  const uint32_t ready = layer_calls() + kEpochCalls;
+  const uint32_t target_head = write_gpu_tables(writes);
   for (const Move& m : moves) {
     placement_.tier[m.a] = m.gt, placement_.slot[m.a] = m.g_new;
-    pending_.push_back({Tier::kRam, m.r_old, ready, int64_t(m.a)});
+    pending_.push_back({Tier::kRam, m.r_old, 0, int64_t(m.a), target_head, false});
     if (!via_ssd) {
       placement_.tier[m.b] = Tier::kRam, placement_.slot[m.b] = m.r_new;
-      pending_.push_back({m.gt, m.g_old, ready, -1});
+      pending_.push_back({m.gt, m.g_old, 0, -1, target_head, false});
     }
   }
   if (!queued.empty()) {
@@ -438,9 +491,12 @@ void HybridMoe::swap_gpu_ram(int max_moves, double hysteresis, double min_gain) 
 // non-pinned experts to GPU1. Two-phase table updates guarantee both experts remain in VRAM throughout the switch.
 void HybridMoe::swap_gpu0_gpu1(int max_moves, double hysteresis, double min_gain) {
   if (cfg_.gpu1 < 0 || capacity_[0] == 0 || capacity_[1] == 0 || max_moves <= 0) return;
+  if (table_queue_free() < size_t(4 * max_moves) + BLZ_SLOT_QUEUE_CAP / 2) return;
   const int E = num_experts();
+  size_t e_begin = 0, e_end = 0;
+  active_expert_range(e_begin, e_end);
   std::vector<size_t> hot1, cold0;
-  for (size_t i = 0; i < score_.size(); ++i) {
+  for (size_t i = e_begin; i < e_end; ++i) {
     if (loading_[i]) continue;
     const Tier t = placement_.tier[i];
     if (t == Tier::kGpu1) hot1.push_back(i);
@@ -475,24 +531,21 @@ void HybridMoe::swap_gpu0_gpu1(int max_moves, double hysteresis, double min_gain
     check(cudaStreamSynchronize(swap_stream_[d]), "gpu0<->gpu1 sync");
   }
   check(cudaSetDevice(cfg_.gpu0), "set gpu0");
-  // Phase 1: publish new slots while old slots are still active (neither expert ever drops to CPU).
-  std::vector<std::pair<int32_t*, int32_t>> phase1, phase2;
-  phase1.reserve(moves.size() * 2);
-  phase2.reserve(moves.size() * 2);
+  // Publish new slots and clear old slots in one atomic in-stream batch applied before the next plan_kernel.
+  std::vector<std::pair<int32_t*, int32_t>> writes;
+  writes.reserve(moves.size() * 4);
   for (const Move& m : moves) {
-    phase1.push_back({slot0_dev_ + m.a, m.g0_new});
-    phase1.push_back({slot1_dev_ + m.b, m.g1_new});
-    phase2.push_back({slot1_dev_ + m.a, -1});
-    phase2.push_back({slot0_dev_ + m.b, -1});
+    writes.push_back({slot0_dev_ + m.a, m.g0_new});
+    writes.push_back({slot1_dev_ + m.b, m.g1_new});
+    writes.push_back({slot1_dev_ + m.a, -1});
+    writes.push_back({slot0_dev_ + m.b, -1});
   }
-  write_gpu_tables(phase1);
-  write_gpu_tables(phase2);
-  const uint32_t ready = layer_calls() + kEpochCalls;
+  const uint32_t target_head = write_gpu_tables(writes);
   for (const Move& m : moves) {
     placement_.tier[m.a] = Tier::kGpu0, placement_.slot[m.a] = m.g0_new;
     placement_.tier[m.b] = Tier::kGpu1, placement_.slot[m.b] = m.g1_new;
-    pending_.push_back({Tier::kGpu1, m.g1_old, ready, -1});
-    pending_.push_back({Tier::kGpu0, m.g0_old, ready, -1});
+    pending_.push_back({Tier::kGpu1, m.g1_old, 0, -1, target_head, false});
+    pending_.push_back({Tier::kGpu0, m.g0_old, 0, -1, target_head, false});
   }
   stat_moves_gpu_.fetch_add(uint64_t(moves.size()), std::memory_order_relaxed);
 }
@@ -500,13 +553,17 @@ void HybridMoe::swap_gpu0_gpu1(int max_moves, double hysteresis, double min_gain
 // Hot SSD experts are read into RAM by the SSD pool, asynchronously to the rounds; the coldest RAM experts fall back
 // to SSD at once (the checkpoint always has them), their slots reused after the epoch.
 void HybridMoe::swap_ram_ssd(int max_moves) {
-  if (capacity_[2] == 0) return;
+  if (capacity_[2] == 0 || max_moves <= 0) return;
+  if (table_queue_free() < size_t(max_moves) + BLZ_SLOT_QUEUE_CAP / 2) return;
   const int E = num_experts();
+  size_t e_begin = 0, e_end = 0;
+  active_expert_range(e_begin, e_end);
   const size_t max_inflight = size_t(std::max(1, 2 * cfg_.swap.max_moves));
   if (ssd_inflight_.size() >= max_inflight) return;
   max_moves = int(std::min<size_t>(size_t(max_moves), max_inflight - ssd_inflight_.size()));
   std::vector<size_t> hot, cold;
-  for (size_t i = 0; i < score_.size(); ++i) {
+  // Restrict to owned active layers so disabled MTP or non-owned PP layers can never evict live RAM experts.
+  for (size_t i = e_begin; i < e_end; ++i) {
     const Tier t = placement_.tier[i];
     if (t == Tier::kSsd && !loading_[i]) hot.push_back(i);
     else if (t == Tier::kRam) cold.push_back(i);
@@ -515,6 +572,7 @@ void HybridMoe::swap_ram_ssd(int max_moves) {
   select(cold, score_long_, size_t(max_moves), false, cfg_.rank_experts);
   std::vector<SsdLoad*> queued;
   std::vector<std::pair<int32_t*, int32_t>> writes;
+  std::vector<int> evicted_ram_slots;
   for (size_t k = 0; k < std::min(hot.size(), cold.size()); ++k) {
     const size_t a = hot[k], b = cold[k];
     if (!(score_long_[a] > score_long_[b] * (1.0 + cfg_.swap.hysteresis) + kMinGain)) break;
@@ -531,10 +589,11 @@ void HybridMoe::swap_ram_ssd(int max_moves) {
     cpu_->set_record(int(b / E), int(b % E), nullptr);
     placement_.tier[b] = Tier::kSsd, placement_.slot[b] = -1;
     writes.push_back({slot0_dev_ + b, kSlotSsd});
-    pending_.push_back({Tier::kRam, r_old, layer_calls() + kEpochCalls, -1});
+    evicted_ram_slots.push_back(r_old);
   }
   if (queued.empty()) return;
-  write_gpu_tables(writes);
+  const uint32_t target_head = write_gpu_tables(writes);
+  for (int r_old : evicted_ram_slots) pending_.push_back({Tier::kRam, r_old, 0, -1, target_head, false});
   {
     std::lock_guard<std::mutex> lock(ssd_mu_);
     for (SsdLoad* l : queued) ssd_queue_.push_back(l);
@@ -585,10 +644,11 @@ void HybridMoe::finish_ssd_loads() {
   }
   ssd_inflight_.resize(keep);
   if (writes.empty()) return;
-  write_gpu_tables(writes);
-  const uint32_t ready = layer_calls() + kEpochCalls;
+  const uint32_t target_head = write_gpu_tables(writes);
   for (PendingSlot& p : freed) {
-    p.ready = ready;
+    p.ready = 0;
+    p.target_head = target_head;
+    p.applied = false;
     pending_.push_back(p);
   }
 }
@@ -643,7 +703,11 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
   recycle(false);
   finish_ssd_loads();
   if (routes == 0) return false;
-  const double vram_frac = n > 0 ? double(capacity_[0] + capacity_[1]) / double(n) : 1.0;
+  size_t e_begin = 0, e_end = 0;
+  active_expert_range(e_begin, e_end);
+  const size_t active_n = e_end - e_begin;
+  const int active_layers = std::max(1, int(active_n / size_t(std::max(1, num_experts()))));
+  const double vram_frac = active_n > 0 ? double(capacity_[0] + capacity_[1]) / double(active_n) : 1.0;
   const double miss_frac = std::clamp(1.0 - vram_frac, 0.0, 1.0);
   // Coverage-adaptive stability: smooth the score window and cap per-round RAM<->GPU1 PCIe bursts so
   // tail noise cannot churn VRAM, while keeping GPU1->GPU0 P2P promotions responsive (no host traffic).
@@ -651,14 +715,17 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
   const double eff_hyst = cfg_.swap.hysteresis + 0.25 * miss_frac;
   const double eff_min_gain = kMinGain + 2.2 * miss_frac;
   const double gpu01_min_gain = kMinGain + 1.0 * miss_frac;
-  const int ram_moves = miss_frac > 0.35 ? std::max(2, cfg_.swap.max_moves / 2) : cfg_.swap.max_moves;
+  const int ram_moves = miss_frac > 0.35
+                            ? std::min(cfg_.swap.max_moves, std::max(2, cfg_.swap.max_moves / 2))
+                            : cfg_.swap.max_moves;
+  const int gpu01_moves = std::min(cfg_.swap.max_moves, std::max(2, cfg_.swap.max_moves / 4));
 
-  const double tokens = double(routes) / (double(num_layers()) * cfg_.topk);
+  const double tokens = double(routes) / (double(active_layers) * cfg_.topk);
   const double decay = std::exp2(-tokens / std::max(1.0, eff_halflife));
   const double decay_long = std::exp2(-tokens / std::max(1.0, cfg_.swap.halflife_ssd_tokens));
   uint64_t per_tier[4] = {0, 0, 0, 0};
   const size_t main_experts = size_t(store_->main_layers()) * num_experts();
-  for (size_t i = 0; i < n; ++i) {
+  for (size_t i = e_begin; i < e_end; ++i) {
     const double w = i >= main_experts ? 3.0 * delta[i] : double(delta[i]);
     score_[i] = score_[i] * decay + w;
     score_long_[i] = score_long_[i] * decay_long + w;
@@ -668,7 +735,7 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
   // GPU promotions first: they remove CPU work, and SSD reads would otherwise take every spare RAM slot.
   swap_gpu_ram(ram_moves, eff_hyst, eff_min_gain);
   if ((++swap_rounds_ & 1) == 0) {
-    swap_gpu0_gpu1(std::max(2, cfg_.swap.max_moves / 4), eff_hyst, gpu01_min_gain);
+    swap_gpu0_gpu1(gpu01_moves, eff_hyst, gpu01_min_gain);
   }
   swap_ram_ssd(cfg_.swap.max_moves);
   return true;
@@ -682,7 +749,10 @@ void HybridMoe::swap_loop() {
   HybridStats logged = stats();
   uint64_t logged_cpu[3] = {cpu_->served(), cpu_->items(), cpu_->busy_ns()};
   bool unsaved = false;
-  const double vram_frac = !score_.empty() ? double(capacity_[0] + capacity_[1]) / double(score_.size()) : 1.0;
+  size_t e_begin = 0, e_end = 0;
+  active_expert_range(e_begin, e_end);
+  const size_t active_n = e_end - e_begin;
+  const double vram_frac = active_n > 0 ? double(capacity_[0] + capacity_[1]) / double(active_n) : 1.0;
   const double miss_frac = std::clamp(1.0 - vram_frac, 0.0, 1.0);
   const int period_ms = (cfg_.swap.period_ms >= 50 && miss_frac > 0.35)
                             ? int(std::lround(cfg_.swap.period_ms * (1.0 + 2.0 * miss_frac)))
