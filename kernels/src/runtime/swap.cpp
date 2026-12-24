@@ -696,7 +696,10 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
     delta[i] = heat_host_[i] - heat_last_[i];
     heat_last_[i] = heat_host_[i];
     if (prefill && prefill_routes_[i]) {
-      delta[i] += uint32_t(prefill_routes_[i] * cfg_.swap.prefill_weight + 0.5);
+      // Bound prefill burst heat per round so an 8K prefill pre-warms topic experts without drowning out
+      // unique-item decode utility scores.
+      const double pw = std::min(double(prefill_routes_[i]) * cfg_.swap.prefill_weight, 12.0);
+      delta[i] += uint32_t(pw + 0.5);
       prefill_routes_[i] = 0;
     }
     routes += delta[i];
@@ -724,12 +727,61 @@ bool HybridMoe::swap_round(std::vector<uint32_t>& delta) {
   const double tokens = double(routes) / (double(active_layers) * cfg_.topk);
   const double decay = std::exp2(-tokens / std::max(1.0, eff_halflife));
   const double decay_long = std::exp2(-tokens / std::max(1.0, cfg_.swap.halflife_ssd_tokens));
+
+  // Utility weighting: measure real per-layer exposed GPU0->CPU stall time from the mailbox (zero sync)
+  // so layers whose CPU experts actually delay combine (including sequential unoverlapped MTP draft layers)
+  // earn proportionally higher VRAM placement priority than layers whose CPU work is fully hidden behind GPU.
+  const int L = num_layers(), E = num_experts();
+  const int main_layers = store_->main_layers();
+  double mean_wait_us = 0.0;
+  int wait_layers = 0;
+  if (mail_) {
+    const auto* ws = &reinterpret_cast<const blz_mail_header*>(mail_)->wait_stats;
+    for (int l = 0; l < std::min(L, BLZ_MAIL_WAIT_LAYERS); ++l) {
+      const uint64_t cur_ns = __atomic_load_n(&ws->layer_cpu_wait_ns[l], __ATOMIC_RELAXED);
+      const uint32_t cur_c = __atomic_load_n(&ws->layer_calls[l], __ATOMIC_RELAXED);
+      const uint64_t dns = cur_ns - layer_wait_last_ns_[l];
+      const uint32_t dc = cur_c - layer_calls_last_[l];
+      layer_wait_last_ns_[l] = cur_ns;
+      layer_calls_last_[l] = cur_c;
+      if (dc > 0) {
+        const double sample_us = double(dns) / (1e3 * double(dc));
+        layer_wait_us_[l] = layer_wait_us_[l] > 0.0 ? (0.8 * layer_wait_us_[l] + 0.2 * sample_us) : sample_us;
+      }
+      if (layer_wait_us_[l] > 0.0) {
+        mean_wait_us += layer_wait_us_[l];
+        ++wait_layers;
+      }
+    }
+    if (wait_layers > 0) mean_wait_us /= double(wait_layers);
+  }
+  std::vector<double> layer_weight(size_t(L), 1.0);
+  for (int l = 0; l < L; ++l) {
+    const bool has_wait = l < BLZ_MAIL_WAIT_LAYERS && layer_calls_last_[l] > 0;
+    const double lw = has_wait ? layer_wait_us_[l] : mean_wait_us;
+    double w_layer = 1.0;
+    if (mean_wait_us > 5.0 && has_wait) {
+      // Gently damped feedback: hidden layers stay near 0.90x (zero ping-pong eviction), while layers with
+      // heavy exposed GPU0->CPU stalls rise up to 1.8x to pull their hot experts into VRAM.
+      w_layer = std::clamp(0.90 + 0.35 * (lw / mean_wait_us), 0.90, 1.8);
+    }
+    if (l >= main_layers) {
+      // Sequential draft/MTP layers run with ncols=1 and zero batch amortization: prioritize their hot core
+      // without letting cold MTP tail experts crowd out hot main-layer experts when VRAM slots are tight.
+      const double mtp_cap = vram_frac < 0.5 ? 2.6 : 3.5;
+      const double mtp_w = mean_wait_us > 5.0 ? (1.8 + 0.4 * (lw / std::max(mean_wait_us, 20.0))) : 2.2;
+      w_layer = std::clamp(std::max(w_layer, mtp_w), 1.8, mtp_cap);
+    }
+    layer_weight[size_t(l)] = w_layer;
+  }
+
   uint64_t per_tier[4] = {0, 0, 0, 0};
-  const size_t main_experts = size_t(store_->main_layers()) * num_experts();
   for (size_t i = e_begin; i < e_end; ++i) {
-    const double w = i >= main_experts ? 3.0 * delta[i] : double(delta[i]);
-    score_[i] = score_[i] * decay + w;
-    score_long_[i] = score_long_[i] * decay_long + w;
+    const int l = int(i / size_t(E));
+    const double raw = double(delta[i]);
+    const double util = layer_weight[size_t(l)] * raw;
+    score_[i] = score_[i] * decay + util;
+    score_long_[i] = score_long_[i] * decay_long + (l >= main_layers ? 3.0 * raw : raw);
     per_tier[int(placement_.tier[i])] += delta[i];
   }
   for (int t = 0; t < 4; ++t) stat_routes_[t].fetch_add(per_tier[t], std::memory_order_relaxed);

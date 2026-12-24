@@ -253,17 +253,6 @@ __global__ void plan_kernel(blz_moe_layer layer, int layer_id, const uint16_t* _
     s_imm[r] = 0;
     s_ssd[r] = slot == -2 && slot1 < 0;
     s_slot[r] = tier == 0 ? slot : (tier == 2 ? slot1 : -1);
-    if (valid && layer.heat != nullptr) {
-      unsigned add = 1u;
-      if (layer.imm_heat > 0 && layer.route_w != nullptr && layer.defer_min_rank > 0) {
-        const int t = r / K, k = r % K;
-        const float* w = layer.route_w + t * K;
-        int rank = 0;
-        for (int j = 0; j < K; ++j) rank += w[j] > w[k] || (w[j] == w[k] && j < k);
-        if (rank < layer.defer_min_rank) add += unsigned(layer.imm_heat);
-      }
-      atomicAdd(&layer.heat[e], add);
-    }
   }
   __syncthreads();
   // Leader = first route of the same expert; column = number of earlier routes of the same expert.
@@ -281,8 +270,8 @@ __global__ void plan_kernel(blz_moe_layer layer, int layer_id, const uint16_t* _
     s_ncols[r] = 1 + later;  // meaningful for leaders only
   }
   __syncthreads();
-  // Immediate CPU items: deferral off, or some route of the expert ranks < defer_min_rank (SSD tier:
-  // defer_ssd_rank) by weight in its token.
+  // Immediate CPU items: deferral off, or some route of the expert ranks < defer_min_rank by weight in its token
+  // (SSD tier: defer_ssd_rank).
   for (int r = tid; r < routes; r += blockDim.x) {
     if (s_tier[r] != 1) continue;
     bool imm = !layer.defer;
@@ -296,6 +285,18 @@ __global__ void plan_kernel(blz_moe_layer layer, int layer_id, const uint16_t* _
     if (imm) atomicOr(&s_imm[s_leader[r]], 1);
   }
   __syncthreads();
+  // Utility heat: count 1 per unique expert call (leader only) symmetrically across all tiers so multi-column
+  // batched verify calls (1 DRAM read) never over-weight experts over single-token critical-path stalls.
+  if (layer.heat != nullptr) {
+    for (int r = tid; r < routes; r += blockDim.x) {
+      if (s_leader[r] != r) continue;
+      const int e = s_expert[r];
+      if (unsigned(e) >= unsigned(layer.num_experts)) continue;
+      unsigned add = 1u;
+      if (layer.imm_heat > 0 && s_imm[r] != 0) add += unsigned(layer.imm_heat);
+      atomicAdd(&layer.heat[e], add);
+    }
+  }
   if (tid == 0) {
     // Deterministic item numbering in route order (routes <= 128: a short serial pass over shared memory).
     // Immediate CPU items are numbered before the deferred ones.
@@ -483,6 +484,9 @@ __device__ __forceinline__ uint64_t globaltimer_ns() {
 __device__ __forceinline__ void wait_tiers(blz_mail_header* hdr, uint32_t target, const uint32_t* cpu_done_ptr,
                                            bool need_cpu, bool need_gpu1) {
   if (!need_cpu && !need_gpu1) return;
+  const int layer = hdr->layer;
+  const int lidx = layer >= 0 ? (layer & (BLZ_MAIL_WAIT_LAYERS - 1)) : 0;
+  hdr->wait_stats.layer_calls[lidx] += 1u;
   bool cpu_done = !need_cpu || (ld_acquire_sys_u32(cpu_done_ptr) == target);
   bool gpu1_done = !need_gpu1 || (ld_acquire_sys_u32(&hdr->done1) == target);
   if (cpu_done && gpu1_done) {
@@ -510,6 +514,7 @@ __device__ __forceinline__ void wait_tiers(blz_mail_header* hdr, uint32_t target
   if (cpu_was_late) {
     hdr->wait_stats.cpu_late += 1u;
     hdr->wait_stats.cpu_wait_ns += cpu_ns;
+    hdr->wait_stats.layer_cpu_wait_ns[lidx] += cpu_ns;
   }
   if (gpu1_was_late) {
     hdr->wait_stats.gpu1_late += 1u;

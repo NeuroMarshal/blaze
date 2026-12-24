@@ -242,6 +242,9 @@ class HybridMoe {
   std::vector<double> score_;
   std::vector<double> score_long_;  // long-term scores: RAM vs SSD
   std::vector<uint32_t> heat_last_;
+  double layer_wait_us_[BLZ_MAIL_WAIT_LAYERS] = {};          // EMA exposed CPU wait (us/call) per layer
+  uint64_t layer_wait_last_ns_[BLZ_MAIL_WAIT_LAYERS] = {};  // last snapshot of mailbox layer_cpu_wait_ns
+  uint32_t layer_calls_last_[BLZ_MAIL_WAIT_LAYERS] = {};    // last snapshot of mailbox layer_calls
   uint32_t* heat_host_ = nullptr;  // pinned snapshot of heat_dev_
   blz_slot_queue* slot_q_ = nullptr;      // mapped pinned host view of in-stream slot-update ring
   blz_slot_queue* slot_q_dev_ = nullptr;  // GPU0 device pointer to slot_q_

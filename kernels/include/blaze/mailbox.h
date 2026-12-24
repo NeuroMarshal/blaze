@@ -18,6 +18,7 @@
 #include "blaze/moe.h"
 
 #define BLZ_MAIL_ITEMS (BLZ_MOE_MAX_TOKENS * BLZ_MOE_MAX_TOPK)
+#define BLZ_MAIL_WAIT_LAYERS 64
 
 typedef struct {
   uint64_t hidden;          // remote-tier waits where both CPU and GPU1 were already finished on arrival
@@ -28,6 +29,8 @@ typedef struct {
   uint64_t cpu_wait_ns;     // summed exposed wait until CPU finished
   uint64_t gpu1_wait_ns;    // summed exposed wait until GPU1 finished
   uint64_t pad;
+  uint64_t layer_cpu_wait_ns[BLZ_MAIL_WAIT_LAYERS];  // exposed GPU0 stall on CPU per layer (mod 64)
+  uint32_t layer_calls[BLZ_MAIL_WAIT_LAYERS];        // remote-tier narrow calls per layer (mod 64)
 } blz_mail_wait_stats;
 
 typedef struct {
