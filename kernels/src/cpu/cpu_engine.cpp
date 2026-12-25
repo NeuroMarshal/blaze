@@ -447,29 +447,29 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
     return res;
   }
 
-  // Generate hardware-agnostic candidate counts spanning both RAM-local cores and total physical cores.
+  // Generate hardware-agnostic candidate counts spanning RAM-populated local cores.
+  // When a multi-NUMA system has zero-RAM NUMA nodes (L < P, e.g. NPS2/NPS4 with partial DIMMs or
+  // single-populated dual-socket servers), spilling CPU workers across remote interconnect hops onto
+  // RAM-less nodes contends with GPU PCIe DMA and hurts real decode throughput even if remote L3 slices
+  // look faster in a synthetic probe. Keep auto candidates on local-RAM physical cores whenever L >= 4;
+  // on symmetric systems (L == P) all physical cores across all RAM-populated NUMA nodes are evaluated.
   std::vector<int> cands;
   auto add_cand = [&](int n) {
     n = std::clamp(n, 2, P);
     if (std::find(cands.begin(), cands.end(), n) == cands.end()) cands.push_back(n);
   };
   const int L = topo.local_ram_cores;
-  if (P <= 6) {
-    add_cand(std::max(2, P / 2));
-    add_cand(P - 1);
-    add_cand(P);
+  const int cap = (L < P && L >= 4) ? L : P;
+  if (cap <= 6) {
+    add_cand(std::max(2, cap / 2));
+    add_cand(cap - 1);
+    add_cand(cap);
   } else {
-    add_cand((L + 1) / 2);
-    add_cand((3 * L + 2) / 4);
-    add_cand(L);
-    if (L < P) {
-      add_cand((L + P) / 2);
-      add_cand((3 * P + 2) / 4);
-    } else {
-      add_cand((P + 3) / 4);
-      add_cand((2 * P + 1) / 3);
-    }
-    add_cand(P);
+    add_cand((cap + 3) / 4);
+    add_cand((cap + 1) / 2);
+    add_cand((2 * cap + 1) / 3);
+    add_cand((3 * cap + 2) / 4);
+    add_cand(cap);
   }
   std::sort(cands.begin(), cands.end());
 
@@ -521,7 +521,7 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
   const int blocks = geo.gu_blocks();
   std::vector<int64_t> out(size_t(n_exp) * size_t(geo.gu_rows()));
 
-  // Spawn one reusable probe pool of P pinned physical-core threads (zero per-candidate thread spawn overhead).
+  // Spawn one reusable probe pool of `cap` pinned physical-core threads (zero per-candidate thread spawn overhead).
   alignas(64) std::atomic<int> phase{0};
   alignas(64) std::atomic<int> cur_n{0};
   alignas(64) std::atomic<int> cur_chunk{2};
@@ -533,8 +533,8 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
   int total_tasks = 0;
 
   std::vector<std::thread> pool;
-  pool.reserve(size_t(P));
-  for (int i = 0; i < P; ++i) {
+  pool.reserve(size_t(cap));
+  for (int i = 0; i < cap; ++i) {
     pool.emplace_back([&, i] {
       pin_to_core(topo.ordered_cores[size_t(i)]);
       int seen = 0;
@@ -585,12 +585,12 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
     phase.fetch_add(1, std::memory_order_release);
     while (done_workers.load(std::memory_order_acquire) < n) _mm_pause();
     const double dt = std::chrono::duration<double>(Clock::now() - t0).count();
-    while (phase_acks.load(std::memory_order_acquire) < P) _mm_pause();
+    while (phase_acks.load(std::memory_order_acquire) < cap) _mm_pause();
     return dt;
   };
 
-  // One warmup pass across all P threads so pool threads are awake & pinned.
-  (void)run_once(P);
+  // One warmup pass across all `cap` threads so pool threads are awake & pinned.
+  (void)run_once(cap);
 
   struct Score {
     int n;
@@ -614,7 +614,7 @@ AutoThreads select_worker_threads(const expert::Geometry& geo, bool fast_q8, con
 
   // Choose the smallest core count within 3% of the peak speed: achieves the memory-bandwidth wall
   // with minimum cross-CCX jitter and leaves headroom for async I/O, vision, and swap threads.
-  int best_n = P;
+  int best_n = cap;
   double chosen_sec = best_sec;
   for (const Score& sc : scores) {
     if (sc.sec <= best_sec * 1.03) {

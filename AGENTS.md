@@ -41,3 +41,4 @@ A shared operation owns its options and compatible optimizations. A model that b
 - Check that a model using a shared operation gets its compatible features through the existing options. When an operation is specialized, verify that it still composes with the shared execution plan.
 - Keep reusable changes small. Move a shared operation together with its callers and preserve their math, data layout, and resource lifetimes.
 - Compare tokens or logits, including seeded sampling when relevant. For stateful changes, check reuse, cancellation, and speculative rollback. Measure prefill and decode on a current model that calls the changed block as well as on the new model.
+- Profile and bound expected impact before implementing optimizations. Skip invasive changes, format splits, or special-case workarounds when the measured ceiling is marginal (~1% or less); keep only clean, general improvements verified by controlled A/B measurements without quality regressions.
