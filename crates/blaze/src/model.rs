@@ -2243,7 +2243,23 @@ impl Model {
         let gpu0 = crate::gpu::device()?;
         let (free, _) = crate::gpu::mem_info()?;
         let later = self.later_vram(true);
-        let gib = ((free.saturating_sub(later)) as f64 / (1u64 << 30) as f64 - self.opts.reserve_gib).max(0.0);
+        // Reserve HybridMoe's own non-slot GPU0 workspace (wide staging <= 96 MiB, h/h_planes, x_planes, y, narrow
+        // scratch & routing tables) so expert slots do not eat into `later_vram` (MTP/draft) and CUDA graph headroom.
+        let (moe_h, moe_i) = match &self.cfg.mlp {
+            MlpConfig::Moe { intermediate, .. } => {
+                let h = self.cfg.mistral.as_ref().map_or(self.cfg.hidden, |m| m.latent);
+                (h, *intermediate)
+            }
+            MlpConfig::Dense { .. } => (self.cfg.hidden, self.cfg.hidden),
+        };
+        let wide_t = self.opts.max_chunk.min(8192);
+        let wide_work = if wide_t > 0 {
+            (96usize << 20) + 8192usize * moe_i * 5 + wide_t * (3 * moe_h + top_k * moe_h * 2)
+        } else {
+            0
+        };
+        let moe_work = wide_work + (48usize << 20);
+        let gib = ((free.saturating_sub(later.saturating_add(moe_work))) as f64 / (1u64 << 30) as f64 - self.opts.reserve_gib).max(0.0);
         // an MTP head's routed layer: its experts from its checkpoint, after the decoder layers
         // (Mistral RG16 v2 stores already embed the MTP layer as slot 28 and reject extra_dir).
         let mut bindings = Vec::new();

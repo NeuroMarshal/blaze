@@ -418,9 +418,11 @@ pub enum SpecMethod {
     Eagle,
 }
 
-/// Node counts a tree round verifies per sequence (rows: one more). Consecutive 1..=8 covers CPU-offloaded MoE
-/// sweet spots without truncating 2→1 or 4→3 while larger coarse buckets cover VRAM-resident models.
-const TREE_NODES: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 15, 23, 31, 39, 47, 63];
+/// Node counts a tree round verifies per sequence (rows: one more). Consecutive 1..=8 covers single-sequence
+/// CPU-offloaded MoE sweet spots without truncating 2→1 or 4→3; batched steps use coarser buckets so multi-sequence
+/// verify graphs converge quickly without key explosion.
+const TREE_NODES_SINGLE: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 15, 23, 31, 39, 47, 63];
+const TREE_NODES_BATCH: [usize; 13] = [0, 1, 2, 3, 5, 7, 8, 11, 15, 23, 31, 47, 63];
 
 /// Wrap a winning suffix-assist chain as a 1-branch `DraftTree` so tree mode keeps full suffix-assist speed on
 /// repetitive/code regions while using neural draft trees on novel prose.
@@ -2065,7 +2067,8 @@ impl Loop {
         };
         // node counts from a few sizes (verify rows 1, 2, 4, 6, 8, 12, 16, ...): the verify step's CUDA graph is keyed by
         // the rows of every sequence, and free counts of several sequences would make too many shapes to replay
-        let counts: Vec<usize> = counts.into_iter().map(|c| TREE_NODES.iter().copied().filter(|&x| x <= c).max().unwrap_or(0)).collect();
+        let buckets: &[usize] = if n <= 1 { &TREE_NODES_SINGLE } else { &TREE_NODES_BATCH };
+        let counts: Vec<usize> = counts.into_iter().map(|c| buckets.iter().copied().filter(|&x| x <= c).max().unwrap_or(0)).collect();
         if counts.iter().all(|&c| c == 0) {
             return Ok(false);
         }

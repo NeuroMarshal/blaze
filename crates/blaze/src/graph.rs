@@ -247,11 +247,15 @@ impl<K: Eq + Hash + Clone> StageGraphs<K> {
             }
         }
         let mut free0 = crate::gpu::mem_info()?.0;
-        let budget = *self.budget.get_or_insert(free0 / self.budget_div.max(1));
         let floor = *self.floor.get_or_insert_with(|| vram_floor(free0));
-        // Reclaim cold LRU graphs before instantiating if GPU free memory has already dipped below the headroom floor.
-        self.evict_for_headroom(floor, None)?;
-        free0 = crate::gpu::mem_info()?.0;
+        // Allow graphs to occupy VRAM down to `floor`, avoiding artificial 1-graph caps when free0 is modest.
+        let budget = *self.budget.get_or_insert_with(|| free0.saturating_sub(floor).max(free0 / self.budget_div.max(1)));
+        // Only evict before capture when critically low (< floor / 2); otherwise let CUDA reuse its internal graph
+        // pool first and fall back to eviction only on genuine OOM or post-capture growth.
+        if free0 < floor / 2 {
+            self.evict_for_headroom(floor, None)?;
+            free0 = crate::gpu::mem_info()?.0;
+        }
         let Ok(capture) = Capture::record(stream, &enqueue) else {
             return enqueue();
         };
@@ -277,15 +281,17 @@ impl<K: Eq + Hash + Clone> StageGraphs<K> {
         graph.launch(stream)?;
         self.graphs.insert(key.clone(), graph);
         self.bytes.insert(key.clone(), (used, self.tick));
-        // Past the budget or below the headroom floor: evict the least recently replayed graphs
-        // (every earlier graph has finished because the stream was synchronized above; keep `key` which is in flight).
-        let mut total: usize = self.bytes.values().map(|b| b.0).sum();
-        while total > budget {
-            let Some(evicted) = self.evict_lru(Some(&key)) else { break };
-            total -= evicted;
-        }
-        if free1 < floor {
-            self.evict_for_headroom(floor, Some(&key))?;
+        // Only evict when this instantiation actually grew CUDA's device allocation (`used > 0`); when CUDA reused
+        // slabs inside its internal graph pool (`used == 0`), evicting hot graphs frees zero VRAM and only thrashes.
+        if used > 0 {
+            let mut total: usize = self.bytes.values().map(|b| b.0).sum();
+            while total > budget {
+                let Some(evicted) = self.evict_lru(Some(&key)) else { break };
+                total -= evicted;
+            }
+            if free1 < floor {
+                self.evict_for_headroom(floor, Some(&key))?;
+            }
         }
         Ok(())
     }

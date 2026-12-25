@@ -11,7 +11,8 @@ namespace blaze {
 
 template <typename Tag, typename Kernel>
 inline cudaError_t ensure_max_dynamic_smem(Kernel kernel, size_t smem) {
-  if (smem <= 48 * 1024) return cudaSuccess;
+  // Default 48 KiB limit covers static + dynamic SMEM combined; opt in above 44 KiB so static __shared__ vars fit.
+  if (smem <= 44 * 1024) return cudaSuccess;
   if (smem > size_t(INT_MAX)) return cudaErrorInvalidValue;
   int dev = 0;
   cudaError_t err = cudaGetDevice(&dev);

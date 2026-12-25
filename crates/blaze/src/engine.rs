@@ -170,7 +170,7 @@ fn graph_key(meta: &StepMeta, verify: bool, qsa: bool) -> GraphKey {
 }
 
 /// Most verify graphs kept (their span shapes vary with the draft lengths); beyond them verify steps run eagerly.
-const MAX_VERIFY_GRAPHS: usize = 128;
+const MAX_VERIFY_GRAPHS: usize = 256;
 
 /// One rank: its model shard and the per-step machinery.
 struct Runner {

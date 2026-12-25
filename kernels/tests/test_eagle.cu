@@ -352,13 +352,13 @@ int main() {
     std::printf("candidate merge invalid: %s\n", ok ? "ok" : "FAIL");
     fails += !ok;
   }
-  // 1-bit binary LM-head pack + 2-stage full-vocab argmax (Qwen4 248320x2048 + Mistral5 262144x3072).
+  // 1-bit binary LM-head pack + 2-stage full-vocab argmax & topk (Qwen4 248320x2048 + Mistral5 262144x3072),
+  // exercising single-row, R=2, partial R=3, R=4, and R=8 multi-row shared-weight screening paths.
   for (auto [vocab, dim] : std::vector<std::pair<int, int>>{{248320, 2048}, {262144, 3072}}) {
-    const int rows = 2;
+    const int rows = 8;
     std::vector<uint16_t> tbl(size_t(vocab) * dim);
     for (size_t i = 0; i < tbl.size(); ++i) tbl[i] = bf(n01(rng) * 0.02f);
-    // Construct queries pointing near two arbitrary vocab rows (one low ASCII, one high 220K+)
-    const int targets[2] = {17, 223456};
+    const int targets[8] = {17, 223456, 513, 100001, 42, 189999, 7777, 240123};
     std::vector<uint16_t> h(size_t(rows) * dim);
     for (int r = 0; r < rows; ++r) {
       for (int d = 0; d < dim; ++d) {
@@ -382,15 +382,8 @@ int main() {
     check(cudaMalloc(&drec, size_t(rows) * sizeof(int64_t)), "malloc rec");
 
     check(blz_binary_lm_head_pack(dtbl, vocab, dim, dbits, dscales, 0), "binary pack");
-    check(blz_binary_lm_head_argmax(dh, dim, rows, vocab, dim, dbits, dscales, dtbl, 0, dcands, dscratch, dpairs, dtok,
-                                    drec, 0),
-          "binary argmax");
-    check(cudaDeviceSynchronize(), "sync");
-    const auto gtok = down(dtok, rows);
-    const auto grec = down(drec, rows);
-    const auto gpairs = down(dpairs, rows * 2);
-    // Exact CPU reference for rows
-    int bad = 0;
+    // Exact CPU reference for all 8 rows
+    std::vector<int> ref_bid(rows, -1);
     for (int r = 0; r < rows; ++r) {
       double best = -1e300;
       int bid = -1;
@@ -399,29 +392,47 @@ int main() {
         for (int d = 0; d < dim; ++d) acc += double(fb(h[size_t(r) * dim + d])) * fb(tbl[size_t(v) * dim + d]);
         if (acc > best) best = acc, bid = v;
       }
-      bad += (gtok[r] != bid) || (grec[r] != bid) || (int(gpairs[r * 2 + 1]) != bid);
+      ref_bid[r] = bid;
     }
-    // Benchmark single-row latency (typical decode draft step!)
+    int bad = 0;
+    for (int nr : {1, 2, 3, 4, 8}) {
+      check(blz_binary_lm_head_argmax(dh, dim, nr, vocab, dim, dbits, dscales, dtbl, 0, dcands, dscratch, dpairs, dtok,
+                                      drec, 0),
+            "binary argmax");
+      check(cudaDeviceSynchronize(), "sync");
+      const auto gtok = down(dtok, nr);
+      const auto grec = down(drec, nr);
+      const auto gpairs = down(dpairs, nr * 2);
+      for (int r = 0; r < nr; ++r)
+        bad += (gtok[r] != ref_bid[r]) || (grec[r] != ref_bid[r]) || (int(gpairs[r * 2 + 1]) != ref_bid[r]);
+    }
+    // Benchmark 1, 2, 4, 8-row latencies
     cudaEvent_t e0, e1;
     check(cudaEventCreate(&e0), "e0");
     check(cudaEventCreate(&e1), "e1");
-    for (int i = 0; i < 10; ++i)
-      check(blz_binary_lm_head_argmax(dh, dim, 1, vocab, dim, dbits, dscales, dtbl, 0, dcands, dscratch, nullptr, dtok,
-                                      drec, 0),
-            "warm");
-    check(cudaEventRecord(e0), "rec0");
-    for (int i = 0; i < 100; ++i)
-      check(blz_binary_lm_head_argmax(dh, dim, 1, vocab, dim, dbits, dscales, dtbl, 0, dcands, dscratch, nullptr, dtok,
-                                      drec, 0),
-            "bench");
-    check(cudaEventRecord(e1), "rec1");
-    check(cudaEventSynchronize(e1), "sync1");
-    float ms = 0.0f;
-    check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
-    std::printf("binary_lm_head (%dx%d, cands=%d): %d mismatches, %.1f us/row %s\n", vocab, dim, c_stride, bad, ms * 10.0f,
-                bad ? "FAIL" : "ok");
+    float lat[4] = {};
+    const int b_rows[4] = {1, 2, 4, 8};
+    for (int bi = 0; bi < 4; ++bi) {
+      const int nr = b_rows[bi];
+      for (int i = 0; i < 8; ++i)
+        check(blz_binary_lm_head_argmax(dh, dim, nr, vocab, dim, dbits, dscales, dtbl, 0, dcands, dscratch, nullptr, dtok,
+                                        drec, 0),
+              "warm");
+      check(cudaEventRecord(e0), "rec0");
+      for (int i = 0; i < 50; ++i)
+        check(blz_binary_lm_head_argmax(dh, dim, nr, vocab, dim, dbits, dscales, dtbl, 0, dcands, dscratch, nullptr, dtok,
+                                        drec, 0),
+              "bench");
+      check(cudaEventRecord(e1), "rec1");
+      check(cudaEventSynchronize(e1), "sync1");
+      float ms = 0.0f;
+      check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+      lat[bi] = ms * 20.0f;  // us per call (50 calls)
+    }
+    std::printf("binary_lm_head (%dx%d, cands=%d): %d mismatches, r1=%.1fus r2=%.1fus r4=%.1fus r8=%.1fus %s\n",
+                vocab, dim, c_stride, bad, lat[0], lat[1], lat[2], lat[3], bad ? "FAIL" : "ok");
     fails += bad;
-    // Verify blz_binary_lm_head_topk + blz_bf16_softmax_topk on the same table & queries.
+    // Verify blz_binary_lm_head_topk across rows = 8 (full multi-row path)
     {
       const int k = 4;
       float *dlog = nullptr, *dprobs = nullptr;
@@ -438,8 +449,7 @@ int main() {
       const auto glog = down(dlog, size_t(rows) * c_stride);
       int tbad = 0;
       for (int r = 0; r < rows; ++r) {
-        // Check top-1 matches exact argmax and probs are strictly ordered in (0, 1] matching softmax over candidates.
-        tbad += (gtop[r * k] != gtok[r]);
+        tbad += (gtop[r * k] != ref_bid[r]);
         float mx = -FLT_MAX;
         for (int j = 0; j < c_stride; ++j)
           if (gcands[r * c_stride + j] >= 0) mx = std::max(mx, glog[r * c_stride + j]);
@@ -448,7 +458,6 @@ int main() {
           if (gcands[r * c_stride + j] >= 0) sum += std::exp(double(glog[r * c_stride + j] - mx));
         for (int p = 0; p < k; ++p) {
           if (p > 0) tbad += !(gprobs[r * k + p - 1] >= gprobs[r * k + p]);
-          // Find candidate logit for gtop[r*k+p]
           float found = -FLT_MAX;
           for (int j = 0; j < c_stride; ++j)
             if (gcands[r * c_stride + j] == int(gtop[r * k + p])) found = std::max(found, glog[r * c_stride + j]);
@@ -456,7 +465,8 @@ int main() {
           tbad += std::fabs(gprobs[r * k + p] - ref_p) > 1e-4f;
         }
       }
-      std::printf("binary_lm_head_topk (%dx%d, k=%d): %d bad %s\n", vocab, dim, k, tbad, tbad ? "FAIL" : "ok");
+      std::printf("binary_lm_head_topk (%dx%d, rows=%d, k=%d): %d bad %s\n", vocab, dim, rows, k, tbad,
+                  tbad ? "FAIL" : "ok");
       fails += tbad;
       cudaFree(dlog), cudaFree(dprobs), cudaFree(dtop);
     }
