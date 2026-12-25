@@ -342,6 +342,13 @@ pub(super) fn round_mx(x: *mut u16, n: usize, s: &Stream) -> Result<()> {
     )
 }
 impl Wide {
+    pub(super) fn routed_projections(&self) -> [Option<&Linear>; 2] {
+        match &self.routed {
+            Some(r) => [Some(&r.down), Some(&r.up)],
+            None => [None, None],
+        }
+    }
+
     pub(super) fn run(&self, step: &mut LayeredStep<'_>, visit: BoundVisit) -> Result<()> {
         let m = step.model;
         let (w, s, t, h) = (&m.work, &m.stream, step.rows, m.cfg.hidden);

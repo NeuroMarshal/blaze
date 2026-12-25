@@ -143,6 +143,66 @@ mod bf16_tests {
             assert_ne!(c & 0x7F, 0x7F);
         }
     }
+
+    #[test]
+    fn bf16_to_mxfp8_eligibility_keeps_heads_routers_and_small_gates_exact() {
+        // Large eligible projections
+        assert!(bf16_to_mxfp8_eligible("layers.0.attention.wq", 3072, 3072));
+        assert!(bf16_to_mxfp8_eligible("layers.0.attention.wk", 9216, 3072));
+        assert!(bf16_to_mxfp8_eligible("layers.0.attention.wo", 3072, 1536));
+        assert!(bf16_to_mxfp8_eligible("layers.5.routed_expert_down_proj", 768, 3072));
+        assert!(bf16_to_mxfp8_eligible("layers.5.routed_expert_up_proj", 3072, 768));
+        assert!(bf16_to_mxfp8_eligible("model.layers.0.mlp.gate_proj", 4096, 2048));
+        // Vocabulary heads, embeddings, routers stay BF16
+        assert!(!bf16_to_mxfp8_eligible("lm_head", 262144, 3072));
+        assert!(!bf16_to_mxfp8_eligible("output", 262144, 3072));
+        assert!(!bf16_to_mxfp8_eligible("tok_embeddings", 262144, 3072));
+        assert!(!bf16_to_mxfp8_eligible("model.embed_tokens", 151936, 4096));
+        assert!(!bf16_to_mxfp8_eligible("layers.5.gate", 512, 3072));
+        assert!(!bf16_to_mxfp8_eligible("model.layers.0.mlp.gate", 512, 2048));
+        assert!(!bf16_to_mxfp8_eligible("layers.0.mlp.router", 512, 2048));
+        // Small/sensitive gates and unaligned shapes stay BF16
+        assert!(!bf16_to_mxfp8_eligible("layers.0.attention.w_decay", 24, 3072));
+        assert!(!bf16_to_mxfp8_eligible("layers.0.attention.w_beta", 72, 3072));
+        assert!(!bf16_to_mxfp8_eligible("layers.4.attention.indexer.wk", 128, 3072));
+        assert!(!bf16_to_mxfp8_eligible("layers.4.attention.indexer.weights_proj", 4, 3072));
+        assert!(!bf16_to_mxfp8_eligible("layers.0.bad_k", 1024, 1000));
+        assert!(!bf16_to_mxfp8_eligible("layers.0.bad_n", 1000, 1024));
+    }
+}
+
+/// Load-time storage format for eligible large plain-BF16 linear weights (`--bf16-weights`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Bf16Weights {
+    /// Keep BF16 weights in exact BF16 as stored in the checkpoint (default).
+    #[default]
+    Bf16,
+    /// Quantize large eligible BF16 linear weights (excluding LM head, embeddings, routers, and small gates)
+    /// to OCP MXFP8 on GPU at load time (~47% smaller VRAM footprint, W8A16 decode & native MXFP8 prefill on SM120a).
+    Mxfp8,
+}
+
+impl Bf16Weights {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Mxfp8 => "mxfp8",
+        }
+    }
+}
+
+/// Whether a plain BF16 linear module `[n, k]` (local shard dimensions) is eligible for load-time OCP MXFP8
+/// quantization under `--bf16-weights mxfp8`. Keeps vocabulary heads, embeddings, MoE routers, and small/sensitive
+/// control projections (e.g. recurrent decay/beta gates, indexer keys/weights) in exact BF16.
+pub(crate) fn bf16_to_mxfp8_eligible(name: &str, n: usize, k: usize) -> bool {
+    if n < 512 || k < 512 || !n.is_multiple_of(64) || !k.is_multiple_of(128) {
+        return false;
+    }
+    let tail = name.rsplit('.').next().unwrap_or(name);
+    !matches!(
+        tail,
+        "lm_head" | "output" | "embed_tokens" | "tok_embeddings" | "gate" | "router" | "shared_expert_gate"
+    )
 }
 
 enum Store {
@@ -300,10 +360,15 @@ struct Module {
     n: usize,
     /// calibrated for NVFP4 activations
     act4: bool,
+    /// plain BF16 weight quantized to OCP MXFP8 at load time (`--bf16-weights mxfp8`)
+    bf16_as_mxfp8: bool,
 }
 
 impl Module {
     fn kind(&self) -> Kind {
+        if self.bf16_as_mxfp8 {
+            return Kind::Mxfp8;
+        }
         match &self.format {
             Format::Nvfp4 { .. } => Kind::Nvfp4,
             Format::Fp8Channel { .. } => Kind::Fp8Channel,
@@ -505,7 +570,13 @@ impl Linear {
             }
             let n = rows.iter().map(|r| r.len()).sum();
             let act4 = scheme.act == crate::quant::ActQuant::Nvfp4;
-            mods.push(Module { name: name.clone(), format: scheme.format, names, rows, cols, n, act4 });
+            let bf16_as_mxfp8 = quant.bf16_as_mxfp8()
+                && matches!(scheme.format, Format::Dense(Dtype::Bf16))
+                && bf16_to_mxfp8_eligible(name, n, k);
+            if bf16_as_mxfp8 {
+                quant.record_bf16_quantized((n * k * 2) as u64);
+            }
+            mods.push(Module { name: name.clone(), format: scheme.format, names, rows, cols, n, act4, bf16_as_mxfp8 });
         }
         let k = k_local.unwrap();
         let mut parts = Vec::new();
@@ -522,7 +593,7 @@ impl Linear {
                 Kind::Nvfp4 => Self::load_nvfp4(ckpt, group, n, k)?,
                 Kind::Fp8Channel | Kind::Fp8Block(_) if k % 128 == 0 => Self::load_fp8(ckpt, group, n, k, mods[i].kind())?,
                 Kind::Mxfp8 =>
-                    Self::load_mxfp8(ckpt, group, n, k)?,
+                    Self::load_mxfp8(ckpt, group, n, k, s)?,
                 _ => Self::load_16bit(ckpt, group, n, k, s)?,
             };
             parts.push(Part { store, col, n });
@@ -606,7 +677,7 @@ impl Linear {
         Ok(Store::Fp8 { codes, block_scale, block_n: block_n.max(1), alpha: DevBuf::from_slice(&alpha)? })
     }
 
-    fn load_mxfp8(ckpt: &Checkpoint, group: &[Module], n: usize, k: usize) -> Result<Store> {
+    fn load_mxfp8(ckpt: &Checkpoint, group: &[Module], n: usize, k: usize, s: &Stream) -> Result<Store> {
         let codes = DevBuf::new(n * k)?;
         let scales = DevBuf::new(n * k / 32)?;
         let mut row = 0;
@@ -614,8 +685,31 @@ impl Linear {
             if m.cols.start % 32 != 0 || m.cols.end % 32 != 0 {
                 bail!("{}: MXFP8 column cut {:?} not aligned to the 32-value blocks", m.name, m.cols);
             }
-            let stored_k = ckpt.info(&m.names.weight)?.shape[1];
+            let info = ckpt.info(&m.names.weight)?;
+            let stored_k = info.shape[1];
             let source = ckpt.bytes(&m.names.weight)?;
+            if m.format == Format::Dense(Dtype::Bf16) {
+                let full_k: usize = info.shape[1..].iter().product();
+                let raw = cut_rows(source, full_k * 2, &m.rows, m.cols.start * 2..m.cols.end * 2);
+                let tmp = DevBuf::from_slice(&raw)?;
+                check(
+                    unsafe {
+                        sys::blz_mxfp8_quant_rows(
+                            tmp.ptr(),
+                            k as i64,
+                            m.n as c_int,
+                            k as c_int,
+                            codes.at(row * k),
+                            scales.at(row * k / 32),
+                            s.0,
+                        )
+                    },
+                    "blz_mxfp8_quant_rows (bf16 weight)",
+                )?;
+                s.sync()?;
+                row += m.n;
+                continue;
+            }
             if m.format == Format::ScaledBf16 {
                 let w = cut_rows(source, stored_k * 2, &m.rows, m.cols.start * 2..m.cols.end * 2);
                 let sc = cut_rows(ckpt.bytes(m.names.scale.as_ref().unwrap())?, stored_k / 8,

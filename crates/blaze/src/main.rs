@@ -156,6 +156,11 @@ struct EngineArgs {
     /// calibrated NVFP4 activations, else BF16), nvfp4 (W4A4 wherever the GPU can), bf16 (weights widened, cuBLAS)
     #[arg(long)]
     gemm: Option<blaze::linear::GemmRoute>,
+    /// load-time storage for eligible large plain-BF16 linear weights: bf16 (exact checkpoint precision, default), or
+    /// mxfp8 (OCP MXFP8 quantization on GPU at load; ~47% less weight VRAM and faster W8A16 decode / MXFP8 prefill while
+    /// keeping LM head, embeddings, routers, and small gates in exact BF16)
+    #[arg(long, value_enum)]
+    bf16_weights: Option<blaze::linear::Bf16Weights>,
     /// attention accumulation: auto (FP16 prefill on SM 8.6/8.9/12.x, FP16 decode on SM 12.x), on, off;
     /// FP16 changes arithmetic relative to FP32 accumulation
     #[arg(long)]
@@ -243,6 +248,7 @@ impl EngineArgs {
             reserve_gib: self.vram_reserve,
             kv_rotate: self.kv_rotate,
             gemm: self.gemm,
+            bf16_weights: self.bf16_weights,
             prefill_a16: self.prefill_a16,
             verify_attention: self.verify_attention,
             attn_f16_acc: self.attn_f16_acc,
@@ -379,6 +385,7 @@ impl EngineArgs {
                 kv_layout: runtime.kv_layout,
                 kv_rotate: runtime.kv_rotate,
                 gemm: runtime.gemm,
+                bf16_weights: runtime.bf16_weights,
                 prefill_a16: runtime.prefill_a16,
                 attn_f16_acc: runtime.attn_f16_acc.fp16(),
                 prefill_attention: runtime.attention,
@@ -673,6 +680,9 @@ fn startup_summary(engine: &EngineArgs, runtime: blaze::launch::RuntimeDefaults,
                                          })),
         ("speculation".to_string(), spec_method.to_string()),
     ];
+    if runtime.bf16_weights != blaze::linear::Bf16Weights::Bf16 {
+        rows.push(("BF16 weights".to_string(), runtime.bf16_weights.name().to_string()));
+    }
     if engine.expert_gpu1_gib.unwrap_or_default() > 0.0 || engine.expert_defer >= 0 || !engine.expert_cores.is_empty() {
         let workers = if engine.expert_threads == "auto" || engine.expert_threads == "0" {
             "auto".to_string()

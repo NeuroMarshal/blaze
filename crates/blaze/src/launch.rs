@@ -28,6 +28,7 @@ pub struct RuntimeDefaults {
     pub draft_tokens: Option<usize>,
     pub kv_rotate: crate::model::KvRotate,
     pub gemm: crate::linear::GemmRoute,
+    pub bf16_weights: crate::linear::Bf16Weights,
     pub prefill_a16: crate::model::PrefillA16,
     pub verify_attention: crate::model::VerifyAttention,
     pub attn_f16_acc: crate::attention::Accumulation,
@@ -44,7 +45,7 @@ impl Default for RuntimeDefaults {
             ple_threads: 64, ple_cache_gib: 4.0,
             pp_chunk: 512, l2_prefetch_mib: None,
             reserve_gib: 0.8, elastic_reserve_gib: 0.8, image_limit: 999, draft_tokens: None,
-            kv_rotate: Default::default(), gemm: Default::default(), prefill_a16: Default::default(),
+            kv_rotate: Default::default(), gemm: Default::default(), bf16_weights: Default::default(), prefill_a16: Default::default(),
             verify_attention: Default::default(), attn_f16_acc: Default::default(),
             kv_layout: Default::default(), kv_dtype: Default::default(), attention: Default::default(),
             mtp_head: Default::default(),
@@ -61,6 +62,7 @@ pub struct RuntimeOverrides {
     pub reserve_gib: Option<f64>,
     pub kv_rotate: Option<crate::model::KvRotate>,
     pub gemm: Option<crate::linear::GemmRoute>,
+    pub bf16_weights: Option<crate::linear::Bf16Weights>,
     pub prefill_a16: Option<crate::model::PrefillA16>,
     pub verify_attention: Option<crate::model::VerifyAttention>,
     pub attn_f16_acc: Option<crate::attention::Accumulation>,
@@ -93,6 +95,7 @@ impl RuntimeOverrides {
             draft_tokens: defaults.draft_tokens,
             kv_rotate: self.kv_rotate.unwrap_or(defaults.kv_rotate),
             gemm: self.gemm.unwrap_or(defaults.gemm),
+            bf16_weights: self.bf16_weights.unwrap_or(defaults.bf16_weights),
             prefill_a16: self.prefill_a16.unwrap_or(defaults.prefill_a16),
             verify_attention: self.verify_attention.unwrap_or(defaults.verify_attention),
             attn_f16_acc: self.attn_f16_acc.unwrap_or(defaults.attn_f16_acc),
@@ -121,6 +124,7 @@ impl RuntimeOverrides {
             "ple-cache-gib": src(self.ple_cache_gib.is_some(), arch.ple_cache_gib != base.ple_cache_gib),
             "kv-rotate": src(self.kv_rotate.is_some(), arch.kv_rotate != base.kv_rotate),
             "gemm": src(self.gemm.is_some(), arch.gemm != base.gemm),
+            "bf16-weights": src(self.bf16_weights.is_some(), arch.bf16_weights != base.bf16_weights),
             "prefill-a16": src(self.prefill_a16.is_some(), arch.prefill_a16 != base.prefill_a16),
             "verify-attention": src(self.verify_attention.is_some(), arch.verify_attention != base.verify_attention),
             "attn-f16-acc": src(self.attn_f16_acc.is_some(), arch.attn_f16_acc != base.attn_f16_acc),
@@ -241,6 +245,7 @@ impl LaunchOptions<'_> {
             "prefill_attention": runtime.attention.to_possible_value().map(|v| v.get_name().to_owned()),
             "kv_dtype": runtime.kv_dtype.name(),
             "kv_layout": runtime.kv_layout.name(),
+            "bf16_weights": runtime.bf16_weights.name(),
             "kv_host_requested": self.kv_host,
             "graphs_requested": self.graphs,
             "runtime_sources": runtime_sources,
@@ -699,7 +704,7 @@ mod tests {
             tp: 1, pp: 2, speculation: Method::None,
             runtime: RuntimeOverrides { kv_layout: Some(KvLayout::Paged), ..Default::default() },
             ..options()
-        }.bind(CheckpointMetadata::from_json(sequential_rel)?, None)?;
+        }.bind(CheckpointMetadata::from_json(sequential_rel.clone())?, None)?;
         assert_eq!(rel_paged.runtime.kv_layout, KvLayout::Paged);
         assert_eq!(rel_paged.effective["runtime_sources"]["kv-layout"], "override");
 
@@ -792,6 +797,24 @@ mod tests {
             runtime: RuntimeOverrides { mtp_head: Some(crate::model::MtpHead::Binary), ..Default::default() },
             ..options()
         }.bind(std_cfg()?, None).is_err());
+
+        // --bf16-weights defaults to Bf16, overrides cleanly to Mxfp8 on standard models, and rejects relative attention.
+        assert_eq!(def_mtp.runtime.bf16_weights, crate::linear::Bf16Weights::Bf16);
+        assert_eq!(def_mtp.effective["bf16_weights"], "bf16");
+        assert_eq!(def_mtp.effective["runtime_sources"]["bf16-weights"], "blaze");
+        let mx_std = LaunchOptions {
+            tp: 1, pp: 1, draft: None, speculation: Method::None,
+            runtime: RuntimeOverrides { bf16_weights: Some(crate::linear::Bf16Weights::Mxfp8), ..Default::default() },
+            ..options()
+        }.bind(std_cfg()?, None)?;
+        assert_eq!(mx_std.runtime.bf16_weights, crate::linear::Bf16Weights::Mxfp8);
+        assert_eq!(mx_std.effective["bf16_weights"], "mxfp8");
+        assert_eq!(mx_std.effective["runtime_sources"]["bf16-weights"], "override");
+        assert!(LaunchOptions {
+            tp: 1, pp: 1, draft: None, speculation: Method::None,
+            runtime: RuntimeOverrides { bf16_weights: Some(crate::linear::Bf16Weights::Mxfp8), ..Default::default() },
+            ..options()
+        }.bind(CheckpointMetadata::from_json(sequential_rel)?, None).is_err());
         Ok(())
     }
 }

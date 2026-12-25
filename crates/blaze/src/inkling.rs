@@ -58,6 +58,8 @@ impl Options {
             "--verify-attention {:?}: relative Attention has no dense causal verify kernel", runtime.verify_attention);
         ensure!(draft.is_some() || matches!(runtime.gemm, crate::linear::GemmRoute::Auto | crate::linear::GemmRoute::Bf16),
             "--gemm {:?}: relative decoder Linear projections bind BF16 weights", runtime.gemm);
+        ensure!(runtime.bf16_weights == crate::linear::Bf16Weights::Bf16,
+            "--bf16-weights {}: relative decoder Linear projections bind BF16 weights", runtime.bf16_weights.name());
         ensure!(runtime.attn_f16_acc.fp16() != Some(true),
             "--attn-f16-acc {:?}: relative Attention accumulates in FP32", runtime.attn_f16_acc);
         let limit = limits.tokens;

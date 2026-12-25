@@ -107,6 +107,10 @@ impl Cache {
 }
 
 impl Index {
+    pub(super) fn projections(&self) -> [&Linear; 3] {
+        [&self.query, &self.key, &self.weights]
+    }
+
     pub(super) fn load(
         c: &Checkpoint,
         q: &QuantConfig,

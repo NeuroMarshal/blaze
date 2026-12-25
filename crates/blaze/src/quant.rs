@@ -90,6 +90,8 @@ pub struct WeightNames {
     pub input_scale: Option<String>,
 }
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
 pub struct QuantConfig {
     method: String,
     /// FP8 block checkpoints: `weight_block_size` [rows, columns] of one scale
@@ -98,6 +100,10 @@ pub struct QuantConfig {
     ignore: Vec<Matcher>,
     default_act: ActQuant,
     mxfp6: Option<Mxfp6>,
+    /// Quantize eligible large plain-BF16 linear weights to OCP MXFP8 on GPU at load time.
+    bf16_as_mxfp8: bool,
+    bf16_quantized_count: AtomicUsize,
+    bf16_quantized_bytes: AtomicU64,
 }
 
 enum Matcher {
@@ -154,10 +160,12 @@ impl QuantConfig {
             if mx["block_size_out"] != 1 || mx["block_size_in"] != 32 || mx["qdynamic_act"] != true
                 || mx["qformat_act"] != "fp8_e4m3" { bail!("unsupported MXFP8 block or activation configuration"); }
             return Ok(Self { method: "mxfp8".into(), block: None, rules: vec![], ignore: vec![],
-                default_act: ActQuant::Fp8Dynamic { group: Some(32) }, mxfp6: None });
+                default_act: ActQuant::Fp8Dynamic { group: Some(32) }, mxfp6: None,
+                bf16_as_mxfp8: false, bf16_quantized_count: AtomicUsize::new(0), bf16_quantized_bytes: AtomicU64::new(0) });
         }
         let Some(q) = q else {
-            return Ok(Self { method: "none".into(), block: None, rules: vec![], ignore: vec![], default_act: ActQuant::None, mxfp6: None });
+            return Ok(Self { method: "none".into(), block: None, rules: vec![], ignore: vec![], default_act: ActQuant::None, mxfp6: None,
+                bf16_as_mxfp8: false, bf16_quantized_count: AtomicUsize::new(0), bf16_quantized_bytes: AtomicU64::new(0) });
         };
         let method = q
             .get("quant_method")
@@ -202,11 +210,34 @@ impl QuantConfig {
             Some("MXFP6_E3M2") => Some(Mxfp6::E3M2),
             _ => None,
         };
-        Ok(Self { method, block, rules, ignore, default_act, mxfp6 })
+        Ok(Self {
+            method, block, rules, ignore, default_act, mxfp6,
+            bf16_as_mxfp8: false,
+            bf16_quantized_count: AtomicUsize::new(0),
+            bf16_quantized_bytes: AtomicU64::new(0),
+        })
     }
 
     pub fn method(&self) -> &str {
         &self.method
+    }
+
+    pub fn set_bf16_as_mxfp8(&mut self, on: bool) {
+        self.bf16_as_mxfp8 = on;
+    }
+
+    pub fn bf16_as_mxfp8(&self) -> bool {
+        self.bf16_as_mxfp8
+    }
+
+    pub(crate) fn record_bf16_quantized(&self, bf16_bytes: u64) {
+        self.bf16_quantized_count.fetch_add(1, Ordering::Relaxed);
+        self.bf16_quantized_bytes.fetch_add(bf16_bytes, Ordering::Relaxed);
+    }
+
+    /// `(modules_converted, original_bf16_bytes)` converted on load via `--bf16-weights mxfp8`.
+    pub fn bf16_quantized_stats(&self) -> (usize, u64) {
+        (self.bf16_quantized_count.load(Ordering::Relaxed), self.bf16_quantized_bytes.load(Ordering::Relaxed))
     }
 
     fn act_for(&self, module: &str) -> ActQuant {

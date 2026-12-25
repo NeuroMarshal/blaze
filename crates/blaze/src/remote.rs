@@ -394,6 +394,8 @@ struct StageOptions {
     attn_f16_acc: Option<bool>,
     prefill_a16: crate::model::PrefillA16,
     gemm: crate::linear::GemmRoute,
+    #[serde(default)]
+    bf16_weights: crate::linear::Bf16Weights,
     max_context: Option<usize>,
     yarn_factor: Option<f64>,
     max_tokens: usize,
@@ -413,7 +415,7 @@ impl StageOptions {
             architecture: architecture.to_owned(),
             kv_dtype: opts.kv_dtype, kv_layout: opts.kv_layout, kv_host: opts.kv_host, pp_chunk: opts.pp_chunk, kv_rotate: opts.kv_rotate,
             prefill_attention: opts.prefill_attention, verify_attention: opts.verify_attention,
-            attn_f16_acc: opts.attn_f16_acc, prefill_a16: opts.prefill_a16, gemm: opts.gemm,
+            attn_f16_acc: opts.attn_f16_acc, prefill_a16: opts.prefill_a16, gemm: opts.gemm, bf16_weights: opts.bf16_weights,
             max_context: opts.max_context, yarn_factor: opts.yarn_factor, max_tokens: opts.max_tokens,
             max_chunk: opts.max_chunk, max_seqs: opts.max_seqs, cache_rows: opts.cache_rows, host_cache_rows: opts.host_cache_rows,
             max_verify: opts.max_verify, full_logits: opts.full_logits, graphs,
@@ -438,6 +440,7 @@ impl StageOptions {
         opts.attn_f16_acc = self.attn_f16_acc;
         opts.prefill_a16 = self.prefill_a16;
         opts.gemm = self.gemm;
+        opts.bf16_weights = self.bf16_weights;
         opts.max_context = self.max_context;
         opts.yarn_factor = self.yarn_factor;
         opts.max_tokens = self.max_tokens;

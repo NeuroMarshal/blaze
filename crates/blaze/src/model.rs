@@ -207,9 +207,19 @@ impl Layer {
             Mlp::Dense { gu, down } => [Some(gu), Some(down), None],
             Mlp::Moe { gate, shared, .. } => [Some(gate), shared.as_ref().map(|s| &s.gu), shared.as_ref().map(|s| &s.down)],
         };
+        let wide_routed = match &self.mix {
+            Mixing::Wide(w) => w.routed_projections(),
+            _ => [None, None],
+        };
+        let dsa = match &self.mixer {
+            Mixer::Attention(Attn { prep: AttentionPrep::Plain(idx), .. }) => idx.projections().map(Some),
+            _ => [None, None, None],
+        };
         self.mixer.projections().into_iter()
             .chain(self.ple.iter().flat_map(|ple| [&ple.key, &ple.value]))
             .chain(mlp.into_iter().flatten())
+            .chain(wide_routed.into_iter().flatten())
+            .chain(dsa.into_iter().flatten())
     }
 }
 
@@ -367,6 +377,8 @@ pub struct Options {
     pub prefill_a16: PrefillA16,
     /// NVFP4 layers on many rows: W4A4 on FP4 tensor cores or BF16 (linear::GemmRoute)
     pub gemm: crate::linear::GemmRoute,
+    /// Load-time storage format for eligible large plain-BF16 linear weights (`--bf16-weights`).
+    pub bf16_weights: crate::linear::Bf16Weights,
     /// FP16 accumulation in short runs summed in FP32; None: choose by GPU architecture. This changes arithmetic
     /// relative to FP32 accumulation; quality must be checked on the workload.
     pub attn_f16_acc: Option<bool>,
@@ -1395,7 +1407,8 @@ impl Model {
         let mixed = !routed.is_empty() && routed.len() != cfg.layers.len();
         ensure!(!(mixed || mx_experts) || cfg.mistral.is_some() || opts.mtp_window == 0, "MTP cannot append its routed weights to a mixed expert store");
         let hf_quant = std::fs::read_to_string(dir.join("hf_quant_config.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
-        let quant = QuantConfig::from_model_config(&metadata.root, hf_quant.as_ref())?;
+        let mut quant = QuantConfig::from_model_config(&metadata.root, hf_quant.as_ref())?;
+        quant.set_bf16_as_mxfp8(opts.bf16_weights == crate::linear::Bf16Weights::Mxfp8);
         let stream = Stream::new()?;
         let s = &stream;
         let p = ckpt.text_prefix();
@@ -2009,6 +2022,12 @@ impl Model {
                     format!("measured now in {:.1} s", t1.elapsed().as_secs_f64()) } else { "from the cache".into() })));
             }
             rows.push(("GEMV launches".into(), if tuned > 0 { format!("{tuned} weight shapes measured now in {gemv_secs:.1} s") } else { "from the cache".into() }));
+            if model.opts.bf16_weights == crate::linear::Bf16Weights::Mxfp8 {
+                let (cnt, orig_bytes) = quant.bf16_quantized_stats();
+                let orig_gib = orig_bytes as f64 / (1u64 << 30) as f64;
+                let mx_gib = orig_gib * (17.0 / 32.0);
+                rows.push(("--bf16-weights".into(), format!("mxfp8: {cnt} projections, {orig_gib:.2} GiB BF16 -> {mx_gib:.2} GiB MXFP8 ({:.2} GiB VRAM freed; heads/routers/small gates stay BF16)", orig_gib - mx_gib)));
+            }
             if model.opts.prefill_a16 != PrefillA16::None {
                 let (mut on, mut all) = (0, 0);
                 for l in &model.layers {
