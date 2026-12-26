@@ -4,7 +4,7 @@ use crate::server::{self, MmConfig, ServingModel};
 use crate::text::Text;
 use crate::config::{CheckpointMetadata, ModelConfig};
 use crate::attention::PrefillAttention;
-use crate::kv::{KvDtype, KvLayout};
+use crate::kv::{KvDtype, KvFormat, KvLayout};
 use crate::layer_walk::PipelineLayout;
 pub use crate::speculation::{DraftLimits, DraftOverrides, Method};
 use crate::vision::{self, EncoderBatch, VisionMode};
@@ -69,6 +69,8 @@ pub struct RuntimeOverrides {
 
     pub kv_layout: Option<KvLayout>,
     pub kv_dtype: Option<KvDtype>,
+    pub k_dtype: Option<KvFormat>,
+    pub v_dtype: Option<KvFormat>,
     pub attention: Option<PrefillAttention>,
     pub mtp_head: Option<crate::model::MtpHead>,
 }
@@ -78,6 +80,13 @@ impl RuntimeOverrides {
         let defaults = model.runtime_defaults();
         let kv_layout = self.kv_layout.unwrap_or(defaults.kv_layout);
         model.sequence_storage().validate(kv_layout)?;
+        let mut kv_dtype = self.kv_dtype.unwrap_or(defaults.kv_dtype);
+        if let Some(k) = self.k_dtype {
+            kv_dtype.k = k;
+        }
+        if let Some(v) = self.v_dtype {
+            kv_dtype.v = v;
+        }
         let ple_threads = self.ple_threads.unwrap_or(defaults.ple_threads);
         let ple_cache_gib = self.ple_cache_gib.unwrap_or(defaults.ple_cache_gib);
         ensure!(self.ple_threads.is_none() || model.ple.is_some(), "--ple-threads: the operation graph has no PLE row reader");
@@ -101,7 +110,7 @@ impl RuntimeOverrides {
             attn_f16_acc: self.attn_f16_acc.unwrap_or(defaults.attn_f16_acc),
 
             kv_layout,
-            kv_dtype: self.kv_dtype.unwrap_or(defaults.kv_dtype),
+            kv_dtype,
             attention: self.attention.unwrap_or(defaults.attention),
             mtp_head: self.mtp_head.unwrap_or(defaults.mtp_head),
         })
@@ -115,7 +124,7 @@ impl RuntimeOverrides {
         };
         json!({
             "kv-layout": src(self.kv_layout.is_some(), arch.kv_layout != base.kv_layout),
-            "kv-cache-dtype": src(self.kv_dtype.is_some(), arch.kv_dtype != base.kv_dtype),
+            "kv-cache-dtype": src(self.kv_dtype.is_some() || self.k_dtype.is_some() || self.v_dtype.is_some(), arch.kv_dtype != base.kv_dtype),
             "prefill-attention": src(self.attention.is_some(), arch.attention != base.attention),
             "pp-chunk": src(self.pp_chunk.is_some(), arch.pp_chunk != base.pp_chunk),
             "l2-prefetch-mib": src(self.l2_prefetch_mib.is_some(), arch.l2_prefetch_mib != base.l2_prefetch_mib),
@@ -809,6 +818,28 @@ mod tests {
         }.bind(std_cfg()?, None)?;
         assert_eq!(mx_std.runtime.bf16_weights, crate::linear::Bf16Weights::Mxfp8);
         assert_eq!(mx_std.effective["bf16_weights"], "mxfp8");
+
+        // Independent --k-cache-dtype / --v-cache-dtype override --kv-cache-dtype and architecture defaults.
+        let split_flags = LaunchOptions {
+            tp: 1, pp: 1, draft: None, speculation: Method::None,
+            runtime: RuntimeOverrides {
+                kv_dtype: Some(KvDtype::Bf16),
+                k_dtype: Some(KvFormat::Mxfp8),
+                v_dtype: Some(KvFormat::Nvfp4FourOverSix),
+                ..Default::default()
+            },
+            ..options()
+        }.bind(std_cfg()?, None)?;
+        assert_eq!(split_flags.runtime.kv_dtype, KvDtype::split(KvFormat::Mxfp8, KvFormat::Nvfp4FourOverSix));
+        assert_eq!(split_flags.effective["kv_dtype"], "mxfp8:nvfp4_4over6");
+        assert_eq!(split_flags.effective["runtime_sources"]["kv-cache-dtype"], "override");
+        let k_only = LaunchOptions {
+            tp: 1, pp: 1, draft: None, speculation: Method::None,
+            runtime: RuntimeOverrides { k_dtype: Some(KvFormat::Fp16), ..Default::default() },
+            ..options()
+        }.bind(std_cfg()?, None)?;
+        assert_eq!(k_only.runtime.kv_dtype, KvDtype::split(KvFormat::Fp16, KvFormat::Bf16));
+        assert_eq!(k_only.effective["kv_dtype"], "fp16:bf16");
         assert_eq!(mx_std.effective["runtime_sources"]["bf16-weights"], "override");
         assert!(LaunchOptions {
             tp: 1, pp: 1, draft: None, speculation: Method::None,

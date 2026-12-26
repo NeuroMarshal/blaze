@@ -72,15 +72,16 @@ __global__ void __launch_bounds__(512) kv_store_kernel(
     const T* __restrict__ k, const T* __restrict__ v, int64_t k_stride, int64_t v_stride,
     const IdxT* __restrict__ loc, uint8_t* __restrict__ k_data, uint8_t* __restrict__ v_data,
     uint8_t* __restrict__ k_scale, uint8_t* __restrict__ v_scale, const float* __restrict__ k_g,
-    const float* __restrict__ v_g, int heads, int dim) {
+    const float* __restrict__ v_g, int heads, int dim, int sides) {
   const int64_t token = blockIdx.x;
   const int64_t slot = static_cast<int64_t>(loc[token]);
-  const int per_side = heads * dim / kPerThread;  // threads for K, then the same number for V
+  const int per_side = heads * dim / kPerThread;  // threads for K, then the same number for V (when sides == 2)
+  const int total = (sides == 2 ? 2 : 1) * per_side;
   const int tid = blockIdx.y * blockDim.x + threadIdx.x;
   // Idle lanes still reach every shuffle (with zeros) and only skip the stores.
-  const bool active = tid < 2 * per_side && slot >= 0;
-  const bool is_v = tid >= per_side;
-  const int e = (is_v ? tid - per_side : tid) * kPerThread;  // element offset in [heads, dim]
+  const bool active = tid < total && slot >= 0;
+  const bool is_v = sides == 1 || (sides == 2 && tid >= per_side);
+  const int e = ((sides == 2 && is_v) ? tid - per_side : tid) * kPerThread;  // element offset in [heads, dim]
 
   float x[kPerThread] = {};
   if (active) load8((is_v ? v + token * v_stride : k + token * k_stride) + e, x);
@@ -137,15 +138,15 @@ __global__ void dequant_kernel(const uint8_t* __restrict__ data, const uint8_t* 
 template <typename T, typename IdxT>
 cudaError_t launch_store(const void* k, const void* v, int64_t k_stride, int64_t v_stride, const void* loc,
                          int64_t tokens, int heads, int dim, uint8_t* k_data, uint8_t* v_data, uint8_t* k_scale,
-                         uint8_t* v_scale, const float* k_g, const float* v_g, bool four_over_six,
+                         uint8_t* v_scale, const float* k_g, const float* v_g, bool four_over_six, int sides,
                          cudaStream_t stream) {
-  const int needed = 2 * heads * dim / kPerThread;
+  const int needed = (sides == 2 ? 2 : 1) * heads * dim / kPerThread;
   const int block = needed < 512 ? (needed + 31) / 32 * 32 : 512;
   const dim3 grid(static_cast<unsigned>(tokens), (needed + block - 1) / block);
   auto args = [&](auto kernel) {
     kernel<<<grid, block, 0, stream>>>(static_cast<const T*>(k), static_cast<const T*>(v), k_stride, v_stride,
                                        static_cast<const IdxT*>(loc), k_data, v_data, k_scale, v_scale, k_g, v_g,
-                                       heads, dim);
+                                       heads, dim, sides);
   };
   if (four_over_six) {
     args(kv_store_kernel<T, IdxT, true>);
@@ -159,13 +160,13 @@ template <typename T>
 cudaError_t store_for_index(blz_index_t loc_type, const void* k, const void* v, int64_t k_stride,
                             int64_t v_stride, const void* loc, int64_t tokens, int heads, int dim, uint8_t* k_data,
                             uint8_t* v_data, uint8_t* k_scale, uint8_t* v_scale, const float* k_g, const float* v_g,
-                            bool four_over_six, cudaStream_t stream) {
+                            bool four_over_six, int sides, cudaStream_t stream) {
   if (loc_type == BLZ_I64) {
     return launch_store<T, int64_t>(k, v, k_stride, v_stride, loc, tokens, heads, dim, k_data, v_data, k_scale,
-                                    v_scale, k_g, v_g, four_over_six, stream);
+                                    v_scale, k_g, v_g, four_over_six, sides, stream);
   }
   return launch_store<T, int32_t>(k, v, k_stride, v_stride, loc, tokens, heads, dim, k_data, v_data, k_scale,
-                                  v_scale, k_g, v_g, four_over_six, stream);
+                                  v_scale, k_g, v_g, four_over_six, sides, stream);
 }
 
 }  // namespace
@@ -184,38 +185,42 @@ extern "C" cudaError_t blz_nvfp4_kv_store(const void* k, const void* v, int64_t 
                                           int heads, int dim, uint8_t* k_data, uint8_t* v_data, uint8_t* k_scale,
                                           uint8_t* v_scale, const float* k_g, const float* v_g, int four_over_six,
                                           cudaStream_t stream) {
-  if (dim % blaze::kNvfp4Block != 0 || k_stride % 8 != 0 || v_stride % 8 != 0 || heads <= 0) {
+  const bool has_k = k != nullptr, has_v = v != nullptr;
+  if (!has_k && !has_v) return cudaSuccess;
+  if (dim % blaze::kNvfp4Block != 0 || (has_k && k_stride % 8 != 0) || (has_v && v_stride % 8 != 0) || heads <= 0) {
     return cudaErrorInvalidValue;
   }
   if (tokens == 0) return cudaSuccess;
+  const int sides = (has_k && has_v) ? 2 : (has_v ? 1 : 0);
   if (dtype == BLZ_BF16) {
     return blaze::store_for_index<__nv_bfloat16>(loc_type, k, v, k_stride, v_stride, loc, tokens, heads, dim, k_data,
-                                               v_data, k_scale, v_scale, k_g, v_g, four_over_six != 0, stream);
+                                               v_data, k_scale, v_scale, k_g, v_g, four_over_six != 0, sides, stream);
   }
   return blaze::store_for_index<__half>(loc_type, k, v, k_stride, v_stride, loc, tokens, heads, dim, k_data, v_data,
-                                      k_scale, v_scale, k_g, v_g, four_over_six != 0, stream);
+                                      k_scale, v_scale, k_g, v_g, four_over_six != 0, sides, stream);
 }
 
 namespace blaze {
 namespace {
 
-// FP8 / BF16 rows: one thread = 8 consecutive values of K (first half of the threads) or V
-template <typename IdxT, bool kFp8>
+// FP8 / BF16 / FP16 rows: one thread = 8 consecutive values of K and/or V
+template <typename IdxT, int kFormat>
 __global__ void __launch_bounds__(512) kv_store_dense_kernel(
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v, int64_t k_stride, int64_t v_stride,
     const IdxT* __restrict__ loc, uint8_t* __restrict__ k_data, uint8_t* __restrict__ v_data,
-    const float* __restrict__ k_g, const float* __restrict__ v_g, int heads, int dim) {
+    const float* __restrict__ k_g, const float* __restrict__ v_g, int heads, int dim, int sides) {
   const int64_t token = blockIdx.x;
   const int64_t slot = static_cast<int64_t>(loc[token]);
   const int per_side = heads * dim / kPerThread;
+  const int total = (sides == 2 ? 2 : 1) * per_side;
   const int tid = blockIdx.y * blockDim.x + threadIdx.x;
-  if (slot < 0 || tid >= 2 * per_side) return;
-  const bool is_v = tid >= per_side;
-  const int e = (is_v ? tid - per_side : tid) * kPerThread;
+  if (slot < 0 || tid >= total) return;
+  const bool is_v = sides == 1 || (sides == 2 && tid >= per_side);
+  const int e = ((sides == 2 && is_v) ? tid - per_side : tid) * kPerThread;
   const uint4 raw = __ldg(reinterpret_cast<const uint4*>((is_v ? v + token * v_stride : k + token * k_stride) + e));
   const int64_t off = slot * heads * dim + e;
   uint8_t* dst = is_v ? v_data : k_data;
-  if constexpr (kFp8) {
+  if constexpr (kFormat == BLZ_KV_FP8) {
     const float inv = 1.0f / __ldg(is_v ? v_g : k_g);
     const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(&raw);
     uint32_t w[2] = {0, 0};
@@ -225,6 +230,12 @@ __global__ void __launch_bounds__(512) kv_store_dense_kernel(
       w[i / 4] |= uint32_t(reinterpret_cast<const uint8_t&>(q)) << (8 * (i % 4));
     }
     *reinterpret_cast<uint2*>(dst + off) = make_uint2(w[0], w[1]);
+  } else if constexpr (kFormat == BLZ_KV_FP16) {
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    __half2 h2[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h2[i] = __float22half2_rn(__bfloat1622float2(b2[i]));
+    *reinterpret_cast<uint4*>(dst + 2 * off) = *reinterpret_cast<const uint4*>(h2);
   } else {
     *reinterpret_cast<uint4*>(dst + 2 * off) = raw;
   }
@@ -232,19 +243,103 @@ __global__ void __launch_bounds__(512) kv_store_dense_kernel(
 
 template <typename IdxT>
 cudaError_t store_dense(const void* k, const void* v, int64_t k_stride, int64_t v_stride, const void* loc,
-                        int64_t tokens, int heads, int dim, bool fp8, uint8_t* k_data, uint8_t* v_data,
-                        const float* k_g, const float* v_g, cudaStream_t stream) {
-  const int threads = 2 * heads * dim / kPerThread, block = threads < 512 ? threads : 512;
+                        int64_t tokens, int heads, int dim, blz_kv_format_t format, uint8_t* k_data, uint8_t* v_data,
+                        const float* k_g, const float* v_g, int sides, cudaStream_t stream) {
+  const int threads = (sides == 2 ? 2 : 1) * heads * dim / kPerThread, block = threads < 512 ? threads : 512;
   const dim3 grid{unsigned(tokens), unsigned((threads + block - 1) / block)};
   auto kk = static_cast<const __nv_bfloat16*>(k);
   auto vv = static_cast<const __nv_bfloat16*>(v);
   auto ll = static_cast<const IdxT*>(loc);
-  if (fp8)
-    kv_store_dense_kernel<IdxT, true><<<grid, block, 0, stream>>>(kk, vv, k_stride, v_stride, ll, k_data, v_data, k_g,
-                                                                  v_g, heads, dim);
+  if (format == BLZ_KV_FP8)
+    kv_store_dense_kernel<IdxT, BLZ_KV_FP8><<<grid, block, 0, stream>>>(kk, vv, k_stride, v_stride, ll, k_data, v_data,
+                                                                        k_g, v_g, heads, dim, sides);
+  else if (format == BLZ_KV_FP16)
+    kv_store_dense_kernel<IdxT, BLZ_KV_FP16><<<grid, block, 0, stream>>>(kk, vv, k_stride, v_stride, ll, k_data, v_data,
+                                                                         k_g, v_g, heads, dim, sides);
   else
-    kv_store_dense_kernel<IdxT, false><<<grid, block, 0, stream>>>(kk, vv, k_stride, v_stride, ll, k_data, v_data,
-                                                                   k_g, v_g, heads, dim);
+    kv_store_dense_kernel<IdxT, BLZ_KV_BF16><<<grid, block, 0, stream>>>(kk, vv, k_stride, v_stride, ll, k_data, v_data,
+                                                                         k_g, v_g, heads, dim, sides);
+  return cudaGetLastError();
+}
+
+// OCP MXFP8 (E4M3 + UE8M0 / 32) and MXFP4 (E2M1 + UE8M0 / 32): 4 consecutive lanes own one 32-element block (8 values
+// per lane), combining block amax via two XOR shuffles.
+template <typename IdxT, bool kFp4>
+__global__ void __launch_bounds__(512) mx_kv_store_kernel(
+    const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v, int64_t k_stride, int64_t v_stride,
+    const IdxT* __restrict__ loc, uint8_t* __restrict__ k_data, uint8_t* __restrict__ v_data,
+    uint8_t* __restrict__ k_scale, uint8_t* __restrict__ v_scale, const float* __restrict__ k_g,
+    const float* __restrict__ v_g, int heads, int dim, int sides) {
+  const int64_t token = blockIdx.x;
+  const int64_t slot = static_cast<int64_t>(loc[token]);
+  const int per_side = heads * dim / kPerThread;  // multiple of 4 since dim % 32 == 0
+  const int total = (sides == 2 ? 2 : 1) * per_side;
+  const int tid = blockIdx.y * blockDim.x + threadIdx.x;
+  const bool active = tid < total && slot >= 0;
+  const bool is_v = sides == 1 || (sides == 2 && tid >= per_side);
+  const int e = ((sides == 2 && is_v) ? tid - per_side : tid) * kPerThread;
+
+  float x[kPerThread] = {};
+  float peak = 0.0f;
+  if (active) {
+    const float g = __ldg(is_v ? v_g : k_g);
+    const float inv_g = g > 0.0f ? 1.0f / g : 0.0f;
+    const uint4 raw = __ldg(reinterpret_cast<const uint4*>((is_v ? v + token * v_stride : k + token * k_stride) + e));
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f = __bfloat1622float2(b2[i]);
+      x[2 * i] = f.x * inv_g;
+      x[2 * i + 1] = f.y * inv_g;
+      peak = fmaxf(peak, fmaxf(fabsf(x[2 * i]), fabsf(x[2 * i + 1])));
+    }
+  }
+  peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
+  peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
+  if (!active) return;
+
+  constexpr float kMaxVal = kFp4 ? 6.0f : 448.0f;
+  const unsigned bits = __float_as_uint(peak * (1.0f / kMaxVal));
+  unsigned exp_u = bits >> 23;
+  const unsigned mant = bits & 0x7fffffu;
+  exp_u = min(254u, exp_u + unsigned(mant && (exp_u || mant > 0x400000u)));
+  const float inv = peak == 0.0f ? 0.0f : (exp_u == 254u ? exp2f(-127.0f) : __uint_as_float((254u - exp_u) << 23));
+
+  const int head = e / dim;
+  const int d = e - head * dim;
+  const int64_t row = slot * heads + head;
+  uint8_t* dst = is_v ? v_data : k_data;
+  if constexpr (kFp4) {
+    uint32_t codes = 0;
+#pragma unroll
+    for (int i = 0; i < kPerThread; ++i) {
+      const float q = x[i] * inv;
+      const int idx = e2m1_index(fabsf(q));
+      codes |= uint32_t(idx | (q < 0.0f ? 8 : 0)) << (4 * i);
+    }
+    *reinterpret_cast<uint32_t*>(dst + row * (dim / 2) + d / 2) = codes;
+  } else {
+    uint32_t lo = 0, hi = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      lo |= uint32_t(__nv_fp8_e4m3(x[i] * inv).__x) << (8 * i);
+      hi |= uint32_t(__nv_fp8_e4m3(x[i + 4] * inv).__x) << (8 * i);
+    }
+    *reinterpret_cast<uint2*>(dst + row * dim + d) = make_uint2(lo, hi);
+  }
+  if ((d & 31) == 0) (is_v ? v_scale : k_scale)[row * (dim / 32) + d / 32] = uint8_t(exp_u);
+}
+
+template <typename IdxT, bool kFp4>
+cudaError_t launch_mx_store(const void* k, const void* v, int64_t k_stride, int64_t v_stride, const void* loc,
+                            int64_t tokens, int heads, int dim, uint8_t* k_data, uint8_t* v_data, uint8_t* k_scale,
+                            uint8_t* v_scale, const float* k_g, const float* v_g, int sides, cudaStream_t stream) {
+  const int needed = (sides == 2 ? 2 : 1) * heads * dim / kPerThread;
+  const int block = needed < 512 ? (needed + 31) / 32 * 32 : 512;
+  const dim3 grid(static_cast<unsigned>(tokens), (needed + block - 1) / block);
+  mx_kv_store_kernel<IdxT, kFp4><<<grid, block, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(k), static_cast<const __nv_bfloat16*>(v), k_stride, v_stride,
+      static_cast<const IdxT*>(loc), k_data, v_data, k_scale, v_scale, k_g, v_g, heads, dim, sides);
   return cudaGetLastError();
 }
 
@@ -255,16 +350,52 @@ extern "C" cudaError_t blz_kv_store_dense(const void* k, const void* v, int64_t 
                                           const void* loc, blz_index_t loc_type, int64_t tokens, int heads, int dim,
                                           blz_kv_format_t format, uint8_t* k_data, uint8_t* v_data, const float* k_g,
                                           const float* v_g, cudaStream_t stream) {
-  if (dim % blaze::kPerThread != 0 || k_stride % 8 != 0 || v_stride % 8 != 0 || heads <= 0 ||
-      (format != BLZ_KV_FP8 && format != BLZ_KV_BF16))
+  const bool has_k = k != nullptr, has_v = v != nullptr;
+  if (!has_k && !has_v) return cudaSuccess;
+  if (dim % blaze::kPerThread != 0 || (has_k && k_stride % 8 != 0) || (has_v && v_stride % 8 != 0) || heads <= 0 ||
+      (format != BLZ_KV_FP8 && format != BLZ_KV_BF16 && format != BLZ_KV_FP16))
     return cudaErrorInvalidValue;
   if (tokens == 0) return cudaSuccess;
-  const bool fp8 = format == BLZ_KV_FP8;
+  const int sides = (has_k && has_v) ? 2 : (has_v ? 1 : 0);
   return loc_type == BLZ_I64
-             ? blaze::store_dense<int64_t>(k, v, k_stride, v_stride, loc, tokens, heads, dim, fp8, k_data, v_data, k_g,
-                                           v_g, stream)
-             : blaze::store_dense<int32_t>(k, v, k_stride, v_stride, loc, tokens, heads, dim, fp8, k_data, v_data, k_g,
-                                           v_g, stream);
+             ? blaze::store_dense<int64_t>(k, v, k_stride, v_stride, loc, tokens, heads, dim, format, k_data, v_data,
+                                           k_g, v_g, sides, stream)
+             : blaze::store_dense<int32_t>(k, v, k_stride, v_stride, loc, tokens, heads, dim, format, k_data, v_data,
+                                           k_g, v_g, sides, stream);
+}
+
+extern "C" cudaError_t blz_mxfp8_kv_store(const void* k, const void* v, int64_t k_stride, int64_t v_stride,
+                                          const void* loc, blz_index_t loc_type, int64_t tokens, int heads, int dim,
+                                          uint8_t* k_data, uint8_t* v_data, uint8_t* k_scale, uint8_t* v_scale,
+                                          const float* k_g, const float* v_g, cudaStream_t stream) {
+  const bool has_k = k != nullptr, has_v = v != nullptr;
+  if (!has_k && !has_v) return cudaSuccess;
+  if (dim % 32 != 0 || (has_k && k_stride % 8 != 0) || (has_v && v_stride % 8 != 0) || heads <= 0)
+    return cudaErrorInvalidValue;
+  if (tokens == 0) return cudaSuccess;
+  const int sides = (has_k && has_v) ? 2 : (has_v ? 1 : 0);
+  return loc_type == BLZ_I64
+             ? blaze::launch_mx_store<int64_t, false>(k, v, k_stride, v_stride, loc, tokens, heads, dim, k_data, v_data,
+                                                      k_scale, v_scale, k_g, v_g, sides, stream)
+             : blaze::launch_mx_store<int32_t, false>(k, v, k_stride, v_stride, loc, tokens, heads, dim, k_data, v_data,
+                                                      k_scale, v_scale, k_g, v_g, sides, stream);
+}
+
+extern "C" cudaError_t blz_mxfp4_kv_store(const void* k, const void* v, int64_t k_stride, int64_t v_stride,
+                                          const void* loc, blz_index_t loc_type, int64_t tokens, int heads, int dim,
+                                          uint8_t* k_data, uint8_t* v_data, uint8_t* k_scale, uint8_t* v_scale,
+                                          const float* k_g, const float* v_g, cudaStream_t stream) {
+  const bool has_k = k != nullptr, has_v = v != nullptr;
+  if (!has_k && !has_v) return cudaSuccess;
+  if (dim % 32 != 0 || (has_k && k_stride % 8 != 0) || (has_v && v_stride % 8 != 0) || heads <= 0)
+    return cudaErrorInvalidValue;
+  if (tokens == 0) return cudaSuccess;
+  const int sides = (has_k && has_v) ? 2 : (has_v ? 1 : 0);
+  return loc_type == BLZ_I64
+             ? blaze::launch_mx_store<int64_t, true>(k, v, k_stride, v_stride, loc, tokens, heads, dim, k_data, v_data,
+                                                     k_scale, v_scale, k_g, v_g, sides, stream)
+             : blaze::launch_mx_store<int32_t, true>(k, v, k_stride, v_stride, loc, tokens, heads, dim, k_data, v_data,
+                                                     k_scale, v_scale, k_g, v_g, sides, stream);
 }
 
 extern "C" cudaError_t blz_nvfp4_dequant(const uint8_t* data, const uint8_t* scale, const float* g, int64_t rows,
@@ -482,12 +613,13 @@ namespace {
 __global__ void tq3_store_kernel(const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
                                  int64_t k_stride, int64_t v_stride, const void* __restrict__ loc, int loc_i64,
                                  int64_t tokens, int heads, uint8_t* __restrict__ k_data, uint8_t* __restrict__ v_data,
-                                 uint8_t* __restrict__ k_scale, uint8_t* __restrict__ v_scale) {
+                                 uint8_t* __restrict__ k_scale, uint8_t* __restrict__ v_scale, int sides) {
   const int lane = threadIdx.x % 32;
   const int64_t w = int64_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
-  if (w >= tokens * heads * 2) return;
-  const int side = int(w & 1);
-  const int64_t th = w >> 1, t = th / heads;
+  const int64_t total = tokens * heads * (sides == 2 ? 2 : 1);
+  if (w >= total) return;
+  const int side = sides == 2 ? int(w & 1) : sides;
+  const int64_t th = sides == 2 ? (w >> 1) : w, t = th / heads;
   const int h = int(th % heads);
   const int64_t slot = loc_i64 ? static_cast<const int64_t*>(loc)[t] : int64_t(static_cast<const int32_t*>(loc)[t]);
   if (slot < 0) return;
@@ -536,14 +668,18 @@ __global__ void tq3_store_kernel(const __nv_bfloat16* __restrict__ k, const __nv
 extern "C" cudaError_t blz_tq3_kv_store(const void* k, const void* v, int64_t k_stride, int64_t v_stride, const void* loc,
                                         blz_index_t loc_type, int64_t tokens, int heads, int dim, uint8_t* k_data,
                                         uint8_t* v_data, uint8_t* k_scale, uint8_t* v_scale, cudaStream_t stream) {
-  if (dim != blaze::kTq3Dim || tokens < 0 || heads <= 0 || k_stride % 8 || v_stride % 8 ||
-      reinterpret_cast<uintptr_t>(k) % 16 || reinterpret_cast<uintptr_t>(v) % 16)
+  const bool has_k = k != nullptr, has_v = v != nullptr;
+  if (!has_k && !has_v) return cudaSuccess;
+  if (dim != blaze::kTq3Dim || tokens < 0 || heads <= 0 ||
+      (has_k && (k_stride % 8 || reinterpret_cast<uintptr_t>(k) % 16)) ||
+      (has_v && (v_stride % 8 || reinterpret_cast<uintptr_t>(v) % 16)))
     return cudaErrorInvalidValue;
-  const int64_t warps = tokens * heads * 2;
+  const int sides = (has_k && has_v) ? 2 : (has_v ? 1 : 0);
+  const int64_t warps = tokens * heads * (sides == 2 ? 2 : 1);
   if (warps == 0) return cudaSuccess;
   const int per_block = 8;
   blaze::tq3_store_kernel<<<static_cast<unsigned>((warps + per_block - 1) / per_block), 32 * per_block, 0, stream>>>(
       static_cast<const __nv_bfloat16*>(k), static_cast<const __nv_bfloat16*>(v), k_stride, v_stride, loc,
-      loc_type == BLZ_I64, tokens, heads, k_data, v_data, k_scale, v_scale);
+      loc_type == BLZ_I64, tokens, heads, k_data, v_data, k_scale, v_scale, sides);
   return cudaGetLastError();
 }

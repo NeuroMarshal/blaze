@@ -226,15 +226,21 @@ pub(crate) fn reclaim<T>(
     Ok(true)
 }
 
-/// KV cache format of the softmax layers (vLLM's --kv-cache-dtype).
+/// Storage format for one side (K or V) of a softmax layer's KV cache.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum KvDtype {
+pub enum KvFormat {
     /// NVFP4 with the block scale searched per block (max/6, max/4 and E4M3 steps around: four over six)
     Nvfp4FourOverSix,
-    /// NVFP4 with the block maximum mapped to 6
+    /// NVFP4 with the block maximum mapped to 6 (E2M1 + E4M3 scale per 16 elements)
     Nvfp4,
+    /// OCP MXFP4 (E2M1 + UE8M0 scale per 32 elements)
+    Mxfp4,
+    /// OCP MXFP8 (E4M3 + UE8M0 scale per 32 elements)
+    Mxfp8,
     /// FP8 E4M3, per-layer scale 1
     Fp8,
+    /// IEEE FP16 (no block scales; direct f16 MMA operand without BF16->FP16 conversion)
+    Fp16,
     #[default]
     Bf16,
     /// TurboQuant-style 3 bits a value (blaze/tq3.h): the rotated rows' Lloyd-Max codes of N(0, 1) and a least-squares
@@ -244,26 +250,32 @@ pub enum KvDtype {
     Tq3,
 }
 
-impl std::str::FromStr for KvDtype {
+impl std::str::FromStr for KvFormat {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
         Ok(match s {
             "nvfp4_4over6" | "nvfp4-4over6" => Self::Nvfp4FourOverSix,
-            "nvfp4" => Self::Nvfp4,
+            "nvfp4" | "fp4" => Self::Nvfp4,
+            "mxfp4" => Self::Mxfp4,
+            "mxfp8" => Self::Mxfp8,
             "fp8" | "fp8_e4m3" => Self::Fp8,
+            "fp16" | "f16" | "float16" => Self::Fp16,
             "bf16" | "auto" | "bfloat16" => Self::Bf16,
             "tq3" | "turboquant3" => Self::Tq3,
-            _ => bail!("unknown KV cache dtype {s} (nvfp4_4over6, nvfp4, fp8, bf16, tq3)"),
+            _ => bail!("unknown KV cache dtype {s} (nvfp4_4over6, nvfp4, fp4, mxfp4, mxfp8, fp8, fp16, bf16, tq3)"),
         })
     }
 }
 
-impl KvDtype {
+impl KvFormat {
     pub fn name(self) -> &'static str {
         match self {
             Self::Nvfp4FourOverSix => "nvfp4_4over6",
             Self::Nvfp4 => "nvfp4",
+            Self::Mxfp4 => "mxfp4",
+            Self::Mxfp8 => "mxfp8",
             Self::Fp8 => "fp8",
+            Self::Fp16 => "fp16",
             Self::Bf16 => "bf16",
             Self::Tq3 => "tq3",
         }
@@ -272,30 +284,133 @@ impl KvDtype {
     pub(crate) fn format(self) -> c_int {
         match self {
             Self::Nvfp4FourOverSix | Self::Nvfp4 => sys::BLZ_KV_NVFP4,
+            Self::Mxfp4 => sys::BLZ_KV_MXFP4,
+            Self::Mxfp8 => sys::BLZ_KV_MXFP8,
             Self::Fp8 => sys::BLZ_KV_FP8,
+            Self::Fp16 => sys::BLZ_KV_FP16,
             Self::Bf16 => sys::BLZ_KV_BF16,
             Self::Tq3 => sys::BLZ_KV_TQ3,
         }
     }
+
+    pub(crate) fn host_align_ok(self, heads: usize, dim: usize) -> bool {
+        if heads == 0 || dim == 0 {
+            return false;
+        }
+        let values = heads.saturating_mul(dim);
+        match self {
+            Self::Nvfp4FourOverSix | Self::Nvfp4 => dim.is_multiple_of(16) && values.is_multiple_of(64),
+            Self::Mxfp8 | Self::Mxfp4 => dim.is_multiple_of(32) && values.is_multiple_of(128),
+            Self::Fp8 => values.is_multiple_of(4),
+            Self::Bf16 | Self::Fp16 => values.is_multiple_of(2),
+            Self::Tq3 => false,
+        }
+    }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct KvRow {
+/// KV cache format of the softmax layers: either uniform (K == V) or independently chosen K and V formats (`K:V`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvDtype {
+    pub k: KvFormat,
+    pub v: KvFormat,
+}
+
+impl Default for KvDtype {
+    fn default() -> Self {
+        Self::Bf16
+    }
+}
+
+#[allow(non_upper_case_globals)]
+impl KvDtype {
+    pub const Nvfp4FourOverSix: Self = Self::uniform(KvFormat::Nvfp4FourOverSix);
+    pub const Nvfp4: Self = Self::uniform(KvFormat::Nvfp4);
+    pub const Mxfp4: Self = Self::uniform(KvFormat::Mxfp4);
+    pub const Mxfp8: Self = Self::uniform(KvFormat::Mxfp8);
+    pub const Fp8: Self = Self::uniform(KvFormat::Fp8);
+    pub const Fp16: Self = Self::uniform(KvFormat::Fp16);
+    pub const Bf16: Self = Self::uniform(KvFormat::Bf16);
+    pub const Tq3: Self = Self::uniform(KvFormat::Tq3);
+
+    pub const fn uniform(format: KvFormat) -> Self {
+        Self { k: format, v: format }
+    }
+
+    pub const fn split(k: KvFormat, v: KvFormat) -> Self {
+        Self { k, v }
+    }
+
+    pub fn uses_tq3(self) -> bool {
+        self.k == KvFormat::Tq3 || self.v == KvFormat::Tq3
+    }
+
+    pub fn without_tq3(self) -> Self {
+        Self {
+            k: if self.k == KvFormat::Tq3 { KvFormat::Bf16 } else { self.k },
+            v: if self.v == KvFormat::Tq3 { KvFormat::Bf16 } else { self.v },
+        }
+    }
+
+    pub fn host_align_ok(self, heads: usize, dim: usize) -> bool {
+        self.k.host_align_ok(heads, dim) && self.v.host_align_ok(heads, dim)
+    }
+
+    pub fn name(self) -> std::borrow::Cow<'static, str> {
+        if self.k == self.v {
+            std::borrow::Cow::Borrowed(self.k.name())
+        } else {
+            std::borrow::Cow::Owned(format!("{}:{}", self.k.name(), self.v.name()))
+        }
+    }
+
+    pub(crate) fn format(self) -> c_int {
+        let (kf, vf) = (self.k.format(), self.v.format());
+        if kf == vf { kf } else { (kf & 0xff) | (((vf & 0xff) + 1) << 8) }
+    }
+}
+
+impl std::fmt::Display for KvDtype {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name())
+    }
+}
+
+impl std::str::FromStr for KvDtype {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        if let Some((ks, vs)) = s.split_once(':').or_else(|| s.split_once('/')) {
+            Ok(Self::split(ks.parse()?, vs.parse()?))
+        } else {
+            Ok(Self::uniform(s.parse()?))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KvPlane {
     pub codes: usize,
     pub scales: usize,
 }
 
-impl KvRow {
-    pub(crate) fn new(dtype: KvDtype, heads: usize, dim: usize) -> Result<Self> {
+impl KvPlane {
+    pub(crate) fn new(format: KvFormat, heads: usize, dim: usize) -> Result<Self> {
         let values = heads.checked_mul(dim).context("KV row size overflows")?;
-        let (codes, scales) = match dtype {
-            KvDtype::Nvfp4FourOverSix | KvDtype::Nvfp4 => {
+        let (codes, scales) = match format {
+            KvFormat::Nvfp4FourOverSix | KvFormat::Nvfp4 => {
                 ensure!(dim.is_multiple_of(16), "NVFP4 KV needs a head dimension divisible by 16");
                 (values / 2, values / 16)
             }
-            KvDtype::Fp8 => (values, 0),
-            KvDtype::Bf16 => (values.checked_mul(2).context("BF16 KV row size overflows")?, 0),
-            KvDtype::Tq3 => {
+            KvFormat::Mxfp4 => {
+                ensure!(dim.is_multiple_of(32), "MXFP4 KV needs a head dimension divisible by 32");
+                (values / 2, values / 32)
+            }
+            KvFormat::Mxfp8 => {
+                ensure!(dim.is_multiple_of(32), "MXFP8 KV needs a head dimension divisible by 32");
+                (values, values / 32)
+            }
+            KvFormat::Fp8 => (values, 0),
+            KvFormat::Bf16 | KvFormat::Fp16 => (values.checked_mul(2).context("16-bit KV row size overflows")?, 0),
+            KvFormat::Tq3 => {
                 ensure!(dim == 256, "TQ3 KV needs a head dimension of 256");
                 (values / 8 * 3, heads * 2)
             }
@@ -310,16 +425,49 @@ impl KvRow {
         })
     }
 
+    pub(crate) fn bytes(self) -> Result<usize> {
+        self.codes.checked_add(self.scales).context("KV plane storage size overflows")
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct KvRow {
+    pub k: KvPlane,
+    pub v: KvPlane,
+}
+
+impl KvRow {
+    pub(crate) fn new(dtype: KvDtype, heads: usize, dim: usize) -> Result<Self> {
+        Ok(Self {
+            k: KvPlane::new(dtype.k, heads, dim)?,
+            v: KvPlane::new(dtype.v, heads, dim)?,
+        })
+    }
+
+    pub(crate) fn pools(self, slots: usize) -> Result<Self> {
+        Ok(Self {
+            k: self.k.pools(slots)?,
+            v: self.v.pools(slots)?,
+        })
+    }
+
     pub(crate) fn paired_bytes(self) -> Result<usize> {
-        self.codes.checked_add(self.scales).and_then(|n| n.checked_mul(2)).context("K/V storage size overflows")
+        self.k.bytes()?.checked_add(self.v.bytes()?).context("K/V storage size overflows")
     }
 
     pub(crate) fn offsets(self, capacity: usize, slot: usize) -> [usize; 4] {
-        let code_pool = capacity * self.codes;
-        let scale_pool = capacity * self.scales;
-        let codes = slot * self.codes;
-        let scales = slot * self.scales;
-        [codes, code_pool + codes, 2 * code_pool + scales, 2 * code_pool + scale_pool + scales]
+        let k_pool = capacity * self.k.codes;
+        let v_pool = capacity * self.v.codes;
+        let ks_pool = capacity * self.k.scales;
+        let base_v = k_pool;
+        let base_ks = base_v + v_pool;
+        let base_vs = base_ks + ks_pool;
+        [
+            slot * self.k.codes,
+            base_v + slot * self.v.codes,
+            base_ks + slot * self.k.scales,
+            base_vs + slot * self.v.scales,
+        ]
     }
 }
 
@@ -625,12 +773,11 @@ impl SequenceKv {
 
     pub(crate) fn pointers(&self, slot: usize) -> [*mut u8; 4] {
         let [k, v, ks, vs] = self.row.offsets(self.capacity, slot);
-        let scales = self.row.scales != 0;
         [
             self.storage.at(k),
             self.storage.at(v),
-            if scales { self.storage.at(ks) } else { std::ptr::null_mut() },
-            if scales { self.storage.at(vs) } else { std::ptr::null_mut() },
+            if self.row.k.scales != 0 { self.storage.at(ks) } else { std::ptr::null_mut() },
+            if self.row.v.scales != 0 { self.storage.at(vs) } else { std::ptr::null_mut() },
         ]
     }
 
@@ -650,7 +797,7 @@ impl SequenceKv {
         let src_map = source.slot_view();
         let dst_map = SlotView { table: self.slots.as_ref().map(|s| s.host.as_slice()), capacity: destination_capacity };
         ensure!(src_map.covers(end) && dst_map.covers(end), "prefix exceeds indexed KV reservation");
-        let widths = [row.codes, row.codes, row.scales, row.scales];
+        let widths = [row.k.codes, row.v.codes, row.k.scales, row.v.scales];
         let ranges = std::iter::from_fn(|| {
             if first == end {
                 return None;
@@ -697,6 +844,44 @@ impl SequenceKv {
 }
 
 #[inline]
+unsafe fn store_side(
+    format: KvFormat,
+    k: *const std::ffi::c_void,
+    v: *const std::ffi::c_void,
+    stride: i64,
+    slots: sys::blz_index_ptr,
+    rows: i64,
+    heads: c_int,
+    dim: c_int,
+    [kc, vc, ks, vs]: [*mut u8; 4],
+    scale: *const f32,
+    stream: &Stream,
+) -> Result<()> {
+    let status = unsafe {
+        match format {
+            KvFormat::Nvfp4FourOverSix | KvFormat::Nvfp4 => sys::blz_nvfp4_kv_store(
+                k, v, stride, stride, sys::BLZ_BF16, slots.ptr, slots.kind, rows, heads, dim,
+                kc, vc, ks, vs, scale, scale, c_int::from(format == KvFormat::Nvfp4FourOverSix), stream.0,
+            ),
+            KvFormat::Mxfp4 => sys::blz_mxfp4_kv_store(
+                k, v, stride, stride, slots.ptr, slots.kind, rows, heads, dim, kc, vc, ks, vs, scale, scale, stream.0,
+            ),
+            KvFormat::Mxfp8 => sys::blz_mxfp8_kv_store(
+                k, v, stride, stride, slots.ptr, slots.kind, rows, heads, dim, kc, vc, ks, vs, scale, scale, stream.0,
+            ),
+            KvFormat::Tq3 => sys::blz_tq3_kv_store(
+                k, v, stride, stride, slots.ptr, slots.kind, rows, heads, dim, kc, vc, ks, vs, stream.0,
+            ),
+            KvFormat::Fp8 | KvFormat::Bf16 | KvFormat::Fp16 => sys::blz_kv_store_dense(
+                k, v, stride, stride, slots.ptr, slots.kind, rows, heads, dim, format.format(),
+                kc, vc, scale, scale, stream.0,
+            ),
+        }
+    };
+    check(status, "kv_store")
+}
+
+#[inline]
 pub(crate) unsafe fn store(
     dtype: KvDtype,
     src: [*const u16; 2],
@@ -710,25 +895,16 @@ pub(crate) unsafe fn store(
     stream: &Stream,
 ) -> Result<()> {
     let [k, v] = src.map(|p| p.cast());
-    let [kc, vc, ks, vs] = pool;
     let stride = stride as i64;
     let (rows, heads, dim) = (rows as i64, heads as c_int, dim as c_int);
-    let status = unsafe {
-        match dtype {
-            KvDtype::Nvfp4FourOverSix | KvDtype::Nvfp4 => sys::blz_nvfp4_kv_store(
-                k, v, stride, stride, sys::BLZ_BF16, slots.ptr, slots.kind, rows, heads, dim,
-                kc, vc, ks, vs, scale, scale, c_int::from(dtype == KvDtype::Nvfp4FourOverSix), stream.0,
-            ),
-            KvDtype::Tq3 => sys::blz_tq3_kv_store(
-                k, v, stride, stride, slots.ptr, slots.kind, rows, heads, dim, kc, vc, ks, vs, stream.0,
-            ),
-            KvDtype::Fp8 | KvDtype::Bf16 => sys::blz_kv_store_dense(
-                k, v, stride, stride, slots.ptr, slots.kind, rows, heads, dim, dtype.format(),
-                kc, vc, scale, scale, stream.0,
-            ),
+    if dtype.k == dtype.v {
+        unsafe { store_side(dtype.k, k, v, stride, slots, rows, heads, dim, pool, scale, stream) }
+    } else {
+        unsafe {
+            store_side(dtype.k, k, std::ptr::null(), stride, slots, rows, heads, dim, pool, scale, stream)?;
+            store_side(dtype.v, std::ptr::null(), v, stride, slots, rows, heads, dim, pool, scale, stream)
         }
-    };
-    check(status, "kv_store")
+    }
 }
 
 #[cfg(test)]
@@ -857,7 +1033,7 @@ mod tests {
         for dtype in [KvDtype::Bf16, KvDtype::Nvfp4FourOverSix] {
             let dim = 256;
             let row = KvRow::new(dtype, 1, dim)?;
-            let widths = [row.codes, row.codes, row.scales, row.scales];
+            let widths = [row.k.codes, row.v.codes, row.k.scales, row.v.scales];
             let mut data = Vec::new();
             for (plane, width) in widths.into_iter().enumerate() {
                 for slot in 0..5 {
@@ -897,7 +1073,7 @@ mod tests {
         let dim = 256;
         let dtype = KvDtype::Nvfp4FourOverSix;
         let row = KvRow::new(dtype, 1, dim)?;
-        let widths = [row.codes, row.codes, row.scales, row.scales];
+        let widths = [row.k.codes, row.v.codes, row.k.scales, row.v.scales];
         let mut src_pool = VisitPages::new(10, 1, dim, dtype, false)?;
         let mut dst_pool = VisitPages::new(14, 1, dim, dtype, false)?;
         let source = src_pool.reserve(WindowReservation::new(20, Some(4), 1), 20)?;
@@ -938,17 +1114,37 @@ mod tests {
     fn kv_planes_match_kernel_layouts() -> Result<()> {
         for (dtype, dim, codes, scales) in [
             (KvDtype::Bf16, 128, 256, 0),
+            (KvDtype::Fp16, 128, 256, 0),
             (KvDtype::Fp8, 128, 128, 0),
+            (KvDtype::Mxfp8, 128, 128, 4),
+            (KvDtype::Mxfp4, 128, 64, 4),
             (KvDtype::Nvfp4, 128, 64, 8),
             (KvDtype::Nvfp4FourOverSix, 128, 64, 8),
             (KvDtype::Tq3, 256, 96, 2),
         ] {
             let row = KvRow::new(dtype, 3, dim)?;
             let pool = row.pools(7)?;
-            assert_eq!((pool.codes, pool.scales), (21 * codes, 21 * scales));
+            assert_eq!((pool.k.codes, pool.k.scales, pool.v.codes, pool.v.scales), (21 * codes, 21 * scales, 21 * codes, 21 * scales));
             assert_eq!(pool.paired_bytes()?, 42 * (codes + scales));
         }
+        // Asymmetric K/V formats: parsing, naming, packing, plane layout, and host alignment.
+        let split: KvDtype = "mxfp8:nvfp4_4over6".parse()?;
+        assert_eq!(split, KvDtype::split(KvFormat::Mxfp8, KvFormat::Nvfp4FourOverSix));
+        assert_eq!(split.name(), "mxfp8:nvfp4_4over6");
+        assert_eq!("fp4".parse::<KvDtype>()?, KvDtype::Nvfp4);
+        assert_eq!("fp16/mxfp4".parse::<KvDtype>()?, KvDtype::split(KvFormat::Fp16, KvFormat::Mxfp4));
+        assert_eq!(split.format(), sys::BLZ_KV_MXFP8 | ((sys::BLZ_KV_NVFP4 + 1) << 8));
+        assert_eq!(KvDtype::Mxfp8.format(), sys::BLZ_KV_MXFP8);
+        assert!(split.host_align_ok(1, 256));
+        assert!(!KvDtype::split(KvFormat::Bf16, KvFormat::Tq3).host_align_ok(1, 256));
+        let row = KvRow::new(split, 1, 256)?;
+        assert_eq!((row.k.codes, row.k.scales, row.v.codes, row.v.scales), (256, 8, 128, 16));
+        assert_eq!(row.paired_bytes()?, 256 + 8 + 128 + 16);
+        assert_eq!(row.offsets(10, 3), [3 * 256, 10 * 256 + 3 * 128, 10 * 384 + 3 * 8, 10 * 392 + 3 * 16]);
+
         assert!(KvRow::new(KvDtype::Nvfp4, 4, 15).is_err());
+        assert!(KvRow::new(KvDtype::Mxfp8, 4, 16).is_err());
+        assert!(KvRow::new(KvDtype::Mxfp4, 4, 16).is_err());
         assert!(KvRow::new(KvDtype::Tq3, 4, 128).is_err());
         assert!(KvRow::new(KvDtype::Bf16, usize::MAX, 2).is_err());
         assert!(KvRow::new(KvDtype::Bf16, 1, 128)?.pools(usize::MAX).is_err());

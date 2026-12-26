@@ -527,13 +527,14 @@ use crate::kv::{self, KvRow};
 /// The KV pools of the `n_full` softmax layers ([K codes, V codes, K scales, V scales] each) and the QSA index keys,
 /// for opts.max_tokens tokens of this rank's heads.
 fn alloc_kv(opts: &Options, cfg: &ModelConfig, row: KvRow, n_full: usize, s: &Stream) -> Result<(Vec<[DevBuf; 4]>, Vec<DevBuf>)> {
-    let KvRow { codes, scales } = row.pools(opts.max_tokens)?;
-    let scales = scales.max(16);
+    let KvRow { k, v } = row.pools(opts.max_tokens)?;
+    let ks = k.scales.max(16);
+    let vs = v.scales.max(16);
     let host = opts.kv_host;
     let buf = |b: usize| if host { DevBuf::host_mapped(b) } else { DevBuf::zeroed(b, s) };
     let mut kv = Vec::new();
     for _ in 0..n_full {
-        kv.push([buf(codes)?, buf(codes)?, buf(scales)?, buf(scales)?]);
+        kv.push([buf(k.codes)?, buf(v.codes)?, buf(ks)?, buf(vs)?]);
     }
     let mut qsa_comp = Vec::new();
     if let Some(q) = &cfg.qsa {
@@ -546,14 +547,17 @@ fn alloc_kv(opts: &Options, cfg: &ModelConfig, row: KvRow, n_full: usize, s: &St
 
 /// The KV pools as row buffers (rows: slots) for the draft-tree commit's moves.
 fn kv_row_bufs(kv: &[[DevBuf; 4]], row: KvRow) -> Vec<sys::blz_row_buf> {
-    let (codes, scales) = (row.codes as i64, row.scales as i64);
+    let (k_codes, v_codes) = (row.k.codes as i64, row.v.codes as i64);
+    let (k_scales, v_scales) = (row.k.scales as i64, row.v.scales as i64);
     let mut kvb = Vec::new();
     for pool in kv {
-        kvb.push(sys::blz_row_buf { ptr: pool[0].ptr(), row_bytes: codes });
-        kvb.push(sys::blz_row_buf { ptr: pool[1].ptr(), row_bytes: codes });
-        if scales > 0 {
-            kvb.push(sys::blz_row_buf { ptr: pool[2].ptr(), row_bytes: scales });
-            kvb.push(sys::blz_row_buf { ptr: pool[3].ptr(), row_bytes: scales });
+        kvb.push(sys::blz_row_buf { ptr: pool[0].ptr(), row_bytes: k_codes });
+        kvb.push(sys::blz_row_buf { ptr: pool[1].ptr(), row_bytes: v_codes });
+        if k_scales > 0 {
+            kvb.push(sys::blz_row_buf { ptr: pool[2].ptr(), row_bytes: k_scales });
+        }
+        if v_scales > 0 {
+            kvb.push(sys::blz_row_buf { ptr: pool[3].ptr(), row_bytes: v_scales });
         }
     }
     kvb
@@ -1394,8 +1398,8 @@ impl Model {
         }
         if opts.kv_host {
             ensure!(cfg.layers.iter().any(|kind| kind.uses_kv()), "--kv-host: the stage plan has no Attention KV rows to place");
-            ensure!((cfg.qsa.is_none() && cfg.mistral.is_none()) || matches!(opts.kv_dtype, KvDtype::Nvfp4FourOverSix | KvDtype::Nvfp4),
-                "--kv-host: the sparse Attention gather and row cache require NVFP4 KV storage");
+            ensure!((cfg.qsa.is_none() && cfg.mistral.is_none()) || !opts.kv_dtype.uses_tq3(),
+                "--kv-host: the sparse Attention gather and row cache do not support rotated TQ3 KV storage");
         }
         let ckpt = Checkpoint::open(dir)?;
         if let Some(plan)=&cfg.mistral { plan.validate(&ckpt,&cfg,false)?; }
@@ -1886,7 +1890,7 @@ impl Model {
         let verify_mode = opts.verify_attention.resolve(attn_f16, paired_auto);
         unsafe { sys::blz_mha_set_verify(verify_mode) };
         let mut kv_rotate = opts.kv_rotate.kind().filter(|_| cfg.qsa.is_none() && matches!(cfg.attn.head_dim, 64 | 128 | 256 | 512));
-        if opts.kv_dtype == KvDtype::Tq3 {
+        if opts.kv_dtype.uses_tq3() {
             ensure!(cfg.qsa.is_none() && cfg.attn.head_dim == 256, "--kv-cache-dtype tq3 needs dense softmax layers with a head of 256");
             ensure!(opts.kv_rotate != KvRotate::Off, "--kv-rotate off: tq3 KV requires rotated keys and values");
             if kv_rotate.is_none() {
@@ -2076,22 +2080,41 @@ impl Model {
     fn init_host_kv(&mut self) -> Result<()> {
         let s = &self.stream;
         let budget = self.qsa_budget();
-        let KvRow { codes: row_codes, scales: row_scales } =
-            KvRow::new(self.opts.kv_dtype, self.dims.kv_heads, self.cfg.attn.head_dim)?;
+        let kv_row = KvRow::new(self.opts.kv_dtype, self.dims.kv_heads, self.cfg.attn.head_dim)?;
+        ensure!(
+            self.opts.kv_dtype.host_align_ok(self.dims.kv_heads, self.cfg.attn.head_dim),
+            "--kv-host: KV cache dtype {} is incompatible with kv_heads={} head_dim={}",
+            self.opts.kv_dtype.name(),
+            self.dims.kv_heads,
+            self.cfg.attn.head_dim
+        );
         let lines = (4 * budget * self.opts.max_seqs.max(1)).next_power_of_two();
+        let ks_cache = if kv_row.k.scales > 0 { lines * kv_row.k.scales } else { 4 };
+        let vs_cache = if kv_row.v.scales > 0 { lines * kv_row.v.scales } else { 4 };
         let mut caches = Vec::new();
         for _ in 0..self.kv.len() {
             let tag = DevBuf::new(lines * 4)?;
             check(unsafe { sys::cudaMemsetAsync(tag.ptr(), 0xff, lines * 4, s.0) }, "row cache tags")?;
-            caches.push([tag, DevBuf::new(lines * row_codes)?, DevBuf::new(lines * row_codes)?, DevBuf::new(lines * row_scales.max(4))?,
-                         DevBuf::new(lines * row_scales.max(4))?]);
+            caches.push([
+                tag,
+                DevBuf::new(lines * kv_row.k.codes)?,
+                DevBuf::new(lines * kv_row.v.codes)?,
+                DevBuf::new(ks_cache)?,
+                DevBuf::new(vs_cache)?,
+            ]);
         }
         let stage_all = std::env::var_os("BLAZE_KV_HOST_STAGE_ALL").is_some();
         let crow = GATHER_ROWS * QSA_TABLE_STRIDE;
         let ht_cap = (2 * crow).next_power_of_two();
         let scratch_rows = if stage_all { crow.max(self.ctx_stride()) } else { crow };
-        let scratch = [DevBuf::new(scratch_rows * row_codes)?, DevBuf::new(scratch_rows * row_codes)?,
-                       DevBuf::new(scratch_rows * row_scales.max(4))?, DevBuf::new(scratch_rows * row_scales.max(4))?];
+        let ks_scratch = if kv_row.k.scales > 0 { scratch_rows * kv_row.k.scales } else { 4 };
+        let vs_scratch = if kv_row.v.scales > 0 { scratch_rows * kv_row.v.scales } else { 4 };
+        let scratch = [
+            DevBuf::new(scratch_rows * kv_row.k.codes)?,
+            DevBuf::new(scratch_rows * kv_row.v.codes)?,
+            DevBuf::new(ks_scratch)?,
+            DevBuf::new(vs_scratch)?,
+        ];
         let identity: Vec<i32> = (0..scratch_rows as i32).collect();
         self.host_kv = Some(HostKv {
             use_cache: std::env::var_os("BLAZE_KV_HOST_NOCACHE").is_none(),
@@ -2114,11 +2137,14 @@ impl Model {
         if self.tp.rank == 0 {
             let gib = (1u64 << 30) as f64;
             let pool: usize = self.kv.iter().flatten().map(DevBuf::bytes).sum();
+            let cache_vram = self.kv.len() * (lines * (kv_row.k.codes + kv_row.v.codes + 4) + ks_cache + vs_cache);
+            let scratch_vram = scratch_rows * (kv_row.k.codes + kv_row.v.codes) + ks_scratch + vs_scratch;
             eprintln!(
-                "blaze: KV in host memory: {:.2} GiB pinned; VRAM {:.2} GiB of row caches ({lines} rows a layer), {:.2} GiB shared staging and gather pool",
+                "blaze: KV in host memory ({}): {:.2} GiB pinned; VRAM {:.2} GiB of row caches ({lines} rows a layer), {:.2} GiB shared staging and gather pool",
+                self.opts.kv_dtype.name(),
                 pool as f64 / gib,
-                (self.kv.len() * lines * (2 * row_codes + 2 * row_scales + 4)) as f64 / gib,
-                (scratch_rows * 2 * (row_codes + row_scales.max(4))) as f64 / gib
+                cache_vram as f64 / gib,
+                scratch_vram as f64 / gib
             );
         }
         Ok(())
@@ -2162,11 +2188,11 @@ impl Model {
         // HostKv row caches + shared gather scratch are allocated right after size_kv on sparse --kv-host models.
         let host_kv_vram = if self.opts.kv_host && (self.cfg.qsa.is_some() || self.cfg.mistral.is_some()) {
             let lines = (4 * self.qsa_budget() * self.opts.max_seqs.max(1)).next_power_of_two();
-            let row_bytes = 2 * kv_row.codes + 2 * kv_row.scales.max(4) + 4;
+            let row_bytes = kv_row.k.codes + kv_row.v.codes + kv_row.k.scales + kv_row.v.scales + 4;
             let caches = self.kv.len() * lines * row_bytes;
             let crow = GATHER_ROWS * QSA_TABLE_STRIDE;
             let remap_elems = PREFILL_GATHER_ROWS * QSA_TABLE_STRIDE;
-            let scratch = crow * (2 * kv_row.codes + 2 * kv_row.scales.max(4))
+            let scratch = crow * (kv_row.k.codes + kv_row.v.codes + kv_row.k.scales + kv_row.v.scales)
                 + (3 * crow + remap_elems + 4 * (2 * crow).next_power_of_two()) * 4;
             caches + scratch
         } else {
@@ -3443,7 +3469,7 @@ impl Model {
         let locs = self.meta_ptr::<i64>(m.locs);
         let view = kv::pool_view(pool.each_ref().map(DevBuf::ptr), self.kv_global.ptr(), kvh, hd, kvd.format());
         let publish = self.host_kv.as_ref().filter(|h| h.use_cache && !h.stage_all &&
-            view.format == sys::BLZ_KV_NVFP4 && kvh * hd % 64 == 0 && t <= GATHER_ROWS * QSA_TABLE_STRIDE);
+            kvd.host_align_ok(kvh, hd) && t <= GATHER_ROWS * QSA_TABLE_STRIDE);
         let slots = sys::blz_index_ptr { ptr: locs.cast(), kind: sys::BLZ_I64 };
         if let Some(h) = publish {
             let compact = h.scratch.each_ref().map(DevBuf::ptr);

@@ -10,10 +10,41 @@ extern "C" {
 
 typedef enum { BLZ_BF16 = 0, BLZ_FP16 = 1 } blz_half_t;
 typedef enum { BLZ_I32 = 0, BLZ_I64 = 1 } blz_index_t;
-/// KV pool formats: NVFP4 (codes [slots, heads, dim/2] + E4M3 block scales [.., dim/16]); FP8 E4M3 and BF16 rows
-/// [slots, heads, dim] (no block scales). The per-layer global scales k_g / v_g apply to every format.
-/// TQ3 (blaze/tq3.h): 3-bit codes of the rotated rows [slots, heads, 96 bytes] + an FP16 scale per row [slots, heads].
-typedef enum { BLZ_KV_NVFP4 = 0, BLZ_KV_FP8 = 1, BLZ_KV_BF16 = 2, BLZ_KV_TQ3 = 3 } blz_kv_format_t;
+/// KV pool formats (single tensor side):
+/// - BLZ_KV_NVFP4: E2M1 codes [slots, heads, dim/2] + E4M3 block scales [slots, heads, dim/16]
+/// - BLZ_KV_FP8:   E4M3 rows [slots, heads, dim] (no block scales)
+/// - BLZ_KV_BF16:  BF16 rows [slots, heads, dim] (no block scales)
+/// - BLZ_KV_TQ3:   3-bit codes of rotated rows [slots, heads, 96 B] + FP16 scale per row [slots, heads] (blaze/tq3.h)
+/// - BLZ_KV_FP16:  FP16 rows [slots, heads, dim] (no block scales)
+/// - BLZ_KV_MXFP8: OCP E4M3 codes [slots, heads, dim] + UE8M0 block scales [slots, heads, dim/32]
+/// - BLZ_KV_MXFP4: OCP E2M1 codes [slots, heads, dim/2] + UE8M0 block scales [slots, heads, dim/32]
+/// The per-layer global scales k_g / v_g apply to every format.
+/// Split K/V pools encode the pair into blz_nvfp4_pool::format via blz_kv_pack_format(kf, vf) (equal K/V stays plain).
+typedef enum {
+  BLZ_KV_NVFP4 = 0,
+  BLZ_KV_FP8 = 1,
+  BLZ_KV_BF16 = 2,
+  BLZ_KV_TQ3 = 3,
+  BLZ_KV_FP16 = 4,
+  BLZ_KV_MXFP8 = 5,
+  BLZ_KV_MXFP4 = 6
+} blz_kv_format_t;
+
+#ifdef __CUDACC__
+#define BLZ_KV_HD __host__ __device__
+#else
+#define BLZ_KV_HD
+#endif
+
+static inline BLZ_KV_HD int blz_kv_pack_format(int k_fmt, int v_fmt) {
+  return k_fmt == v_fmt ? (k_fmt & 0xff) : ((k_fmt & 0xff) | (((v_fmt & 0xff) + 1) << 8));
+}
+static inline BLZ_KV_HD int blz_kv_k_format(int packed) { return packed & 0xff; }
+static inline BLZ_KV_HD int blz_kv_v_format(int packed) {
+  const int hi = (packed >> 8) & 0xff;
+  return hi ? hi - 1 : (packed & 0xff);
+}
+#undef BLZ_KV_HD
 
 /// Produce the physical slots for consecutive positions. A device position overrides the host start when supplied.
 cudaError_t blz_kv_sequence_slots(int* slots, int start, int capacity, int rows, const int* position, const int* table, cudaStream_t stream);
@@ -35,11 +66,26 @@ cudaError_t blz_nvfp4_kv_store(const void* k, const void* v, int64_t k_stride, i
                                uint8_t* v_scale, const float* k_g, const float* v_g, int four_over_six,
                                cudaStream_t stream);
 
-/// \brief Store bf16 K and V rows into an FP8 (value / g, E4M3 round to nearest, saturated) or BF16 (copied) pool
-/// [slots, heads, dim]; arguments as blz_nvfp4_kv_store.
+/// \brief Store bf16 K and/or V rows (either k or v may be null to store one side only) into an FP8 (value / g, E4M3
+/// round to nearest, saturated), BF16 (copied), or FP16 (bf16->f16 round to nearest) pool [slots, heads, dim];
+/// arguments as blz_nvfp4_kv_store.
 cudaError_t blz_kv_store_dense(const void* k, const void* v, int64_t k_stride, int64_t v_stride, const void* loc,
                                blz_index_t loc_type, int64_t tokens, int heads, int dim, blz_kv_format_t format,
                                uint8_t* k_data, uint8_t* v_data, const float* k_g, const float* v_g,
+                               cudaStream_t stream);
+
+/// \brief Quantize bf16 K and/or V rows (either k or v may be null) to OCP MXFP8 (E4M3 codes [slots, heads, dim] +
+/// UE8M0 block scales [slots, heads, dim/32]) and scatter into a paged pool; dim must be divisible by 32.
+cudaError_t blz_mxfp8_kv_store(const void* k, const void* v, int64_t k_stride, int64_t v_stride, const void* loc,
+                               blz_index_t loc_type, int64_t tokens, int heads, int dim, uint8_t* k_data,
+                               uint8_t* v_data, uint8_t* k_scale, uint8_t* v_scale, const float* k_g, const float* v_g,
+                               cudaStream_t stream);
+
+/// \brief Quantize bf16 K and/or V rows (either k or v may be null) to OCP MXFP4 (E2M1 codes [slots, heads, dim/2] +
+/// UE8M0 block scales [slots, heads, dim/32]) and scatter into a paged pool; dim must be divisible by 32.
+cudaError_t blz_mxfp4_kv_store(const void* k, const void* v, int64_t k_stride, int64_t v_stride, const void* loc,
+                               blz_index_t loc_type, int64_t tokens, int heads, int dim, uint8_t* k_data,
+                               uint8_t* v_data, uint8_t* k_scale, uint8_t* v_scale, const float* k_g, const float* v_g,
                                cudaStream_t stream);
 
 /// \brief Randomized Hadamard rotation of bf16 head vectors in place: x <- H D x / sqrt(dim) (forward) or

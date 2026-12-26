@@ -326,7 +326,7 @@ pub fn vram_estimate(dir: &Path, mtp: Option<&Path>, world: usize, window: usize
         let cands_bytes = slots.max(1) * 2240 * 4;
         bytes += bits_bytes + scales_bytes + cands_bytes;
     }
-    let eff_kv = if kv_dtype == KvDtype::Tq3 { KvDtype::Bf16 } else { kv_dtype };
+    let eff_kv = kv_dtype.without_tq3();
     let kv_row = KvRow::new(eff_kv, cfg.attn.kv_heads.div_ceil(world), cfg.attn.head_dim)?;
     let dsa_row = if cfg.mistral.is_some() { DSA_DIM + 4 } else { 0 };
     // KV pools + optional DSA FP8 index ring + work buffers of ROWS rows
@@ -424,7 +424,7 @@ impl Mtp {
         let (qd, kvd) = (heads * hd, kv_heads * hd);
         let ldq = if mistral { qd + 2 * kvd } else { 2 * qd + 2 * kvd };
         let b = |n: usize| DevBuf::zeroed(n, s);
-        let kv_dtype = if model.opts.kv_dtype == KvDtype::Tq3 { KvDtype::Bf16 } else { model.opts.kv_dtype };
+        let kv_dtype = model.opts.kv_dtype.without_tq3();
         let kv_row = KvRow::new(kv_dtype, kv_heads, hd)?;
         anyhow::ensure!(slots >= max_items, "MTP KV slot pool ({slots}) < max_items ({max_items})");
         let tree_shape = if model.opts.tree_width > 1 && model.opts.tree_levels >= 2 {
@@ -679,10 +679,10 @@ impl Mtp {
             )
         };
         let kv_pool = [
-            b(ring * kv_row.codes)?,
-            b(ring * kv_row.codes)?,
-            b((ring * kv_row.scales).max(16))?,
-            b((ring * kv_row.scales).max(16))?,
+            b(ring * kv_row.k.codes)?,
+            b(ring * kv_row.v.codes)?,
+            b((ring * kv_row.k.scales).max(16))?,
+            b((ring * kv_row.v.scales).max(16))?,
         ];
         let tree = if tree_shape.0 > 1 {
             let (tk, td) = tree_shape;
@@ -831,37 +831,24 @@ impl Mtp {
 
     pub fn copy_state(&self, src: usize, dst: usize, s: &Stream) -> Result<()> {
         anyhow::ensure!(src < self.slots && dst < self.slots, "MTP KV state row out of range");
-        let code_bytes = self.ring_len * self.kv_row.codes;
-        for pool in [&self.kv_pool[0], &self.kv_pool[1]] {
+        let widths = [self.kv_row.k.codes, self.kv_row.v.codes, self.kv_row.k.scales, self.kv_row.v.scales];
+        for (pool, row_bytes) in self.kv_pool.iter().zip(widths) {
+            let bytes = self.ring_len * row_bytes;
+            if bytes == 0 {
+                continue;
+            }
             check(
                 unsafe {
                     sys::cudaMemcpyAsync(
-                        pool.at::<u8>(dst * code_bytes).cast(),
-                        pool.at::<u8>(src * code_bytes).cast(),
-                        code_bytes,
+                        pool.at::<u8>(dst * bytes).cast(),
+                        pool.at::<u8>(src * bytes).cast(),
+                        bytes,
                         sys::MEMCPY_D2D,
                         s.0,
                     )
                 },
                 "MTP copy_state",
             )?;
-        }
-        if self.kv_row.scales > 0 {
-            let scale_bytes = self.ring_len * self.kv_row.scales;
-            for pool in [&self.kv_pool[2], &self.kv_pool[3]] {
-                check(
-                    unsafe {
-                        sys::cudaMemcpyAsync(
-                            pool.at::<u8>(dst * scale_bytes).cast(),
-                            pool.at::<u8>(src * scale_bytes).cast(),
-                            scale_bytes,
-                            sys::MEMCPY_D2D,
-                            s.0,
-                        )
-                    },
-                    "MTP copy_state scales",
-                )?;
-            }
         }
         if let Body::Mistral(ms) = &self.body {
             let kbytes = self.ring_len * DSA_DIM;
@@ -884,21 +871,16 @@ impl Mtp {
 
     pub fn reset_state(&self, slot: usize, s: &Stream) -> Result<()> {
         anyhow::ensure!(slot < self.slots, "MTP KV state row out of range");
-        let code_bytes = self.ring_len * self.kv_row.codes;
-        for pool in [&self.kv_pool[0], &self.kv_pool[1]] {
+        let widths = [self.kv_row.k.codes, self.kv_row.v.codes, self.kv_row.k.scales, self.kv_row.v.scales];
+        for (pool, row_bytes) in self.kv_pool.iter().zip(widths) {
+            let bytes = self.ring_len * row_bytes;
+            if bytes == 0 {
+                continue;
+            }
             check(
-                unsafe { sys::cudaMemsetAsync(pool.at::<u8>(slot * code_bytes).cast(), 0, code_bytes, s.0) },
+                unsafe { sys::cudaMemsetAsync(pool.at::<u8>(slot * bytes).cast(), 0, bytes, s.0) },
                 "MTP reset_state",
             )?;
-        }
-        if self.kv_row.scales > 0 {
-            let scale_bytes = self.ring_len * self.kv_row.scales;
-            for pool in [&self.kv_pool[2], &self.kv_pool[3]] {
-                check(
-                    unsafe { sys::cudaMemsetAsync(pool.at::<u8>(slot * scale_bytes).cast(), 0, scale_bytes, s.0) },
-                    "MTP reset_state scales",
-                )?;
-            }
         }
         if let Body::Mistral(ms) = &self.body {
             let kbytes = self.ring_len * DSA_DIM;

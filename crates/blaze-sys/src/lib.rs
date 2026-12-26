@@ -392,6 +392,9 @@ pub const BLZ_KV_NVFP4: c_int = 0;
 pub const BLZ_KV_FP8: c_int = 1;
 pub const BLZ_KV_BF16: c_int = 2;
 pub const BLZ_KV_TQ3: c_int = 3;
+pub const BLZ_KV_FP16: c_int = 4;
+pub const BLZ_KV_MXFP8: c_int = 5;
+pub const BLZ_KV_MXFP4: c_int = 6;
 
 unsafe extern "C" {
     pub fn blz_kv_sequence_slots(slots: *mut i32, start: c_int, capacity: c_int, rows: c_int, position: *const i32, table: *const i32, stream: cudaStream_t) -> cudaError_t;
@@ -411,6 +414,14 @@ unsafe extern "C" {
     pub fn blz_kv_store_dense(k: *const c_void, v: *const c_void, k_stride: i64, v_stride: i64, loc: *const c_void,
                               loc_type: c_int, tokens: i64, heads: c_int, dim: c_int, format: c_int, k_data: *mut u8,
                               v_data: *mut u8, k_g: *const f32, v_g: *const f32, s: cudaStream_t) -> cudaError_t;
+    pub fn blz_mxfp8_kv_store(k: *const c_void, v: *const c_void, k_stride: i64, v_stride: i64, loc: *const c_void,
+                              loc_type: c_int, tokens: i64, heads: c_int, dim: c_int, k_data: *mut u8, v_data: *mut u8,
+                              k_scale: *mut u8, v_scale: *mut u8, k_g: *const f32, v_g: *const f32,
+                              s: cudaStream_t) -> cudaError_t;
+    pub fn blz_mxfp4_kv_store(k: *const c_void, v: *const c_void, k_stride: i64, v_stride: i64, loc: *const c_void,
+                              loc_type: c_int, tokens: i64, heads: c_int, dim: c_int, k_data: *mut u8, v_data: *mut u8,
+                              k_scale: *mut u8, v_scale: *mut u8, k_g: *const f32, v_g: *const f32,
+                              s: cudaStream_t) -> cudaError_t;
     pub fn blz_nvfp4_mha_decode(q: *const c_void, q_stride_tok: i64, q_stride_head: i64, q_heads: c_int,
                                 pool: blz_nvfp4_pool, req_to_token: *const i32, req_stride: i64,
                                 req_indices: blz_index_ptr, kv_lens: blz_index_ptr, batch: c_int, q_len: c_int,

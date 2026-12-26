@@ -121,6 +121,22 @@ __device__ __forceinline__ __half2 scale_h2(uint32_t e4m3_byte) {
   return e4m3x2_to_f16x2(b | (b << 8));
 }
 
+// OCP UE8M0 scale byte (2^(e - 127)) broadcast to f16x2: exact in FP16 for e in [103..142] (2^-24..2^15).
+__device__ __forceinline__ __half2 e8m0_f16x2(uint32_t e) {
+  e &= 0xffu;
+  uint16_t h;
+  if (e >= 143u)
+    h = 0x7800u;
+  else if (e >= 113u)
+    h = uint16_t((e - 112u) << 10);
+  else if (e >= 103u)
+    h = uint16_t(1u << (e - 103u));
+  else
+    h = 0u;
+  const uint32_t bits = uint32_t(h) | (uint32_t(h) << 16);
+  return *reinterpret_cast<const __half2*>(&bits);
+}
+
 __device__ __forceinline__ uint32_t h2_bits(__half2 v) { return *reinterpret_cast<const uint32_t*>(&v); }
 
 // Raw bytes of one thread for one chunk. K: positions gr and 8 + gr, bytes [32c, 32c + 32) and scale bytes
@@ -171,6 +187,24 @@ struct ChunkK8 {
 struct ChunkV8 {
   uint4 c[4][2];
 };
+// MXFP8 chunks (E4M3 + UE8M0 / 32): same code bytes as FP8 plus 2 UE8M0 bytes for K [64c..64c+64) and 1 for V [32gr..+32).
+struct ChunkKMX {
+  uint4 c[2][4];
+  uint32_t sc[2];
+};
+struct ChunkVMX {
+  uint4 c[4][2];
+  uint32_t sc[4];
+};
+// MXFP4 chunks (E2M1 + UE8M0 / 32): same code bytes as NVFP4 plus 2 UE8M0 bytes for K and 1 for V.
+struct ChunkKM4 {
+  uint4 c[2][2];
+  uint32_t sc[2];
+};
+struct ChunkVM4 {
+  uint4 c[4];
+  uint32_t sc[4];
+};
 struct NoChunk {};
 
 // TQ3 chunks (blaze/tq3.h): K: group c's 24 code bytes of positions gr and 8 + gr (magnitude words 0..3, sign words
@@ -206,6 +240,16 @@ struct Chunks<BLZ_KV_FP8> {
   using K = ChunkK8;
   using V = ChunkV8;
 };
+template <>
+struct Chunks<BLZ_KV_MXFP8> {
+  using K = ChunkKMX;
+  using V = ChunkVMX;
+};
+template <>
+struct Chunks<BLZ_KV_MXFP4> {
+  using K = ChunkKM4;
+  using V = ChunkVM4;
+};
 
 template <int F, typename CK>
 __device__ __forceinline__ void load_k_any(const blz_nvfp4_pool& pool, int64_t row, int c, int n, CK& k) {
@@ -215,6 +259,25 @@ __device__ __forceinline__ void load_k_any(const blz_nvfp4_pool& pool, int64_t r
     const uint4* src = reinterpret_cast<const uint4*>(pool.k_data + row * kDim + 64 * c);
 #pragma unroll
     for (int j = 0; j < 4; ++j) k.c[n][j] = row < 0 ? make_uint4(0, 0, 0, 0) : __ldg(src + j);
+  } else if constexpr (F == BLZ_KV_MXFP8) {
+    if (row < 0) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) k.c[n][j] = make_uint4(0, 0, 0, 0);
+      k.sc[n] = 0;
+      return;
+    }
+    const uint4* src = reinterpret_cast<const uint4*>(pool.k_data + row * kDim + 64 * c);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) k.c[n][j] = __ldg(src + j);
+    k.sc[n] = __ldg(reinterpret_cast<const uint16_t*>(pool.k_scale + row * (kDim / 32) + 2 * c));
+  } else if constexpr (F == BLZ_KV_MXFP4) {
+    if (row < 0) {
+      k.c[n][0] = k.c[n][1] = make_uint4(0, 0, 0, 0), k.sc[n] = 0;
+      return;
+    }
+    const uint4* src = reinterpret_cast<const uint4*>(pool.k_data + row * (kDim / 2) + 32 * c);
+    k.c[n][0] = __ldg(src), k.c[n][1] = __ldg(src + 1);
+    k.sc[n] = __ldg(reinterpret_cast<const uint16_t*>(pool.k_scale + row * (kDim / 32) + 2 * c));
   } else if constexpr (F == BLZ_KV_TQ3) {
     const uint2* src = reinterpret_cast<const uint2*>(pool.k_data + row * kTq3RowBytes + kTq3GroupBytes * c);
 #pragma unroll
@@ -234,6 +297,21 @@ __device__ __forceinline__ void load_v_any(const blz_nvfp4_pool& pool, int64_t r
     const uint4* src = reinterpret_cast<const uint4*>(pool.v_data + row * kDim + 32 * gr);
 #pragma unroll
     for (int j = 0; j < 2; ++j) v.c[i][j] = row < 0 ? make_uint4(0, 0, 0, 0) : __ldg(src + j);
+  } else if constexpr (F == BLZ_KV_MXFP8) {
+    if (row < 0) {
+      v.c[i][0] = v.c[i][1] = make_uint4(0, 0, 0, 0), v.sc[i] = 0;
+      return;
+    }
+    const uint4* src = reinterpret_cast<const uint4*>(pool.v_data + row * kDim + 32 * gr);
+    v.c[i][0] = __ldg(src), v.c[i][1] = __ldg(src + 1);
+    v.sc[i] = __ldg(pool.v_scale + row * (kDim / 32) + gr);
+  } else if constexpr (F == BLZ_KV_MXFP4) {
+    if (row < 0) {
+      v.c[i] = make_uint4(0, 0, 0, 0), v.sc[i] = 0;
+      return;
+    }
+    v.c[i] = __ldg(reinterpret_cast<const uint4*>(pool.v_data + row * (kDim / 2) + 16 * gr));
+    v.sc[i] = __ldg(pool.v_scale + row * (kDim / 32) + gr);
   } else if constexpr (F == BLZ_KV_TQ3) {
     if (row < 0) {
       v.m[i][0] = v.m[i][1] = v.sg[i] = v.sc[i] = 0;
@@ -247,14 +325,190 @@ __device__ __forceinline__ void load_v_any(const blz_nvfp4_pool& pool, int64_t r
   }
 }
 
-// BF16 pools: 8 values (16 bytes) of a row from `d`, zeros for a row past the part.
+// 16-bit (BF16 / FP16) pools: 8 values (16 bytes) of a row from `data`, zeros for a row past the part.
 template <int D>
-__device__ __forceinline__ uint4 load_bf16x8(const uint8_t* data, int64_t row, int d) {
+__device__ __forceinline__ uint4 load_half16x8(const uint8_t* data, int64_t row, int d) {
   return row < 0 ? make_uint4(0, 0, 0, 0) : __ldg(reinterpret_cast<const uint4*>(data + (row * D + d) * 2));
 }
 
+template <int F, int D, bool H, typename CK>
+__device__ __forceinline__ void qk_chunk(const blz_nvfp4_pool& pool, const __half* __restrict__ sq, int mt, int lane,
+                                         int gr, int c, int32_t slot, const CK& kc, float (&sacc)[2][2][4]) {
+  constexpr bool kDense16 = F == BLZ_KV_BF16 || F == BLZ_KV_FP16;
+  uint32_t hacc[2][2] = {};
+  __half2 ks[2][4];
+  if constexpr (F == BLZ_KV_NVFP4) {
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) ks[n][j] = scale_h2(kc.sc[n] >> (8 * j));
+  } else if constexpr (F == BLZ_KV_MXFP8 || F == BLZ_KV_MXFP4) {
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      ks[n][0] = e8m0_f16x2(kc.sc[n]);
+      ks[n][1] = e8m0_f16x2(kc.sc[n] >> 8);
+    }
+  } else if constexpr (F == BLZ_KV_TQ3) {
+#pragma unroll
+    for (int n = 0; n < 2; ++n) ks[n][0] = __half2half2(__ushort_as_half(uint16_t(kc.sc[n])));
+  }
+  int64_t krow[2] = {-1, -1};
+  if constexpr (kDense16) {
+#pragma unroll
+    for (int n = 0; n < 2; ++n) krow[n] = chunk_row(slot, 8 * n + gr);
+  }
+  const int arow = lane & 15, acol = (lane >> 4) * 8;
+  uint4 kb[2];
+#pragma unroll
+  for (int ks_ = 0; ks_ < D / 16; ++ks_) {
+    uint32_t qa[4];
+    ldsm_x4(qa, &sq[(16 * mt + arow) * q_stride<D>() + 16 * ks_ + acol]);
+    if constexpr (kDense16) {
+      if ((ks_ & 1) == 0) {
+#pragma unroll
+        for (int n = 0; n < 2; ++n) kb[n] = load_half16x8<D>(pool.k_data, krow[n], (D / 4) * c + 4 * ks_);
+      }
+    }
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      uint32_t b0, b1;
+      if constexpr (F == BLZ_KV_NVFP4) {
+        const uint32_t w = word_of(kc.c[n][ks_ / 8], (ks_ / 2) % 4) >> (16 * (ks_ & 1));
+        b0 = h2_bits(__hmul2(e2m1x2_to_f16x2(w), ks[n][ks_ / 4]));
+        b1 = h2_bits(__hmul2(e2m1x2_to_f16x2(w >> 8), ks[n][ks_ / 4]));
+      } else if constexpr (F == BLZ_KV_MXFP4) {
+        const uint32_t w = word_of(kc.c[n][ks_ / 8], (ks_ / 2) % 4) >> (16 * (ks_ & 1));
+        const __half2 sc = ks[n][ks_ >> 3];
+        b0 = h2_bits(__hmul2(e2m1x2_to_f16x2(w), sc));
+        b1 = h2_bits(__hmul2(e2m1x2_to_f16x2(w >> 8), sc));
+      } else if constexpr (F == BLZ_KV_FP8) {
+        const uint32_t w = word_of(kc.c[n][ks_ / 4], ks_ % 4);
+        b0 = h2_bits(e4m3x2_to_f16x2(w));
+        b1 = h2_bits(e4m3x2_to_f16x2(w >> 16));
+      } else if constexpr (F == BLZ_KV_MXFP8) {
+        const uint32_t w = word_of(kc.c[n][ks_ / 4], ks_ % 4);
+        const __half2 sc = ks[n][ks_ >> 3];
+        b0 = h2_bits(__hmul2(e4m3x2_to_f16x2(w), sc));
+        b1 = h2_bits(__hmul2(e4m3x2_to_f16x2(w >> 16), sc));
+      } else if constexpr (F == BLZ_KV_TQ3) {
+        const uint32_t mb = kc.w[n][ks_ / 4] >> (8 * (ks_ % 4)), sb = kc.w[n][4 + ks_ / 8] >> (4 * (ks_ % 8));
+        b0 = h2_bits(tq3_pair(mb, sb, ks[n][0]));
+        b1 = h2_bits(tq3_pair(mb >> 4, sb >> 2, ks[n][0]));
+      } else if constexpr (F == BLZ_KV_FP16) {
+        b0 = word_of(kb[n], 2 * (ks_ & 1));
+        b1 = word_of(kb[n], 2 * (ks_ & 1) + 1);
+      } else {
+        b0 = h2_bits(bf16x2_to_f16x2(word_of(kb[n], 2 * (ks_ & 1))));
+        b1 = h2_bits(bf16x2_to_f16x2(word_of(kb[n], 2 * (ks_ & 1) + 1)));
+      }
+      if constexpr (H) {
+        mma_f16h(hacc[n], qa, b0, b1);
+      } else {
+        mma_f16(sacc[ks_ & 1][n], qa, b0, b1);
+      }
+    }
+    if constexpr (H) {
+      if ((ks_ & 3) == 3) {
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+          add_h2(sacc[0][n][0], sacc[0][n][1], hacc[n][0]);
+          add_h2(sacc[0][n][2], sacc[0][n][3], hacc[n][1]);
+          hacc[n][0] = hacc[n][1] = 0;
+        }
+      }
+    }
+  }
+}
+
+template <int F, int D, bool H, typename CV>
+__device__ __forceinline__ void pv_chunk(const blz_nvfp4_pool& pool, int gr, int c, int32_t slot, const CV& vc,
+                                         const uint32_t (&pa)[4], float (&o)[D / 8][4]) {
+  constexpr bool kDense16 = F == BLZ_KV_BF16 || F == BLZ_KV_FP16;
+  int64_t vrow[4] = {-1, -1, -1, -1};
+  if constexpr (kDense16) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) vrow[i] = chunk_row(slot, 2 * c + (i & 1) + 8 * (i >> 1));
+  }
+#pragma unroll
+  for (int half = 0; half < D / 128; ++half) {
+    __half2 vs[4];
+    if constexpr (F == BLZ_KV_NVFP4) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) vs[i] = scale_h2(vc.sc[i] >> (8 * half));
+    } else if constexpr (F == BLZ_KV_MXFP8 || F == BLZ_KV_MXFP4) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) vs[i] = e8m0_f16x2(vc.sc[i]);
+    } else if constexpr (F == BLZ_KV_TQ3) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) vs[i] = __half2half2(__ushort_as_half(uint16_t(vc.sc[i])));
+    }
+    uint4 vb[4];
+#pragma unroll
+    for (int jj = 0; jj < 8; ++jj) {
+      const int j = 8 * half + jj;
+      if constexpr (kDense16) {
+        if (j % 4 == 0) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) vb[i] = load_half16x8<D>(pool.v_data, vrow[i], (D / 8) * gr + 2 * j);
+        }
+      }
+      __half2 f[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if constexpr (F == BLZ_KV_NVFP4 || F == BLZ_KV_MXFP4)
+          f[i] = __hmul2(e2m1x2_to_f16x2(word_of(vc.c[i], j / 4) >> (8 * (j % 4))), vs[i]);
+        else if constexpr (F == BLZ_KV_FP8)
+          f[i] = e4m3x2_to_f16x2(word_of(vc.c[i][j / 8], (j / 2) % 4) >> (16 * (j & 1)));
+        else if constexpr (F == BLZ_KV_MXFP8)
+          f[i] = __hmul2(e4m3x2_to_f16x2(word_of(vc.c[i][j / 8], (j / 2) % 4) >> (16 * (j & 1))), vs[i]);
+        else if constexpr (F == BLZ_KV_TQ3)
+          f[i] = tq3_pair(vc.m[i][j / 8] >> (8 * ((j / 2) % 4) + 4 * (j % 2)), vc.sg[i] >> (4 * (j / 2) + 2 * (j % 2)), vs[i]);
+        else if constexpr (F == BLZ_KV_FP16) {
+          const uint32_t w = word_of(vb[i], j % 4);
+          f[i] = *reinterpret_cast<const __half2*>(&w);
+        } else
+          f[i] = bf16x2_to_f16x2(word_of(vb[i], j % 4));
+      }
+      if constexpr (H) {
+        uint32_t h0[2] = {0, 0}, h1[2] = {0, 0};
+        mma_f16h(h0, pa, h2_bits(__lows2half2(f[0], f[1])), h2_bits(__lows2half2(f[2], f[3])));
+        mma_f16h(h1, pa, h2_bits(__highs2half2(f[0], f[1])), h2_bits(__highs2half2(f[2], f[3])));
+        add_h2(o[2 * j][0], o[2 * j][1], h0[0]), add_h2(o[2 * j][2], o[2 * j][3], h0[1]);
+        add_h2(o[2 * j + 1][0], o[2 * j + 1][1], h1[0]), add_h2(o[2 * j + 1][2], o[2 * j + 1][3], h1[1]);
+      } else {
+        mma_f16(o[2 * j], pa, h2_bits(__lows2half2(f[0], f[1])), h2_bits(__lows2half2(f[2], f[3])));
+        mma_f16(o[2 * j + 1], pa, h2_bits(__highs2half2(f[0], f[1])), h2_bits(__highs2half2(f[2], f[3])));
+      }
+    }
+  }
+}
+
+// Mixed-format K/V helper wrappers: load one chunk on-the-fly for format F and evaluate QK or PV.
+template <int F, int D, bool H>
+__device__ __forceinline__ void qk_chunk_load(const blz_nvfp4_pool& pool, const __half* __restrict__ sq, int mt,
+                                              int lane, int gr, int c, int32_t slot, float (&sacc)[2][2][4]) {
+  typename Chunks<F>::K kc;
+  if constexpr (F != BLZ_KV_BF16 && F != BLZ_KV_FP16) {
+#pragma unroll
+    for (int n = 0; n < 2; ++n) load_k_any<F>(pool, chunk_row(slot, 8 * n + gr), c, n, kc);
+  }
+  qk_chunk<F, D, H>(pool, sq, mt, lane, gr, c, slot, kc, sacc);
+}
+
+template <int F, int D, bool H>
+__device__ __forceinline__ void pv_chunk_load(const blz_nvfp4_pool& pool, int gr, int c, int32_t slot,
+                                              const uint32_t (&pa)[4], float (&o)[D / 8][4]) {
+  typename Chunks<F>::V vc;
+  if constexpr (F != BLZ_KV_BF16 && F != BLZ_KV_FP16) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) load_v_any<F>(pool, chunk_row(slot, 2 * c + (i & 1) + 8 * (i >> 1)), gr, i, vc);
+  }
+  pv_chunk<F, D, H>(pool, gr, c, slot, vc, pa, o);
+}
+
 // grid: (batch * tiles, kv_heads, splits), block: 32 * MT * KW, dynamic shared memory: MT * 16 * q_stride<D> f16.
-// F: pool format; D: head dim (256; 128 for BF16 pools); window > 0: a row at position p sees p - window + 1 .. p.
+// F: pool format (>= 0: symmetric K==V prefetched; -1: mixed K!=V via blz_kv_k_format / blz_kv_v_format).
+// D: head dim (256; 128 for BF16 / FP16 pools); window > 0: a row at position p sees p - window + 1 .. p.
 // H: FP16 accumulation (Q K^T in runs of 4 k-steps, P V per step, summed in FP32) with an exact running max, so P <= 1
 // and a step of P V stays inside FP16 (16 x 6 x 448 for NVFP4 codes times scales; normed FP8 / BF16 values far below).
 template <int F, int D, int MT, int KW, bool H = false>
@@ -264,7 +518,8 @@ __global__ void __launch_bounds__(32 * MT * KW) mha_decode_kernel(
     blz_index_ptr req_indices, blz_index_ptr kv_lens, int q_len, int splits, float scale, int window, int causal,
     const uint64_t* __restrict__ tree_mask, const int32_t* __restrict__ tail, int tail_len, int tail_stride,
     float* __restrict__ part_o, float* __restrict__ part_ml) {
-  static_assert(D == 256 || (D == 128 && F == BLZ_KV_BF16), "head dim 128 only from BF16 pools");
+  static_assert(D == 256 || (D == 128 && (F == BLZ_KV_BF16 || F == BLZ_KV_FP16 || F == -1)),
+                "head dim 128 only from BF16 / FP16 pools");
   constexpr int kRows = 16 * MT;
   constexpr int kQStride = q_stride<D>();
   extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -331,6 +586,7 @@ __global__ void __launch_bounds__(32 * MT * KW) mha_decode_kernel(
 
   const int32_t* r2t = req_to_token + req * req_stride;
   const int64_t head_rows = pool.heads;
+  const int kf = blz_kv_k_format(pool.format), vf = blz_kv_v_format(pool.format);
   // Slot rows of chunk positions: lane i (and i + 16) holds position i.
   auto slots_of = [&](int64_t tc) -> int32_t {
     const int64_t t = tc + (lane & 15);
@@ -342,88 +598,43 @@ __global__ void __launch_bounds__(32 * MT * KW) mha_decode_kernel(
   typename Chunks<F>::V vc;
   int64_t tc = t0 + int64_t(kw) * kChunk;
   int32_t slot = tc < t1 ? slots_of(tc) : -1;
-  if (tc < t1) {
+  if constexpr (F >= 0) {
+    if (tc < t1) {
 #pragma unroll
-    for (int n = 0; n < 2; ++n) load_k_any<F>(pool, chunk_row(slot, 8 * n + gr), c, n, kc);
+      for (int n = 0; n < 2; ++n) load_k_any<F>(pool, chunk_row(slot, 8 * n + gr), c, n, kc);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) load_v_any<F>(pool, chunk_row(slot, 2 * c + (i & 1) + 8 * (i >> 1)), gr, i, vc);
+      for (int i = 0; i < 4; ++i) load_v_any<F>(pool, chunk_row(slot, 2 * c + (i & 1) + 8 * (i >> 1)), gr, i, vc);
+    }
   }
   for (; tc < t1; tc += int64_t(kChunk) * KW) {
     // S = Q K^T over the chunk's 16 positions (two n8 tiles), two accumulation chains per tile.
     float sacc[2][2][4] = {};
-    uint32_t hacc[2][2] = {};  // H: the current run of 4 k-steps, per n8 tile
-    {
-      __half2 ks[2][4];
-      if constexpr (F == BLZ_KV_NVFP4) {
-#pragma unroll
-        for (int n = 0; n < 2; ++n)
-#pragma unroll
-          for (int j = 0; j < 4; ++j) ks[n][j] = scale_h2(kc.sc[n] >> (8 * j));
-      } else if constexpr (F == BLZ_KV_TQ3) {
-#pragma unroll
-        for (int n = 0; n < 2; ++n) ks[n][0] = __half2half2(__ushort_as_half(uint16_t(kc.sc[n])));
-      }
-      int64_t krow[2] = {-1, -1};
-      if constexpr (F == BLZ_KV_BF16) {
-#pragma unroll
-        for (int n = 0; n < 2; ++n) krow[n] = chunk_row(slot, 8 * n + gr);
-      }
-      const int arow = lane & 15, acol = (lane >> 4) * 8;
-      uint4 kb[2];  // BF16: dims (D/4) c + 4 ks_ .. + 7 of both positions, for k-steps ks_ and ks_ + 1
-#pragma unroll
-      for (int ks_ = 0; ks_ < D / 16; ++ks_) {
-        uint32_t qa[4];
-        ldsm_x4(qa, &sq[(16 * mt + arow) * kQStride + 16 * ks_ + acol]);
-        if constexpr (F == BLZ_KV_BF16) {
-          if ((ks_ & 1) == 0) {
-#pragma unroll
-            for (int n = 0; n < 2; ++n) kb[n] = load_bf16x8<D>(pool.k_data, krow[n], (D / 4) * c + 4 * ks_);
-          }
-        }
-#pragma unroll
-        for (int n = 0; n < 2; ++n) {
-          uint32_t b0, b1;
-          if constexpr (F == BLZ_KV_NVFP4) {
-            const uint32_t w = word_of(kc.c[n][ks_ / 8], (ks_ / 2) % 4) >> (16 * (ks_ & 1));
-            b0 = h2_bits(__hmul2(e2m1x2_to_f16x2(w), ks[n][ks_ / 4]));
-            b1 = h2_bits(__hmul2(e2m1x2_to_f16x2(w >> 8), ks[n][ks_ / 4]));
-          } else if constexpr (F == BLZ_KV_FP8) {
-            const uint32_t w = word_of(kc.c[n][ks_ / 4], ks_ % 4);
-            b0 = h2_bits(e4m3x2_to_f16x2(w));
-            b1 = h2_bits(e4m3x2_to_f16x2(w >> 16));
-          } else if constexpr (F == BLZ_KV_TQ3) {
-            // dims 64c + 4 ks_ .. + 3: magnitude byte ks_ and sign nibble ks_ of group c
-            const uint32_t mb = kc.w[n][ks_ / 4] >> (8 * (ks_ % 4)), sb = kc.w[n][4 + ks_ / 8] >> (4 * (ks_ % 8));
-            b0 = h2_bits(tq3_pair(mb, sb, ks[n][0]));
-            b1 = h2_bits(tq3_pair(mb >> 4, sb >> 2, ks[n][0]));
-          } else {
-            b0 = h2_bits(bf16x2_to_f16x2(word_of(kb[n], 2 * (ks_ & 1))));
-            b1 = h2_bits(bf16x2_to_f16x2(word_of(kb[n], 2 * (ks_ & 1) + 1)));
-          }
-          if constexpr (H) {
-            mma_f16h(hacc[n], qa, b0, b1);
-          } else {
-            mma_f16(sacc[ks_ & 1][n], qa, b0, b1);
-          }
-        }
-        if constexpr (H) {
-          if ((ks_ & 3) == 3) {
-#pragma unroll
-            for (int n = 0; n < 2; ++n) {
-              add_h2(sacc[0][n][0], sacc[0][n][1], hacc[n][0]);
-              add_h2(sacc[0][n][2], sacc[0][n][3], hacc[n][1]);
-              hacc[n][0] = hacc[n][1] = 0;
-            }
-          }
-        }
+    if constexpr (F >= 0) {
+      qk_chunk<F, D, H>(pool, sq, mt, lane, gr, c, slot, kc, sacc);
+    } else if constexpr (D == 128) {
+      if (kf == BLZ_KV_FP16)
+        qk_chunk_load<BLZ_KV_FP16, 128, H>(pool, sq, mt, lane, gr, c, slot, sacc);
+      else
+        qk_chunk_load<BLZ_KV_BF16, 128, H>(pool, sq, mt, lane, gr, c, slot, sacc);
+    } else {
+      switch (kf) {
+        case BLZ_KV_NVFP4: qk_chunk_load<BLZ_KV_NVFP4, 256, H>(pool, sq, mt, lane, gr, c, slot, sacc); break;
+        case BLZ_KV_FP8: qk_chunk_load<BLZ_KV_FP8, 256, H>(pool, sq, mt, lane, gr, c, slot, sacc); break;
+        case BLZ_KV_BF16: qk_chunk_load<BLZ_KV_BF16, 256, H>(pool, sq, mt, lane, gr, c, slot, sacc); break;
+        case BLZ_KV_TQ3: qk_chunk_load<BLZ_KV_TQ3, 256, H>(pool, sq, mt, lane, gr, c, slot, sacc); break;
+        case BLZ_KV_FP16: qk_chunk_load<BLZ_KV_FP16, 256, H>(pool, sq, mt, lane, gr, c, slot, sacc); break;
+        case BLZ_KV_MXFP8: qk_chunk_load<BLZ_KV_MXFP8, 256, H>(pool, sq, mt, lane, gr, c, slot, sacc); break;
+        case BLZ_KV_MXFP4: qk_chunk_load<BLZ_KV_MXFP4, 256, H>(pool, sq, mt, lane, gr, c, slot, sacc); break;
       }
     }
     // The next chunk's slots and K, in flight during the softmax and P V.
     const int64_t tn = tc + int64_t(kChunk) * KW;
     const int32_t slot_next = tn < t1 ? slots_of(tn) : -1;
-    if (tn < t1) {
+    if constexpr (F >= 0) {
+      if (tn < t1) {
 #pragma unroll
-      for (int n = 0; n < 2; ++n) load_k_any<F>(pool, chunk_row(slot_next, 8 * n + gr), c, n, kc);
+        for (int n = 0; n < 2; ++n) load_k_any<F>(pool, chunk_row(slot_next, 8 * n + gr), c, n, kc);
+      }
     }
 
     // Online softmax; rows gr (h = 0) and gr + 8 (h = 1); this thread's positions 8n + 2c, + 1.
@@ -482,59 +693,30 @@ __global__ void __launch_bounds__(32 * MT * KW) mha_decode_kernel(
 
     // O += P V: B rows (positions) 2c, 2c + 1 / 2c + 8, 2c + 9; byte j of V row bytes [16 gr, +16) holds dims
     // 32 gr + 2j, + 1 of output tiles 2j, 2j + 1.
-    int64_t vrow[4] = {-1, -1, -1, -1};
-    if constexpr (F == BLZ_KV_BF16) {
-#pragma unroll
-      for (int i = 0; i < 4; ++i) vrow[i] = chunk_row(slot, 2 * c + (i & 1) + 8 * (i >> 1));
-    }
-#pragma unroll
-    for (int half = 0; half < D / 128; ++half) {
-      __half2 vs[4];
-      if constexpr (F == BLZ_KV_NVFP4) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) vs[i] = scale_h2(vc.sc[i] >> (8 * half));
-      } else if constexpr (F == BLZ_KV_TQ3) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) vs[i] = __half2half2(__ushort_as_half(uint16_t(vc.sc[i])));
-      }
-      uint4 vb[4];  // BF16: dims (D/8) gr + 2j .. + 7 (pairs j .. j + 3) of the four positions
-#pragma unroll
-      for (int jj = 0; jj < 8; ++jj) {
-        const int j = 8 * half + jj;
-        if constexpr (F == BLZ_KV_BF16) {
-          if (j % 4 == 0) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) vb[i] = load_bf16x8<D>(pool.v_data, vrow[i], (D / 8) * gr + 2 * j);
-          }
-        }
-        __half2 f[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          if constexpr (F == BLZ_KV_NVFP4)
-            f[i] = __hmul2(e2m1x2_to_f16x2(word_of(vc.c[i], j / 4) >> (8 * (j % 4))), vs[i]);
-          else if constexpr (F == BLZ_KV_FP8)
-            f[i] = e4m3x2_to_f16x2(word_of(vc.c[i][j / 8], (j / 2) % 4) >> (16 * (j & 1)));
-          else if constexpr (F == BLZ_KV_TQ3)  // dims 32 gr + 2j, + 1: magnitude byte j / 2, sign nibble j / 2 of the half
-            f[i] = tq3_pair(vc.m[i][j / 8] >> (8 * ((j / 2) % 4) + 4 * (j % 2)), vc.sg[i] >> (4 * (j / 2) + 2 * (j % 2)), vs[i]);
-          else
-            f[i] = bf16x2_to_f16x2(word_of(vb[i], j % 4));
-        }
-        if constexpr (H) {
-          uint32_t h0[2] = {0, 0}, h1[2] = {0, 0};
-          mma_f16h(h0, pa, h2_bits(__lows2half2(f[0], f[1])), h2_bits(__lows2half2(f[2], f[3])));
-          mma_f16h(h1, pa, h2_bits(__highs2half2(f[0], f[1])), h2_bits(__highs2half2(f[2], f[3])));
-          add_h2(o[2 * j][0], o[2 * j][1], h0[0]), add_h2(o[2 * j][2], o[2 * j][3], h0[1]);
-          add_h2(o[2 * j + 1][0], o[2 * j + 1][1], h1[0]), add_h2(o[2 * j + 1][2], o[2 * j + 1][3], h1[1]);
-        } else {
-          mma_f16(o[2 * j], pa, h2_bits(__lows2half2(f[0], f[1])), h2_bits(__lows2half2(f[2], f[3])));
-          mma_f16(o[2 * j + 1], pa, h2_bits(__highs2half2(f[0], f[1])), h2_bits(__highs2half2(f[2], f[3])));
-        }
+    if constexpr (F >= 0) {
+      pv_chunk<F, D, H>(pool, gr, c, slot, vc, pa, o);
+    } else if constexpr (D == 128) {
+      if (vf == BLZ_KV_FP16)
+        pv_chunk_load<BLZ_KV_FP16, 128, H>(pool, gr, c, slot, pa, o);
+      else
+        pv_chunk_load<BLZ_KV_BF16, 128, H>(pool, gr, c, slot, pa, o);
+    } else {
+      switch (vf) {
+        case BLZ_KV_NVFP4: pv_chunk_load<BLZ_KV_NVFP4, 256, H>(pool, gr, c, slot, pa, o); break;
+        case BLZ_KV_FP8: pv_chunk_load<BLZ_KV_FP8, 256, H>(pool, gr, c, slot, pa, o); break;
+        case BLZ_KV_BF16: pv_chunk_load<BLZ_KV_BF16, 256, H>(pool, gr, c, slot, pa, o); break;
+        case BLZ_KV_TQ3: pv_chunk_load<BLZ_KV_TQ3, 256, H>(pool, gr, c, slot, pa, o); break;
+        case BLZ_KV_FP16: pv_chunk_load<BLZ_KV_FP16, 256, H>(pool, gr, c, slot, pa, o); break;
+        case BLZ_KV_MXFP8: pv_chunk_load<BLZ_KV_MXFP8, 256, H>(pool, gr, c, slot, pa, o); break;
+        case BLZ_KV_MXFP4: pv_chunk_load<BLZ_KV_MXFP4, 256, H>(pool, gr, c, slot, pa, o); break;
       }
     }
     // The next chunk's V, in flight during its Q K^T.
-    if (tn < t1) {
+    if constexpr (F >= 0) {
+      if (tn < t1) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) load_v_any<F>(pool, chunk_row(slot_next, 2 * c + (i & 1) + 8 * (i >> 1)), gr, i, vc);
+        for (int i = 0; i < 4; ++i) load_v_any<F>(pool, chunk_row(slot_next, 2 * c + (i & 1) + 8 * (i >> 1)), gr, i, vc);
+      }
     }
     slot = slot_next;
   }
@@ -655,9 +837,14 @@ cudaError_t mha_launch(const void* q, int64_t q_stride_tok, int64_t q_stride_hea
                        float* partial_o, float* partial_ml, blz_half_t dtype, void* out, int64_t out_stride_tok,
                        int64_t out_stride_head, cudaStream_t stream) {
   if (tree_mask != nullptr && q_len > 64) return cudaErrorNotSupported;
-  const bool dim_ok = pool.dim == 256 || (pool.dim == 128 && pool.format == BLZ_KV_BF16);
-  if (dtype != BLZ_BF16 || !dim_ok || pool.heads <= 0 || q_heads <= 0 || q_heads % pool.heads != 0 || q_heads / pool.heads > 16 ||
-      batch < 0 || q_len < 1 || splits < 1 || splits > 64 || pool.format < BLZ_KV_NVFP4 || pool.format > BLZ_KV_TQ3 || window < 0)
+  const int kf = blz_kv_k_format(pool.format), vf = blz_kv_v_format(pool.format);
+  const bool fmt_ok = kf >= BLZ_KV_NVFP4 && kf <= BLZ_KV_MXFP4 && vf >= BLZ_KV_NVFP4 && vf <= BLZ_KV_MXFP4 &&
+                      (pool.format == kf || pool.format == blz_kv_pack_format(kf, vf));
+  const bool dim_ok = pool.dim == 256 ||
+                      (pool.dim == 128 && (kf == BLZ_KV_BF16 || kf == BLZ_KV_FP16) &&
+                                          (vf == BLZ_KV_BF16 || vf == BLZ_KV_FP16));
+  if (dtype != BLZ_BF16 || !fmt_ok || !dim_ok || pool.heads <= 0 || q_heads <= 0 || q_heads % pool.heads != 0 ||
+      q_heads / pool.heads > 16 || batch < 0 || q_len < 1 || splits < 1 || splits > 64 || window < 0)
     return cudaErrorNotSupported;
   if (batch == 0) return cudaSuccess;
   // Both the final merge grid and query offsets use batch * q_len; reject an overflowing launch before enqueueing.
@@ -703,16 +890,31 @@ cudaError_t mha_launch(const void* q, int64_t q_stride_tok, int64_t q_stride_hea
     if (g_f16_accumulate) go(std::true_type{}); else go(std::false_type{});
   };
   using D256 = std::integral_constant<int, 256>;
-  if (D == 128)
-    by_tiles(std::integral_constant<int, BLZ_KV_BF16>{}, std::integral_constant<int, 128>{});
-  else if (pool.format == BLZ_KV_FP8)
+  using D128 = std::integral_constant<int, 128>;
+  if (D == 128) {
+    if (kf != vf)
+      by_tiles(std::integral_constant<int, -1>{}, D128{});
+    else if (kf == BLZ_KV_FP16)
+      by_tiles(std::integral_constant<int, BLZ_KV_FP16>{}, D128{});
+    else
+      by_tiles(std::integral_constant<int, BLZ_KV_BF16>{}, D128{});
+  } else if (kf != vf) {
+    by_tiles(std::integral_constant<int, -1>{}, D256{});
+  } else if (kf == BLZ_KV_FP8) {
     by_tiles(std::integral_constant<int, BLZ_KV_FP8>{}, D256{});
-  else if (pool.format == BLZ_KV_BF16)
+  } else if (kf == BLZ_KV_BF16) {
     by_tiles(std::integral_constant<int, BLZ_KV_BF16>{}, D256{});
-  else if (pool.format == BLZ_KV_TQ3)
+  } else if (kf == BLZ_KV_TQ3) {
     by_tiles(std::integral_constant<int, BLZ_KV_TQ3>{}, D256{});
-  else
+  } else if (kf == BLZ_KV_FP16) {
+    by_tiles(std::integral_constant<int, BLZ_KV_FP16>{}, D256{});
+  } else if (kf == BLZ_KV_MXFP8) {
+    by_tiles(std::integral_constant<int, BLZ_KV_MXFP8>{}, D256{});
+  } else if (kf == BLZ_KV_MXFP4) {
+    by_tiles(std::integral_constant<int, BLZ_KV_MXFP4>{}, D256{});
+  } else {
     by_tiles(std::integral_constant<int, BLZ_KV_NVFP4>{}, D256{});
+  }
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return err;
   const dim3 cgrid(static_cast<unsigned>(batch * q_len), static_cast<unsigned>(q_heads));

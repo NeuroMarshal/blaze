@@ -7,13 +7,49 @@ namespace {
 
 constexpr int kWarps = 8;
 
-// Words of one row: data heads * dim / 2 bytes, scales heads * dim / 16 bytes (NVFP4), copied as 32-bit words.
-struct RowWords {
+// Per-side words of one row (data and optional block scales), copied as 16B / 8B / 4B words.
+struct SideWords {
   int data, scale;
 };
+struct RowWords {
+  SideWords k, v;
+};
+
+__host__ __device__ __forceinline__ bool side_format_ok(int fmt, int heads, int dim) {
+  if (heads <= 0 || dim <= 0) return false;
+  const int vals = heads * dim;
+  switch (fmt) {
+    case BLZ_KV_NVFP4: return (dim % 16 == 0) && (vals % 64 == 0);
+    case BLZ_KV_MXFP8:
+    case BLZ_KV_MXFP4: return (dim % 32 == 0) && (vals % 128 == 0);
+    case BLZ_KV_FP8: return (vals % 4 == 0);
+    case BLZ_KV_BF16:
+    case BLZ_KV_FP16: return (vals % 2 == 0);
+    default: return false;
+  }
+}
+
+__host__ __device__ __forceinline__ bool host_pool_ok(const blz_nvfp4_pool& p) {
+  const int kf = blz_kv_k_format(p.format), vf = blz_kv_v_format(p.format);
+  if (p.format != kf && p.format != blz_kv_pack_format(kf, vf)) return false;
+  return side_format_ok(kf, p.heads, p.dim) && side_format_ok(vf, p.heads, p.dim);
+}
+
+__device__ __forceinline__ SideWords side_words(int fmt, int vals) {
+  switch (fmt) {
+    case BLZ_KV_NVFP4: return {vals / 8, vals / 64};
+    case BLZ_KV_MXFP8: return {vals / 4, vals / 128};
+    case BLZ_KV_MXFP4: return {vals / 8, vals / 128};
+    case BLZ_KV_FP8: return {vals / 4, 0};
+    case BLZ_KV_BF16:
+    case BLZ_KV_FP16: return {vals / 2, 0};
+    default: return {0, 0};
+  }
+}
 
 __device__ __forceinline__ RowWords row_words(const blz_nvfp4_pool& p) {
-  return {p.heads * p.dim / 8, p.heads * p.dim / 64};
+  const int vals = p.heads * p.dim;
+  return {side_words(blz_kv_k_format(p.format), vals), side_words(blz_kv_v_format(p.format), vals)};
 }
 
 template <typename W>
@@ -24,15 +60,32 @@ __device__ __forceinline__ void copy_words(const uint8_t* a, int64_t src, uint8_
   for (int i = lane; i < n; i += 32) d[i] = s[i];
 }
 
-// Copy row `src` of pool `a` to row `dst` of pool `b` (K and V, data and scales) with one warp: 16-byte words when the
-// row sizes allow (a host pool is read over PCIe: 512-byte requests per warp instruction instead of 128), else 4-byte.
+__device__ __forceinline__ void copy_side(const uint8_t* a, const uint8_t* as, int64_t src, uint8_t* b, uint8_t* bs,
+                                          int64_t dst, SideWords sw, int lane) {
+  const int db = sw.data * 4, sb = sw.scale * 4;
+  if (db % 16 == 0)
+    copy_words<uint4>(a, src, b, dst, db, lane);
+  else
+    copy_words<uint32_t>(a, src, b, dst, db, lane);
+  if (sb > 0) {
+    if (sb % 16 == 0)
+      copy_words<uint4>(as, src, bs, dst, sb, lane);
+    else if (sb % 8 == 0)
+      copy_words<uint2>(as, src, bs, dst, sb, lane);
+    else
+      copy_words<uint32_t>(as, src, bs, dst, sb, lane);
+  }
+}
+
+// Copy row `src` of pool `a` to row `dst` of pool `b` (K and V, data and optional scales) with one warp: 16-byte words
+// when the row sizes allow (a host pool is read over PCIe: 512-byte requests per warp instruction instead of 128).
 __device__ __forceinline__ void copy_row(const uint8_t* ak, const uint8_t* av, const uint8_t* aks, const uint8_t* avs,
                                          int64_t src, uint8_t* bk, uint8_t* bv, uint8_t* bks, uint8_t* bvs, int64_t dst,
                                          RowWords rw, int lane) {
-  const int db = rw.data * 4, sb = rw.scale * 4;
-  // Plain MQA NVFP4 geometry (1 KV head * dim 256): copy K (lanes 0..7), V (lanes 8..15),
-  // K scale (lane 16), and V scale (lane 17) in parallel in a single warp pass.
-  if (db == 128 && sb == 16) {
+  const int kdb = rw.k.data * 4, ksb = rw.k.scale * 4;
+  const int vdb = rw.v.data * 4, vsb = rw.v.scale * 4;
+  // Plain MQA NVFP4 (1 KV head * dim 256): copy K, V, K scale, V scale in one parallel warp pass.
+  if (kdb == 128 && vdb == 128 && ksb == 16 && vsb == 16) {
     if (lane < 16) {
       const bool is_v = lane >= 8;
       const int col = lane & 7;
@@ -45,41 +98,40 @@ __device__ __forceinline__ void copy_row(const uint8_t* ak, const uint8_t* av, c
     }
     return;
   }
-  // Common NVFP4 geometry (2 KV heads * dim 256): copy K (lanes 0..15) and V (lanes 16..31) side-by-side.
-  if (db == 256 && sb == 32) {
+  // Plain MQA MXFP4 (1 KV head * dim 256): K + V (128 B each) + K/V UE8M0 scales (8 B each) in one pass.
+  if (kdb == 128 && vdb == 128 && ksb == 8 && vsb == 8) {
+    if (lane < 16) {
+      const bool is_v = lane >= 8;
+      const int col = lane & 7;
+      reinterpret_cast<uint4*>((is_v ? bv : bk) + dst * 128)[col] =
+          reinterpret_cast<const uint4*>((is_v ? av : ak) + src * 128)[col];
+    } else if (lane < 18) {
+      const bool sv = lane == 17;
+      *reinterpret_cast<uint2*>((sv ? bvs : bks) + dst * 8) =
+          *reinterpret_cast<const uint2*>((sv ? avs : aks) + src * 8);
+    }
+    return;
+  }
+  // Common 2-head NVFP4 (2 KV heads * dim 256) or 1-head FP8/MXFP8 (256 B data per side).
+  if (kdb == 256 && vdb == 256 && ksb == vsb && (ksb == 0 || ksb == 8 || ksb == 32)) {
     const bool is_v = lane >= 16;
     const int col = lane & 15;
     reinterpret_cast<uint4*>((is_v ? bv : bk) + dst * 256)[col] =
         reinterpret_cast<const uint4*>((is_v ? av : ak) + src * 256)[col];
-    if (lane < 4) {
+    if (ksb == 32 && lane < 4) {
       const bool sv = lane >= 2;
       const int scol = lane & 1;
       reinterpret_cast<uint4*>((sv ? bvs : bks) + dst * 32)[scol] =
           reinterpret_cast<const uint4*>((sv ? avs : aks) + src * 32)[scol];
+    } else if (ksb == 8 && lane < 2) {
+      const bool sv = lane == 1;
+      *reinterpret_cast<uint2*>((sv ? bvs : bks) + dst * 8) =
+          *reinterpret_cast<const uint2*>((sv ? avs : aks) + src * 8);
     }
     return;
   }
-  if (db % 16 == 0 && sb % 16 == 0) {
-    copy_words<uint4>(ak, src, bk, dst, db, lane);
-    copy_words<uint4>(av, src, bv, dst, db, lane);
-    if (sb > 0) {
-      copy_words<uint4>(aks, src, bks, dst, sb, lane);
-      copy_words<uint4>(avs, src, bvs, dst, sb, lane);
-    }
-    return;
-  }
-  const uint32_t* sk = reinterpret_cast<const uint32_t*>(ak) + src * rw.data;
-  const uint32_t* sv = reinterpret_cast<const uint32_t*>(av) + src * rw.data;
-  uint32_t* dk = reinterpret_cast<uint32_t*>(bk) + dst * rw.data;
-  uint32_t* dv = reinterpret_cast<uint32_t*>(bv) + dst * rw.data;
-  for (int i = lane; i < rw.data; i += 32) dk[i] = sk[i], dv[i] = sv[i];
-  if (rw.scale > 0) {
-    const uint32_t* ss = reinterpret_cast<const uint32_t*>(aks) + src * rw.scale;
-    const uint32_t* sw = reinterpret_cast<const uint32_t*>(avs) + src * rw.scale;
-    uint32_t* ds = reinterpret_cast<uint32_t*>(bks) + dst * rw.scale;
-    uint32_t* dw = reinterpret_cast<uint32_t*>(bvs) + dst * rw.scale;
-    for (int i = lane; i < rw.scale; i += 32) ds[i] = ss[i], dw[i] = sw[i];
-  }
+  copy_side(ak, aks, src, bk, bks, dst, rw.k, lane);
+  copy_side(av, avs, src, bv, bvs, dst, rw.v, lane);
 }
 
 __global__ void kv_host_tag_writes(blz_nvfp4_row_cache cache, const int64_t* slots, int rows) {
@@ -267,9 +319,8 @@ extern "C" cudaError_t blz_kv_host_gather(blz_nvfp4_pool pool, blz_nvfp4_row_cac
                                           blz_nvfp4_pool out, int64_t out_stride, int32_t* fills, int32_t* fill_n,
                                           int fill_cap, cudaStream_t stream) {
   if (rows <= 0 || max_count <= 0) return cudaSuccess;
-  // rows are sized as NVFP4 (data and scales): FP8 / BF16 pools are not read here
-  if (pool.format != BLZ_KV_NVFP4 || out.format != BLZ_KV_NVFP4) return cudaErrorNotSupported;
-  if ((pool.heads * pool.dim) % 64 != 0) return cudaErrorInvalidValue;
+  if (!blaze::host_pool_ok(pool) || pool.format != out.format) return cudaErrorNotSupported;
+  if (pool.heads != out.heads || pool.dim != out.dim) return cudaErrorInvalidValue;
   const dim3 grid((max_count + blaze::kWarps - 1) / blaze::kWarps, rows);
   blaze::kv_host_gather_kernel<<<grid, 32 * blaze::kWarps, 0, stream>>>(pool, cache, table, ldt, counts, out, out_stride,
                                                                         fills, fill_n, fill_cap);
@@ -279,7 +330,7 @@ extern "C" cudaError_t blz_kv_host_gather(blz_nvfp4_pool pool, blz_nvfp4_row_cac
 extern "C" cudaError_t blz_kv_host_fill(blz_nvfp4_row_cache cache, blz_nvfp4_pool out, const int32_t* fills,
                                         const int32_t* fill_n, int fill_cap, cudaStream_t stream) {
   if (cache.lines <= 0 || fill_cap <= 0) return cudaSuccess;
-  if (out.format != BLZ_KV_NVFP4) return cudaErrorNotSupported;
+  if (!blaze::host_pool_ok(out)) return cudaErrorNotSupported;
   const int blocks = (fill_cap + 255) / 256 < 1024 ? (fill_cap + 255) / 256 : 1024;
   blaze::kv_host_clear_kernel<<<blocks, 256, 0, stream>>>(cache, fills, fill_n, fill_cap);
   blaze::kv_host_claim_kernel<<<blocks * 4, 32 * blaze::kWarps, 0, stream>>>(cache, out, fills, fill_n, fill_cap);
@@ -290,9 +341,8 @@ extern "C" cudaError_t blz_kv_host_fill(blz_nvfp4_row_cache cache, blz_nvfp4_poo
 extern "C" cudaError_t blz_kv_host_publish(blz_nvfp4_pool packed, blz_nvfp4_pool host, blz_nvfp4_row_cache cache,
                                            const int64_t* slots, int rows, cudaStream_t stream) {
   if (rows <= 0) return cudaSuccess;
-  if (packed.format != BLZ_KV_NVFP4 || host.format != packed.format) return cudaErrorNotSupported;
-  if (packed.heads != host.heads || packed.dim != host.dim || packed.heads * packed.dim % 64 || cache.lines <= 0)
-    return cudaErrorInvalidValue;
+  if (!blaze::host_pool_ok(packed) || host.format != packed.format) return cudaErrorNotSupported;
+  if (packed.heads != host.heads || packed.dim != host.dim || cache.lines <= 0) return cudaErrorInvalidValue;
   if (rows == 1) {
     blaze::kv_host_publish_one<<<1, 32, 0, stream>>>(packed, host, cache, slots);
     return cudaGetLastError();
@@ -310,8 +360,8 @@ extern "C" cudaError_t blz_kv_host_dedup_gather(blz_nvfp4_pool pool, blz_nvfp4_r
                                                 int64_t remap_stride, blz_nvfp4_pool out, int32_t* fills,
                                                 int32_t* fill_n, int fill_cap, cudaStream_t stream) {
   if (rows <= 0 || max_count <= 0) return cudaSuccess;
-  if (pool.format != BLZ_KV_NVFP4 || out.format != BLZ_KV_NVFP4) return cudaErrorNotSupported;
-  if ((pool.heads * pool.dim) % 64 != 0) return cudaErrorInvalidValue;
+  if (!blaze::host_pool_ok(pool) || pool.format != out.format) return cudaErrorNotSupported;
+  if (pool.heads != out.heads || pool.dim != out.dim) return cudaErrorInvalidValue;
   const int64_t total = int64_t(rows) * max_count;
   if (ht_cap <= 0 || (ht_cap & (ht_cap - 1)) != 0 || unique_cap <= 0 || int64_t(ht_cap) < 2 * int64_t(unique_cap)) {
     return cudaErrorInvalidValue;

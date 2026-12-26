@@ -126,10 +126,16 @@ struct EngineArgs {
     /// experts in NVFP4 (Flash Next: an NVFP4 MTP checkpoint; its own MTP experts are BF16)
     #[arg(long)]
     mtp_model: Option<PathBuf>,
-    /// KV cache of the softmax layers: nvfp4_4over6, nvfp4, fp8 (E4M3), bf16, or tq3 (TurboQuant-style 3 bits a value
-    /// of the rotated rows: KV 32% smaller than NVFP4, coarser)
+    /// KV cache of the softmax layers: nvfp4_4over6, nvfp4 (fp4), mxfp4, mxfp8, fp8 (E4M3), fp16, bf16, or tq3
+    /// (rotated 3-bit); also accepts split `K:V` pairs (e.g. `mxfp8:nvfp4_4over6` or `bf16:fp8`)
     #[arg(long)]
     kv_cache_dtype: Option<blaze::model::KvDtype>,
+    /// Override only the K cache format (same formats as --kv-cache-dtype; takes precedence over --kv-cache-dtype / defaults)
+    #[arg(long)]
+    k_cache_dtype: Option<blaze::kv::KvFormat>,
+    /// Override only the V cache format (same formats as --kv-cache-dtype; takes precedence over --kv-cache-dtype / defaults)
+    #[arg(long)]
+    v_cache_dtype: Option<blaze::kv::KvFormat>,
     /// KV allocation layout. Defaults to paged unless the checkpoint's operations require ring.
     #[arg(long, value_enum)]
     kv_layout: Option<blaze::kv::KvLayout>,
@@ -255,6 +261,8 @@ impl EngineArgs {
 
             kv_layout: self.kv_layout,
             kv_dtype: self.kv_cache_dtype,
+            k_dtype: self.k_cache_dtype,
+            v_dtype: self.v_cache_dtype,
             attention: self.prefill_attention,
             mtp_head: self.mtp_head,
         }

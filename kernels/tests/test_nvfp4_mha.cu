@@ -11,9 +11,11 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
 #include "blaze/kv.h"
@@ -64,29 +66,56 @@ struct Dev {
 
 float e4m3_value(uint8_t b) { return blaze::e4m3_to_float(b); }
 
+float ue8m0_value(uint8_t e) {
+  if (e < 103) return 0.0f;
+  if (e >= 143) return std::ldexp(1.0f, 15);
+  return std::ldexp(1.0f, int(e) - 127);
+}
+
+uint8_t ue8m0_scale(float peak, float max_code) {
+  const float ratio = peak * (1.0f / max_code);
+  uint32_t bits = 0;
+  std::memcpy(&bits, &ratio, 4);
+  unsigned e = bits >> 23;
+  const unsigned mant = bits & 0x7fffffu;
+  e = std::min(254u, e + unsigned(mant && (e || mant > 0x400000u)));
+  return uint8_t(e);
+}
+
 struct Pool {
   int slots, heads, format = BLZ_KV_NVFP4;
   std::vector<uint8_t> kd, vd, ks, vs;
   std::vector<float> k_ref, v_ref;
   float kg = 1.0f, vg = 0.5f;
-  float decoded_value(bool v, int64_t slot, int head, int d) const {  // bf16-rounded, as the kernels store it
+  float decoded_value(bool v, int64_t slot, int head, int d) const {
     const int64_t row = slot * heads + head;
     const auto& data = v ? vd : kd;
+    const auto& scale = v ? vs : ks;
     const float g = v ? vg : kg;
+    const int fmt = v ? blz_kv_v_format(format) : blz_kv_k_format(format);
     float x;
-    if (format == BLZ_KV_TQ3) {
+    if (fmt == BLZ_KV_TQ3) {
       uint16_t sc;
-      std::memcpy(&sc, &(v ? vs : ks)[size_t(row) * 2], 2);
-      return blaze::tq3_value_ref(&data[size_t(row) * blaze::kTq3RowBytes], sc, d) * g;  // an FP16 value, as the kernel's
-    } else if (format == BLZ_KV_FP8) {
+      std::memcpy(&sc, &scale[size_t(row) * 2], 2);
+      return blaze::tq3_value_ref(&data[size_t(row) * blaze::kTq3RowBytes], sc, d) * g;
+    } else if (fmt == BLZ_KV_FP8) {
       x = e4m3_value(data[row * kDim + d]) * g;
-    } else if (format == BLZ_KV_BF16) {
+    } else if (fmt == BLZ_KV_MXFP8) {
+      x = e4m3_value(data[row * kDim + d]) * ue8m0_value(scale[row * (kDim / 32) + d / 32]) * g;
+    } else if (fmt == BLZ_KV_MXFP4) {
+      const int code = (data[row * (kDim / 2) + d / 2] >> (4 * (d & 1))) & 15;
+      x = blaze::e2m1_value(code) * ue8m0_value(scale[row * (kDim / 32) + d / 32]) * g;
+    } else if (fmt == BLZ_KV_FP16) {
+      uint16_t b;
+      std::memcpy(&b, &data[(row * kDim + d) * 2], 2);
+      return __half2float(__ushort_as_half(b)) * g;
+    } else if (fmt == BLZ_KV_BF16) {
       uint16_t b;
       std::memcpy(&b, &data[(row * kDim + d) * 2], 2);
       x = __bfloat162float(__ushort_as_bfloat16(b)) * g;
     } else {
       const int code = (data[row * (kDim / 2) + d / 2] >> (4 * (d & 1))) & 15;
-      x = blaze::e2m1_value(code) * blaze::e4m3_to_float((v ? vs : ks)[row * (kDim / 16) + d / 16]) * g;
+      x = blaze::e2m1_value(code) * blaze::e4m3_to_float(scale[row * (kDim / 16) + d / 16]) * g;
     }
     return __bfloat162float(__float2bfloat16(x));
   }
@@ -108,52 +137,80 @@ struct Pool {
   }
 };
 
-Pool make_pool(int slots, int heads, std::mt19937& rng, int format = BLZ_KV_NVFP4) {
-  Pool p{slots, heads, format};
+void fill_side(std::vector<uint8_t>& data, std::vector<uint8_t>& scale, int slots, int heads, float g, int fmt,
+               std::mt19937& rng) {
   std::normal_distribution<float> n01;
-  if (format == BLZ_KV_TQ3) {
-    const size_t rows = size_t(slots) * heads;
-    p.kd.resize(rows * blaze::kTq3RowBytes), p.vd.resize(p.kd.size());
-    p.ks.resize(rows * 2), p.vs.resize(p.ks.size());
+  const size_t rows = size_t(slots) * heads, n = rows * kDim;
+  if (fmt == BLZ_KV_TQ3) {
+    data.resize(rows * blaze::kTq3RowBytes);
+    scale.resize(rows * 2);
     std::vector<float> row(kDim);
-    for (size_t r = 0; r < rows; ++r)
-      for (int side = 0; side < 2; ++side) {
-        for (auto& x : row) x = n01(rng) * 2.0f / (side ? p.vg : p.kg);
-        uint16_t sc;
-        blaze::tq3_quantize_row_ref(row.data(), &(side ? p.vd : p.kd)[r * blaze::kTq3RowBytes], &sc);
-        std::memcpy(&(side ? p.vs : p.ks)[r * 2], &sc, 2);
-      }
-    p.cache_reference();
-    return p;
-  }
-  if (format != BLZ_KV_NVFP4) {
-    const size_t n = size_t(slots) * heads * kDim;
-    p.kd.resize(n * (format == BLZ_KV_BF16 ? 2 : 1)), p.vd.resize(p.kd.size());
-    p.ks.resize(1), p.vs.resize(1);
-    for (int side = 0; side < 2; ++side)
-      for (size_t i = 0; i < n; ++i) {
-        const float x = n01(rng) * 2.0f / (side ? p.vg : p.kg);
-        auto& data = side ? p.vd : p.kd;
-        if (format == BLZ_KV_FP8) {
-          const __nv_fp8_e4m3 q(x);
-          data[i] = reinterpret_cast<const uint8_t&>(q);
-        } else {
-          const uint16_t b = __bfloat16_as_ushort(__float2bfloat16(x));
-          std::memcpy(&data[2 * i], &b, 2);
+    for (size_t r = 0; r < rows; ++r) {
+      for (auto& x : row) x = n01(rng) * 2.0f / g;
+      uint16_t sc;
+      blaze::tq3_quantize_row_ref(row.data(), &data[r * blaze::kTq3RowBytes], &sc);
+      std::memcpy(&scale[r * 2], &sc, 2);
+    }
+  } else if (fmt == BLZ_KV_NVFP4) {
+    data.resize(rows * kDim / 2);
+    scale.resize(rows * kDim / 16);
+    std::vector<float> row(kDim);
+    for (size_t r = 0; r < rows; ++r) {
+      for (auto& x : row) x = n01(rng) * 2.0f;
+      blaze::nvfp4_quantize_row_ref(row.data(), kDim, g, true, &data[r * kDim / 2], &scale[r * kDim / 16]);
+    }
+  } else if (fmt == BLZ_KV_MXFP8 || fmt == BLZ_KV_MXFP4) {
+    const bool fp4 = fmt == BLZ_KV_MXFP4;
+    data.assign(fp4 ? rows * kDim / 2 : n, 0);
+    scale.resize(rows * (kDim / 32));
+    for (size_t r = 0; r < rows; ++r) {
+      for (int blk = 0; blk < kDim / 32; ++blk) {
+        float vals[32], peak = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+          vals[i] = n01(rng) * 2.0f / g;
+          peak = std::max(peak, std::fabs(vals[i]));
+        }
+        const uint8_t e = ue8m0_scale(peak, fp4 ? 6.0f : 448.0f);
+        scale[r * (kDim / 32) + blk] = e;
+        const float inv = peak == 0.0f ? 0.0f : std::ldexp(1.0f, 127 - int(e));
+        for (int i = 0; i < 32; ++i) {
+          const int d = blk * 32 + i;
+          if (fp4) {
+            const float q = vals[i] * inv;
+            const int idx = blaze::e2m1_index(std::fabs(q));
+            const uint8_t nib = uint8_t(idx | (q < 0.0f ? 8 : 0));
+            data[r * (kDim / 2) + d / 2] |= uint8_t(nib << (4 * (d & 1)));
+          } else {
+            const __nv_fp8_e4m3 q(vals[i] * inv);
+            data[r * kDim + d] = reinterpret_cast<const uint8_t&>(q);
+          }
         }
       }
-    p.cache_reference();
-    return p;
-  }
-  p.kd.resize(size_t(slots) * heads * kDim / 2), p.vd.resize(p.kd.size());
-  p.ks.resize(size_t(slots) * heads * kDim / 16), p.vs.resize(p.ks.size());
-  std::vector<float> row(kDim);
-  for (int s = 0; s < slots * heads; ++s)
-    for (int side = 0; side < 2; ++side) {
-      for (auto& x : row) x = n01(rng) * 2.0f;
-      blaze::nvfp4_quantize_row_ref(row.data(), kDim, side ? p.vg : p.kg, true,
-                                  &(side ? p.vd : p.kd)[size_t(s) * kDim / 2], &(side ? p.vs : p.ks)[size_t(s) * kDim / 16]);
     }
+  } else {
+    const bool wide = fmt == BLZ_KV_BF16 || fmt == BLZ_KV_FP16;
+    data.resize(n * (wide ? 2 : 1));
+    scale.resize(1);
+    for (size_t i = 0; i < n; ++i) {
+      const float x = n01(rng) * 2.0f / g;
+      if (fmt == BLZ_KV_FP8) {
+        const __nv_fp8_e4m3 q(x);
+        data[i] = reinterpret_cast<const uint8_t&>(q);
+      } else if (fmt == BLZ_KV_FP16) {
+        const uint16_t b = __half_as_ushort(__float2half_rn(x));
+        std::memcpy(&data[2 * i], &b, 2);
+      } else {
+        const uint16_t b = __bfloat16_as_ushort(__float2bfloat16(x));
+        std::memcpy(&data[2 * i], &b, 2);
+      }
+    }
+  }
+}
+
+Pool make_pool(int slots, int heads, std::mt19937& rng, int format = BLZ_KV_NVFP4) {
+  Pool p{slots, heads, format};
+  fill_side(p.kd, p.ks, slots, heads, p.kg, blz_kv_k_format(format), rng);
+  fill_side(p.vd, p.vs, slots, heads, p.vg, blz_kv_v_format(format), rng);
   p.cache_reference();
   return p;
 }
@@ -168,8 +225,22 @@ struct DevPool {
   }
 };
 
-const char* format_name(int f) {
-  return f == BLZ_KV_FP8 ? "fp8" : f == BLZ_KV_BF16 ? "bf16" : f == BLZ_KV_TQ3 ? "tq3" : "nvfp4";
+const char* side_name(int f) {
+  switch (f) {
+    case BLZ_KV_FP8: return "fp8";
+    case BLZ_KV_BF16: return "bf16";
+    case BLZ_KV_TQ3: return "tq3";
+    case BLZ_KV_FP16: return "fp16";
+    case BLZ_KV_MXFP8: return "mxfp8";
+    case BLZ_KV_MXFP4: return "mxfp4";
+    default: return "nvfp4";
+  }
+}
+
+std::string format_name_str(int f) {
+  const int kf = blz_kv_k_format(f), vf = blz_kv_v_format(f);
+  if (kf == vf) return side_name(kf);
+  return std::string(side_name(kf)) + ":" + side_name(vf);
 }
 
 // TQ3 store: bf16 rows (strided, some slots skipped) against the CPU reference quantizer; the row scale may differ by
@@ -211,45 +282,131 @@ void test_store_tq3(std::mt19937& rng) {
   g_failures += !ok;
 }
 
-// FP8 / BF16 store: bf16 rows (strided, some slots skipped) against a CPU conversion.
+// FP8 / BF16 / FP16 store: bf16 rows (strided, some slots skipped; tests both-sides and split single-side calls).
 void test_store_dense(int format, std::mt19937& rng) {
   const int heads = 2, tokens = 37, slots = 100, stride = heads * kDim + 64;
   std::normal_distribution<float> n01;
   std::vector<__nv_bfloat16> k(size_t(tokens) * stride), v(k.size());
   for (auto& x : k) x = __float2bfloat16(n01(rng) * 3.0f);
-  for (auto& x : v) x = __float2bfloat16(n01(rng) * 900.0f);  // FP8: some values saturate at 448 * g
+  for (auto& x : v) x = __float2bfloat16(n01(rng) * (format == BLZ_KV_FP16 ? 10.0f : 900.0f));
   std::vector<int32_t> loc(tokens);
   for (int t = 0; t < tokens; ++t) loc[t] = t % 7 == 3 ? -1 : (t * 13) % slots;
   const float g = 2.0f;
-  const int bytes = format == BLZ_KV_BF16 ? 2 : 1;
+  const int bytes = (format == BLZ_KV_BF16 || format == BLZ_KV_FP16) ? 2 : 1;
   Dev<__nv_bfloat16> dk(k), dv(v);
   Dev<int32_t> dl(loc);
   Dev<uint8_t> kd(size_t(slots) * heads * kDim * bytes), vd(kd.n);
-  CHECK_CUDA(cudaMemset(kd.ptr, 0, kd.n));
-  CHECK_CUDA(cudaMemset(vd.ptr, 0, vd.n));
   Dev<float> dg(std::vector<float>{g});
-  CHECK_CUDA(blz_kv_store_dense(dk.ptr, dv.ptr, stride, stride, dl.ptr, BLZ_I32, tokens, heads, kDim,
-                                blz_kv_format_t(format), kd.ptr, vd.ptr, dg.ptr, dg.ptr, nullptr));
-  const auto hk = kd.get(), hv = vd.get();
   size_t bad = 0;
-  for (int t = 0; t < tokens; ++t) {
-    if (loc[t] < 0) continue;
-    for (int side = 0; side < 2; ++side)
-      for (int e = 0; e < heads * kDim; ++e) {
-        const float x = __bfloat162float((side ? v : k)[size_t(t) * stride + e]);
-        const size_t o = size_t(loc[t]) * heads * kDim + e;
-        const auto& h = side ? hv : hk;
-        if (format == BLZ_KV_FP8) {
-          const __nv_fp8_e4m3 q(x / g);
-          bad += h[o] != reinterpret_cast<const uint8_t&>(q);
-        } else {
-          uint16_t b;
-          std::memcpy(&b, &h[2 * o], 2);
-          bad += b != __bfloat16_as_ushort(__float2bfloat16(x));
+  for (int split = 0; split < 2; ++split) {
+    CHECK_CUDA(cudaMemset(kd.ptr, 0, kd.n));
+    CHECK_CUDA(cudaMemset(vd.ptr, 0, vd.n));
+    if (!split) {
+      CHECK_CUDA(blz_kv_store_dense(dk.ptr, dv.ptr, stride, stride, dl.ptr, BLZ_I32, tokens, heads, kDim,
+                                    blz_kv_format_t(format), kd.ptr, vd.ptr, dg.ptr, dg.ptr, nullptr));
+    } else {
+      CHECK_CUDA(blz_kv_store_dense(dk.ptr, nullptr, stride, 0, dl.ptr, BLZ_I32, tokens, heads, kDim,
+                                    blz_kv_format_t(format), kd.ptr, nullptr, dg.ptr, nullptr, nullptr));
+      CHECK_CUDA(blz_kv_store_dense(nullptr, dv.ptr, 0, stride, dl.ptr, BLZ_I32, tokens, heads, kDim,
+                                    blz_kv_format_t(format), nullptr, vd.ptr, nullptr, dg.ptr, nullptr));
+    }
+    const auto hk = kd.get(), hv = vd.get();
+    for (int t = 0; t < tokens; ++t) {
+      if (loc[t] < 0) continue;
+      for (int side = 0; side < 2; ++side)
+        for (int e = 0; e < heads * kDim; ++e) {
+          const float x = __bfloat162float((side ? v : k)[size_t(t) * stride + e]);
+          const size_t o = size_t(loc[t]) * heads * kDim + e;
+          const auto& h = side ? hv : hk;
+          if (format == BLZ_KV_FP8) {
+            const __nv_fp8_e4m3 q(x / g);
+            bad += h[o] != reinterpret_cast<const uint8_t&>(q);
+          } else if (format == BLZ_KV_FP16) {
+            uint16_t b;
+            std::memcpy(&b, &h[2 * o], 2);
+            bad += b != __half_as_ushort(__float2half_rn(x));
+          } else {
+            uint16_t b;
+            std::memcpy(&b, &h[2 * o], 2);
+            bad += b != __bfloat16_as_ushort(__float2bfloat16(x));
+          }
+        }
+    }
+  }
+  std::printf("store %s: %zu mismatches %s\n", side_name(format), bad, bad ? "FAIL" : "ok");
+  g_failures += bad != 0;
+}
+
+// OCP MXFP8 / MXFP4 store: both-sides and split single-side calls against exact CPU OCP reference.
+void test_store_mx(int format, std::mt19937& rng) {
+  const bool fp4 = format == BLZ_KV_MXFP4;
+  const int heads = 2, tokens = 37, slots = 100, stride = heads * kDim + 64;
+  std::normal_distribution<float> n01;
+  std::vector<__nv_bfloat16> k(size_t(tokens) * stride), v(k.size());
+  for (auto& x : k) x = __float2bfloat16(n01(rng) * 3.0f);
+  for (auto& x : v) x = __float2bfloat16(n01(rng) * 900.0f);
+  std::vector<int32_t> loc(tokens);
+  for (int t = 0; t < tokens; ++t) loc[t] = t % 7 == 3 ? -1 : (t * 13) % slots;
+  const float g = 2.0f;
+  const size_t data_row = size_t(heads) * (fp4 ? kDim / 2 : kDim);
+  const size_t scale_row = size_t(heads) * (kDim / 32);
+  Dev<__nv_bfloat16> dk(k), dv(v);
+  Dev<int32_t> dl(loc);
+  Dev<uint8_t> kd(slots * data_row), vd(kd.n), ks(slots * scale_row), vs(ks.n);
+  Dev<float> dg(std::vector<float>{g});
+  size_t bad = 0;
+  for (int split = 0; split < 2; ++split) {
+    CHECK_CUDA(cudaMemset(kd.ptr, 0, kd.n));
+    CHECK_CUDA(cudaMemset(vd.ptr, 0, vd.n));
+    CHECK_CUDA(cudaMemset(ks.ptr, 0, ks.n));
+    CHECK_CUDA(cudaMemset(vs.ptr, 0, vs.n));
+    auto fn = fp4 ? blz_mxfp4_kv_store : blz_mxfp8_kv_store;
+    if (!split) {
+      CHECK_CUDA(fn(dk.ptr, dv.ptr, stride, stride, dl.ptr, BLZ_I32, tokens, heads, kDim,
+                    kd.ptr, vd.ptr, ks.ptr, vs.ptr, dg.ptr, dg.ptr, nullptr));
+    } else {
+      CHECK_CUDA(fn(dk.ptr, nullptr, stride, 0, dl.ptr, BLZ_I32, tokens, heads, kDim,
+                    kd.ptr, nullptr, ks.ptr, nullptr, dg.ptr, nullptr, nullptr));
+      CHECK_CUDA(fn(nullptr, dv.ptr, 0, stride, dl.ptr, BLZ_I32, tokens, heads, kDim,
+                    nullptr, vd.ptr, nullptr, vs.ptr, nullptr, dg.ptr, nullptr));
+    }
+    const auto hk = kd.get(), hv = vd.get(), hks = ks.get(), hvs = vs.get();
+    for (int t = 0; t < tokens; ++t) {
+      if (loc[t] < 0) continue;
+      for (int side = 0; side < 2; ++side) {
+        const auto& src = side ? v : k;
+        const auto& hd = side ? hv : hk;
+        const auto& hs = side ? hvs : hks;
+        for (int h = 0; h < heads; ++h) {
+          const size_t r = size_t(loc[t]) * heads + h;
+          for (int blk = 0; blk < kDim / 32; ++blk) {
+            float vals[32], peak = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+              vals[i] = __bfloat162float(src[size_t(t) * stride + h * kDim + blk * 32 + i]) * (1.0f / g);
+              peak = std::max(peak, std::fabs(vals[i]));
+            }
+            const uint8_t e = ue8m0_scale(peak, fp4 ? 6.0f : 448.0f);
+            bad += hs[r * (kDim / 32) + blk] != e;
+            const float inv = peak == 0.0f ? 0.0f : std::ldexp(1.0f, 127 - int(e));
+            for (int i = 0; i < 32; ++i) {
+              const int d = blk * 32 + i;
+              if (fp4) {
+                const float q = vals[i] * inv;
+                const int idx = blaze::e2m1_index(std::fabs(q));
+                const int want = idx | (q < 0.0f ? 8 : 0);
+                const int got = (hd[r * (kDim / 2) + d / 2] >> (4 * (d & 1))) & 15;
+                bad += got != want;
+              } else {
+                const __nv_fp8_e4m3 q(vals[i] * inv);
+                bad += hd[r * kDim + d] != reinterpret_cast<const uint8_t&>(q);
+              }
+            }
+          }
         }
       }
+    }
   }
-  std::printf("store %s: %zu mismatches %s\n", format_name(format), bad, bad ? "FAIL" : "ok");
+  std::printf("store %s: %zu mismatches %s\n", side_name(format), bad, bad ? "FAIL" : "ok");
   g_failures += bad != 0;
 }
 
@@ -317,8 +474,8 @@ void test_case(const char* what, int kv_heads, int group, int q_len, std::vector
         padding_ok &= __bfloat16_as_ushort(out[size_t(t) * out_tok + j]) == 0x4242;
     }
   const bool ok = rel < 1.5e-2 && padding_ok;
-  std::printf("%-5s %-44s splits %2d: max error / max |out| %.2e %s\n", format_name(format), what, splits, rel,
-              ok ? "ok" : "FAIL");
+  std::printf("%-11s %-44s splits %2d: max error / max |out| %.2e %s\n", format_name_str(format).c_str(), what, splits,
+              rel, ok ? "ok" : "FAIL");
   g_failures += !ok;
 }
 
@@ -371,17 +528,33 @@ void test_prefill(const char* what, int kv_heads, int group, int q_len, int kv_l
   g_failures += !ok;
 }
 
-// Head dim 128 from a BF16 pool with a sliding window (the EAGLE-4 draft layer: MHA, window 4096) against a double
-// reference over positions max(0, p - window + 1) .. p of each query.
+// Head dim 128 from a BF16 / FP16 (or split BF16:FP16) pool with a sliding window against a double reference.
 void test_window(const char* what, int heads, int q_len, std::vector<int> kv_lens, int window, int splits,
-                 std::mt19937& rng, int causal = 1) {
+                 std::mt19937& rng, int causal = 1, int format = BLZ_KV_BF16) {
   constexpr int D = 128;
+  const int kf = blz_kv_k_format(format), vf = blz_kv_v_format(format);
   const int batch = int(kv_lens.size()), slots = 12000;
   const int max_len = *std::max_element(kv_lens.begin(), kv_lens.end());
   std::normal_distribution<float> n01;
-  std::vector<__nv_bfloat16> kd(size_t(slots) * heads * D), vd(kd.size());
-  for (auto& x : kd) x = __float2bfloat16(n01(rng) * 2.0f);
-  for (auto& x : vd) x = __float2bfloat16(n01(rng));
+  std::vector<uint16_t> kd(size_t(slots) * heads * D), vd(kd.size());
+  std::vector<float> k_ref(kd.size()), v_ref(vd.size());
+  for (size_t i = 0; i < kd.size(); ++i) {
+    const float x = n01(rng) * 2.0f, y = n01(rng);
+    if (kf == BLZ_KV_FP16) {
+      const __half h = __float2half_rn(x);
+      kd[i] = __half_as_ushort(h), k_ref[i] = __half2float(h);
+    } else {
+      const __nv_bfloat16 b = __float2bfloat16(x);
+      kd[i] = __bfloat16_as_ushort(b), k_ref[i] = __bfloat162float(b);
+    }
+    if (vf == BLZ_KV_FP16) {
+      const __half h = __float2half_rn(y);
+      vd[i] = __half_as_ushort(h), v_ref[i] = __half2float(h);
+    } else {
+      const __nv_bfloat16 b = __float2bfloat16(y);
+      vd[i] = __bfloat16_as_ushort(b), v_ref[i] = __bfloat162float(b);
+    }
+  }
   const int reqs = batch + 1, stride = max_len + 8;
   std::vector<int32_t> r2t(size_t(reqs) * stride);
   for (auto& x : r2t) x = int32_t(rng() % slots);
@@ -390,12 +563,13 @@ void test_window(const char* what, int heads, int q_len, std::vector<int> kv_len
   const int tokens = batch * q_len;
   std::vector<__nv_bfloat16> q(size_t(tokens) * heads * D);
   for (auto& x : q) x = __float2bfloat16(n01(rng));
-  Dev<__nv_bfloat16> dk(kd), dv(vd), dq(q), dout(q.size());
+  Dev<uint16_t> dk(kd), dv(vd);
+  Dev<__nv_bfloat16> dq(q), dout(q.size());
   Dev<int32_t> d_r2t(r2t), d_req(req_idx), d_lens(lens);
   Dev<float> g(std::vector<float>{1.0f});
   Dev<uint8_t> dummy(16);
   blz_nvfp4_pool pool{reinterpret_cast<uint8_t*>(dk.ptr), reinterpret_cast<uint8_t*>(dv.ptr), dummy.ptr, dummy.ptr,
-                      g.ptr, g.ptr, heads, D, BLZ_KV_BF16};
+                      g.ptr, g.ptr, heads, D, format};
   const int parts = blz_nvfp4_mha_parts(heads, heads, q_len, splits);
   Dev<float> po(size_t(tokens) * heads * parts * D), pml(size_t(tokens) * heads * parts * 2);
   const float scale = 1.0f / std::sqrt(float(D));
@@ -417,7 +591,7 @@ void test_window(const char* what, int heads, int q_len, std::vector<int> kv_len
         for (int t = lo; t <= hi; ++t) {
           const size_t row = size_t(r2t[size_t(req_idx[b]) * stride + t]) * heads + h;
           double d = 0;
-          for (int k = 0; k < D; ++k) d += double(__bfloat162float(qr[k])) * __bfloat162float(kd[row * D + k]);
+          for (int k = 0; k < D; ++k) d += double(__bfloat162float(qr[k])) * k_ref[row * D + k];
           sc[t] = d * scale, mx = std::max(mx, sc[t]);
         }
         double sum = 0;
@@ -425,7 +599,7 @@ void test_window(const char* what, int heads, int q_len, std::vector<int> kv_len
         for (int k = 0; k < D; ++k) {
           double ref = 0;
           for (int t = lo; t <= hi; ++t)
-            ref += sc[t] * __bfloat162float(vd[(size_t(r2t[size_t(req_idx[b]) * stride + t]) * heads + h) * D + k]);
+            ref += sc[t] * v_ref[(size_t(r2t[size_t(req_idx[b]) * stride + t]) * heads + h) * D + k];
           ref /= sum;
           const double got = __bfloat162float(out[((size_t(b) * q_len + i) * heads + h) * D + k]);
           observe_error(got, ref, worst, peak);
@@ -433,8 +607,8 @@ void test_window(const char* what, int heads, int q_len, std::vector<int> kv_len
       }
   const double rel = worst / std::max(peak, 1e-30);
   const bool ok = rel < 1.5e-2;
-  std::printf("bf16 d128 %-38s window %4d %s splits %2d: max error / max |out| %.2e %s\n", what, window,
-              causal ? "causal" : "block ", splits, rel,
+  std::printf("%-9s d128 %-34s window %4d %s splits %2d: max error / max |out| %.2e %s\n",
+              format_name_str(format).c_str(), what, window, causal ? "causal" : "block ", splits, rel,
               ok ? "ok" : "FAIL");
   g_failures += !ok;
 }
@@ -476,9 +650,14 @@ int auto_splits(int batch, int q_len) {
 void bench(int ctx, int batch, int q_len, int splits, std::mt19937& rng, int format = BLZ_KV_NVFP4) {
   const int kv_heads = 2, group = 6, q_heads = 12, slots = ctx + 64;
   // Random codes are enough for timing (BF16: small values from random low bytes and a fixed high byte).
-  const size_t row_bytes = format == BLZ_KV_NVFP4 ? kDim / 2 : format == BLZ_KV_FP8 ? kDim : format == BLZ_KV_TQ3 ? blaze::kTq3RowBytes : 2 * kDim;
-  std::vector<uint8_t> kd(size_t(slots) * kv_heads * row_bytes), ks(size_t(slots) * kv_heads * kDim / 16, 0x38);
-  for (size_t i = 0; i < kd.size(); ++i) kd[i] = format == BLZ_KV_BF16 && i % 2 ? 0x3f : uint8_t(rng() & 0x77);
+  const size_t row_bytes = (format == BLZ_KV_NVFP4 || format == BLZ_KV_MXFP4) ? kDim / 2
+                         : (format == BLZ_KV_FP8 || format == BLZ_KV_MXFP8)   ? kDim
+                         : format == BLZ_KV_TQ3                                ? blaze::kTq3RowBytes
+                                                                               : 2 * kDim;
+  std::vector<uint8_t> kd(size_t(slots) * kv_heads * row_bytes),
+      ks(size_t(slots) * kv_heads * kDim / 16, (format == BLZ_KV_MXFP8 || format == BLZ_KV_MXFP4) ? 127 : 0x38);
+  for (size_t i = 0; i < kd.size(); ++i)
+    kd[i] = (format == BLZ_KV_BF16 || format == BLZ_KV_FP16) && i % 2 ? 0x3c : uint8_t(rng() & 0x77);
   Dev<uint8_t> dkd(kd), dvd(kd), dks(ks), dvs(ks);
   Dev<float> g(std::vector<float>{1.0f});
   blz_nvfp4_pool pool{dkd.ptr, dvd.ptr, dks.ptr, dvs.ptr, g.ptr, g.ptr, kv_heads, kDim, format};
@@ -512,10 +691,12 @@ void bench(int ctx, int batch, int q_len, int splits, std::mt19937& rng, int for
   CHECK_CUDA(cudaEventDestroy(a));
   CHECK_CUDA(cudaEventDestroy(e));
   const double us = 1000.0 * ms / iters;
-  const double bytes = double(batch) * ctx * kv_heads * 2 * (row_bytes + (format == BLZ_KV_NVFP4 ? kDim / 16 : format == BLZ_KV_TQ3 ? 2 : 0));
-  std::printf("bench %-5s %d x %d tokens over %dk context, %d splits: %.1f us per layer (%.0f GB/s of KV)\n",
-              format_name(format), batch, q_len,
-              ctx / 1000, splits, us, bytes / us / 1e3);
+  const double scale_b = format == BLZ_KV_NVFP4 ? kDim / 16
+                       : (format == BLZ_KV_MXFP8 || format == BLZ_KV_MXFP4) ? kDim / 32
+                       : format == BLZ_KV_TQ3 ? 2 : 0;
+  const double bytes = double(batch) * ctx * kv_heads * 2 * (row_bytes + scale_b);
+  std::printf("bench %-11s %d x %d tokens over %dk context, %d splits: %.1f us per layer (%.0f GB/s of KV)\n",
+              format_name_str(format).c_str(), batch, q_len, ctx / 1000, splits, us, bytes / us / 1e3);
 }
 
 // The rotated cache (blz_rht_rows): the inverse undoes the forward and dot products stay. Then keys with a few large
@@ -758,13 +939,20 @@ int main() {
   test_case("verify 8 tokens, GQA 6, lengths 8 / 2500", 2, 6, 8, {8, 2500}, 8, rng);
   test_case("verify 3 tokens, GQA 8, lengths 40 / 1200", 1, 8, 3, {40, 1200}, 5, rng);
   test_case("decode, GQA 16, length 777", 1, 16, 1, {777}, 3, rng);
-  for (int f : {BLZ_KV_FP8, BLZ_KV_BF16, BLZ_KV_TQ3}) {
+  for (int f : {BLZ_KV_FP8, BLZ_KV_BF16, BLZ_KV_FP16, BLZ_KV_MXFP8, BLZ_KV_MXFP4, BLZ_KV_TQ3}) {
     test_case("decode, GQA 6, lengths 1 / 37 / 3000", 2, 6, 1, {1, 37, 3000}, 16, rng, f);
     test_case("verify 8 tokens, GQA 6, lengths 8 / 2500", 2, 6, 8, {8, 2500}, 8, rng, f);
     test_case("verify 3 tokens, GQA 8, lengths 40 / 1200", 1, 8, 3, {40, 1200}, 5, rng, f);
     test_case("decode, GQA 16, length 777", 1, 16, 1, {777}, 3, rng, f);
     if (f == BLZ_KV_TQ3) test_store_tq3(rng);
+    else if (f == BLZ_KV_MXFP8 || f == BLZ_KV_MXFP4) test_store_mx(f, rng);
     else test_store_dense(f, rng);
+  }
+  for (int f : {blz_kv_pack_format(BLZ_KV_MXFP8, BLZ_KV_NVFP4), blz_kv_pack_format(BLZ_KV_FP8, BLZ_KV_NVFP4),
+                blz_kv_pack_format(BLZ_KV_BF16, BLZ_KV_MXFP4), blz_kv_pack_format(BLZ_KV_FP16, BLZ_KV_FP8),
+                blz_kv_pack_format(BLZ_KV_MXFP4, BLZ_KV_BF16)}) {
+    test_case("split decode, GQA 6, lengths 1 / 37 / 3000", 2, 6, 1, {1, 37, 3000}, 16, rng, f);
+    test_case("split verify 8 tokens, GQA 6, 8 / 2500", 2, 6, 8, {8, 2500}, 8, rng, f);
   }
   test_window("decode, MHA 8 heads, lengths 1 / 300 / 9000", 8, 1, {1, 300, 9000}, 4096, 16, rng);
   test_window("verify 9 tokens, lengths 9 / 5000", 8, 9, {9, 5000}, 4096, 8, rng);
@@ -773,6 +961,9 @@ int main() {
   test_window("decode, no window", 4, 1, {2000}, 0, 8, rng);
   test_window("DFlash block 8", 2, 8, {8, 3000}, 2048, 4, rng, 0);
   test_window("DFlash block 8, short window", 2, 8, {500}, 37, 2, rng, 0);
+  test_window("FP16 verify 9 tokens, lengths 9 / 5000", 8, 9, {9, 5000}, 4096, 8, rng, 1, BLZ_KV_FP16);
+  test_window("FP16:BF16 split verify 9, 9 / 5000", 8, 9, {9, 5000}, 4096, 8, rng, 1,
+              blz_kv_pack_format(BLZ_KV_FP16, BLZ_KV_BF16));
   // the verify shapes on every kernel: the register kernel, the shared-dequantization one in FP32 / FP16 accumulation,
   // its pair kernel in FP32 / FP16
   for (int mode : {0, 1, 2, 3, 4, 5, 6}) check_verify(mode, rng);
@@ -784,7 +975,9 @@ int main() {
   test_case("verify 8 tokens, GQA 6, lengths 8 / 2500", 2, 6, 8, {8, 2500}, 8, rng);
   test_case("verify 3 tokens, GQA 8, lengths 40 / 1200", 1, 8, 3, {40, 1200}, 5, rng);
   test_case("decode, GQA 12, lengths 1 / 37 / 3000", 2, 12, 1, {1, 37, 3000}, 16, rng);
-  for (int f : {BLZ_KV_FP8, BLZ_KV_BF16}) test_case("verify 8 tokens, GQA 6, lengths 8 / 2500", 2, 6, 8, {8, 2500}, 8, rng, f);
+  for (int f : {int(BLZ_KV_FP8), int(BLZ_KV_BF16), int(BLZ_KV_FP16), int(BLZ_KV_MXFP8), int(BLZ_KV_MXFP4),
+                blz_kv_pack_format(BLZ_KV_MXFP8, BLZ_KV_NVFP4)})
+    test_case("verify 8 tokens, GQA 6, lengths 8 / 2500", 2, 6, 8, {8, 2500}, 8, rng, f);
   test_window("verify 9 tokens, lengths 9 / 5000", 8, 9, {9, 5000}, 4096, 8, rng);
   test_window("DFlash block 8", 2, 8, {8, 3000}, 2048, 4, rng, 0);
   blz_mha_set_f16_accumulate(0);

@@ -18,9 +18,8 @@ typedef struct {
   blz_index_t type;
 } blz_index_ptr;
 
-/// \brief KV pool of one layer: data [slots, heads, dim/2], scale [slots, heads, dim/16], global scales; with format
-/// BLZ_KV_FP8 / BLZ_KV_BF16 (blaze/kv.h; only blz_nvfp4_mha_decode reads those) data rows [slots, heads, dim] of 1 / 2
-/// bytes per value and no scales. Zero-initialized: NVFP4.
+/// \brief KV pool of one layer: data and optional block scales per side, global scales, geometry, and format
+/// (blz_kv_format_t or blz_kv_pack_format(k_fmt, v_fmt) for split K/V). Zero-initialized: NVFP4.
 typedef struct {
   const uint8_t* k_data;
   const uint8_t* v_data;
