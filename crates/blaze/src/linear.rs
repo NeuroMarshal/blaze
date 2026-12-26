@@ -544,6 +544,18 @@ impl Linear {
 
     /// Load `modules` (name without `.weight`, cut) stacked in order.
     pub fn load(ckpt: &Checkpoint, quant: &QuantConfig, modules: &[(String, Cut)], s: &Stream) -> Result<Self> {
+        Self::load_with_quant(ckpt, quant, modules, s, true)
+    }
+
+    /// Load `modules` preserving exact checkpoint BF16 precision (ignoring `--bf16-weights mxfp8`),
+    /// used by precision-sensitive recurrent mixers (GDN / GDP / SSM) whose rolling state accumulates error.
+    pub fn load_exact(ckpt: &Checkpoint, quant: &QuantConfig, modules: &[(String, Cut)], s: &Stream) -> Result<Self> {
+        Self::load_with_quant(ckpt, quant, modules, s, false)
+    }
+
+    fn load_with_quant(
+        ckpt: &Checkpoint, quant: &QuantConfig, modules: &[(String, Cut)], s: &Stream, allow_bf16_quant: bool,
+    ) -> Result<Self> {
         ensure!(!modules.is_empty(), "a linear projection needs at least one tensor");
         let mut mods = Vec::with_capacity(modules.len());
         let mut k_local = None;
@@ -570,7 +582,8 @@ impl Linear {
             }
             let n = rows.iter().map(|r| r.len()).sum();
             let act4 = scheme.act == crate::quant::ActQuant::Nvfp4;
-            let bf16_as_mxfp8 = quant.bf16_as_mxfp8()
+            let bf16_as_mxfp8 = allow_bf16_quant
+                && quant.bf16_as_mxfp8()
                 && matches!(scheme.format, Format::Dense(Dtype::Bf16))
                 && bf16_to_mxfp8_eligible(name, n, k);
             if bf16_as_mxfp8 {

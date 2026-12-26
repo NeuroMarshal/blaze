@@ -211,7 +211,7 @@ pub(super) fn load(
                 let raw = c.bytes(&format!("{a}.{side}_conv1d.weight"))?;
                 conv.extend_from_slice(&raw[range.start * ker * 2..range.end * ker * 2]);
             }
-            let in_proj = Linear::load(
+            let in_proj = Linear::load_exact(
                 c,
                 q,
                 &[
@@ -224,7 +224,7 @@ pub(super) fn load(
                 ],
                 s,
             )?;
-            let out = Linear::load(c, q, &[(format!("{a}.wo"), cols_cut(o_rows.clone()))], s)?;
+            let out = Linear::load_exact(c, q, &[(format!("{a}.wo"), cols_cut(o_rows.clone()))], s)?;
             Mixer::Gdn(Gdn {
                 in_proj,
                 out,

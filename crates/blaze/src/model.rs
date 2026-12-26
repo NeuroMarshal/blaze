@@ -1507,7 +1507,7 @@ impl Model {
                         key_dim + k.start..key_dim + k.end,
                         2 * key_dim + v.start..2 * key_dim + v.end,
                     ];
-                    let in_proj = Linear::load(
+                    let in_proj = Linear::load_exact(
                         &ckpt,
                         &quant,
                         &[
@@ -1523,7 +1523,7 @@ impl Model {
                     in_proj.a16 = opts.prefill_a16 == PrefillA16::State;
                     let gdn = Gdn {
                         in_proj,
-                        out: Linear::load(&ckpt, &quant, &[cols(format!("{g}out_proj"), v)], s)?,
+                        out: Linear::load_exact(&ckpt, &quant, &[cols(format!("{g}out_proj"), v)], s)?,
                         conv_w: load_rows(&ckpt, &format!("{g}conv1d.weight"), cut(qkv_rows).as_deref())?,
                         a_log: load_rows(&ckpt, &format!("{g}A_log"), cut(vec![vr.clone()]).as_deref())?,
                         dt_bias: load_rows(&ckpt, &format!("{g}dt_bias"), cut(vec![vr.clone()]).as_deref())?,
@@ -2026,7 +2026,7 @@ impl Model {
                 let (cnt, orig_bytes) = quant.bf16_quantized_stats();
                 let orig_gib = orig_bytes as f64 / (1u64 << 30) as f64;
                 let mx_gib = orig_gib * (17.0 / 32.0);
-                rows.push(("--bf16-weights".into(), format!("mxfp8: {cnt} projections, {orig_gib:.2} GiB BF16 -> {mx_gib:.2} GiB MXFP8 ({:.2} GiB VRAM freed; heads/routers/small gates stay BF16)", orig_gib - mx_gib)));
+                rows.push(("--bf16-weights".into(), format!("mxfp8: {cnt} projections, {orig_gib:.2} GiB BF16 -> {mx_gib:.2} GiB MXFP8 ({:.2} GiB VRAM freed; heads/routers/GDN/small gates stay BF16)", orig_gib - mx_gib)));
             }
             if model.opts.prefill_a16 != PrefillA16::None {
                 let (mut on, mut all) = (0, 0);

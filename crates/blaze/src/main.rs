@@ -158,7 +158,7 @@ struct EngineArgs {
     gemm: Option<blaze::linear::GemmRoute>,
     /// load-time storage for eligible large plain-BF16 linear weights: bf16 (exact checkpoint precision, default), or
     /// mxfp8 (OCP MXFP8 quantization on GPU at load; ~47% less weight VRAM and faster W8A16 decode / MXFP8 prefill while
-    /// keeping LM head, embeddings, routers, and small gates in exact BF16)
+    /// keeping LM head, embeddings, routers, recurrent GDN/SSM mixers, and small gates in exact BF16)
     #[arg(long, value_enum)]
     bf16_weights: Option<blaze::linear::Bf16Weights>,
     /// attention accumulation: auto (FP16 prefill on SM 8.6/8.9/12.x, FP16 decode on SM 12.x), on, off;
